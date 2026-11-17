@@ -4,10 +4,8 @@ use std::cmp::Reverse;
 use std::collections::HashSet;
 
 use crate::clipboard::{decode_clipboard_html, paste_kiwi_into};
-use crate::edit::autolayout::try_append_auto_layout_patches_for_touched;
-use crate::edit::geometry::{
-    SHAPE_GEOMETRY_INPUTS, TEXT_LAYOUT_INPUTS, patch_touches_any, sync_derived_caches_in_txn,
-};
+use crate::edit::autolayout::append_auto_layout_patches;
+use crate::edit::groups::fit_groups;
 use crate::edit::styles_vars::import_image_bytes;
 use crate::edit::{Dirty, GuidAlloc, History, NodePatch, Txn};
 use crate::{Document, FigError, Guid, Obj};
@@ -69,9 +67,22 @@ pub fn execute_edit_ops(
         }
     }
 
-    // Derive Pass: solve Auto-Layout strictly on the topmost Auto-Layout ancestors of touched
-    // nodes, repairing any booleans affected by layout updates and re-solving if needed.
-    let al_adjustments = run_autolayout_pass(&mut staged, &mut batch_txn, &touched_for_layout)?;
+    // Derive passes. Groups first: a refitted group can change an Auto-Layout parent's content.
+    let mut group_touched: Vec<Guid> = batch_txn.patches.iter().map(|(id, _)| *id).collect();
+    group_touched.extend_from_slice(&touched_for_layout);
+    let fitted = fit_groups(&mut staged, &group_touched, &mut batch_txn)?;
+    touched_for_layout.extend(fitted);
+    // Auto-Layout strictly on the topmost Auto-Layout ancestors of touched nodes, never across
+    // unrelated frames or pages.
+    let mut al_adjustments = 0usize;
+    for root in topmost_autolayout_ancestors(&staged, &touched_for_layout) {
+        let mut al_txn = Txn::new("autolayout");
+        al_adjustments += append_auto_layout_patches(&staged, Some(root), &mut al_txn);
+        if !al_txn.is_empty() {
+            staged.apply_txn(&al_txn)?;
+            merge_step_into_batch(&mut batch_txn, al_txn);
+        }
+    }
 
     if dry_run {
         let mut dirty_pages: Vec<Guid> = batch_txn
@@ -157,10 +168,15 @@ pub fn execute_paste_html(
     }
     let mut staged = clone_document_shell(doc);
     staged.apply_txn(&batch_txn)?;
-    let mut layout_touched = vec![target_parent];
-    let mut paste_dirty = HashSet::new();
-    for &root in &roots {
-        collect_visible_boolean_ancestors(&staged, root, false, &mut paste_dirty);
+    let mut touched = vec![target_parent];
+    touched.extend(fit_groups(&mut staged, &[target_parent], &mut batch_txn)?);
+    for al_root in topmost_autolayout_ancestors(&staged, &touched) {
+        let mut al_txn = Txn::new("Paste Auto-Layout");
+        append_auto_layout_patches(&staged, Some(al_root), &mut al_txn);
+        if !al_txn.is_empty() {
+            staged.apply_txn(&al_txn)?;
+            merge_step_into_batch(&mut batch_txn, al_txn);
+        }
     }
     recompute_dirty_booleans(
         &mut staged,
@@ -430,7 +446,7 @@ fn topmost_autolayout_ancestors(doc: &Document, touched: &[Guid]) -> Vec<Guid> {
     roots
 }
 
-pub(super) fn merge_step_into_batch(batch: &mut Txn, step: Txn) {
+pub(crate) fn merge_step_into_batch(batch: &mut Txn, step: Txn) {
     batch.patches.extend(step.patches);
     batch.add_blobs.extend(step.add_blobs);
     for (h, b) in step.add_images {
