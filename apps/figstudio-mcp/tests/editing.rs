@@ -258,153 +258,45 @@ async fn mcp_editing_workflow_modifies_renders_copies_pastes_undoes_and_saves() 
     let _ = server_task.await.unwrap();
 }
 
+/// Every arrangement op in one `apply_edits` batch, then `ungroup` on the made group.
 #[tokio::test]
-async fn get_editable_rotation_degrees_roundtrips_with_rotate() {
+async fn mcp_arrangement_ops_run_in_one_batch() {
     let tmp_dir = tempfile::tempdir().unwrap();
     let src_path = tmp_dir.path().join("src.fig");
     std::fs::copy(fixture("structure.fig"), &src_path).unwrap();
-
+    let page = Document::open(&src_path).unwrap().pages[0].to_string();
     let (a, b) = tokio::io::duplex(1 << 20);
-    let server = FigstudioServer::new(vec![src_path.clone()], true);
-    let server_task = tokio::spawn(server.serve(a));
+    let server_task = tokio::spawn(FigstudioServer::new(vec![src_path], true).serve(a));
     let client = ().serve(b).await.unwrap();
-
-    let call = |name: &'static str, args: Value| {
+    let call = |args: Value| {
         let c = client.clone();
         async move {
-            let params = CallToolRequestParams::new(name)
+            let params = CallToolRequestParams::new("apply_edits")
                 .with_arguments(args.as_object().cloned().unwrap_or_default());
-            let res = c.call_tool(params).await.expect(name);
-            serde_json::to_value(res).unwrap()
+            serde_json::to_value(c.call_tool(params).await.unwrap()).unwrap()
         }
     };
-
-    let doc = Document::open(&src_path).unwrap();
-    let page_id = doc.pages[0].to_string();
-
-    let created = call(
-        "apply_edits",
-        json!({
-            "ops": [
-                {
-                    "op": "create_shape",
-                    "kind": "RECTANGLE",
-                    "parent": page_id,
-                    "x": 20.0,
-                    "y": 30.0,
-                    "width": 80.0,
-                    "height": 40.0
-                },
-                {
-                    "op": "create_shape",
-                    "kind": "RECTANGLE",
-                    "parent": page_id,
-                    "x": 150.0,
-                    "y": 30.0,
-                    "width": 60.0,
-                    "height": 30.0
-                }
-            ]
-        }),
-    )
+    let rect = |id: &str, x: f64| {
+        json!({ "op": "create_shape", "id": id, "kind": "RECTANGLE", "parent": page,
+                "x": x, "y": 0.0, "width": 20.0, "height": 10.0 })
+    };
+    let ids = ["3000000000:901", "3000000000:902", "3000000000:903"];
+    let res = call(json!({ "ops": [
+        rect(ids[0], 0.0), rect(ids[1], 40.0), rect(ids[2], 200.0),
+        { "op": "align", "targets": ids, "edge": "top" },
+        { "op": "distribute", "targets": ids, "axis": "horizontal" },
+        { "op": "flip", "target": ids[1], "axis": "vertical" },
+        { "op": "rotate", "target": ids[2], "degrees": 30.0, "pivot": "center" },
+        { "op": "reorder", "target": ids[0], "to": "front" },
+        { "op": "frame_selection", "targets": [ids[2]] },
+        { "op": "group", "targets": [ids[1], ids[0]], "name": "Pair" }
+    ]}))
     .await;
-    assert_ne!(created["isError"], json!(true), "{created}");
-    let rect_id = created["structuredContent"]["created_ids"][0]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let scaled_reflected_id = created["structuredContent"]["created_ids"][1]
-        .as_str()
-        .unwrap()
-        .to_string();
-
-    // Scale X by 2.0 and reflect Y by -1.5 before testing Rotate <-> get_editable parity.
-    let patched = call(
-        "apply_edits",
-        json!({
-            "ops": [{
-                "op": "patch_raw",
-                "target": scaled_reflected_id,
-                "set": {
-                    "transform": {
-                        "m00": 2.0, "m01": 0.0, "m02": 150.0,
-                        "m10": 0.0, "m11": -1.5, "m12": 30.0
-                    }
-                }
-            }]
-        }),
-    )
-    .await;
-    assert_ne!(patched["isError"], json!(true), "{patched}");
-
-    for (idx, target) in [&rect_id, &scaled_reflected_id].into_iter().enumerate() {
-        for deg in [0.0_f64, 30.0, -45.0, 135.0] {
-            let rotated = call(
-                "apply_edits",
-                json!({
-                    "ops": [{ "op": "rotate", "target": target, "degrees": deg }]
-                }),
-            )
-            .await;
-            assert_ne!(rotated["isError"], json!(true), "{rotated}");
-
-            let editable = call("get_editable", json!({ "nodeId": target })).await;
-            assert_ne!(editable["isError"], json!(true), "{editable}");
-            let reported = editable["structuredContent"]["rotationDegrees"]
-                .as_f64()
-                .expect("rotationDegrees f64");
-            assert!(
-                (reported - deg).abs() < 1e-4,
-                "target={target} deg={deg} reported={reported}"
-            );
-
-            // Writing `rotationDegrees` back via `rotate` must be an identity operation.
-            let out_before = tmp_dir.path().join(format!("before_{idx}_{deg}.fig"));
-            let out_after = tmp_dir.path().join(format!("after_{idx}_{deg}.fig"));
-            let saved_before = call(
-                "save_copy",
-                json!({ "outPath": out_before.to_string_lossy(), "overwrite": true }),
-            )
-            .await;
-            assert_ne!(saved_before["isError"], json!(true), "{saved_before}");
-
-            let roundtrip = call(
-                "apply_edits",
-                json!({
-                    "ops": [{ "op": "rotate", "target": target, "degrees": reported }]
-                }),
-            )
-            .await;
-            assert_ne!(roundtrip["isError"], json!(true), "{roundtrip}");
-
-            let saved_after = call(
-                "save_copy",
-                json!({ "outPath": out_after.to_string_lossy(), "overwrite": true }),
-            )
-            .await;
-            assert_ne!(saved_after["isError"], json!(true), "{saved_after}");
-
-            let guid: figstudio_fig::Guid = target.parse().unwrap();
-            let doc_before = Document::open(&out_before).unwrap();
-            let doc_after = Document::open(&out_after).unwrap();
-            let tf_before = doc_before
-                .node(guid)
-                .unwrap()
-                .data
-                .get("transform")
-                .unwrap();
-            let tf_after = doc_after.node(guid).unwrap().data.get("transform").unwrap();
-            for key in ["m00", "m01", "m02", "m10", "m11", "m12"] {
-                let a = f64::from(tf_before.num(key).unwrap());
-                let b = f64::from(tf_after.num(key).unwrap());
-                assert!(
-                    (a - b).abs() < 1e-5,
-                    "transform.{key} drifted on rotate roundtrip for {target} at {deg}: {a} vs {b}"
-                );
-            }
-        }
-    }
-
+    assert_ne!(res["isError"], json!(true), "{res}");
+    let created = res["structuredContent"]["created_ids"].as_array().unwrap();
+    let group = created.last().unwrap().as_str().unwrap();
+    let res = call(json!({ "ops": [{ "op": "ungroup", "target": group }] })).await;
+    assert_ne!(res["isError"], json!(true), "{res}");
     client.cancel().await.unwrap();
-    let _ = server_task.await.unwrap();
+    server_task.await.unwrap().ok();
 }

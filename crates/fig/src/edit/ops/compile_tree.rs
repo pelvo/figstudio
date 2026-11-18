@@ -251,10 +251,17 @@ pub(super) fn compile_single_op(
                 }
             }
         }
-        EditOp::Rotate { target, degrees } => {
+        EditOp::Rotate {
+            target,
+            degrees,
+            pivot,
+        } => {
             let node = ensure_exists(doc, *target)?;
-            let next_tf = rotate_transform(node.data.get("transform"), *degrees)?;
-            txn.set_field(*target, "transform", next_tf);
+            txn.set_field(
+                *target,
+                "transform",
+                super::compile_arrange::rotated(&node.data, *degrees, *pivot),
+            );
             layout_touched.push(*target);
         }
         EditOp::Reparent {
@@ -285,36 +292,27 @@ pub(super) fn compile_single_op(
                 layout_touched.push(old_p);
             }
             layout_touched.push(*new_parent);
-            let siblings: Vec<Guid> = doc
+            let others = doc
                 .children(*new_parent)
                 .iter()
-                .copied()
-                .filter(|&id| id != *target)
-                .collect();
-            let idx = index.unwrap_or(siblings.len()).min(siblings.len());
-            let prev = idx
-                .checked_sub(1)
-                .and_then(|i| siblings.get(i))
-                .and_then(|id| doc.node(*id))
-                .map(|n| n.position.as_str());
-            let next = siblings
-                .get(idx)
-                .and_then(|id| doc.node(*id))
-                .map(|n| n.position.as_str());
-            let pos = fractional::try_between(prev, next).ok_or_else(|| {
-                FigError::malformed(format!(
-                    "cannot place {target} at index {idx}: the sibling positions there are out of order or malformed"
-                ))
-            })?;
-            txn.set_field(
-                *target,
-                "parentIndex",
-                Val::Obj(Obj::from([
-                    ("guid", new_parent.to_val()),
-                    ("position", Val::Str(pos)),
-                ])),
-            );
+                .filter(|&&id| id != *target)
+                .count();
+            super::compile_arrange::place(doc, txn, *target, *new_parent, index.unwrap_or(others))?;
         }
+        EditOp::Group { .. }
+        | EditOp::FrameSelection { .. }
+        | EditOp::Ungroup { .. }
+        | EditOp::Align { .. }
+        | EditOp::Distribute { .. }
+        | EditOp::Flip { .. }
+        | EditOp::Reorder { .. } => super::compile_arrange::compile_arrange_op(
+            doc,
+            txn,
+            alloc,
+            op,
+            created_ids,
+            layout_touched,
+        )?,
         other => compile_prop_op(doc, txn, alloc, other, created_ids, layout_touched)?,
     }
     Ok(())
