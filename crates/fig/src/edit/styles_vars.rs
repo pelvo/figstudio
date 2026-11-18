@@ -136,7 +136,15 @@ pub(crate) fn image_paint_with_scale_mode(
         ("visible", Val::Bool(true)),
         ("opacity", Val::Float(opacity.clamp(0.0, 1.0))),
         ("blendMode", Val::Enum(intern("NORMAL"))),
-        ("imageScaleMode", scale_mode),
+        // Figma's "Crop" is stored as `STRETCH`.
+        (
+            "imageScaleMode",
+            Val::Enum(intern(if scale_mode.eq_ignore_ascii_case("CROP") {
+                "STRETCH"
+            } else {
+                scale_mode
+            })),
+        ),
         (
             "image",
             Val::Obj(Obj::from([
