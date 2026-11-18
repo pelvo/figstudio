@@ -25,6 +25,41 @@ fn shape(kind: &str, parent: Guid, x: f64, y: f64, w: f64, h: f64) -> EditOp {
     }
 }
 
+/// A rectangle inside a frame rotated 90°.
+fn rotated_parent() -> (Document, History, Guid) {
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/structure.fig");
+    let mut doc = Document::open(path).unwrap();
+    let mut history = History::new(20);
+    let page = doc.pages[0];
+    let run = |doc: &mut Document, history: &mut History, op: EditOp| {
+        execute_edit_ops(doc, history, &[op], None, None, false)
+            .unwrap()
+            .0
+            .created_ids
+    };
+    let frame = run(
+        &mut doc,
+        &mut history,
+        shape("FRAME", page, 400.0, 400.0, 200.0, 200.0),
+    )[0];
+    run(
+        &mut doc,
+        &mut history,
+        EditOp::Rotate {
+            target: frame,
+            degrees: 90.0,
+            pivot: Default::default(),
+        },
+    );
+    let rect = run(
+        &mut doc,
+        &mut history,
+        shape("RECTANGLE", frame, 10.0, 10.0, 40.0, 20.0),
+    )[0];
+    (doc, history, rect)
+}
+
 fn page_point(doc: &Document, id: Guid, local: Point) -> Point {
     absolute_transform(doc, id) * local
 }
