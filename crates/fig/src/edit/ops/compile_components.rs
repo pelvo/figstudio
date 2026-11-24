@@ -1,11 +1,7 @@
 //! Component, instance, style, variable, vector network, and Boolean [`EditOp`] compilation.
 
 use crate::edit::component_props;
-use crate::edit::geometry::{
-    PathCmd, corner_radii_of, cubic_extrema, decode_path_commands, encode_path_commands,
-    has_visible_paints, make_path_entry, make_styled_path_entry, matrix_2x3, quad_extrema,
-    rebuild_shape_geometry,
-};
+use crate::edit::geometry::{encode_path_commands, make_path_entry};
 use crate::edit::instances::{
     convert_frame_to_component, detach_instance, existing_override_field, instantiate_component,
     reset_instance_override, set_component_prop_assignment, set_instance_override,
@@ -17,13 +13,10 @@ use crate::edit::styles_vars::{
     set_explicit_variable_mode, set_variable_mode_value,
 };
 use crate::edit::text_runs::replace_characters;
-use crate::edit::vector_net::{
-    BooleanOp, BooleanPath, boolean_combine_paths, decode_vector_network, network_bounds,
-    network_to_styled_fill_paths, try_encode_vector_network,
-};
-use crate::edit::{GuidAlloc, Txn, fractional};
-use crate::resolve::{InstancePath, resolve_path};
-use crate::{Document, FigError, Guid, Obj, Val, intern};
+use crate::edit::vector_net::{encode_vector_network, network_to_fill_paths};
+use crate::edit::vector_ops;
+use crate::edit::{GuidAlloc, Txn};
+use crate::{Document, FigError, Guid, Obj, Val};
 
 use super::EditOp;
 use super::compile_tree::ensure_exists;
@@ -265,21 +258,31 @@ pub(super) fn compile_component_or_vector_op(
         }
         EditOp::BooleanCombine {
             operation,
-            a,
-            b,
+            targets,
             name,
         } => {
-            compile_boolean_combine(
-                doc,
-                txn,
-                alloc,
-                *operation,
-                *a,
-                *b,
-                name.as_deref(),
-                created_ids,
-                layout_touched,
-            )?;
+            let id =
+                vector_ops::make_boolean(doc, txn, alloc, *operation, targets, name.as_deref())?;
+            created_ids.push(id);
+            layout_touched.push(id);
+        }
+        EditOp::ConvertToVector { target } => {
+            vector_ops::convert_to_vector(doc, txn, *target)?;
+            layout_touched.push(*target);
+        }
+        EditOp::Flatten { targets, name } => {
+            let id = vector_ops::flatten(doc, txn, alloc, targets, name.as_deref())?;
+            created_ids.push(id);
+            layout_touched.push(id);
+        }
+        EditOp::OutlineStroke { target } => {
+            let id = vector_ops::outline_stroke(doc, txn, alloc, *target)?;
+            created_ids.push(id);
+            layout_touched.push(id);
+        }
+        EditOp::EditVectorNetwork { target, edits } => {
+            vector_ops::edit_network(doc, txn, *target, edits)?;
+            layout_touched.push(*target);
         }
         EditOp::AddComponentProp {
             component,
@@ -419,313 +422,4 @@ fn grow_to_fit(
         );
     }
     Ok(())
-}
-
-fn extract_world_or_local_cmds(doc: &Document, node: &crate::Node) -> Vec<PathCmd> {
-    let dx = node
-        .data
-        .path(&["transform", "m02"])
-        .and_then(Val::as_f32)
-        .unwrap_or(0.0);
-    let dy = node
-        .data
-        .path(&["transform", "m12"])
-        .and_then(Val::as_f32)
-        .unwrap_or(0.0);
-    let mut cmds = node
-        .data
-        .get("fillGeometry")
-        .and_then(|fg| fg.items().first())
-        .and_then(|p| p.get("commandsBlob"))
-        .and_then(Val::as_u32)
-        .and_then(|idx| doc.blobs.get(idx as usize))
-        .and_then(|b| crate::edit::geometry::decode_path_commands(b))
-        .or_else(|| {
-            node.data
-                .path(&["vectorData", "vectorNetworkBlob"])
-                .and_then(Val::as_u32)
-                .and_then(|idx| doc.blobs.get(idx as usize))
-                .and_then(|blob| decode_path_commands(blob));
-            let Some(cmds) = decoded else {
-                fg_err = Some(FigError::malformed(format!(
-                    "boolean operand {} has missing or undecodable fillGeometry commandsBlob",
-                    node.id
-                )));
-                all.clear();
-                break;
-            };
-            if !cmds.is_empty() {
-                all.push(BooleanPath {
-                    cmds,
-                    even_odd: p.text("windingRule") == Some("ODD"),
-                });
-            }
-        }
-        if fg_err.is_none() {
-            if !all.is_empty() {
-                return Ok(all);
-            }
-            if node.kind == "BOOLEAN_OPERATION"
-                || (node.kind == "VECTOR"
-                    && node
-                        .data
-                        .path(&["vectorData", "vectorNetworkBlob"])
-                        .is_none())
-            {
-                return Ok(Vec::new());
-            }
-        }
-    }
-    finish_operand_fallback(doc, node, fg_err)
-}
-
-fn finish_operand_fallback(
-    doc: &Document,
-    node: &crate::Node,
-    fg_err: Option<FigError>,
-) -> Result<Vec<BooleanPath>, FigError> {
-    if let Some(blob_val) = node.data.path(&["vectorData", "vectorNetworkBlob"]) {
-        if let Some(net) = blob_val
-            .as_u32()
-            .and_then(|idx| doc.blobs.get(idx as usize))
-            .and_then(|blob| decode_vector_network(blob))
-        {
-            let mut all: Vec<BooleanPath> = network_to_styled_fill_paths(&net)
-                .into_iter()
-                .map(|fp| BooleanPath {
-                    cmds: fp.cmds,
-                    even_odd: fp.even_odd,
-                })
-                .collect();
-            if !all.is_empty() {
-                if let Some(norm) = node.data.path(&["vectorData", "normalizedSize"])
-                    && let (Some(nw), Some(nh), Some(w), Some(h)) = (
-                        norm.num("x").map(f64::from),
-                        norm.num("y").map(f64::from),
-                        node.data
-                            .path(&["size", "x"])
-                            .and_then(Val::as_f32)
-                            .map(f64::from),
-                        node.data
-                            .path(&["size", "y"])
-                            .and_then(Val::as_f32)
-                            .map(f64::from),
-                    )
-                    && nw > 0.0
-                    && nh > 0.0
-                    && w.is_finite()
-                    && h.is_finite()
-                {
-                    let sx = w / nw;
-                    let sy = h / nh;
-                    if !sx.is_finite() || !sy.is_finite() {
-                        return Err(FigError::malformed(format!(
-                            "boolean operand {} has non-finite normalizedSize scale",
-                            node.id
-                        )));
-                    }
-                    let scale = Affine2D {
-                        m00: sx,
-                        m11: sy,
-                        ..Affine2D::IDENTITY
-                    };
-                    for p in &mut all {
-                        p.cmds = try_transform_cmds(&p.cmds, scale)?;
-                    }
-                }
-                return Ok(all);
-            }
-            if node.kind == "VECTOR" {
-                return Ok(Vec::new());
-            }
-        } else {
-            return Err(FigError::malformed(format!(
-                "boolean operand {} has missing or undecodable vectorNetworkBlob",
-                node.id
-            )));
-        }
-    }
-    if let Some(err) = fg_err {
-        return Err(err);
-    }
-    if let Some(cmds) = rebuild_shape_geometry(&node.kind, &node.data) {
-        return Ok(if cmds.is_empty() {
-            Vec::new()
-        } else {
-            vec![BooleanPath {
-                cmds,
-                even_odd: false,
-            }]
-        });
-    }
-    Err(FigError::malformed(format!(
-        "boolean operand {} ({}) has no safely recomputable fill geometry",
-        node.id, node.kind
-    )))
-}
-
-fn try_transform_boolean_paths(
-    paths: &[BooleanPath],
-    tf: Affine2D,
-) -> Result<Vec<BooleanPath>, FigError> {
-    paths
-        .iter()
-        .map(|p| {
-            Ok(BooleanPath {
-                cmds: try_transform_cmds(&p.cmds, tf)?,
-                even_odd: p.even_odd,
-            })
-        })
-        .collect()
-}
-
-fn try_boolean_paths_bounds(
-    paths: &[BooleanPath],
-    at: &str,
-) -> Result<Option<(f64, f64, f64, f64)>, FigError> {
-    let mut acc: Option<(f64, f64, f64, f64)> = None;
-    for p in paths {
-        if let Some((x0, y0, x1, y1)) = try_cmds_bounds(&p.cmds, at)? {
-            acc = Some(match acc {
-                None => (x0, y0, x1, y1),
-                Some((ax0, ay0, ax1, ay1)) => (ax0.min(x0), ay0.min(y0), ax1.max(x1), ay1.max(y1)),
-            });
-        }
-    }
-    Ok(acc)
-}
-
-fn try_transform_cmds(cmds: &[PathCmd], tf: Affine2D) -> Result<Vec<PathCmd>, FigError> {
-    cmds.iter()
-        .map(|&c| {
-            Ok(match c {
-                PathCmd::MoveTo(x, y) => {
-                    let (nx, ny) = tf.try_apply(x, y)?;
-                    PathCmd::MoveTo(nx, ny)
-                }
-                PathCmd::LineTo(x, y) => {
-                    let (nx, ny) = tf.try_apply(x, y)?;
-                    PathCmd::LineTo(nx, ny)
-                }
-                PathCmd::QuadTo(cx, cy, x, y) => {
-                    let (ncx, ncy) = tf.try_apply(cx, cy)?;
-                    let (nx, ny) = tf.try_apply(x, y)?;
-                    PathCmd::QuadTo(ncx, ncy, nx, ny)
-                }
-                PathCmd::CubicTo(c1x, c1y, c2x, c2y, x, y) => {
-                    let (nc1x, nc1y) = tf.try_apply(c1x, c1y)?;
-                    let (nc2x, nc2y) = tf.try_apply(c2x, c2y)?;
-                    let (nx, ny) = tf.try_apply(x, y)?;
-                    PathCmd::CubicTo(nc1x, nc1y, nc2x, nc2y, nx, ny)
-                }
-                PathCmd::Close => PathCmd::Close,
-            })
-        })
-        .collect()
-}
-
-fn require_finite_cmds(cmds: &[PathCmd], at: &str) -> Result<(), FigError> {
-    for &cmd in cmds {
-        let coords: &[f32] = match cmd {
-            PathCmd::MoveTo(x, y) | PathCmd::LineTo(x, y) => &[x, y],
-            PathCmd::QuadTo(cx, cy, x, y) => &[cx, cy, x, y],
-            PathCmd::CubicTo(c1x, c1y, c2x, c2y, x, y) => &[c1x, c1y, c2x, c2y, x, y],
-            PathCmd::Close => &[],
-        };
-        for &v in coords {
-            if !v.is_finite() {
-                return Err(FigError::malformed(format!(
-                    "{at}: derived path contains non-finite coordinate"
-                )));
-            }
-        }
-    }
-    Ok(())
-}
-
-fn try_cmds_bounds(cmds: &[PathCmd], at: &str) -> Result<Option<(f64, f64, f64, f64)>, FigError> {
-    require_finite_cmds(cmds, at)?;
-    let (mut min_x, mut min_y) = (f64::INFINITY, f64::INFINITY);
-    let (mut max_x, mut max_y) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
-    let mut cur = (0.0_f64, 0.0_f64);
-    let mut start = (0.0_f64, 0.0_f64);
-    let mut any = false;
-    for &cmd in cmds {
-        match cmd {
-            PathCmd::MoveTo(x, y) => {
-                cur = (f64::from(x), f64::from(y));
-                start = cur;
-                include_pt(
-                    cur, &mut min_x, &mut min_y, &mut max_x, &mut max_y, &mut any,
-                );
-            }
-            PathCmd::LineTo(x, y) => {
-                cur = (f64::from(x), f64::from(y));
-                include_pt(
-                    cur, &mut min_x, &mut min_y, &mut max_x, &mut max_y, &mut any,
-                );
-            }
-            PathCmd::QuadTo(cx, cy, x, y) => {
-                let (cx, cy, x, y) = (f64::from(cx), f64::from(cy), f64::from(x), f64::from(y));
-                include_pt(
-                    (x, y),
-                    &mut min_x,
-                    &mut min_y,
-                    &mut max_x,
-                    &mut max_y,
-                    &mut any,
-                );
-                quad_extrema(cur.0, cx, x, &mut min_x, &mut max_x);
-                quad_extrema(cur.1, cy, y, &mut min_y, &mut max_y);
-                cur = (x, y);
-            }
-            PathCmd::CubicTo(c1x, c1y, c2x, c2y, x, y) => {
-                let (c1x, c1y, c2x, c2y, x, y) = (
-                    f64::from(c1x),
-                    f64::from(c1y),
-                    f64::from(c2x),
-                    f64::from(c2y),
-                    f64::from(x),
-                    f64::from(y),
-                );
-                include_pt(
-                    (x, y),
-                    &mut min_x,
-                    &mut min_y,
-                    &mut max_x,
-                    &mut max_y,
-                    &mut any,
-                );
-                cubic_extrema(cur.0, c1x, c2x, x, &mut min_x, &mut max_x);
-                cubic_extrema(cur.1, c1y, c2y, y, &mut min_y, &mut max_y);
-                cur = (x, y);
-            }
-            PathCmd::Close => cur = start,
-        }
-    }
-    if !any {
-        return Ok(None);
-    }
-    require_finite_f32(min_x, at)?;
-    require_finite_f32(min_y, at)?;
-    require_finite_f32(max_x, at)?;
-    require_finite_f32(max_y, at)?;
-    Ok(Some((min_x, min_y, max_x, max_y)))
-}
-
-fn include_pt(
-    (x, y): (f64, f64),
-    min_x: &mut f64,
-    min_y: &mut f64,
-    max_x: &mut f64,
-    max_y: &mut f64,
-    any: &mut bool,
-) {
-    if x.is_finite() && y.is_finite() {
-        *min_x = min_x.min(x);
-        *min_y = min_y.min(y);
-        *max_x = max_x.max(x);
-        *max_y = max_y.max(y);
-        *any = true;
-    }
 }
