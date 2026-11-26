@@ -40,22 +40,16 @@ pub fn properties_history_bar(ui: &mut Ui, tab: &mut Tab) {
 /// instance layer. The Design sections are `editor::design`.
 pub fn properties_edit_controls(ui: &mut Ui, tab: &mut Tab) {
     // One undo step per edit session: when the focused field or the dragged control changes
-    // (to another one or to none), or the selection/inner path does, the last coalesced entry is
-    // sealed. While a canvas drag is active, `canvas_gizmos` owns sealing it on release so the
-    // Properties panel (drawn before the canvas) does not split the drag on its release frame.
-    if tab.edit_drag.is_none() {
-        let inner_keys = tab
-            .inner
-            .as_ref()
-            .map(figstudio_fig::resolve::InstancePath::keys);
-        let focused = ui.ctx().memory(|m| m.focused());
-        let dragged = ui.ctx().dragged_id();
-        let session = (focused.is_some() || dragged.is_some())
-            .then(|| egui::Id::new((focused, dragged, tab.id, tab.selection, inner_keys)));
-        if tab.edit_session != session {
-            tab.history.seal_coalesce();
-            tab.edit_session = session;
-        }
+    // (to another one or to none), or the selection does, the last coalesced entry is sealed.
+    let session = ui
+        .ctx()
+        .memory(|m| m.focused())
+        .or_else(|| ui.ctx().dragged_id())
+        .map(|id| id.with(tab.selection));
+    // A canvas gesture seals its own step on release (an Alt-drag selects its copies midway).
+    if tab.edit_drag.is_none() && tab.edit_session != session {
+        tab.history.seal_coalesce();
+        tab.edit_session = session;
     }
     properties_history_bar(ui, tab);
 

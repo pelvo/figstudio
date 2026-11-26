@@ -1,6 +1,6 @@
 //! Interactive canvas gizmos: 8-handle resize, direct layer drag, and shape/text creation tools.
 
-use egui::{Color32, CornerRadius, CursorIcon, Pos2, Rect, Stroke, StrokeKind, Ui, pos2, vec2};
+use egui::{CursorIcon, Pos2, Rect, Stroke, StrokeKind, Ui, pos2};
 use figstudio_fig::edit::EditOp;
 use figstudio_fig::{Document, Guid};
 use figstudio_render::kurbo::{Affine, Point};
@@ -10,7 +10,7 @@ use crate::canvas::Tool;
 use crate::tab::{Tab, View};
 use crate::theme;
 
-use super::{apply_tab_ops_ui, local_xywh};
+use super::apply_tab_ops;
 
 /// Which of the 8 resize handles around a selected layer is being dragged.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,75 +45,30 @@ impl Handle {
             Self::E | Self::W => CursorIcon::ResizeHorizontal,
         }
     }
-
-    fn local_uv(self) -> (f64, f64) {
-        match self {
-            Self::NW => (0.0, 0.0),
-            Self::N => (0.5, 0.0),
-            Self::NE => (1.0, 0.0),
-            Self::E => (1.0, 0.5),
-            Self::SE => (1.0, 1.0),
-            Self::S => (0.5, 1.0),
-            Self::SW => (0.0, 1.0),
-            Self::W => (0.0, 0.5),
-        }
-    }
-
-    fn local_dir(self) -> (f64, f64) {
-        match self {
-            Self::NW => (-1.0, -1.0),
-            Self::N => (0.0, -1.0),
-            Self::NE => (1.0, -1.0),
-            Self::E => (1.0, 0.0),
-            Self::SE => (1.0, 1.0),
-            Self::S => (0.0, 1.0),
-            Self::SW => (-1.0, 1.0),
-            Self::W => (-1.0, 0.0),
-        }
-    }
-
-    /// Resize cursor rotated into screen space for a node with absolute transform `tf`.
-    pub(super) fn cursor_for(self, tf: Affine) -> CursorIcon {
-        let (ux, uy) = self.local_dir();
-        let d = tf * Point::new(ux, uy) - tf * Point::ZERO;
-        if d.hypot() < 1e-9 {
-            return self.cursor();
-        }
-        let angle = d.y.atan2(d.x).rem_euclid(std::f64::consts::PI);
-        let octant = (angle / std::f64::consts::FRAC_PI_4).round() as i32 % 4;
-        match octant {
-            0 => CursorIcon::ResizeHorizontal,
-            1 => CursorIcon::ResizeNwSe,
-            2 => CursorIcon::ResizeVertical,
-            _ => CursorIcon::ResizeNeSw,
-        }
-    }
 }
 
 /// Active interactive gesture on the canvas.
 #[derive(Clone, Debug)]
 pub enum CanvasDrag {
+    /// Moving the selection (or, once it moves, the unselected layer `select` pressed).
     Move {
-        target: Guid,
+        layers: Vec<super::canvas_select::Start>,
         start_pointer_page: Pos2,
-        orig_origin_page: Point,
-        orig_local: (f64, f64),
         moved: bool,
-        last_applied: Option<(f64, f64)>,
-        drag_state_id: Option<u64>,
+        /// The undo step's coalesce key (an Alt-drag's copies share it).
+        key: String,
+        select: Option<Guid>,
     },
     Resize {
-        target: Guid,
+        layers: Vec<super::canvas_select::Start>,
         handle: Handle,
         start_pointer_page: Pos2,
-        orig_abs: Affine,
-        orig_local: Affine,
-        orig_w: f64,
-        orig_h: f64,
-        mutated: bool,
-        inside_node: bool,
-        last_applied: Option<(f64, f64, f64, f64)>,
-        drag_state_id: Option<u64>,
+    },
+    /// Turning the selection about `centre` (page space).
+    Rotate {
+        layers: Vec<super::canvas_select::Start>,
+        start_pointer_page: Pos2,
+        centre: figstudio_render::kurbo::Point,
     },
     Create {
         tool: Tool,
@@ -273,7 +228,8 @@ pub fn canvas_gizmos_input(
     tab: &mut Tab,
     tool: &mut Tool,
     panning: bool,
-) -> GizmoFrame {
+    snapping: bool,
+) -> Option<CursorIcon> {
     if panning || tab.preview.is_some() {
         end_edit_drag(tab);
         return GizmoFrame::default();
@@ -387,153 +343,14 @@ pub fn canvas_gizmos_input(
         end_edit_drag(tab);
     }
 
-    if *tool != Tool::Select || tab.text_select.is_some() || tab.inner.is_some() {
-        end_edit_drag(tab);
-        return GizmoFrame::default();
-    }
-
-    let click_dist = f64::from(ui.ctx().options(|o| o.input_options.max_click_dist));
-
-    // 2. Continue an in-progress Resize or Move drag without walking hit_chain.
-    if let Some(mut drag) = tab.edit_drag.clone() {
-        let target = match drag {
-            CanvasDrag::Move { target, .. } | CanvasDrag::Resize { target, .. } => target,
-            CanvasDrag::Create { .. } => {
-                end_edit_drag(tab);
-                return GizmoFrame::default();
-            }
-        };
-        if tab.selection != Some(target) || tab.doc.node(target).is_none() {
-            end_edit_drag(tab);
-            return GizmoFrame::default();
-        }
-
-        let mut cursor = None;
-        let active_or_releasing = (primary_down && canvas_owns_drag) || primary_released;
-        if active_or_releasing
-            && let Some(pos) = pointer_pos
-            && !step_edit_drag(
-                tab,
-                &mut drag,
-                tab.view.to_page(rect.min, pos),
-                click_dist,
-                &mut cursor,
-            )
-        {
-            end_edit_drag(tab);
-            return GizmoFrame {
-                cursor: None,
-                consumed_click: true,
-                blocks_marquee: true,
-                blocks_text: true,
-            };
-        }
-
-        let consumed = match drag {
-            CanvasDrag::Resize {
-                mutated,
-                inside_node,
-                ..
-            } => mutated || !inside_node,
-            CanvasDrag::Move { moved, .. } => moved,
-            CanvasDrag::Create { .. } => true,
-        };
-        if primary_released || !primary_down || !canvas_owns_drag {
-            end_edit_drag(tab);
-            return GizmoFrame {
-                cursor: None,
-                consumed_click: consumed,
-                blocks_marquee: true,
-                blocks_text: consumed,
-            };
-        }
-        tab.edit_drag = Some(drag);
-        return GizmoFrame {
-            cursor,
-            consumed_click: consumed,
-            blocks_marquee: true,
-            blocks_text: consumed,
-        };
-    }
-
-    // 3. Detect oriented resize-handle hover/press and direct body move press on the selected node.
-    if !canvas_hovered || tab.marquee.is_dragging() {
-        return GizmoFrame::default();
-    }
-    let Some(sel) = tab.selection else {
-        return GizmoFrame::default();
+    let pointer = super::canvas_select::Pointer {
+        pos: pointer_pos,
+        pressed: primary_pressed,
+        down: primary_down,
+        released: primary_released,
+        modifiers: ui.input(|i| i.modifiers),
     };
-    let Some(node) = tab.doc.node(sel) else {
-        return GizmoFrame::default();
-    };
-    if matches!(node.kind.as_str(), "DOCUMENT" | "CANVAS") || node.data.flag("locked") == Some(true)
-    {
-        return GizmoFrame::default();
-    }
-    let Some(handles) = SelectionHandles::for_node(rect, tab, sel) else {
-        return GizmoFrame::default();
-    };
-    let Some(pos) = pointer_pos else {
-        return GizmoFrame::default();
-    };
-    if !rect.contains(pos) {
-        return GizmoFrame::default();
-    }
-
-    let inside_node = if figstudio_render::is_hollow_layer(&node.kind, &node.data) {
-        let page = tab.view.to_page(rect.min, pos);
-        figstudio_render::hits_layer(
-            &tab.doc,
-            sel,
-            handles.tf,
-            Point::new(f64::from(page.x), f64::from(page.y)),
-            crate::canvas::hit_options(tab.view.zoom),
-        )
-    } else {
-        handles.contains_screen(rect, tab.view, pos)
-    };
-    for (h, hp) in Handle::ALL.into_iter().zip(handles.points) {
-        let hit = Rect::from_center_size(hp, vec2(10.0, 10.0));
-        if hit.contains(pos) {
-            let cursor = Some(h.cursor_for(handles.tf));
-            if primary_pressed && canvas_owns_press {
-                if !inside_node {
-                    tab.marquee.clear();
-                }
-                if !primary_released {
-                    tab.edit_drag = CanvasDrag::start_resize(
-                        &tab.doc,
-                        sel,
-                        h,
-                        tab.view.to_page(rect.min, pos),
-                        inside_node,
-                    );
-                }
-                return GizmoFrame {
-                    cursor,
-                    consumed_click: !inside_node,
-                    blocks_marquee: true,
-                    blocks_text: !inside_node,
-                };
-            }
-            return GizmoFrame {
-                cursor,
-                ..GizmoFrame::default()
-            };
-        }
-    }
-
-    if primary_pressed && canvas_owns_press && inside_node && !primary_released {
-        tab.edit_drag = CanvasDrag::start_move(&tab.doc, sel, tab.view.to_page(rect.min, pos));
-        return GizmoFrame {
-            cursor: None,
-            consumed_click: false,
-            blocks_marquee: true,
-            blocks_text: false,
-        };
-    }
-
-    GizmoFrame::default()
+    super::canvas_select::gestures(painter, rect, tab, &pointer, snapping)
 }
 
 /// Applies one pointer update to an active Move or Resize drag. Returns `false` when an edit
@@ -670,133 +487,57 @@ fn step_edit_drag(
     }
 }
 
-/// Paints the creation preview rectangle and oriented 8-handle selection gizmo on top of outlines.
-pub fn canvas_gizmos_paint(painter: &egui::Painter, rect: Rect, tab: &Tab, tool: Tool) {
-    if tab.preview.is_some() {
-        return;
-    }
-    if let Some(CanvasDrag::Create {
-        start_page,
-        cur_page,
-        ..
-    }) = tab.edit_drag
-    {
-        let min_p = pos2(start_page.x.min(cur_page.x), start_page.y.min(cur_page.y));
-        let max_p = pos2(start_page.x.max(cur_page.x), start_page.y.max(cur_page.y));
-        let s0 = tab.view.to_screen(rect.min, min_p);
-        let s1 = tab.view.to_screen(rect.min, max_p);
-        painter.rect_stroke(
-            Rect::from_min_max(s0, s1),
-            0.0,
-            Stroke::new(1.5, theme::ACCENT),
-            StrokeKind::Outside,
-        );
-        return;
-    }
-    if tool != Tool::Select || tab.text_select.is_some() || tab.inner.is_some() {
-        return;
-    }
-    let Some(sel) = tab.selection else {
-        return;
-    };
-    let Some(node) = tab.doc.node(sel) else {
-        return;
-    };
-    if matches!(node.kind.as_str(), "DOCUMENT" | "CANVAS") || node.data.flag("locked") == Some(true)
-    {
-        return;
-    }
-    let Some(handles) = SelectionHandles::for_node(rect, tab, sel) else {
-        return;
-    };
-    for c in handles.points {
-        let hr = Rect::from_center_size(c, vec2(7.0, 7.0));
-        painter.rect_filled(hr, CornerRadius::same(1), Color32::WHITE);
-        painter.rect_stroke(
-            hr,
-            CornerRadius::same(1),
-            Stroke::new(1.5, theme::ACCENT),
-            StrokeKind::Inside,
-        );
-    }
-}
-
-fn parent_abs_transform(doc: &Document, target: Guid) -> Affine {
-    doc.node(target)
-        .and_then(|n| n.parent)
-        .map_or(Affine::IDENTITY, |parent| absolute_transform(doc, parent))
-}
-
-fn page_point_to_parent_local(
-    doc: &Document,
-    target: Guid,
-    page_point: Point,
-    fallback: Point,
-) -> (f64, f64) {
-    let parent_abs = parent_abs_transform(doc, target);
-    if parent_abs.determinant().abs() < 1e-12 {
-        (fallback.x, fallback.y)
-    } else {
-        let local = parent_abs.inverse() * page_point;
-        (local.x, local.y)
-    }
-}
-
-fn vector_in_affine(abs: Affine, dx: f64, dy: f64) -> (f64, f64) {
-    if abs.determinant().abs() < 1e-12 {
-        return (dx, dy);
-    }
-    let inv = abs.inverse();
-    let v = inv * Point::new(dx, dy) - inv * Point::ZERO;
-    (v.x, v.y)
-}
-
 /// Where a Move drag by page vector `(dx, dy)` puts `target`'s parent-local translation,
-/// projecting the anchored page-space origin through the target's current parent transform so
-/// parent rebasing (booleans, Auto-Layout) never compounds across ticks.
-fn moved_to_from_page(
+/// starting at `(orig_x, orig_y)`: the pointer delta goes through the parent's transform, so
+/// the layer follows the pointer under rotated or scaled ancestors.
+pub(super) fn moved_to(
     doc: &Document,
     target: Guid,
-    orig_origin_page: Point,
-    orig_local: (f64, f64),
+    orig_x: f64,
+    orig_y: f64,
     dx: f64,
     dy: f64,
 ) -> (f64, f64) {
-    page_point_to_parent_local(
-        doc,
-        target,
-        Point::new(orig_origin_page.x + dx, orig_origin_page.y + dy),
-        Point::new(orig_local.0 + dx, orig_local.1 + dy),
-    )
+    let parent = doc.node(target).and_then(|n| n.parent);
+    let (px, py) = page_vector_in(doc, parent, dx, dy);
+    (orig_x + px, orig_y + py)
 }
 
-fn resized_local_box(
-    orig_abs: Affine,
+/// The translation and size after dragging `handle` by page vector `(dx, dy)`, from `orig`
+/// `(x, y, w, h)`. The delta is measured along the layer's own axes, and a left or top handle
+/// moves the translation along those axes so the opposite edge stays put; `aspect` keeps the
+/// width-to-height ratio.
+pub(super) fn resized_to(
+    doc: &Document,
+    target: Guid,
     handle: Handle,
-    (orig_w, orig_h): (f64, f64),
+    orig: (f64, f64, f64, f64),
     dx: f64,
     dy: f64,
+    aspect: bool,
 ) -> (f64, f64, f64, f64) {
-    let (lx, ly) = vector_in_affine(orig_abs, dx, dy);
-    let (mut nw, mut nh) = (orig_w, orig_h);
-    let (mut sx, mut sy) = (0.0, 0.0);
-    match handle {
-        Handle::E | Handle::NE | Handle::SE => nw = (orig_w + lx).round().max(1.0),
-        Handle::W | Handle::NW | Handle::SW => {
-            nw = (orig_w - lx).round().max(1.0);
-            sx = orig_w - nw;
-        }
-        _ => {}
-    }
-    match handle {
-        Handle::S | Handle::SE | Handle::SW => nh = (orig_h + ly).round().max(1.0),
-        Handle::N | Handle::NW | Handle::NE => {
-            nh = (orig_h - ly).round().max(1.0);
-            sy = orig_h - nh;
-        }
-        _ => {}
-    }
-    (sx, sy, nw, nh)
+    let (orig_x, orig_y, orig_w, orig_h) = orig;
+    let (lx, ly) = page_vector_in(doc, Some(target), dx, dy);
+    // The layer's box in its own axes, resized like a page box, then read back.
+    let b = super::canvas_select::box_resized(
+        figstudio_render::kurbo::Rect::new(0.0, 0.0, orig_w, orig_h),
+        handle,
+        lx,
+        ly,
+        aspect,
+    );
+    let (nw, nh) = (b.width(), b.height());
+    let (sx, sy) = (b.x0, b.y0);
+    // The shift along the layer's axes, in its parent's coordinates (the layer's own
+    // rotation and scale, without its translation).
+    let parent = doc.node(target).and_then(|n| n.parent);
+    let own = absolute_transform(doc, target);
+    let local = match parent.map(|p| absolute_transform(doc, p)) {
+        Some(p) if p.determinant().abs() > 1e-12 => p.inverse() * own,
+        _ => own,
+    };
+    let shift = local * Point::new(sx, sy) - local * Point::ZERO;
+    (orig_x + shift.x, orig_y + shift.y, nw, nh)
 }
 
 #[cfg(test)]

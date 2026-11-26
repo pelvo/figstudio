@@ -64,20 +64,82 @@ fn page_point(doc: &Document, id: Guid, local: Point) -> Point {
     absolute_transform(doc, id) * local
 }
 
-fn set_matrix(tab: &mut Tab, id: Guid, m: [f64; 6]) {
-    let doc = Arc::make_mut(&mut tab.doc);
-    let mut nodes = doc.nodes.clone();
-    let n = nodes.iter_mut().find(|n| n.id == id).expect("node exists");
-    let tf = n.data.get_mut("transform").expect("transform field");
-    for (k, v) in [
-        ("m00", m[0]),
-        ("m01", m[1]),
-        ("m02", m[2]),
-        ("m10", m[3]),
-        ("m11", m[4]),
-        ("m12", m[5]),
-    ] {
-        tf.set(k, figstudio_fig::Val::Float(v));
+fn apply(doc: &mut Document, history: &mut History, ops: &[EditOp]) {
+    execute_edit_ops(doc, history, ops, None, None, false).unwrap();
+}
+
+fn assert_near(a: Point, b: Point) {
+    assert!((a - b).hypot() < 1e-3, "{a:?} != {b:?}");
+}
+
+#[test]
+fn move_under_a_rotated_parent_follows_the_pointer_in_page_space() {
+    let (mut doc, mut history, rect) = rotated_parent();
+    let before = page_point(&doc, rect, Point::ZERO);
+    let (ox, oy, ..) = crate::editor::local_xywh(&doc.node(rect).unwrap().data);
+    let (x, y) = moved_to(&doc, rect, ox, oy, 20.0, 0.0);
+    apply(
+        &mut doc,
+        &mut history,
+        &[EditOp::Move {
+            target: rect,
+            x,
+            y,
+            relative: false,
+        }],
+    );
+    assert_near(
+        page_point(&doc, rect, Point::ZERO),
+        before + figstudio_render::kurbo::Vec2::new(20.0, 0.0),
+    );
+}
+
+#[test]
+fn resize_under_a_rotated_parent_uses_the_layer_axes_and_keeps_the_opposite_edge() {
+    for (handle, keep) in [(Handle::E, Point::ZERO), (Handle::W, Point::new(40.0, 0.0))] {
+        let (mut doc, mut history, rect) = rotated_parent();
+        let orig = crate::editor::local_xywh(&doc.node(rect).unwrap().data);
+        let kept = page_point(&doc, rect, keep);
+        // The layer's own x axis in page space: dragging along it by 10 changes the width by 10.
+        let axis =
+            page_point(&doc, rect, Point::new(1.0, 0.0)) - page_point(&doc, rect, Point::ZERO);
+        let sign = if handle == Handle::E { 10.0 } else { -10.0 };
+        let (x, y, w, h) = resized_to(
+            &doc,
+            rect,
+            handle,
+            orig,
+            axis.x * sign,
+            axis.y * sign,
+            false,
+        );
+        assert!(
+            (w - 50.0).abs() < 1e-6 && (h - 20.0).abs() < 1e-6,
+            "{handle:?}: {w}x{h}"
+        );
+        apply(
+            &mut doc,
+            &mut history,
+            &[
+                EditOp::Move {
+                    target: rect,
+                    x,
+                    y,
+                    relative: false,
+                },
+                EditOp::Resize {
+                    target: rect,
+                    width: w,
+                    height: h,
+                },
+            ],
+        );
+        let kept_after = if handle == Handle::E {
+            Point::ZERO
+        } else {
+            Point::new(50.0, 0.0)
+        };
+        assert_near(page_point(&doc, rect, kept_after), kept);
     }
     doc.set_nodes(nodes).unwrap();
 }
