@@ -257,18 +257,25 @@ pub fn show(
             | Tool::Line
             | Tool::Text => {}
         }
-        let point = cursor_page.map(|p| Point::new(f64::from(p.x), f64::from(p.y)));
-        let deep = ui.input(|i| i.modifiers.command);
-        let gizmo =
-            crate::editor::canvas_gizmos_input(ui, &response, rect, tab, &mut active_tool, panning);
-        if active_tool != tool && active_tool == Tool::Select {
-            tab.reset_tool_to_select = true;
-        }
-        CanvasClick::keep_or_clear(
-            ui.ctx(),
-            &response,
-            tab.id,
-            !a11y_pressed && !direct && !panning && !gizmo.consumed_click && tool == Tool::Select,
+    }
+    // Right-click selects the node under the pointer, then opens its Copy menu. Over empty
+    // canvas nothing is selected, so no menu opens. Any tool, as the spec says.
+    // A right-click on a selected layer keeps the whole selection for the menu.
+    if response.secondary_clicked()
+        && !marquee::right_click(&response, tab, origin)
+        && !tab
+            .hover
+            .is_some_and(|h| tab.selected().contains(&h) && !tab.also.is_empty())
+    {
+        crate::canvas_pick::click(tab, &chain, point, deep, false);
+    }
+    let gizmo_active = tool.is_creation()
+        || matches!(
+            tab.edit_drag,
+            Some(
+                crate::editor::CanvasDrag::Resize { .. }
+                    | crate::editor::CanvasDrag::Move { moved: true, .. }
+            )
         );
         let mut inner_changed = false;
         let mut double_clicked = false;
