@@ -547,8 +547,21 @@ mod system {
         advance: f64,
         spacing: f64,
         ch: char,
-        style_id: u32,
-        decoration: TextDecoration,
+        /// The character's position in `characters`, in Unicode scalars (Figma's
+        /// `firstCharacter`).
+        ordinal: usize,
+    }
+
+    /// Where one character sits, in node space.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct Caret {
+        /// In Unicode scalars, as `derivedTextData.glyphs[].firstCharacter`.
+        pub ordinal: usize,
+        pub x: f64,
+        pub baseline: f64,
+        pub font_size: f64,
+        /// In points (Figma stores it per unit of font size).
+        pub advance: f64,
     }
 
     impl SystemFonts {
@@ -713,52 +726,35 @@ mod system {
             blank
         }
 
-        fn face_line_metrics(face: &Face<'_>, upem: f64) -> LineMetricsEm {
-            let strike = face.strikeout_metrics();
-            let ul = face.underline_metrics();
-            LineMetricsEm {
-                strike_pos: strike
-                    .filter(|m| m.position > 0)
-                    .map(|m| f64::from(m.position) / upem),
-                strike_thick: strike
-                    .filter(|m| m.thickness > 0)
-                    .map(|m| f64::from(m.thickness) / upem),
-                underline_pos: ul
-                    .filter(|m| m.position < 0)
-                    .map(|m| -f64::from(m.position) / upem),
-                underline_thick: ul
-                    .filter(|m| m.thickness > 0)
-                    .map(|m| f64::from(m.thickness) / upem),
+        /// Lays out `textData.characters` with installed fonts. Returns outlines in node space,
+        /// or `None` when no usable font was found.
+        pub fn layout(&mut self, data: &Val) -> Option<Vec<BezPath>> {
+            if super::characters(data).trim().is_empty() {
+                return Some(Vec::new());
             }
+            Some(
+                self.layout_placed(data)?
+                    .into_iter()
+                    .filter(|(path, _)| !path.elements().is_empty())
+                    .map(|(path, _)| path)
+                    .collect(),
+            )
         }
 
-        fn font_name_line_metrics(
-            &mut self,
-            fn_val: &Val,
-            default_family: &str,
-            default_style: &str,
-        ) -> Option<LineMetricsEm> {
-            let fam = fn_val.text("family").unwrap_or(default_family);
-            let sty_name = fn_val.text("style").unwrap_or(default_style);
-            let sty = if sty_name.to_ascii_lowercase().contains("italic") {
-                Style::Italic
-            } else {
-                Style::Normal
-            };
-            let id = self.query(fam, weight_of(sty_name), sty)?;
-            let (data_bytes, index) = self.face_data(id)?;
-            let face = Face::parse(&data_bytes, index).ok()?;
-            let upem = f64::from(face.units_per_em());
-            Some(Self::face_line_metrics(&face, upem))
+        /// Where each laid-out character sits (spaces too), for carets and hit testing of
+        /// text whose stored glyphs an edit dropped. `None` when no usable font was found.
+        pub fn carets(&mut self, data: &Val) -> Option<Vec<Caret>> {
+            Some(
+                self.layout_placed(data)?
+                    .into_iter()
+                    .map(|(_, c)| c)
+                    .collect(),
+            )
         }
 
-        /// Lays out `textData.characters` with installed fonts. Returns styled glyph outlines and
-        /// decoration bars in node space, or `None` when no usable font was found.
-        pub(crate) fn layout(&mut self, data: &Val, tokens: &Tokens) -> Option<TextPaths> {
+        /// Every placed character: its outline in node space and its caret.
+        fn layout_placed(&mut self, data: &Val) -> Option<Vec<(BezPath, Caret)>> {
             let text = super::characters(data);
-            if text.trim().is_empty() {
-                return Some(TextPaths::default());
-            }
             let font_size = f64::from(data.num("fontSize").unwrap_or(12.0)).max(1.0);
             let family = data
                 .path(&["fontName", "family"])
@@ -839,8 +835,7 @@ mod system {
             let mut x = 0.0;
             let mut last_break: Option<usize> = None;
             let mut utf16_idx = 0usize;
-            let mut decoration_approximated = false;
-            for ch in text.chars() {
+            for (ordinal, ch) in text.chars().enumerate() {
                 let ch_u16 = ch.len_utf16();
                 let style_id = char_style_ids
                     .get(utf16_idx)
@@ -931,8 +926,7 @@ mod system {
                     advance,
                     spacing: ch_spacing,
                     ch,
-                    style_id,
-                    decoration,
+                    ordinal,
                 });
                 x += advance;
             }
@@ -1026,24 +1020,20 @@ mod system {
                     }
                 }
                 for placed in line {
-                    if placed.path.elements().is_empty() {
-                        continue;
-                    }
                     let scale = placed.font_size / placed.units_per_em;
                     let mut path = placed.path;
                     path.apply_affine(
                         Affine::translate((dx + placed.x, baseline))
                             * Affine::scale_non_uniform(scale, -scale),
                     );
-                    out.glyphs.push(GeomPath {
-                        path,
-                        rule: Fill::NonZero,
-                        style: if has_decorations || has_run_fills {
-                            placed.style_id
-                        } else {
-                            0
-                        },
-                    });
+                    let caret = Caret {
+                        ordinal: placed.ordinal,
+                        x: dx + placed.x,
+                        baseline,
+                        font_size: placed.font_size,
+                        advance: placed.advance,
+                    };
+                    out.push((path, caret));
                 }
             }
             Some(out)
