@@ -599,6 +599,7 @@ fn check_page_hierarchy(
         return Ok(());
     }
     let doc_count = nodes.iter().filter(|n| n.kind == "DOCUMENT").count();
+    let mut reachable = HashSet::new();
     for &id in touched {
         let Some(&idx) = index.get(&id) else {
             continue;
@@ -644,15 +645,30 @@ fn check_page_hierarchy(
                     )));
                 }
                 if parent_touched.contains(&id) {
-                    let Some(pid) = node.parent else {
-                        return Err(FigError::malformed(format!(
-                            "node {id}: {other} must have a parentIndex"
-                        )));
-                    };
-                    if !index.contains_key(&pid) {
-                        return Err(FigError::malformed(format!(
-                            "node {id}: parent {pid} does not exist"
-                        )));
+                    // Cycles have already been rejected. Check shared ancestors once per batch.
+                    let mut ancestor = node;
+                    while reachable.insert(ancestor.id) {
+                        let parent = ancestor
+                            .parent
+                            .and_then(|p| index.get(&p))
+                            .map(|&i| &nodes[i]);
+                        let Some(parent) = parent else {
+                            return Err(FigError::malformed(format!(
+                                "node {id}: edited parent chain does not reach a page"
+                            )));
+                        };
+                        if ancestor.kind == "CANVAS"
+                            && parent.kind == "DOCUMENT"
+                            && parent.parent.is_none()
+                        {
+                            break;
+                        }
+                        if ancestor.kind == "CANVAS" || parent.kind == "DOCUMENT" {
+                            return Err(FigError::malformed(format!(
+                                "node {id}: edited parent chain does not reach a page under DOCUMENT"
+                            )));
+                        }
+                        ancestor = parent;
                     }
                 }
             }

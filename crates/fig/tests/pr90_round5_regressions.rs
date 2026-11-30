@@ -182,6 +182,16 @@ fn raw_hierarchy_edits_preserve_canvas_kind_and_parent_reachability() {
         }],
     );
     assert_eq!(doc.node(orphan_id).unwrap().name, "Renamed Orphan");
+    assert_atomic_err(
+        &mut doc,
+        &mut history,
+        &[EditOp::Reparent {
+            target: frame,
+            new_parent: orphan_id,
+            index: None,
+        }],
+    );
+    assert_eq!(doc.page_of(child), Some(page1));
 }
 
 /// Comment 4734942110: resizing a plain frame must reflow child stacks whose sizes changed
@@ -375,6 +385,17 @@ fn narrowing_parent_remeasures_nested_wrap_hug_row_and_enclosing_hug_stack() {
         (0.0, 95.0),
         "sibling below wrapped row must shift below the two-line height"
     );
+    run_ops(
+        &mut doc,
+        &mut history,
+        &[EditOp::Resize {
+            target: outer,
+            width: 0.0,
+            height: 115.0,
+        }],
+    );
+    assert_eq!(size_of(&doc, row), (0.0, 85.0));
+    assert_eq!(pos_of(&doc, c2), (0.0, 45.0));
 }
 
 /// Comment 4734942121: a raw parentIndex reparent must reflow both source and destination stacks.

@@ -38,7 +38,8 @@ USAGE:
       No layer names, text, images or file paths are printed.
   figstudio-cli census <file.fig|dir> [--json-only] [-o <out.md|out.json>]
       Privacy-safe Kiwi schema and active NodeChange field census across one file or directory.
-  figstudio-cli clip <file.fig|clipboard.html> [--node <id>] [-o <out.html|out.fig>]
+  figstudio-cli clip <file.fig> --node <id> [-o <out.html>]
+  figstudio-cli clip <clipboard.html> -o <out.fig>
       Encode a node subtree as Figma clipboard HTML (with --node), or decode Figma clipboard HTML to .fig.
   figstudio-cli resave <file.fig> -o <out.fig>
       Read and write the file back unchanged (tests the .fig writer).
@@ -338,9 +339,11 @@ fn run(args: Args) -> Result<()> {
         return Ok(());
     }
     if args.command == "clip" && args.node.is_none() {
+        let out = args
+            .out
+            .ok_or_else(|| UsageError("clip decode needs -o <out.fig>".into()))?;
         let html = std::fs::read_to_string(&args.file)?;
         let decoded = figstudio_fig::clipboard::decode_clipboard_html(&html)?;
-        let out = args.out.context("clip decode needs -o <out.fig>")?;
         let mut doc = Document::from_bytes(&decoded.kiwi_bytes)?;
         let out_bytes = if decoded.images.is_empty() {
             decoded.kiwi_bytes

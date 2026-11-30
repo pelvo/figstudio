@@ -517,6 +517,15 @@ fn clip_decode_preserves_images_in_archive_and_keeps_raw_canvas_without_images()
 }
 
 #[test]
+fn clip_decode_requires_output_before_opening_input() {
+    let temp = TempDir::new();
+    let missing = temp.file("missing.html");
+    let result = cli(&["clip", missing.to_str().unwrap()]);
+    assert_eq!(result.status.code(), Some(2));
+    assert!(text(&result.stderr).contains("clip decode needs -o"));
+}
+
+#[test]
 fn clip_decode_rejects_invalid_image_free_canvas_without_overwriting_output() {
     let dir = TempDir::new();
     let bad_html = dir.file("bad.html");

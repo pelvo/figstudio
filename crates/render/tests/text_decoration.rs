@@ -1218,6 +1218,78 @@ fn unusable_stored_decoration_rects_are_counted_in_stats() {
 }
 
 #[test]
+fn empty_stored_groups_count_only_requested_decorations_once_per_node() {
+    let mut renderer = Renderer::new();
+    renderer.system_fonts = false;
+    let vp = Viewport {
+        width: 48,
+        height: 24,
+        transform: Affine::IDENTITY,
+        background: None,
+    };
+    for (decoration, expected) in [("NONE", 0), ("STRIKETHROUGH", 1)] {
+        let mut doc = document(vec![node(1, 0, "CANVAS")]);
+        let blob = push_pillar_blob(&mut doc);
+        let mut text = node(2, 1, "TEXT");
+        text.data.set("size", size(48.0, 24.0));
+        text.data.set("fillPaints", paint(0.0, 0.0, 1.0));
+        text.data.set("textDecoration", Val::Enum("UNDERLINE"));
+        text.data.set(
+            "textData",
+            obj(&[
+                ("characters", Val::Str("ABC".into())),
+                (
+                    "characterStyleIDs",
+                    Val::Arr(vec![Val::Int(0), Val::Int(1), Val::Int(2)]),
+                ),
+                (
+                    "styleOverrideTable",
+                    Val::Arr(
+                        [1, 2]
+                            .map(|id| {
+                                obj(&[
+                                    ("styleID", Val::Int(id)),
+                                    ("textDecoration", Val::Enum(decoration)),
+                                ])
+                            })
+                            .into(),
+                    ),
+                ),
+            ]),
+        );
+        text.data.set(
+            "derivedTextData",
+            obj(&[
+                (
+                    "glyphs",
+                    Val::Arr(vec![pillar_glyph(blob, 0.0, 20.0, 20.0, 0, 0.5)]),
+                ),
+                (
+                    "decorations",
+                    Val::Arr(vec![
+                        obj(&[("styleID", Val::Int(1)), ("rects", Val::Arr(vec![]))]),
+                        obj(&[
+                            ("styleID", Val::Int(0)),
+                            ("rects", Val::Arr(vec![dec_rect(0.0, 21.0, 12.0, 2.0)])),
+                        ]),
+                        obj(&[("styleID", Val::Int(2))]),
+                    ]),
+                ),
+            ]),
+        );
+        doc.set_nodes(vec![node(1, 0, "CANVAS"), text]).unwrap();
+        let frame = renderer.render(&doc, id(1), &vp);
+        let pixels = frame.pixmap.data_as_u8_slice();
+        assert_eq!(px_at(pixels, vp.width, 8, 22), [0, 0, 255, 255]);
+        assert_eq!(px_at(pixels, vp.width, 24, 22), [0, 0, 0, 0]);
+        assert_eq!(
+            frame.stats.approximated_text_decorations, expected,
+            "{decoration}"
+        );
+    }
+}
+
+#[test]
 fn run_only_fill_paints_render_without_decoration_geometry() {
     let mut doc = document(vec![node(1, 0, "CANVAS")]);
     let blob = push_pillar_blob(&mut doc);

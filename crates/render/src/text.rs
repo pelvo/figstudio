@@ -69,19 +69,10 @@ fn decoration_from_scope(scope: &Val, tokens: &Tokens) -> Option<TextDecoration>
     parse_decoration(scope_field(scope, tokens, "textDecoration"))
 }
 
-fn effective_decoration(
-    data: &Val,
-    overrides: &HashMap<u32, &Val>,
-    style_id: u32,
-    tokens: &Tokens,
-) -> TextDecoration {
-    if style_id != 0
-        && let Some(ov) = overrides.get(&style_id).copied()
-        && let Some(dec) = decoration_from_scope(ov, tokens)
-    {
-        return dec;
-    }
-    decoration_from_scope(data, tokens).unwrap_or(TextDecoration::None)
+fn effective_decoration(data: &Val, ov: Option<&Val>, tokens: &Tokens) -> TextDecoration {
+    ov.and_then(|scope| decoration_from_scope(scope, tokens))
+        .or_else(|| decoration_from_scope(data, tokens))
+        .unwrap_or(TextDecoration::None)
 }
 
 fn decoration_style_approximated(data: &Val, ov: Option<&Val>, tokens: &Tokens) -> bool {
@@ -142,7 +133,10 @@ pub(crate) fn wants_decoration(data: &Val, tokens: &Tokens) -> bool {
     for ch in text.chars() {
         let style_id = char_ids.get(utf16_idx).and_then(Val::as_u32).unwrap_or(0);
         utf16_idx += ch.len_utf16();
-        if effective_decoration(data, &overrides, style_id, tokens) != TextDecoration::None {
+        let ov = (style_id != 0)
+            .then(|| overrides.get(&style_id).copied())
+            .flatten();
+        if effective_decoration(data, ov, tokens) != TextDecoration::None {
             return true;
         }
     }
@@ -373,10 +367,16 @@ pub(crate) fn stored(data: &Val, blobs: &[Vec<u8>], tokens: &Tokens) -> TextPath
         for dec in stored_decs {
             let style = dec.get("styleID").and_then(Val::as_u32).unwrap_or(0);
             let ov = style_override_entry(data, style);
+            let rects = dec.get("rects").map(Val::items).unwrap_or_default();
+            if rects.is_empty() {
+                out.decoration_approximated |=
+                    effective_decoration(data, ov, tokens) != TextDecoration::None;
+                continue;
+            }
             if decoration_style_approximated(data, ov, tokens) {
                 out.decoration_approximated = true;
             }
-            for r in dec.get("rects").map(Val::items).unwrap_or_default() {
+            for r in rects {
                 let (Some(x), Some(y), Some(w), Some(h)) =
                     (r.num("x"), r.num("y"), r.num("w"), r.num("h"))
                 else {
@@ -858,7 +858,7 @@ mod system {
                     .then(|| override_map.get(&style_id).copied())
                     .flatten();
                 let decoration = if has_decorations {
-                    let dec = effective_decoration(data, &override_map, style_id, tokens);
+                    let dec = effective_decoration(data, ov, tokens);
                     if dec == TextDecoration::Unsupported {
                         decoration_approximated = true;
                     }

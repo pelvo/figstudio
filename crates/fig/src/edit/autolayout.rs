@@ -70,11 +70,6 @@ fn compute_auto_layout_inner(
     let mut touched_order = Vec::new();
     for root in &roots {
         let preorder = subtree_preorder(doc, *root);
-        if strict_baseline {
-            for &id in &preorder {
-                validate_baseline_support(doc, id)?;
-            }
-        }
         let wrapped_hug: Vec<(Guid, AxisMode)> = preorder
             .iter()
             .copied()
@@ -128,6 +123,11 @@ fn compute_auto_layout_inner(
                 break;
             }
         }
+        if strict_baseline {
+            for &id in &preorder {
+                validate_baseline_support(doc, id, &sizes)?;
+            }
+        }
         touched_order.extend(pass_touched);
     }
 
@@ -156,14 +156,14 @@ fn compute_auto_layout_inner(
 }
 
 /// Appends minimal Auto-Layout `NodePatch`es onto `txn` for `doc` and returns how many nodes
-/// they move or resize.
+/// they move or resize. Unsupported layouts leave `txn` unchanged and return zero.
+/// Use [`try_append_auto_layout_patches`] to receive the error.
 pub fn append_auto_layout_patches(
     doc: &Document,
     scope_root: Option<Guid>,
     txn: &mut Txn,
 ) -> usize {
-    let updates = compute_auto_layout(doc, scope_root);
-    apply_layout_updates(doc, &updates, txn, false)
+    try_append_auto_layout_patches(doc, scope_root, txn).unwrap_or_default()
 }
 
 /// Fallible Auto-Layout patch builder: fails closed atomically (leaving `txn` untouched) if
@@ -195,20 +195,14 @@ pub fn try_append_auto_layout_patches(
             }
         }
     }
-    Ok(apply_layout_updates(doc, &updates, txn, true))
+    Ok(apply_layout_updates(doc, &updates, txn))
 }
 
-fn apply_layout_updates(
-    doc: &Document,
-    updates: &[LayoutUpdate],
-    txn: &mut Txn,
-    allow_boolean_size: bool,
-) -> usize {
+fn apply_layout_updates(doc: &Document, updates: &[LayoutUpdate], txn: &mut Txn) -> usize {
     let mut count = 0usize;
     for u in updates {
         let Some(node) = doc.node(u.id) else { continue };
-        let apply_size = u.size_changed && (allow_boolean_size || node.kind != "BOOLEAN_OPERATION");
-        if !u.pos_changed && !apply_size {
+        if !u.pos_changed && !u.size_changed {
             continue;
         }
         let mut set = Obj::new();
@@ -224,7 +218,7 @@ fn apply_layout_updates(
             set.insert("transform", tf);
         }
         let mut unset = Vec::new();
-        if apply_size {
+        if u.size_changed {
             set.insert(
                 "size",
                 Val::Obj(Obj::from([
@@ -471,7 +465,11 @@ fn child_baseline_offset(doc: &Document, id: Guid, height: f64) -> f64 {
         .unwrap_or(height)
 }
 
-fn validate_baseline_support(doc: &Document, id: Guid) -> Result<(), FigError> {
+fn validate_baseline_support(
+    doc: &Document,
+    id: Guid,
+    sizes: &HashMap<Guid, (f64, f64)>,
+) -> Result<(), FigError> {
     let Some(node) = doc.node(id) else {
         return Ok(());
     };
@@ -499,11 +497,19 @@ fn validate_baseline_support(doc: &Document, id: Guid) -> Result<(), FigError> {
         if effective_self_align(doc, cid, counter_align) == "BASELINE"
             && let Some(cn) = doc.node(cid)
             && cn.kind == "TEXT"
-            && text_baseline_offset(&cn.data).is_none()
         {
-            return Err(FigError::malformed(format!(
-                "cannot solve BASELINE Auto-Layout on container {id}: TEXT child {cid} has no stored derivedTextData.baselines"
-            )));
+            let (w, h) = read_size(&cn.data);
+            let (new_w, new_h) = sizes[&cid];
+            if coord_changed(w, new_w, 1e-3) || coord_changed(h, new_h, 1e-3) {
+                return Err(FigError::malformed(format!(
+                    "cannot solve BASELINE Auto-Layout on container {id}: resizing TEXT child {cid} invalidates its stored baselines"
+                )));
+            }
+            if text_baseline_offset(&cn.data).is_none() {
+                return Err(FigError::malformed(format!(
+                    "cannot solve BASELINE Auto-Layout on container {id}: TEXT child {cid} has no stored derivedTextData.baselines"
+                )));
+            }
         }
     }
     Ok(())
@@ -901,7 +907,7 @@ fn split_wrap_lines(
     wrap: bool,
     avail_p: f64,
 ) -> Vec<Vec<Guid>> {
-    if !wrap || kids.is_empty() || avail_p <= 0.0 {
+    if !wrap || kids.is_empty() {
         return vec![kids.to_vec()];
     }
     let mut lines: Vec<Vec<Guid>> = Vec::new();
