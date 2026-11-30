@@ -221,10 +221,10 @@ impl Tiles {
                 .cache
                 .plan_layer(i == 0, (layer.doc, page), level, planned);
             // The layer's last complete picture under the new one until its tiles arrive.
-            let before = tab
-                .preview
-                .as_ref()
-                .and_then(|p| p.complete.get(&layer.id).copied());
+            let before = match tab.preview.as_ref() {
+                Some(p) => p.complete.get(&layer.id).copied(),
+                None => tab.complete_doc,
+            };
             for doc in before
                 .filter(|d| *d != layer.doc)
                 .into_iter()
@@ -250,10 +250,13 @@ impl Tiles {
                 }
             }
             let missing = tiles::wanted(&self.cache, range, layer.doc, page, images);
-            if missing.is_empty()
-                && let Some(preview) = tab.preview.as_mut()
-            {
-                preview.complete.insert(layer.id.clone(), layer.doc);
+            if missing.is_empty() {
+                match tab.preview.as_mut() {
+                    Some(preview) => {
+                        preview.complete.insert(layer.id.clone(), layer.doc);
+                    }
+                    None => tab.complete_doc = Some(layer.doc),
+                }
             }
             wanted.extend(missing);
         }

@@ -111,6 +111,10 @@ pub struct Tab {
     pub find_search: u64,
     /// Prototype Preview, while it runs: the canvas shows its screen alone.
     pub preview: Option<Preview>,
+    /// Outside Preview: the tile document number of the last picture whose tiles were all on
+    /// screen. It stays under an edited document's tiles until those arrive, so an edit (a
+    /// drag edits every frame) never blanks the canvas.
+    pub complete_doc: Option<u64>,
     /// Per-tab Undo/Redo stack for non-destructive editing.
     pub history: figstudio_fig::edit::History,
     /// [`figstudio_fig::edit::History::state_id`] at open time. Save Copy does not move it: the
@@ -305,6 +309,7 @@ impl Tab {
             find_fade: 0.0,
             find_search: 0,
             preview: None,
+            complete_doc: None,
             history: figstudio_fig::edit::History::new(200),
             saved_revision,
             dirty_unsaved: false,
