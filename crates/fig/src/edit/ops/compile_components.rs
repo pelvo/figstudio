@@ -189,18 +189,24 @@ pub(super) fn compile_component_or_vector_op(
                 )));
             }
             let encoded_net = try_encode_vector_network(network)?;
-            let net_blob_idx = doc.blobs.len() + txn.add_blobs.len();
-            txn.add_blobs.push(encoded_net);
-            let mut fill_entries = Vec::new();
-            for fp in network_to_styled_fill_paths(network) {
-                let fidx = doc.blobs.len() + txn.add_blobs.len();
-                txn.add_blobs.push(encode_path_commands(&fp.cmds));
-                fill_entries.push(make_styled_path_entry(fidx, fp.even_odd, fp.style_id));
+            let styled_paths = network_to_styled_fill_paths(network);
+            for fp in &styled_paths {
+                require_finite_cmds(&fp.cmds, "set_vector_network fillGeometry")?;
             }
             let (new_w, new_h) = network_bounds(network)
                 .map_or((0.0, 0.0), |(_, _, max_x, max_y)| {
                     (max_x.max(0.0), max_y.max(0.0))
                 });
+            require_finite_f32(new_w, "set_vector_network width")?;
+            require_finite_f32(new_h, "set_vector_network height")?;
+            let net_blob_idx = doc.blobs.len() + txn.add_blobs.len();
+            txn.add_blobs.push(encoded_net);
+            let mut fill_entries = Vec::new();
+            for fp in styled_paths {
+                let fidx = doc.blobs.len() + txn.add_blobs.len();
+                txn.add_blobs.push(encode_path_commands(&fp.cmds));
+                fill_entries.push(make_styled_path_entry(fidx, fp.even_odd, fp.style_id));
+            }
             let mut vector_data = match node.data.get("vectorData").cloned().map(Val::into_owned) {
                 Some(Val::Obj(o)) => o,
                 _ => Obj::new(),
@@ -349,23 +355,33 @@ fn compile_boolean_combine(
         fallback_origin,
     } = combine_visible_operands(doc, operation, &[(na, tf_a), (nb, tf_b)])?;
 
-    let (origin, width, height, fill_geometry) =
-        if let Some((min_x, min_y, max_x, max_y)) = cmds_bounds(&combined) {
-            let local_combined = transform_cmds(&combined, Affine2D::translation(-min_x, -min_y));
-            (
-                (min_x, min_y),
-                (max_x - min_x).max(0.0),
-                (max_y - min_y).max(0.0),
-                encode_boolean_fill_geometry(doc, txn, &local_combined),
-            )
-        } else {
-            (
-                fallback_origin.unwrap_or((0.0, 0.0)),
-                0.0,
-                0.0,
-                Val::Arr(Vec::new()),
-            )
-        };
+    let (origin, width, height, local_combined) = if let Some((min_x, min_y, max_x, max_y)) =
+        try_cmds_bounds(&combined, "boolean_combine result")?
+    {
+        let width = require_finite_f32((max_x - min_x).max(0.0), "boolean_combine width")?;
+        let height = require_finite_f32((max_y - min_y).max(0.0), "boolean_combine height")?;
+        let local_combined = try_transform_cmds(&combined, Affine2D::translation(-min_x, -min_y))?;
+        require_finite_cmds(&local_combined, "boolean_combine local fillGeometry")?;
+        ((min_x, min_y), width, height, Some(local_combined))
+    } else {
+        let origin = fallback_origin.unwrap_or((0.0, 0.0));
+        require_finite_f32(origin.0, "boolean_combine origin x")?;
+        require_finite_f32(origin.1, "boolean_combine origin y")?;
+        (origin, 0.0, 0.0, None)
+    };
+
+    let rebase = Affine2D::translation(-origin.0, -origin.1);
+    let rebased_a = rebase
+        .mul(tf_a)
+        .require_finite_f32("rebased boolean operand A transform")?;
+    let rebased_b = rebase
+        .mul(tf_b)
+        .require_finite_f32("rebased boolean operand B transform")?;
+
+    let fill_geometry = match local_combined {
+        Some(ref cmds) => try_encode_boolean_fill_geometry(doc, txn, cmds)?,
+        None => Val::Arr(Vec::new()),
+    };
 
     let bool_id = alloc.next_guid();
     let mut obj = Obj::new();
@@ -403,9 +419,8 @@ fn compile_boolean_combine(
     obj.insert("fillGeometry", fill_geometry);
     txn.create_node(bool_id, Val::Obj(obj));
 
-    let rebase = Affine2D::translation(-origin.0, -origin.1);
     let child_pos = fractional::n_between(None, None, 2);
-    for (idx, (cid, tf_in_parent)) in [(a, tf_a), (b, tf_b)].into_iter().enumerate() {
+    for (idx, (cid, rebased_tf)) in [(a, rebased_a), (b, rebased_b)].into_iter().enumerate() {
         let mut child_set = Obj::with_capacity(2);
         child_set.insert(
             "parentIndex",
@@ -414,7 +429,7 @@ fn compile_boolean_combine(
                 ("position", Val::Str(child_pos[idx].clone())),
             ])),
         );
-        child_set.insert("transform", rebase.mul(tf_in_parent).to_val());
+        child_set.insert("transform", rebased_tf.to_val());
         txn.modify(cid, child_set, Vec::new());
     }
     created_ids.push(bool_id);
@@ -425,10 +440,15 @@ fn compile_boolean_combine(
     Ok(())
 }
 
-fn encode_boolean_fill_geometry(doc: &Document, txn: &mut Txn, cmds: &[PathCmd]) -> Val {
+fn try_encode_boolean_fill_geometry(
+    doc: &Document,
+    txn: &mut Txn,
+    cmds: &[PathCmd],
+) -> Result<Val, FigError> {
+    require_finite_cmds(cmds, "boolean fillGeometry")?;
     let blob_idx = doc.blobs.len() + txn.add_blobs.len();
     txn.add_blobs.push(encode_path_commands(cmds));
-    Val::Arr(vec![make_path_entry(blob_idx, false)])
+    Ok(Val::Arr(vec![make_path_entry(blob_idx, false)]))
 }
 
 /// Recomputes a `BOOLEAN_OPERATION` node's derived `fillGeometry`, `size`, and (when its local
@@ -476,38 +496,40 @@ pub(super) fn recompute_boolean_node(
 
     let mut set = Obj::new();
     let mut unset = Vec::new();
-    if let Some((min_x, min_y, max_x, max_y)) = cmds_bounds(&combined) {
+    let mut child_transforms = Vec::new();
+    if let Some((min_x, min_y, max_x, max_y)) =
+        try_cmds_bounds(&combined, "recompute BOOLEAN_OPERATION result")?
+    {
+        let width = require_finite_f32((max_x - min_x).max(0.0), "recomputed boolean width")?;
+        let height = require_finite_f32((max_y - min_y).max(0.0), "recomputed boolean height")?;
         let local_combined = if min_x.abs() > 1e-6 || min_y.abs() > 1e-6 {
             let rebase = Affine2D::translation(-min_x, -min_y);
-            let new_tf_bool = tf_bool.mul(Affine2D::translation(min_x, min_y));
-            if !new_tf_bool.is_finite() {
-                return Err(FigError::malformed(format!(
-                    "rebased transform for BOOLEAN_OPERATION {bool_id} is non-finite"
-                )));
-            }
-            set.insert("transform", new_tf_bool.to_val());
+            let new_tf_bool = tf_bool
+                .mul(Affine2D::translation(min_x, min_y))
+                .require_finite_f32(&format!(
+                    "rebased transform for BOOLEAN_OPERATION {bool_id}"
+                ))?;
             for child in children.iter().filter_map(|&cid| doc.node(cid)) {
-                let new_tf_c = rebase.mul(Affine2D::from_val(child.data.get("transform"))?);
-                if !new_tf_c.is_finite() {
-                    return Err(FigError::malformed(format!(
-                        "rebased transform for boolean child {} is non-finite",
+                let new_tf_c = rebase
+                    .mul(Affine2D::from_val(child.data.get("transform"))?)
+                    .require_finite_f32(&format!(
+                        "rebased transform for boolean child {}",
                         child.id
-                    )));
-                }
-                txn.set_field(child.id, "transform", new_tf_c.to_val());
+                    ))?;
+                child_transforms.push((child.id, new_tf_c.to_val()));
             }
-            transform_cmds(&combined, rebase)
+            let local = try_transform_cmds(&combined, rebase)?;
+            set.insert("transform", new_tf_bool.to_val());
+            local
         } else {
             combined
         };
-        set.insert(
-            "fillGeometry",
-            encode_boolean_fill_geometry(doc, txn, &local_combined),
-        );
-        set.insert(
-            "size",
-            size_val((max_x - min_x).max(0.0), (max_y - min_y).max(0.0)),
-        );
+        let fill_geometry = try_encode_boolean_fill_geometry(doc, txn, &local_combined)?;
+        for (cid, tf_val) in child_transforms {
+            txn.set_field(cid, "transform", tf_val);
+        }
+        set.insert("fillGeometry", fill_geometry);
+        set.insert("size", size_val(width, height));
     } else {
         set.insert("fillGeometry", Val::Arr(Vec::new()));
         set.insert("size", size_val(0.0, 0.0));
@@ -610,12 +632,32 @@ impl Affine2D {
         inv.is_finite().then_some(inv)
     }
 
-    fn apply(self, x: f32, y: f32) -> (f32, f32) {
+    fn require_finite_f32(self, at: &str) -> Result<Self, FigError> {
+        require_finite_f32(self.m00, at)?;
+        require_finite_f32(self.m01, at)?;
+        require_finite_f32(self.m02, at)?;
+        require_finite_f32(self.m10, at)?;
+        require_finite_f32(self.m11, at)?;
+        require_finite_f32(self.m12, at)?;
+        Ok(self)
+    }
+
+    fn try_apply(self, x: f32, y: f32) -> Result<(f32, f32), FigError> {
         let (x, y) = (f64::from(x), f64::from(y));
-        (
-            (self.m00 * x + self.m01 * y + self.m02) as f32,
-            (self.m10 * x + self.m11 * y + self.m12) as f32,
-        )
+        if !x.is_finite() || !y.is_finite() {
+            return Err(FigError::malformed(
+                "derived path input coordinate is non-finite",
+            ));
+        }
+        let nx = require_finite_f32(
+            self.m00 * x + self.m01 * y + self.m02,
+            "derived path coordinate x",
+        )?;
+        let ny = require_finite_f32(
+            self.m10 * x + self.m11 * y + self.m12,
+            "derived path coordinate y",
+        )?;
+        Ok((nx as f32, ny as f32))
     }
 
     fn to_val(self) -> Val {
@@ -662,10 +704,16 @@ fn node_page_transform(doc: &Document, id: Guid) -> Result<Affine2D, FigError> {
         chain.push(Affine2D::from_val(node.data.get("transform"))?);
         cur = node.parent;
     }
-    Ok(chain
+    let world = chain
         .into_iter()
         .rev()
-        .fold(Affine2D::IDENTITY, Affine2D::mul))
+        .fold(Affine2D::IDENTITY, Affine2D::mul);
+    if !world.is_finite() {
+        return Err(FigError::malformed(format!(
+            "accumulated page transform for node {id} is non-finite"
+        )));
+    }
+    Ok(world)
 }
 
 struct CombinedOperands {
@@ -686,9 +734,10 @@ fn combine_visible_operands(
         if node.data.flag("visible") == Some(false) {
             continue;
         }
-        let transformed = transform_boolean_paths(&extract_operand_paths(doc, node, 0)?, tf);
+        let transformed = try_transform_boolean_paths(&extract_operand_paths(doc, node, 0)?, tf)?;
         if first_origin.is_none() {
-            first_origin = boolean_paths_bounds(&transformed).map(|(x, y, _, _)| (x, y));
+            first_origin = try_boolean_paths_bounds(&transformed, "boolean operand bounds")?
+                .map(|(x, y, _, _)| (x, y));
         }
         combined_paths = Some(match combined_paths {
             None => transformed,
@@ -737,10 +786,10 @@ fn extract_operand_paths(
             .filter(|c| c.data.flag("visible") != Some(false))
         {
             let tf_c = Affine2D::from_val(child.data.get("transform"))?;
-            all.extend(transform_boolean_paths(
+            all.extend(try_transform_boolean_paths(
                 &extract_operand_paths(doc, child, depth + 1)?,
                 tf_c,
-            ));
+            )?);
         }
         return Ok(all);
     }
@@ -838,13 +887,21 @@ fn finish_operand_fallback(
                     && w.is_finite()
                     && h.is_finite()
                 {
+                    let sx = w / nw;
+                    let sy = h / nh;
+                    if !sx.is_finite() || !sy.is_finite() {
+                        return Err(FigError::malformed(format!(
+                            "boolean operand {} has non-finite normalizedSize scale",
+                            node.id
+                        )));
+                    }
                     let scale = Affine2D {
-                        m00: w / nw,
-                        m11: h / nh,
+                        m00: sx,
+                        m11: sy,
                         ..Affine2D::IDENTITY
                     };
                     for p in &mut all {
-                        p.cmds = transform_cmds(&p.cmds, scale);
+                        p.cmds = try_transform_cmds(&p.cmds, scale)?;
                     }
                 }
                 return Ok(all);
@@ -878,57 +935,87 @@ fn finish_operand_fallback(
     )))
 }
 
-fn transform_boolean_paths(paths: &[BooleanPath], tf: Affine2D) -> Vec<BooleanPath> {
+fn try_transform_boolean_paths(
+    paths: &[BooleanPath],
+    tf: Affine2D,
+) -> Result<Vec<BooleanPath>, FigError> {
     paths
         .iter()
-        .map(|p| BooleanPath {
-            cmds: transform_cmds(&p.cmds, tf),
-            even_odd: p.even_odd,
+        .map(|p| {
+            Ok(BooleanPath {
+                cmds: try_transform_cmds(&p.cmds, tf)?,
+                even_odd: p.even_odd,
+            })
         })
         .collect()
 }
 
-fn boolean_paths_bounds(paths: &[BooleanPath]) -> Option<(f64, f64, f64, f64)> {
+fn try_boolean_paths_bounds(
+    paths: &[BooleanPath],
+    at: &str,
+) -> Result<Option<(f64, f64, f64, f64)>, FigError> {
     let mut acc: Option<(f64, f64, f64, f64)> = None;
     for p in paths {
-        if let Some((x0, y0, x1, y1)) = cmds_bounds(&p.cmds) {
+        if let Some((x0, y0, x1, y1)) = try_cmds_bounds(&p.cmds, at)? {
             acc = Some(match acc {
                 None => (x0, y0, x1, y1),
                 Some((ax0, ay0, ax1, ay1)) => (ax0.min(x0), ay0.min(y0), ax1.max(x1), ay1.max(y1)),
             });
         }
     }
-    acc
+    Ok(acc)
 }
 
-fn transform_cmds(cmds: &[PathCmd], tf: Affine2D) -> Vec<PathCmd> {
+fn try_transform_cmds(cmds: &[PathCmd], tf: Affine2D) -> Result<Vec<PathCmd>, FigError> {
     cmds.iter()
-        .map(|&c| match c {
-            PathCmd::MoveTo(x, y) => {
-                let (nx, ny) = tf.apply(x, y);
-                PathCmd::MoveTo(nx, ny)
-            }
-            PathCmd::LineTo(x, y) => {
-                let (nx, ny) = tf.apply(x, y);
-                PathCmd::LineTo(nx, ny)
-            }
-            PathCmd::QuadTo(cx, cy, x, y) => {
-                let (ncx, ncy) = tf.apply(cx, cy);
-                let (nx, ny) = tf.apply(x, y);
-                PathCmd::QuadTo(ncx, ncy, nx, ny)
-            }
-            PathCmd::CubicTo(c1x, c1y, c2x, c2y, x, y) => {
-                let (nc1x, nc1y) = tf.apply(c1x, c1y);
-                let (nc2x, nc2y) = tf.apply(c2x, c2y);
-                let (nx, ny) = tf.apply(x, y);
-                PathCmd::CubicTo(nc1x, nc1y, nc2x, nc2y, nx, ny)
-            }
-            PathCmd::Close => PathCmd::Close,
+        .map(|&c| {
+            Ok(match c {
+                PathCmd::MoveTo(x, y) => {
+                    let (nx, ny) = tf.try_apply(x, y)?;
+                    PathCmd::MoveTo(nx, ny)
+                }
+                PathCmd::LineTo(x, y) => {
+                    let (nx, ny) = tf.try_apply(x, y)?;
+                    PathCmd::LineTo(nx, ny)
+                }
+                PathCmd::QuadTo(cx, cy, x, y) => {
+                    let (ncx, ncy) = tf.try_apply(cx, cy)?;
+                    let (nx, ny) = tf.try_apply(x, y)?;
+                    PathCmd::QuadTo(ncx, ncy, nx, ny)
+                }
+                PathCmd::CubicTo(c1x, c1y, c2x, c2y, x, y) => {
+                    let (nc1x, nc1y) = tf.try_apply(c1x, c1y)?;
+                    let (nc2x, nc2y) = tf.try_apply(c2x, c2y)?;
+                    let (nx, ny) = tf.try_apply(x, y)?;
+                    PathCmd::CubicTo(nc1x, nc1y, nc2x, nc2y, nx, ny)
+                }
+                PathCmd::Close => PathCmd::Close,
+            })
         })
         .collect()
 }
 
-fn cmds_bounds(cmds: &[PathCmd]) -> Option<(f64, f64, f64, f64)> {
+fn require_finite_cmds(cmds: &[PathCmd], at: &str) -> Result<(), FigError> {
+    for &cmd in cmds {
+        let coords: &[f32] = match cmd {
+            PathCmd::MoveTo(x, y) | PathCmd::LineTo(x, y) => &[x, y],
+            PathCmd::QuadTo(cx, cy, x, y) => &[cx, cy, x, y],
+            PathCmd::CubicTo(c1x, c1y, c2x, c2y, x, y) => &[c1x, c1y, c2x, c2y, x, y],
+            PathCmd::Close => &[],
+        };
+        for &v in coords {
+            if !v.is_finite() {
+                return Err(FigError::malformed(format!(
+                    "{at}: derived path contains non-finite coordinate"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn try_cmds_bounds(cmds: &[PathCmd], at: &str) -> Result<Option<(f64, f64, f64, f64)>, FigError> {
+    require_finite_cmds(cmds, at)?;
     let (mut min_x, mut min_y) = (f64::INFINITY, f64::INFINITY);
     let (mut max_x, mut max_y) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
     let mut cur = (0.0_f64, 0.0_f64);
@@ -987,8 +1074,14 @@ fn cmds_bounds(cmds: &[PathCmd]) -> Option<(f64, f64, f64, f64)> {
             PathCmd::Close => cur = start,
         }
     }
-    (any && min_x.is_finite() && min_y.is_finite() && max_x.is_finite() && max_y.is_finite())
-        .then_some((min_x, min_y, max_x, max_y))
+    if !any {
+        return Ok(None);
+    }
+    require_finite_f32(min_x, at)?;
+    require_finite_f32(min_y, at)?;
+    require_finite_f32(max_x, at)?;
+    require_finite_f32(max_y, at)?;
+    Ok(Some((min_x, min_y, max_x, max_y)))
 }
 
 fn include_pt(

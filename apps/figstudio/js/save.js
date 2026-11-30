@@ -51,18 +51,28 @@ export async function compareHandles(sourceHandle, targetHandle) {
   }
 }
 
-/** Streams `parts` (`Uint8Array` and `Blob` slices) into `handle` via its swap file.
- *  Existing destination bytes stay untouched until `close()` succeeds; any error aborts. */
-export async function writeHandleParts(handle, parts) {
-  const writable = await handle.createWritable();
+/** Opens a File System Access swap writable stream on `handle`. Existing destination bytes
+ *  stay untouched until `closeWritable()` succeeds. */
+export async function openWritable(handle) {
+  return await handle.createWritable();
+}
+
+/** Writes one verified chunk (`Uint8Array` or `Blob`) into an open writable stream. */
+export async function writeWritableChunk(writable, chunk) {
+  await writable.write(chunk);
+}
+
+/** Commits an open writable stream onto the destination file. */
+export async function closeWritable(writable) {
+  await writable.close();
+}
+
+/** Aborts an open writable stream without modifying the destination file. */
+export async function abortWritable(writable) {
   try {
-    for (const part of parts) {
-      await writable.write(part);
-    }
-    await writable.close();
-  } catch (e) {
-    try { await writable.abort(); } catch { /* best-effort swap cleanup */ }
-    throw e;
+    await writable.abort();
+  } catch {
+    /* best-effort swap cleanup */
   }
 }
 

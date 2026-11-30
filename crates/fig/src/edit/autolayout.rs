@@ -8,7 +8,8 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::edit::Txn;
-use crate::edit::geometry::sync_node_derived_caches;
+use crate::edit::geometry::{coord_changed, solve_1d_constraint, sync_node_derived_caches};
+use crate::edit::schema_check::require_finite_f32;
 use crate::{Document, FigError, Guid, Obj, Val};
 
 /// Computed geometry update for one node after solving Auto-Layout.
@@ -67,8 +68,8 @@ pub fn compute_auto_layout(doc: &Document, scope_root: Option<Guid>) -> Vec<Layo
         let (old_x, old_y) = read_pos(&node.data);
         let (w, h) = sizes[&id];
         let (x, y) = positions[&id];
-        let pos_changed = (x - old_x).abs() > 1e-3 || (y - old_y).abs() > 1e-3;
-        let size_changed = (w - old_w).abs() > 1e-3 || (h - old_h).abs() > 1e-3;
+        let pos_changed = coord_changed(old_x, x, 1e-3) || coord_changed(old_y, y, 1e-3);
+        let size_changed = coord_changed(old_w, w, 1e-3) || coord_changed(old_h, h, 1e-3);
         if pos_changed || size_changed {
             out.push(LayoutUpdate {
                 id,
@@ -105,15 +106,22 @@ pub fn try_append_auto_layout_patches(
 ) -> Result<usize, FigError> {
     let updates = compute_auto_layout(doc, scope_root);
     for u in &updates {
-        if u.size_changed
-            && doc
+        if u.pos_changed {
+            require_finite_f32(u.x, "auto-layout x")?;
+            require_finite_f32(u.y, "auto-layout y")?;
+        }
+        if u.size_changed {
+            require_finite_f32(u.width, "auto-layout width")?;
+            require_finite_f32(u.height, "auto-layout height")?;
+            if doc
                 .node(u.id)
                 .is_some_and(|n| n.kind == "BOOLEAN_OPERATION")
-        {
-            return Err(FigError::malformed(format!(
-                "cannot resize BOOLEAN_OPERATION {} during Auto-Layout: derived boolean geometry cannot be resized without operand scaling",
-                u.id
-            )));
+            {
+                return Err(FigError::malformed(format!(
+                    "cannot resize BOOLEAN_OPERATION {} during Auto-Layout: derived boolean geometry cannot be resized without operand scaling",
+                    u.id
+                )));
+            }
         }
     }
     Ok(apply_layout_updates(doc, &updates, txn, true))
@@ -414,18 +422,15 @@ fn measure_node(doc: &Document, id: Guid, sizes: &mut HashMap<Guid, (f64, f64)>)
                     total_c += c_gap;
                 }
                 let mut lp = 0.0;
-                let mut lc = 0.0_f64;
                 for (i, &cid) in line.iter().enumerate() {
                     if i > 0 {
                         lp += gap;
                     }
                     let (cw, ch) = sizes[&cid];
-                    let (cp, cc) = if horiz { (cw, ch) } else { (ch, cw) };
-                    lp += cp;
-                    lc = lc.max(cc);
+                    lp += if horiz { cw } else { ch };
                 }
                 max_line_p = max_line_p.max(lp);
-                total_c += lc;
+                total_c += line_natural_counter_size(doc, line, sizes, horiz);
             }
 
             let mut nw = cur_w;
@@ -484,9 +489,12 @@ fn layout_node(
     let Some(node) = doc.node(id) else { return };
     touched.push(id);
 
-    if !matches!(node.kind.as_str(), "INSTANCE" | "BOOLEAN_OPERATION")
-        && let Some(mode) = stack_mode(&node.data)
-    {
+    if matches!(node.kind.as_str(), "INSTANCE" | "BOOLEAN_OPERATION") {
+        return;
+    }
+
+    let mode = stack_mode(&node.data);
+    if let Some(mode) = mode {
         let (cont_w, cont_h) = sizes[&id];
         let pad = padding_of(&node.data);
         let kids = flow_children(doc, id);
@@ -524,15 +532,11 @@ fn layout_node(
                 let mut line_counter_sizes = Vec::with_capacity(lines.len());
                 for line in &lines {
                     distribute_primary_fill(doc, line, sizes, horiz, inner_p, gap);
-                    let mut lc = if lines.len() == 1 && !counter_is_hug(&node.data, mode) {
+                    let lc = if lines.len() == 1 && !counter_is_hug(&node.data, mode) {
                         inner_c
                     } else {
-                        0.0
+                        line_natural_counter_size(doc, line, sizes, horiz)
                     };
-                    for &cid in line {
-                        let (cw, ch) = sizes[&cid];
-                        lc = lc.max(if horiz { ch } else { cw });
-                    }
                     line_counter_sizes.push(lc);
                 }
 
@@ -639,6 +643,66 @@ fn layout_node(
             }
         }
     }
+
+    let (old_w, old_h) = read_size(&node.data);
+    let (new_w, new_h) = sizes[&id];
+    if coord_changed(old_w, new_w, 1e-3) || coord_changed(old_h, new_h, 1e-3) {
+        let is_stack = mode.is_some();
+        for &child_id in doc.children(id) {
+            let Some(child) = doc.node(child_id) else {
+                continue;
+            };
+            if is_stack && child.data.text("stackPositioning") != Some("ABSOLUTE") {
+                continue;
+            }
+            let (cx, cy) = positions[&child_id];
+            let (cw, ch) = sizes[&child_id];
+            let hc = child.data.text("horizontalConstraint").unwrap_or("MIN");
+            let vc = child.data.text("verticalConstraint").unwrap_or("MIN");
+            let (nx, nw) = solve_1d_constraint(hc, old_w, new_w, cx, cw);
+            let (ny, nh) = solve_1d_constraint(vc, old_h, new_h, cy, ch);
+            if coord_changed(cx, nx, 1e-4) || coord_changed(cy, ny, 1e-4) {
+                positions.insert(child_id, (nx, ny));
+            }
+            if coord_changed(cw, nw, 1e-4) || coord_changed(ch, nh, 1e-4) {
+                sizes.insert(child_id, (nw, nh));
+            }
+        }
+    }
+}
+
+fn is_counter_stretch(doc: &Document, id: Guid) -> bool {
+    doc.node(id)
+        .is_some_and(|cn| cn.data.text("stackChildAlignSelf") == Some("STRETCH"))
+}
+
+fn counter_min(data: &Val, horiz: bool) -> f64 {
+    let axis = if horiz { "y" } else { "x" };
+    data.path(&["minSize", "value", axis])
+        .and_then(Val::as_f32)
+        .map(f64::from)
+        .filter(|x| x.is_finite() && *x >= 0.0)
+        .unwrap_or(0.0)
+}
+
+fn line_natural_counter_size(
+    doc: &Document,
+    line: &[Guid],
+    sizes: &HashMap<Guid, (f64, f64)>,
+    horiz: bool,
+) -> f64 {
+    let has_non_stretch = line.iter().any(|&cid| !is_counter_stretch(doc, cid));
+    let mut lc = 0.0_f64;
+    for &cid in line {
+        let c = if has_non_stretch && is_counter_stretch(doc, cid) {
+            doc.node(cid).map_or(0.0, |cn| counter_min(&cn.data, horiz))
+        } else {
+            let (cw, ch) = sizes[&cid];
+            if horiz { ch } else { cw }
+        };
+        lc = lc.max(c);
+    }
+    lc
 }
 
 fn split_wrap_lines(

@@ -73,7 +73,10 @@ async fn nap(ms: i32) {
 
 /// Uploads `payload` as tab `tab` at `revision`, then reports `Event::Uploaded` for
 /// connection `generation` (the host ignores reports from a connection it has since dropped).
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "browser upload task takes socket, shared state, UI context, generation, tab metadata, and payload"
+)]
 pub(crate) async fn upload(
     ws: WebSocket,
     shared: Rc<Shared>,

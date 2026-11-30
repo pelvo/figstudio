@@ -172,11 +172,14 @@ extern "C" {
     async fn pick_save_file_js(suggested_name: &str) -> Result<JsValue, JsValue>;
     #[wasm_bindgen(js_name = compareHandles, catch)]
     async fn compare_handles_js(source: &JsValue, target: &JsValue) -> Result<JsValue, JsValue>;
-    #[wasm_bindgen(js_name = writeHandleParts, catch)]
-    async fn write_handle_parts_js(
-        handle: &JsValue,
-        parts: &js_sys::Array,
-    ) -> Result<JsValue, JsValue>;
+    #[wasm_bindgen(js_name = openWritable, catch)]
+    async fn open_writable_js(handle: &JsValue) -> Result<JsValue, JsValue>;
+    #[wasm_bindgen(js_name = writeWritableChunk, catch)]
+    async fn write_writable_chunk_js(writable: &JsValue, chunk: &JsValue) -> Result<(), JsValue>;
+    #[wasm_bindgen(js_name = closeWritable, catch)]
+    async fn close_writable_js(writable: &JsValue) -> Result<(), JsValue>;
+    #[wasm_bindgen(js_name = abortWritable, catch)]
+    async fn abort_writable_js(writable: &JsValue) -> Result<(), JsValue>;
     #[wasm_bindgen(js_name = downloadBlobParts, catch)]
     fn download_blob_parts_js(name: &str, mime: &str, parts: &js_sys::Array)
     -> Result<(), JsValue>;
@@ -882,6 +885,8 @@ impl Inbox {
 const MAX_JS_SAFE_INT: u64 = (1u64 << 53) - 1;
 /// Chunk size when copying newly generated Wasm bytes into JS `Uint8Array` parts.
 const JS_BYTES_CHUNK: usize = 16 * 1024 * 1024;
+/// Bounded chunk size for reading and verifying untouched source archive payloads.
+const VERIFY_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 
 enum SaveTarget {
     Handle { handle: JsValue, name: String },
@@ -955,6 +960,98 @@ async fn await_worker<T>(rx: Receiver<T>) -> anyhow::Result<T> {
     }
 }
 
+fn checked_js_range(offset: u64, len: u64, file_len: u64) -> anyhow::Result<u64> {
+    offset
+        .checked_add(len)
+        .filter(|&e| e <= file_len && e <= MAX_JS_SAFE_INT)
+        .ok_or_else(|| anyhow::anyhow!("archive slice out of bounds"))
+}
+
+fn bytes_to_uint8_array(chunk: &[u8]) -> anyhow::Result<js_sys::Uint8Array> {
+    let len = u32::try_from(chunk.len()).map_err(|_| anyhow::anyhow!("archive chunk too large"))?;
+    let arr = js_sys::Uint8Array::new_with_length(len);
+    arr.copy_from(chunk);
+    Ok(arr)
+}
+
+async fn verify_source_container(
+    source_file: &web_sys::File,
+    expected_len: u64,
+    expected_meta: &figstudio_fig::lazy_save::LazyArchiveMeta,
+) -> anyhow::Result<()> {
+    let raw_size = source_file.size();
+    if !raw_size.is_finite()
+        || raw_size < 0.0
+        || raw_size > MAX_JS_SAFE_INT as f64
+        || raw_size as u64 != expected_len
+    {
+        anyhow::bail!("source file changed while preparing lazy save");
+    }
+    let (len_now, meta_now) = read_lazy_meta(source_file).await?;
+    if len_now != expected_len || !meta_now.same_container(expected_meta) {
+        anyhow::bail!("source .fig archive changed while preparing lazy save");
+    }
+    Ok(())
+}
+
+async fn verify_source_range(
+    source_file: &web_sys::File,
+    file_len: u64,
+    offset: u64,
+    len: u64,
+    entry: &Entry,
+    writable: Option<&JsValue>,
+) -> anyhow::Result<()> {
+    if len == 0 {
+        return Ok(());
+    }
+    let _end = checked_js_range(offset, len, file_len)?;
+    let mut verifier = figstudio_fig::lazy_save::EntryVerifier::from_entry(entry)?;
+    let js = |e: JsValue| anyhow::anyhow!("{}", crate::mcp_wire::js_error_text(&e));
+    let mut pos = 0u64;
+    while pos < len {
+        let chunk_len = (len - pos).min(VERIFY_CHUNK_BYTES as u64);
+        let chunk =
+            read_range_max(source_file, offset + pos, chunk_len, VERIFY_CHUNK_BYTES).await?;
+        verifier.update(&chunk)?;
+        if let Some(w) = writable {
+            let arr = bytes_to_uint8_array(&chunk)?;
+            write_writable_chunk_js(w, arr.as_ref()).await.map_err(js)?;
+        }
+        pos += chunk_len;
+    }
+    verifier.finish()?;
+    Ok(())
+}
+
+async fn stream_parts_to_writable(
+    writable: &JsValue,
+    source_file: &web_sys::File,
+    file_len: u64,
+    expected_meta: &figstudio_fig::lazy_save::LazyArchiveMeta,
+    parts: Vec<figstudio_fig::lazy_save::ArchivePart>,
+) -> anyhow::Result<()> {
+    use figstudio_fig::lazy_save::ArchivePart;
+    let js = |e: JsValue| anyhow::anyhow!("{}", crate::mcp_wire::js_error_text(&e));
+    for part in parts {
+        match part {
+            ArchivePart::Bytes(bytes) => {
+                for chunk in bytes.chunks(VERIFY_CHUNK_BYTES) {
+                    let arr = bytes_to_uint8_array(chunk)?;
+                    write_writable_chunk_js(writable, arr.as_ref())
+                        .await
+                        .map_err(js)?;
+                }
+            }
+            ArchivePart::SourceRange { offset, len, entry } => {
+                verify_source_range(source_file, file_len, offset, len, &entry, Some(writable))
+                    .await?;
+            }
+        }
+    }
+    verify_source_container(source_file, file_len, expected_meta).await
+}
+
 fn build_js_parts(
     source_file: &web_sys::File,
     file_len: u64,
@@ -968,21 +1065,15 @@ fn build_js_parts(
             ArchivePart::Bytes(bytes) => {
                 // Copy out of shared Wasm memory in bounded chunks; a Blob cannot view SharedArrayBuffer.
                 for chunk in bytes.chunks(JS_BYTES_CHUNK) {
-                    let len = u32::try_from(chunk.len())
-                        .map_err(|_| anyhow::anyhow!("archive chunk too large"))?;
-                    let arr = js_sys::Uint8Array::new_with_length(len);
-                    arr.copy_from(chunk);
+                    let arr = bytes_to_uint8_array(chunk)?;
                     out.push(&arr);
                 }
             }
-            ArchivePart::SourceRange { offset, len } => {
+            ArchivePart::SourceRange { offset, len, .. } => {
                 if len == 0 {
                     continue;
                 }
-                let end = offset
-                    .checked_add(len)
-                    .filter(|&e| e <= file_len && e <= MAX_JS_SAFE_INT)
-                    .ok_or_else(|| anyhow::anyhow!("archive slice out of bounds"))?;
+                let end = checked_js_range(offset, len, file_len)?;
                 let slice = source_file
                     .slice_with_f64_and_f64(offset as f64, end as f64)
                     .map_err(js)?;
@@ -1015,6 +1106,7 @@ async fn run_lazy_save_inner(
     default_name: String,
 ) -> anyhow::Result<crate::unsaved::SaveOutcome> {
     use crate::unsaved::SaveOutcome;
+    use figstudio_fig::lazy_save::ArchivePart;
 
     // Prompt first while the user's click activation is still fresh.
     let target = pick_save_target(&default_name, source_handle).await?;
@@ -1036,29 +1128,48 @@ async fn run_lazy_save_inner(
 
     // Encode `canvas.fig` and build ZIP structure off the main UI thread.
     let (plan_tx, plan_rx) = channel();
+    let plan_meta = meta.clone();
     rayon::spawn(move || {
-        let res = meta.plan(&doc, &local_headers);
+        let res = plan_meta.plan(&doc, &local_headers);
         let _ = plan_tx.send(res);
         crate::web_wake::wake();
     });
     let parts = await_worker(plan_rx).await??;
 
-    let js_parts = build_js_parts(&source_file, file_len, parts)?;
-    if !source_file.size().is_finite()
-        || source_file.size() < 0.0
-        || source_file.size() as u64 != file_len
-    {
-        anyhow::bail!("source file changed while preparing lazy save");
-    }
     let js = |e: JsValue| anyhow::anyhow!("{}", crate::mcp_wire::js_error_text(&e));
     match target {
         SaveTarget::Handle { handle, name } => {
-            write_handle_parts_js(&handle, &js_parts)
-                .await
-                .map_err(js)?;
-            Ok(SaveOutcome::Saved(name))
+            let writable = open_writable_js(&handle).await.map_err(js)?;
+            let stream_res =
+                stream_parts_to_writable(&writable, &source_file, file_len, &meta, parts).await;
+            match stream_res {
+                Ok(()) => {
+                    if let Err(e) = close_writable_js(&writable).await {
+                        let _ = abort_writable_js(&writable).await;
+                        return Err(js(e));
+                    }
+                    Ok(SaveOutcome::Saved(name))
+                }
+                Err(e) => {
+                    let _ = abort_writable_js(&writable).await;
+                    Err(e)
+                }
+            }
         }
         SaveTarget::Download => {
+            for part in &parts {
+                if let ArchivePart::SourceRange { offset, len, entry } = part {
+                    verify_source_range(&source_file, file_len, *offset, *len, entry, None).await?;
+                }
+            }
+            verify_source_container(&source_file, file_len, &meta).await?;
+            let js_parts = build_js_parts(&source_file, file_len, parts)?;
+            if !source_file.size().is_finite()
+                || source_file.size() < 0.0
+                || source_file.size() as u64 != file_len
+            {
+                anyhow::bail!("source file changed while preparing lazy save");
+            }
             download_blob_parts_js(&default_name, "application/octet-stream", &js_parts)
                 .map_err(js)?;
             Ok(SaveOutcome::Downloaded(default_name))

@@ -1164,9 +1164,203 @@ fn unusable_stored_decoration_rects_are_counted_in_stats() {
         "NONE",
         Val::Arr(vec![dec_rect(10.0, 21.0, 0.0, 2.0)]),
     );
+    // Mixed usable + unusable rects with UNDERLINE -> draws usable bar and counts approximation.
+    let mixed = make_text(
+        5,
+        90.0,
+        "UNDERLINE",
+        Val::Arr(vec![
+            dec_rect(10.0, 21.0, 20.0, 2.0),
+            dec_rect(10.0, 25.0, 0.0, 2.0),
+            dec_rect(10.0, 29.0, f64::NAN, 2.0),
+        ]),
+    );
 
-    doc.set_nodes(vec![node(1, 0, "CANVAS"), zero_w, empty_rects, none_dec])
-        .unwrap();
+    doc.set_nodes(vec![
+        node(1, 0, "CANVAS"),
+        zero_w,
+        empty_rects,
+        none_dec,
+        mixed,
+    ])
+    .unwrap();
+
+    let mut r = Renderer::new();
+    r.system_fonts = false;
+    let vp = Viewport {
+        width: 80,
+        height: 120,
+        transform: Affine::IDENTITY,
+        background: None,
+    };
+    let frame = r.render(&doc, id(1), &vp);
+    assert_eq!(frame.stats.text_stored_glyphs, 4);
+    assert_eq!(frame.stats.approximated_text_decorations, 3);
+    assert!(
+        count_in_rect(frame.pixmap.data_as_u8_slice(), 80, 12, 111, 28, 113, |p| p
+            [3]
+            > 200)
+            >= 24,
+        "usable bar in mixed stored decorations must still render"
+    );
+
+    #[cfg(feature = "parallel")]
+    {
+        let area = figstudio_render::kurbo::Rect::new(0.0, 0.0, 80.0, 120.0);
+        let (rec, _) = r.record(&doc, id(1), vp.transform, area, usize::MAX);
+        let (replayed, _) = rec.unwrap().render(&vp).unwrap();
+        assert_eq!(replayed.stats.approximated_text_decorations, 3);
+        assert_eq!(
+            frame.pixmap.data_as_u8_slice(),
+            replayed.pixmap.data_as_u8_slice()
+        );
+    }
+}
+
+#[test]
+fn run_only_fill_paints_render_without_decoration_geometry() {
+    let mut doc = document(vec![node(1, 0, "CANVAS")]);
+    let blob = push_pillar_blob(&mut doc);
+
+    // 1. Component with empty node-level fillPaints, red run-only fill, and stored STRIKETHROUGH.
+    // Instance overrides only textDecoration -> clears derivedTextData.decorations.
+    let mut sym = node(2, 1, "SYMBOL");
+    sym.data.set("size", size(80.0, 24.0));
+    sym.data.set("visible", Val::Bool(false));
+    let mut master_text = node(3, 2, "TEXT");
+    master_text.data.set("size", size(80.0, 24.0));
+    master_text.data.set("fontSize", Val::Float(20.0));
+    master_text
+        .data
+        .set("textDecoration", Val::Enum("UNDERLINE"));
+    master_text.data.set("fillPaints", Val::Arr(vec![]));
+    master_text.data.set(
+        "textData",
+        obj(&[
+            ("characters", Val::Str("AB".into())),
+            (
+                "characterStyleIDs",
+                Val::Arr(vec![Val::Int(1), Val::Int(1)]),
+            ),
+            (
+                "styleOverrideTable",
+                Val::Arr(vec![obj(&[
+                    ("styleID", Val::Int(1)),
+                    ("fillPaints", paint(1.0, 0.0, 0.0)),
+                ])]),
+            ),
+        ]),
+    );
+    master_text.data.set(
+        "derivedTextData",
+        obj(&[
+            (
+                "glyphs",
+                Val::Arr(vec![
+                    pillar_glyph(blob, 0.0, 20.0, 20.0, 0, 0.5),
+                    pillar_glyph(blob, 20.0, 20.0, 20.0, 1, 0.5),
+                ]),
+            ),
+            (
+                "decorations",
+                Val::Arr(vec![obj(&[
+                    ("rects", Val::Arr(vec![dec_rect(0.0, 21.0, 24.0, 2.0)])),
+                    ("styleID", Val::Int(1)),
+                ])]),
+            ),
+        ]),
+    );
+    let inst = instance(
+        4,
+        1,
+        2,
+        vec![patch(
+            &[3],
+            &[("textDecoration", Val::Enum("STRIKETHROUGH"))],
+        )],
+    );
+
+    // 2. Undecorated stored-glyph TEXT with empty node-level fillPaints and two run colors.
+    let mut undecorated_stored = node(5, 1, "TEXT");
+    undecorated_stored.data.set("size", size(80.0, 24.0));
+    undecorated_stored
+        .data
+        .set("transform", obj(&[("m12", Val::Float(30.0))]));
+    undecorated_stored.data.set("fontSize", Val::Float(20.0));
+    undecorated_stored.data.set("fillPaints", Val::Arr(vec![]));
+    undecorated_stored.data.set(
+        "textData",
+        obj(&[
+            ("characters", Val::Str("AB".into())),
+            (
+                "characterStyleIDs",
+                Val::Arr(vec![Val::Int(1), Val::Int(2)]),
+            ),
+            (
+                "styleOverrideTable",
+                Val::Arr(vec![
+                    obj(&[
+                        ("styleID", Val::Int(1)),
+                        ("fillPaints", paint(1.0, 0.0, 0.0)),
+                    ]),
+                    obj(&[
+                        ("styleID", Val::Int(2)),
+                        ("fillPaints", paint(0.0, 0.0, 1.0)),
+                    ]),
+                ]),
+            ),
+        ]),
+    );
+    undecorated_stored.data.set(
+        "derivedTextData",
+        obj(&[(
+            "glyphs",
+            Val::Arr(vec![
+                pillar_glyph(blob, 0.0, 20.0, 20.0, 0, 0.5),
+                pillar_glyph(blob, 20.0, 20.0, 20.0, 1, 0.5),
+            ]),
+        )]),
+    );
+
+    // 3. Shadowed undecorated stored-glyph TEXT with node fill + run fill override counts shadow approximation.
+    let mut shadowed = undecorated_stored.clone();
+    shadowed.id = id(6);
+    shadowed.data.set("guid", id(6).to_val());
+    shadowed
+        .data
+        .set("transform", obj(&[("m12", Val::Float(60.0))]));
+    shadowed.data.set("fillPaints", paint(0.0, 0.0, 0.0));
+    shadowed.data.set(
+        "effects",
+        Val::Arr(vec![obj(&[
+            ("type", Val::Str("DROP_SHADOW".into())),
+            ("visible", Val::Bool(true)),
+            (
+                "offset",
+                obj(&[("x", Val::Float(4.0)), ("y", Val::Float(4.0))]),
+            ),
+            ("radius", Val::Float(0.0)),
+            (
+                "color",
+                obj(&[
+                    ("r", Val::Float(0.0)),
+                    ("g", Val::Float(0.0)),
+                    ("b", Val::Float(0.0)),
+                    ("a", Val::Float(0.5)),
+                ]),
+            ),
+        ])]),
+    );
+
+    doc.set_nodes(vec![
+        node(1, 0, "CANVAS"),
+        sym,
+        master_text,
+        inst,
+        undecorated_stored,
+        shadowed,
+    ])
+    .unwrap();
 
     let mut r = Renderer::new();
     r.system_fonts = false;
@@ -1178,17 +1372,88 @@ fn unusable_stored_decoration_rects_are_counted_in_stats() {
     };
     let frame = r.render(&doc, id(1), &vp);
     assert_eq!(frame.stats.text_stored_glyphs, 3);
-    assert_eq!(frame.stats.approximated_text_decorations, 2);
+    assert_eq!(frame.stats.approximated_text_decorations, 1);
+    assert_eq!(frame.stats.approximated_effects, 1);
+    let px = frame.pixmap.data_as_u8_slice();
 
-    #[cfg(feature = "parallel")]
-    {
-        let area = figstudio_render::kurbo::Rect::new(0.0, 0.0, 80.0, 90.0);
-        let (rec, _) = r.record(&doc, id(1), vp.transform, area, usize::MAX);
-        let (replayed, _) = rec.unwrap().render(&vp).unwrap();
-        assert_eq!(replayed.stats.approximated_text_decorations, 2);
-        assert_eq!(
-            frame.pixmap.data_as_u8_slice(),
-            replayed.pixmap.data_as_u8_slice()
-        );
-    }
+    // Instance (y=0): red stored glyphs survive cleared decorations.
+    let inst_g = px_at(px, 80, 2, 10);
+    assert!(
+        inst_g[0] > 200 && inst_g[2] < 40 && inst_g[3] > 200,
+        "instance with cleared decorations must keep red run fill, got {inst_g:?}"
+    );
+    // Undecorated stored (y=30): red run 0 at x=2, blue run 1 at x=22.
+    let g_red = px_at(px, 80, 2, 40);
+    let g_blue = px_at(px, 80, 22, 40);
+    assert!(
+        g_red[0] > 200 && g_red[2] < 40 && g_red[3] > 200,
+        "undecorated stored run 1 must render red, got {g_red:?}"
+    );
+    assert!(
+        g_blue[2] > 200 && g_blue[0] < 40 && g_blue[3] > 200,
+        "undecorated stored run 2 must render blue, got {g_blue:?}"
+    );
+
+    // 4. Fallback shaping: undecorated TEXT with empty node fillPaints and two run colors.
+    let mut fallback_text = node(7, 1, "TEXT");
+    fallback_text.data.set("size", size(120.0, 36.0));
+    fallback_text.data.set("fontSize", Val::Float(24.0));
+    fallback_text.data.set("fillPaints", Val::Arr(vec![]));
+    fallback_text.data.set("fontName", hack_font_name());
+    fallback_text.data.set(
+        "textData",
+        obj(&[
+            ("characters", Val::Str("1   1".into())),
+            (
+                "characterStyleIDs",
+                Val::Arr(vec![
+                    Val::Int(1),
+                    Val::Int(0),
+                    Val::Int(0),
+                    Val::Int(0),
+                    Val::Int(2),
+                ]),
+            ),
+            (
+                "styleOverrideTable",
+                Val::Arr(vec![
+                    obj(&[
+                        ("styleID", Val::Int(1)),
+                        ("fillPaints", paint(1.0, 0.0, 0.0)),
+                    ]),
+                    obj(&[
+                        ("styleID", Val::Int(2)),
+                        ("fillPaints", paint(0.0, 0.0, 1.0)),
+                    ]),
+                ]),
+            ),
+        ]),
+    );
+    doc.set_nodes(vec![node(1, 0, "CANVAS"), fallback_text])
+        .unwrap();
+    let mut rf = fallback_renderer();
+    let fvp = Viewport {
+        width: 120,
+        height: 40,
+        transform: Affine::IDENTITY,
+        background: None,
+    };
+    let fframe = rf.render(&doc, id(1), &fvp);
+    assert_eq!(fframe.stats.text_system_fonts, 1);
+    assert_eq!(fframe.stats.approximated_text_decorations, 0);
+    let fpx = fframe.pixmap.data_as_u8_slice();
+    assert!(
+        count_in_rect(fpx, 120, 0, 0, 20, 36, |p| p[0] > 200
+            && p[2] < 40
+            && p[3] > 200)
+            > 10,
+        "fallback undecorated run 1 must render red"
+    );
+    assert!(
+        count_in_rect(fpx, 120, 50, 0, 85, 36, |p| p[2] > 200
+            && p[0] < 40
+            && p[3] > 200)
+            > 10,
+        "fallback undecorated run 2 must render blue"
+    );
 }

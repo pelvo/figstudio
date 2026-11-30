@@ -285,14 +285,8 @@ fn changed_span<'n>(old: &str, new: &'n str) -> (usize, usize, &'n str) {
     )
 }
 
-/// Replaces the full text of `node_id`, dropping stale `derivedTextData` and resizing the box
-/// according to `textAutoResize`.
-pub fn set_text_plain(
-    doc: &Document,
-    txn: &mut Txn,
-    node_id: Guid,
-    new_text: &str,
-) -> Result<(), FigError> {
+/// Ensures `node_id` exists in `doc` and has kind `TEXT`.
+pub(crate) fn ensure_text_node(doc: &Document, node_id: Guid) -> Result<&crate::Node, FigError> {
     let Some(node) = doc.node(node_id) else {
         return Err(FigError::malformed(format!("missing TEXT node {node_id}")));
     };
@@ -302,6 +296,18 @@ pub fn set_text_plain(
             node.kind
         )));
     }
+    Ok(node)
+}
+
+/// Replaces the full text of `node_id`, dropping stale `derivedTextData` and resizing the box
+/// according to `textAutoResize`.
+pub fn set_text_plain(
+    doc: &Document,
+    txn: &mut Txn,
+    node_id: Guid,
+    new_text: &str,
+) -> Result<(), FigError> {
+    let node = ensure_text_node(doc, node_id)?;
     let mut set = Obj::new();
     let mut td = node
         .data
@@ -485,9 +491,7 @@ pub fn commit_text_data(
     node_id: Guid,
     new_text_data: Val,
 ) -> Result<(), FigError> {
-    let Some(node) = doc.node(node_id) else {
-        return Err(FigError::malformed(format!("missing TEXT node {node_id}")));
-    };
+    let node = ensure_text_node(doc, node_id)?;
     let chars = new_text_data.text("characters").unwrap_or("").to_string();
     let mut set = Obj::new();
     set.insert("textData", new_text_data);
@@ -609,7 +613,7 @@ fn pack_text_data(
 
 pub(crate) fn update_auto_resize_box(node_data: &Val, text: &str, set: &mut Obj) {
     let mode = node_data.text("textAutoResize").unwrap_or("NONE");
-    if mode == "NONE" {
+    if !matches!(mode, "WIDTH_AND_HEIGHT" | "HEIGHT") {
         return;
     }
     let font_size = f64::from(node_data.num("fontSize").unwrap_or(12.0)).max(1.0);
@@ -664,7 +668,11 @@ fn estimate_text_box(
         let lines = line_count.max(1) as f64;
         (max_w.ceil().max(1.0), (lines * lh).ceil().max(lh))
     } else {
-        let wrap_w = fixed_width.unwrap_or(200.0).max(font_size);
+        let persisted_w = fixed_width
+            .filter(|w| w.is_finite())
+            .unwrap_or(200.0)
+            .max(0.0);
+        let wrap_w = persisted_w.max(font_size);
         let mut total_lines = 0usize;
         for para in text.split('\n') {
             let mut x = 0.0;
@@ -680,7 +688,7 @@ fn estimate_text_box(
             }
             total_lines += lines_in_para;
         }
-        (wrap_w, (total_lines.max(1) as f64 * lh).ceil().max(lh))
+        (persisted_w, (total_lines.max(1) as f64 * lh).ceil().max(lh))
     }
 }
 

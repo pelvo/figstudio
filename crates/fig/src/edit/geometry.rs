@@ -6,7 +6,7 @@ use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
 use serde::{Deserialize, Serialize};
 
-use crate::edit::schema_check::{intern_node_enum, require_finite_f32};
+use crate::edit::schema_check::{intern_node_enum, is_finite_f32, require_finite_f32};
 use crate::edit::{NodePatch, Txn, fractional};
 use crate::{Document, FigError, Guid, Obj, Val, intern};
 
@@ -707,8 +707,16 @@ fn resize_one(
         let (nx, nw) = solve_1d_constraint(hc, old_w, new_w, cx, cw);
         let (ny, nh) = solve_1d_constraint(vc, old_h, new_h, cy, ch);
 
-        let pos_changed = (nx - cx).abs() > 1e-4 || (ny - cy).abs() > 1e-4;
-        let size_changed = (nw - cw).abs() > 1e-4 || (nh - ch).abs() > 1e-4;
+        let pos_changed = coord_changed(cx, nx, 1e-4) || coord_changed(cy, ny, 1e-4);
+        let size_changed = coord_changed(cw, nw, 1e-4) || coord_changed(ch, nh, 1e-4);
+        if pos_changed {
+            require_finite_f32(nx, "constrained child x")?;
+            require_finite_f32(ny, "constrained child y")?;
+        }
+        if size_changed {
+            require_finite_f32(nw, "constrained child width")?;
+            require_finite_f32(nh, "constrained child height")?;
+        }
         if size_changed && child.kind == "BOOLEAN_OPERATION" {
             return Err(FigError::malformed(format!(
                 "cannot resize parent {node_id}: constraint on BOOLEAN_OPERATION child {child_id} would change its size"
@@ -732,7 +740,11 @@ fn resize_one(
     Ok(())
 }
 
-fn solve_1d_constraint(
+pub(crate) fn coord_changed(old: f64, new: f64, eps: f64) -> bool {
+    (new - old).abs() > eps || (!is_finite_f32(new) && is_finite_f32(old))
+}
+
+pub(crate) fn solve_1d_constraint(
     mode: &str,
     old_parent: f64,
     new_parent: f64,

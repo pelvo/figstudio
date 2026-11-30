@@ -77,7 +77,8 @@ pub fn execute_edit_ops(
         let mut dirty_pages: Vec<Guid> = batch_txn
             .patches
             .iter()
-            .filter_map(|(id, _)| staged.page_of(*id).or_else(|| doc.page_of(*id)))
+            .flat_map(|(id, _)| [doc.page_of(*id), staged.page_of(*id)])
+            .flatten()
             .collect::<HashSet<_>>()
             .into_iter()
             .collect();
@@ -470,7 +471,7 @@ pub fn describe_edit_ops_markdown() -> &'static str {
         "- `set_layer_props`: `{ target, visible?, locked?, opacity?, blend_mode?, clip_content? }`\n",
         "- `move`: `{ target, x, y, relative? }`\n",
         "- `resize`: `{ target, width, height }` (propagates constraints & rebuilds geometry)\n",
-        "- `rotate`: `{ target, degrees }`\n",
+        "- `rotate`: `{ target, degrees }` (clockwise-positive in screen space)\n",
         "- `reparent`: `{ target, new_parent, index? }`\n",
         "- `set_corner_radii`: `{ target, radii: [tl, tr, br, bl], smoothing? }`\n",
         "- `set_constraints`: `{ target, horizontal?: MIN|CENTER|MAX|STRETCH|SCALE, vertical? }`\n",
@@ -483,7 +484,7 @@ pub fn describe_edit_ops_markdown() -> &'static str {
         "- `set_text`: `{ target, characters }`\n",
         "- `splice_text`: `{ target, utf16_start, utf16_delete_len, insert }`\n",
         "- `style_text_range`: `{ target, utf16_start, utf16_end, style: { font_family?, font_style?, font_size?, fill_hex?, text_decoration?, text_case?, letter_spacing_px?, line_height_px? } }`\n",
-        "- `set_typography`: `{ target, font_family?, font_style?, font_size?, align_horizontal?, auto_resize? }`\n",
+        "- `set_typography`: `{ target, font_family?, font_style?, font_size?, align_horizontal?, auto_resize? }` (text edits require a `TEXT` target; outline-changing edits on a `TEXT` operand inside a visible `BOOLEAN_OPERATION` are rejected without replacement `fillGeometry`)\n",
         "- `set_instance_override`: `{ instance, override_path: [\"1:2\", ...], characters?, visible?, fill_hex?, opacity? }`\n",
         "- `reset_instance_override`: `{ instance, override_path?, field? }`\n",
         "- `set_component_prop`: `{ instance, prop, kind: bool|text|instance_swap, value }`\n",
@@ -495,7 +496,7 @@ pub fn describe_edit_ops_markdown() -> &'static str {
         "- `bind_paint_variable`: `{ target, field?: fillPaints|strokePaints, paint_index?, variable: \"1:2\" | null }`\n",
         "- `set_variable_mode`: `{ container, collection, mode: \"1:2\" | null }`\n",
         "- `set_variable_color`: `{ variable, mode, hex }`\n",
-        "- `set_vector_network`: `{ target, network }` / `boolean_combine`: `{ op: Union|Subtract|Intersect|Exclude, a, b, name? }`\n",
+        "- `set_vector_network`: `{ target, network }` / `boolean_combine`: `{ operation: Union|Subtract|Intersect|Exclude, a, b, name? }`\n",
         "- `patch_raw`: `{ target, set: {...}, unset: [...] }`\n"
     )
 }

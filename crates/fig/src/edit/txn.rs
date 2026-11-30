@@ -391,6 +391,7 @@ impl Document {
         // 2. Stage nodes so parent-cycle checks run before committing any mutation to `self`.
         let mut staged_nodes = self.nodes.clone();
         let mut staged_index = self.index.clone();
+        let mut hierarchy_touched: HashSet<Guid> = HashSet::new();
         let mut dirty = Dirty::default();
         let mut inv_patches: Vec<(Guid, NodePatch)> = Vec::with_capacity(txn.patches.len());
 
@@ -407,6 +408,7 @@ impl Document {
                 NodePatch::Modify { set, unset } => {
                     let idx = staged_index[id];
                     let node = &mut staged_nodes[idx];
+                    let old_kind = node.kind.clone();
                     let Val::Obj(ref mut map) = node.data else {
                         return Err(FigError::malformed(format!(
                             "node {id}: data is not an object"
@@ -444,6 +446,17 @@ impl Document {
                     let rebuilt = Node::from_data(node.data.clone()).ok_or_else(|| {
                         FigError::malformed(format!("node {id}: invalid node after modify"))
                     })?;
+                    if matches!(floats, FloatPolicy::FiniteF32)
+                        && old_kind == "DOCUMENT"
+                        && rebuilt.kind != "DOCUMENT"
+                    {
+                        return Err(FigError::malformed(format!(
+                            "node {id}: cannot change type of DOCUMENT root"
+                        )));
+                    }
+                    if touched_keys.contains("parentIndex") || touched_keys.contains("type") {
+                        hierarchy_touched.insert(*id);
+                    }
                     *node = rebuilt;
                     inv_patches.push((
                         *id,
@@ -457,6 +470,7 @@ impl Document {
                     let node = Node::from_data(data.clone()).ok_or_else(|| {
                         FigError::malformed(format!("node {id}: invalid created node"))
                     })?;
+                    hierarchy_touched.insert(*id);
                     match at_index {
                         Some(pos) if *pos <= staged_nodes.len() => {
                             staged_nodes.insert(*pos, node);
@@ -488,6 +502,9 @@ impl Document {
         // deleted, all descendants should be deleted in the same Txn, or orphaned nodes must not
         // form cycles. Verify cycle-freedom using the same check as `Document::set_nodes`.
         crate::doc::check_parent_links(&staged_nodes, &staged_index)?;
+        if matches!(floats, FloatPolicy::FiniteF32) {
+            check_page_hierarchy(&staged_nodes, &staged_index, &hierarchy_touched)?;
+        }
 
         // Inverse patches must run in reverse order of application!
         inv_patches.reverse();
@@ -556,6 +573,65 @@ impl Document {
         };
         Ok((inv, dirty))
     }
+}
+
+fn check_page_hierarchy(
+    nodes: &[Node],
+    index: &HashMap<Guid, usize>,
+    touched: &HashSet<Guid>,
+) -> Result<(), FigError> {
+    if touched.is_empty() {
+        return Ok(());
+    }
+    let doc_count = nodes.iter().filter(|n| n.kind == "DOCUMENT").count();
+    for &id in touched {
+        let Some(&idx) = index.get(&id) else {
+            continue;
+        };
+        let node = &nodes[idx];
+        let parent_kind = node
+            .parent
+            .and_then(|pid| index.get(&pid))
+            .map(|&pi| nodes[pi].kind.as_str());
+        match node.kind.as_str() {
+            "DOCUMENT" => {
+                if node.parent.is_some() {
+                    return Err(FigError::malformed(format!(
+                        "node {id}: DOCUMENT root cannot have a parent"
+                    )));
+                }
+                if doc_count > 1 {
+                    return Err(FigError::malformed(format!(
+                        "node {id}: document cannot contain more than one DOCUMENT root"
+                    )));
+                }
+                if let Some(bad_child) = nodes
+                    .iter()
+                    .find(|c| c.parent == Some(id) && c.kind != "CANVAS")
+                {
+                    return Err(FigError::malformed(format!(
+                        "node {}: {} cannot be parented directly under DOCUMENT {id}",
+                        bad_child.id, bad_child.kind
+                    )));
+                }
+            }
+            "CANVAS" => {
+                if parent_kind != Some("DOCUMENT") {
+                    return Err(FigError::malformed(format!(
+                        "node {id}: CANVAS page must be parented directly under DOCUMENT"
+                    )));
+                }
+            }
+            other => {
+                if parent_kind == Some("DOCUMENT") {
+                    return Err(FigError::malformed(format!(
+                        "node {id}: {other} cannot be parented directly under DOCUMENT"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn rebuild_index(nodes: &[Node], index: &mut HashMap<Guid, usize>) {

@@ -687,3 +687,123 @@ fn lazy_clipboard_export_rejects_missing_source_and_preserves_undeclared_policy(
         "undeclared/missing hash must not fabricate image bytes"
     );
 }
+
+#[test]
+fn lazy_clipboard_export_verifies_source_identity_and_image_entries() {
+    use figstudio_fig::archive;
+    use figstudio_fig::clipboard::encode_clipboard_html_with_reader;
+    use std::io::{Cursor, Write};
+
+    let base = Document::open(fixture("structure.fig")).unwrap();
+    let (img_node, _orig_hash) = image_node(&base);
+
+    let build_archive = |img_bytes: &[u8], method: zip::CompressionMethod| -> (Vec<u8>, String) {
+        let hash = figstudio_fig::sha1::sha1_hex(img_bytes);
+        let hash_bytes = hex::decode(&hash).unwrap();
+        let mut doc = base.clone();
+        let mut fills = doc
+            .node(img_node)
+            .unwrap()
+            .data
+            .get("fillPaints")
+            .unwrap()
+            .items()
+            .to_vec();
+        for fill in &mut fills {
+            if let Some(mut img_obj) = fill.get("image").cloned()
+                && img_obj.get("hash").and_then(Val::as_bytes).is_some()
+            {
+                img_obj.set("hash", Val::Bytes(hash_bytes.clone()));
+                fill.set("image", img_obj);
+            }
+        }
+        let mut txn = Txn::new("set image hash");
+        txn.set_field(img_node, "fillPaints", Val::Arr(fills));
+        doc.apply_txn(&txn).unwrap();
+        let canvas = doc.encode_canvas().unwrap();
+
+        let mut z = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let stored = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        let img_opts = zip::write::SimpleFileOptions::default().compression_method(method);
+        z.start_file(format!("images/{hash}"), img_opts).unwrap();
+        z.write_all(img_bytes).unwrap();
+        z.start_file("canvas.fig", stored).unwrap();
+        z.write_all(&canvas).unwrap();
+        (z.finish().unwrap().into_inner(), hash)
+    };
+    let img_a = vec![0x11u8; 4096];
+    let img_b = vec![0x22u8; 4096];
+    let (bytes_a, hash_a) = build_archive(&img_a, zip::CompressionMethod::Stored);
+    let (bytes_b, _hash_b) = build_archive(&img_b, zip::CompressionMethod::Stored);
+
+    let dir = tempfile::tempdir().unwrap();
+    let src_path = dir.path().join("source.fig");
+    std::fs::write(&src_path, &bytes_a).unwrap();
+
+    let lazy_a = Document::open_lazy(&src_path).unwrap();
+    let entry_a = lazy_a.lazy_images.get(&hash_a).unwrap().clone();
+
+    // 1. Swapping the source file on disk with another same-length/same-offset archive must fail.
+    std::fs::write(&src_path, &bytes_b).unwrap();
+    assert!(
+        encode_clipboard_html(&lazy_a, &[img_node], 1, None, Some(&src_path)).is_err(),
+        "swapped source archive on disk must be rejected before exporting clipboard bytes"
+    );
+
+    // 2. Flipping one byte inside the stored image entry of the original archive must fail CRC.
+    let mut corrupt_a = bytes_a.clone();
+    let hdr_start = usize::try_from(entry_a.header_offset).unwrap();
+    let hdr: [u8; 30] = corrupt_a[hdr_start..hdr_start + 30].try_into().unwrap();
+    let data_start = usize::try_from(entry_a.data_start(&hdr).unwrap()).unwrap();
+    corrupt_a[data_start + 17] ^= 0xFF;
+    std::fs::write(&src_path, &corrupt_a).unwrap();
+    assert!(
+        encode_clipboard_html(&lazy_a, &[img_node], 1, None, Some(&src_path)).is_err(),
+        "corrupted stored image payload must fail CRC verification on clipboard export"
+    );
+    assert!(
+        archive::read_entry(&mut Cursor::new(&corrupt_a), &entry_a).is_err(),
+        "archive::read_entry must reject corrupted stored entry"
+    );
+
+    // 3. Deflated entry corruption must also be caught by Entry::decode / read_entry.
+    let deflated_pattern: Vec<u8> = b"DEFLATED-IMG-TEST"
+        .iter()
+        .copied()
+        .cycle()
+        .take(4096)
+        .collect();
+    let (bytes_def, hash_def) = build_archive(&deflated_pattern, zip::CompressionMethod::Deflated);
+    let mut corrupt_def = bytes_def.clone();
+    let entries_def =
+        archive::read_entries(&mut Cursor::new(&bytes_def), bytes_def.len() as u64).unwrap();
+    let entry_def = entries_def
+        .iter()
+        .find(|e| e.name == format!("images/{hash_def}"))
+        .unwrap();
+    let def_hdr: [u8; 30] = corrupt_def
+        [entry_def.header_offset as usize..entry_def.header_offset as usize + 30]
+        .try_into()
+        .unwrap();
+    let def_start = entry_def.data_start(&def_hdr).unwrap() as usize;
+    corrupt_def[def_start + 8] ^= 0xFF;
+    assert!(
+        archive::read_entry(&mut Cursor::new(&corrupt_def), entry_def).is_err(),
+        "archive::read_entry must reject corrupted deflated entry"
+    );
+
+    // 4. Custom LazyImageReader returning wrong-CRC or wrong-length bytes must fail.
+    let wrong_crc_reader = |_entry: &archive::Entry| Some(img_b.clone());
+    assert!(
+        encode_clipboard_html_with_reader(&lazy_a, &[img_node], 1, None, Some(&wrong_crc_reader))
+            .is_err(),
+        "custom lazy reader returning mismatched bytes must be rejected"
+    );
+    let wrong_len_reader = |_entry: &archive::Entry| Some(img_a[..100].to_vec());
+    assert!(
+        encode_clipboard_html_with_reader(&lazy_a, &[img_node], 1, None, Some(&wrong_len_reader))
+            .is_err(),
+        "custom lazy reader returning truncated bytes must be rejected"
+    );
+}

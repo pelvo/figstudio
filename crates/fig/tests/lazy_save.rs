@@ -160,7 +160,7 @@ fn assemble_parts(source: &[u8], parts: &[figstudio_fig::lazy_save::ArchivePart]
     for part in parts {
         match part {
             ArchivePart::Bytes(b) => out.extend_from_slice(b),
-            ArchivePart::SourceRange { offset, len } => {
+            ArchivePart::SourceRange { offset, len, .. } => {
                 let start = usize::try_from(*offset).unwrap();
                 let end = start + usize::try_from(*len).unwrap();
                 out.extend_from_slice(&source[start..end]);
@@ -247,7 +247,7 @@ fn browser_lazy_plan_rebuilds_archive_without_reading_or_decompressing_payloads(
     let source_ranges: Vec<(u64, u64)> = parts
         .iter()
         .filter_map(|p| match p {
-            ArchivePart::SourceRange { offset, len } => Some((*offset, *len)),
+            ArchivePart::SourceRange { offset, len, .. } => Some((*offset, *len)),
             ArchivePart::Bytes(_) => None,
         })
         .collect();
@@ -755,4 +755,84 @@ fn browser_from_lazy_rejects_same_layout_crc_changes() {
     let parts = plan_browser_lazy(&bytes_a, &doc_with_meta).expect("unchanged archive plans");
     let rebuilt = assemble_parts(&bytes_a, &parts);
     assert!(Document::from_bytes(&rebuilt).is_ok());
+}
+
+#[test]
+fn browser_lazy_save_verifies_source_ranges_in_bounded_chunks() {
+    use figstudio_fig::lazy_save::{ArchivePart, EntryVerifier};
+
+    let (bytes, deflated_hash, deflated_data, stored_hash, stored_data, _empty_hash) =
+        synthetic_archive_bytes();
+    let mut doc = open_browser_lazy(&bytes);
+    let target = doc.children(doc.pages[0])[0];
+    let mut txn = Txn::new("rename");
+    txn.set_field(target, "name", Val::Str("BrowserVerified".into()));
+    doc.apply_txn(&txn).unwrap();
+
+    let verify_parts =
+        |source: &[u8], parts: &[ArchivePart]| -> Result<(), figstudio_fig::FigError> {
+            for part in parts {
+                if let ArchivePart::SourceRange { offset, len, entry } = part {
+                    let mut verifier = EntryVerifier::from_entry(entry)?;
+                    let start = usize::try_from(*offset).unwrap();
+                    let end = start + usize::try_from(*len).unwrap();
+                    for chunk in source[start..end].chunks(16 * 1024) {
+                        verifier.update(chunk)?;
+                    }
+                    verifier.finish()?;
+                }
+            }
+            Ok(())
+        };
+
+    // 1. Unmodified source streams cleanly through EntryVerifier in 16 KiB chunks and reopens.
+    let ok_parts = plan_browser_lazy(&bytes, &doc).expect("plan ok archive");
+    verify_parts(&bytes, &ok_parts).expect("unmodified source ranges pass EntryVerifier");
+    let rebuilt = assemble_parts(&bytes, &ok_parts);
+    let reopened = Document::from_bytes(&rebuilt).expect("reopen verified archive");
+    assert_eq!(reopened.images.get(&deflated_hash), Some(&deflated_data));
+    assert_eq!(reopened.images.get(&stored_hash), Some(&stored_data));
+
+    let tail_start = bytes.len() - usize::try_from(figstudio_fig::archive::TAIL_LEN).unwrap();
+
+    // 2. Stored image corruption outside TAIL_LEN must fail EntryVerifier before publication.
+    let stored_flip = entry_data_offset(&bytes, &format!("images/{stored_hash}")) + 64;
+    assert!(stored_flip < tail_start);
+    let mut corrupt_stored = bytes.clone();
+    corrupt_stored[stored_flip] ^= 0xFF;
+    let stored_parts = plan_browser_lazy(&corrupt_stored, &doc).expect("metadata-only plan");
+    assert!(
+        verify_parts(&corrupt_stored, &stored_parts).is_err(),
+        "corrupt stored source range outside TAIL_LEN must fail EntryVerifier"
+    );
+
+    // 3. Deflated image corruption outside TAIL_LEN must fail EntryVerifier before publication.
+    let deflated_flip = entry_data_offset(&bytes, &format!("images/{deflated_hash}")) + 16;
+    assert!(deflated_flip < tail_start);
+    let mut corrupt_deflated = bytes.clone();
+    corrupt_deflated[deflated_flip] ^= 0xFF;
+    let deflated_parts = plan_browser_lazy(&corrupt_deflated, &doc).expect("metadata-only plan");
+    assert!(
+        verify_parts(&corrupt_deflated, &deflated_parts).is_err(),
+        "corrupt deflated source range outside TAIL_LEN must fail EntryVerifier"
+    );
+
+    // 4. Truncated and over-long SourceRange feeds must fail EntryVerifier cleanly.
+    let first_range = ok_parts
+        .iter()
+        .find_map(|p| match p {
+            ArchivePart::SourceRange { offset, len, entry } if *len > 32 => {
+                Some((*offset as usize, *len as usize, entry))
+            }
+            _ => None,
+        })
+        .expect("non-trivial SourceRange");
+    let (off, len, entry) = first_range;
+    let mut short = EntryVerifier::from_entry(entry).unwrap();
+    short.update(&bytes[off..off + len - 1]).unwrap();
+    assert!(short.finish().is_err(), "truncated range must fail finish");
+
+    let mut over = EntryVerifier::from_entry(entry).unwrap();
+    over.update(&bytes[off..off + len]).unwrap();
+    assert!(over.update(&[0u8]).is_err(), "extra byte must fail update");
 }

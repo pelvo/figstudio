@@ -74,7 +74,9 @@ pub fn editable(doc: &Document, target: &str) -> Output {
 
     let tf = figstudio_render::geom::affine(data.get("transform"));
     let coeffs = tf.as_coeffs();
-    let rotation_deg = (-coeffs[1]).atan2(coeffs[0]).to_degrees();
+    // Match `EditOp::Rotate` (clockwise-positive screen-space degrees: `m10.atan2(m00)`).
+    let raw_deg = coeffs[1].atan2(coeffs[0]).to_degrees();
+    let rotation_deg = if raw_deg == 0.0 { 0.0 } else { raw_deg };
     let (w, h) = figstudio_render::geom::size(&data);
     let page_bounds = figstudio_render::node_bounds(doc, instance_outer.unwrap_or(guid))
         .map(|r| json!({"x": r.x0, "y": r.y0, "width": r.width(), "height": r.height()}));

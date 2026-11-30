@@ -28,19 +28,22 @@ pub(crate) fn paint_has_alpha(p: &Val) -> bool {
             || p.get("color").and_then(|c| c.num("a")).unwrap_or(1.0) > 0.0)
 }
 
-/// Whether a decorated `TEXT` node paints runs or decorations with paint overrides beyond
+/// Whether a `TEXT` node paints runs or decorations with paint overrides beyond
 /// the node's own `fillPaints` (making a single-alpha fill silhouette approximate).
-pub(crate) fn has_decorated_text_paint_overrides(data: &Val) -> bool {
-    data.get("textDecorationFillPaints")
-        .is_some_and(|p| p.items().iter().any(paint_has_alpha))
+pub(crate) fn has_text_paint_overrides(data: &Val, has_decorations: bool) -> bool {
+    (has_decorations
+        && data
+            .get("textDecorationFillPaints")
+            .is_some_and(|p| p.items().iter().any(paint_has_alpha)))
         || data
             .path(&["textData", "styleOverrideTable"])
             .is_some_and(|table| {
                 table.items().iter().any(|entry| {
                     entry.get("fillPaints").is_some()
-                        || entry
-                            .get("textDecorationFillPaints")
-                            .is_some_and(|p| p.items().iter().any(paint_has_alpha))
+                        || (has_decorations
+                            && entry
+                                .get("textDecorationFillPaints")
+                                .is_some_and(|p| p.items().iter().any(paint_has_alpha)))
                 })
             })
 }

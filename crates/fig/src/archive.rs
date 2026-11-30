@@ -221,10 +221,37 @@ impl Entry {
             })
     }
 
-    /// Decompresses the entry's data (`compressed_size` bytes from [`Entry::data_start`]).
+    /// Verifies that decoded `bytes` match this entry's declared uncompressed size and CRC32.
+    pub fn verify_decoded(&self, bytes: &[u8]) -> Result<(), FigError> {
+        if bytes.len() as u64 != self.size {
+            return err(format!(
+                "corrupt archive entry {}: decoded {} of {} bytes",
+                self.name,
+                bytes.len(),
+                self.size
+            ));
+        }
+        let mut crc = flate2::Crc::new();
+        crc.update(bytes);
+        if crc.sum() != self.crc32 {
+            return err(format!("corrupt archive entry {}: CRC mismatch", self.name));
+        }
+        Ok(())
+    }
+
+    /// Decompresses the entry's data (`compressed_size` bytes from [`Entry::data_start`]),
+    /// verifying compressed size, uncompressed size, and CRC32 against the central directory.
     pub fn decode(&self, data: Vec<u8>) -> Result<Vec<u8>, FigError> {
-        match self.method {
-            0 => Ok(data),
+        if data.len() as u64 != self.compressed_size {
+            return err(format!(
+                "corrupt archive entry {}: read {} of {} compressed bytes",
+                self.name,
+                data.len(),
+                self.compressed_size
+            ));
+        }
+        let out = match self.method {
+            0 => data,
             8 => {
                 // Bounded like the whole-file reader: never more than one chunk's limit, and
                 // never more than the size the directory declares.
@@ -241,10 +268,12 @@ impl Entry {
                         self.name
                     )));
                 }
-                Ok(out)
+                out
             }
-            m => err(format!("{} uses unsupported compression {m}", self.name)),
-        }
+            m => return err(format!("{} uses unsupported compression {m}", self.name)),
+        };
+        self.verify_decoded(&out)?;
+        Ok(out)
     }
 }
 

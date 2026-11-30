@@ -91,6 +91,7 @@ fn referenced_images(
             )));
         };
         let bytes = reader(entry)?;
+        entry.verify_decoded(&bytes)?;
         out.push((h, bytes));
     }
     Ok(out)
@@ -397,20 +398,29 @@ pub fn encode_clipboard_html(
     lazy_source: Option<&std::path::Path>,
 ) -> Result<String, FigError> {
     let mut lazy_file: Option<std::fs::File> = None;
-    let mut read_from_disk = |entry: &crate::archive::Entry| -> Result<Vec<u8>, FigError> {
-        let path = lazy_source
-            .ok_or_else(|| FigError::malformed("cannot copy lazy image without a source file"))?;
-        let file = match lazy_file.as_mut() {
-            Some(file) => file,
-            None => lazy_file.insert(
-                std::fs::File::open(path)
-                    .map_err(|e| FigError::io("cannot read lazy image source", e))?,
-            ),
+    let html = {
+        let mut read_from_disk = |entry: &crate::archive::Entry| -> Result<Vec<u8>, FigError> {
+            let path = lazy_source.ok_or_else(|| {
+                FigError::malformed("cannot copy lazy image without a source file")
+            })?;
+            let file = match lazy_file.as_mut() {
+                Some(file) => file,
+                None => {
+                    let mut f = std::fs::File::open(path)
+                        .map_err(|e| FigError::io("cannot read lazy image source", e))?;
+                    doc.verify_lazy_source(&mut f)?;
+                    lazy_file.insert(f)
+                }
+            };
+            crate::archive::read_entry(file, entry)
         };
-        crate::archive::read_entry(file, entry)
+        let reader: Option<LazyResultReader<'_>> = lazy_source.map(|_| &mut read_from_disk as _);
+        encode_clipboard_html_inner(doc, roots, paste_id, file_key, reader)?
     };
-    let reader: Option<LazyResultReader<'_>> = lazy_source.map(|_| &mut read_from_disk as _);
-    encode_clipboard_html_inner(doc, roots, paste_id, file_key, reader)
+    if let Some(mut file) = lazy_file {
+        doc.verify_lazy_source(&mut file)?;
+    }
+    Ok(html)
 }
 
 /// [`encode_clipboard_html`] reading any lazily opened image entries through `lazy_reader`.

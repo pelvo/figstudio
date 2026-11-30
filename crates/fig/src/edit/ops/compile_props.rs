@@ -5,8 +5,8 @@ use crate::edit::styles_vars::{
     blur_effect, hex_paint, image_paint_with_scale_mode, shadow_effect,
 };
 use crate::edit::text_runs::{
-    apply_text_range_style_with_schema, commit_text_data, set_text_plain, splice_text_utf16,
-    update_auto_resize_box,
+    apply_text_range_style_with_schema, commit_text_data, ensure_text_node, set_text_plain,
+    splice_text_utf16, update_auto_resize_box,
 };
 use crate::edit::{GuidAlloc, Txn};
 use crate::{Document, FigError, Guid, Obj, Val, intern};
@@ -383,7 +383,7 @@ pub(super) fn compile_prop_op(
             utf16_delete_len,
             insert,
         } => {
-            let node = ensure_exists(doc, *target)?;
+            let node = ensure_text_node(doc, *target)?;
             let base = node
                 .data
                 .get("textData")
@@ -399,7 +399,7 @@ pub(super) fn compile_prop_op(
             utf16_end,
             style,
         } => {
-            let node = ensure_exists(doc, *target)?;
+            let node = ensure_text_node(doc, *target)?;
             let schema = doc.decoded_schema()?;
             let base = node
                 .data
@@ -424,7 +424,7 @@ pub(super) fn compile_prop_op(
             align_horizontal,
             auto_resize,
         } => {
-            let node = ensure_exists(doc, *target)?;
+            let node = ensure_text_node(doc, *target)?;
             let mut set = Obj::new();
             if font_family.is_some() || font_style.is_some() {
                 let fam = font_family
@@ -474,11 +474,10 @@ pub(super) fn compile_prop_op(
                     );
                 }
             }
-            if node.kind == "TEXT"
-                && (font_family.is_some()
-                    || font_style.is_some()
-                    || font_size.is_some()
-                    || auto_resize.is_some())
+            if font_family.is_some()
+                || font_style.is_some()
+                || font_size.is_some()
+                || auto_resize.is_some()
             {
                 let mut preview = node.data.clone().into_owned();
                 if let Val::Obj(ref mut map) = preview {

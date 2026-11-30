@@ -1741,8 +1741,8 @@ impl Ctx<'_> {
         let outer_reach = self.inherited_reach;
         let silhouette = casts
             && (!emojis.is_empty()
-                || (!text_decorations.is_empty()
-                    && effects::has_decorated_text_paint_overrides(data))
+                || (kind == "TEXT"
+                    && effects::has_text_paint_overrides(data, !text_decorations.is_empty()))
                 || effects::approximate_silhouette(
                     data,
                     (!boolean_result && !self.doc.children(node.id).is_empty())
@@ -1816,7 +1816,9 @@ impl Ctx<'_> {
         for effect in behind {
             self.draw_drop_shadow(effect, &shadow_paths, world);
         }
-        if !text_decorations.is_empty() {
+        if !text_decorations.is_empty()
+            || (kind == "TEXT" && fill_paths.iter().any(|g| g.style != 0))
+        {
             self.paint_text_paths(data, fill_paths, &text_decorations, world, w, h);
         } else {
             self.paint_paths(data, "fillPaints", fill_paths, world, w, h);

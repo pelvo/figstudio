@@ -40,6 +40,17 @@ pub(super) fn compile_single_op(
             count,
             star_inner_scale,
         } => {
+            let parent_node = ensure_exists(doc, *parent)?;
+            if parent_node.kind == "DOCUMENT" {
+                return Err(FigError::malformed(format!(
+                    "cannot create {kind} directly under DOCUMENT {parent}; only CANVAS pages may live under DOCUMENT"
+                )));
+            }
+            if matches!(kind.as_str(), "DOCUMENT" | "CANVAS") {
+                return Err(FigError::malformed(format!(
+                    "cannot create {kind} via create_shape"
+                )));
+            }
             let gid = alloc.take_or_next(*id);
             create_shape_node(
                 doc,
@@ -73,6 +84,12 @@ pub(super) fn compile_single_op(
             font_size,
             fill_hex,
         } => {
+            let parent_node = ensure_exists(doc, *parent)?;
+            if parent_node.kind == "DOCUMENT" {
+                return Err(FigError::malformed(format!(
+                    "cannot create TEXT directly under DOCUMENT {parent}; only CANVAS pages may live under DOCUMENT"
+                )));
+            }
             let gid = alloc.take_or_next(*id);
             create_text_node(
                 doc,
@@ -238,7 +255,24 @@ pub(super) fn compile_single_op(
             index,
         } => {
             let node = ensure_exists(doc, *target)?;
-            ensure_exists(doc, *new_parent)?;
+            let parent = ensure_exists(doc, *new_parent)?;
+            if node.kind == "DOCUMENT" {
+                return Err(FigError::malformed(format!(
+                    "cannot reparent DOCUMENT root {target}"
+                )));
+            }
+            if node.kind == "CANVAS" && parent.kind != "DOCUMENT" {
+                return Err(FigError::malformed(format!(
+                    "cannot reparent CANVAS page {target} under {} {new_parent}; CANVAS pages must live directly under DOCUMENT",
+                    parent.kind
+                )));
+            }
+            if node.kind != "CANVAS" && parent.kind == "DOCUMENT" {
+                return Err(FigError::malformed(format!(
+                    "cannot reparent {} {target} directly under DOCUMENT {new_parent}; only CANVAS pages may live under DOCUMENT",
+                    node.kind
+                )));
+            }
             if let Some(old_p) = node.parent {
                 layout_touched.push(old_p);
             }

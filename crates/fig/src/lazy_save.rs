@@ -32,8 +32,14 @@ pub enum ArchivePart {
     /// Newly generated archive bytes (local headers, `canvas.fig`, `thumbnail.png`, newly
     /// imported images, central directory, and end-of-central-directory records).
     Bytes(Vec<u8>),
-    /// Byte range `[offset .. offset + len)` of the original `.fig` file, copied verbatim.
-    SourceRange { offset: u64, len: u64 },
+    /// Byte range `[offset .. offset + len)` of the original `.fig` file, copied verbatim,
+    /// together with the central-directory entry metadata needed to verify it via
+    /// [`EntryVerifier`].
+    SourceRange {
+        offset: u64,
+        len: u64,
+        entry: crate::archive::Entry,
+    },
 }
 
 /// Central-directory metadata of a source `.fig` ZIP archive, parsed without reading any
@@ -208,7 +214,11 @@ enum EntryCodecCheck {
     },
 }
 
-struct EntryCheck {
+/// Bounded streaming verifier for a single raw ZIP entry payload.
+///
+/// Checks compressed byte count, uncompressed size limit, deflate stream integrity (when
+/// deflated), and uncompressed CRC32 in constant memory.
+pub struct EntryVerifier {
     name: String,
     codec: EntryCodecCheck,
     expected_crc: u32,
@@ -217,8 +227,41 @@ struct EntryCheck {
     compressed_read: u64,
 }
 
-impl EntryCheck {
-    fn new(
+/// Counts and expected checksums only; never prints entry names or hashes.
+impl fmt::Debug for EntryVerifier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EntryVerifier")
+            .field("expected_crc", &self.expected_crc)
+            .field("expected_size", &self.expected_size)
+            .field("expected_compressed", &self.expected_compressed)
+            .field("compressed_read", &self.compressed_read)
+            .finish()
+    }
+}
+
+impl EntryVerifier {
+    /// Creates a streaming verifier from a parsed archive [`crate::archive::Entry`].
+    pub fn from_entry(entry: &crate::archive::Entry) -> Result<Self, FigError> {
+        let method = match entry.method {
+            0 => zip::CompressionMethod::Stored,
+            8 => zip::CompressionMethod::Deflated,
+            m => {
+                return Err(FigError::malformed(format!(
+                    "{} uses unsupported compression {m}",
+                    entry.name
+                )));
+            }
+        };
+        Self::new(
+            entry.name.clone(),
+            method,
+            entry.crc32,
+            entry.size,
+            entry.compressed_size,
+        )
+    }
+
+    pub(crate) fn new(
         name: String,
         method: zip::CompressionMethod,
         expected_crc: u32,
@@ -226,6 +269,11 @@ impl EntryCheck {
         expected_compressed: u64,
     ) -> Result<Self, FigError> {
         check_chunk_limit(&name, expected_size)?;
+        if method == zip::CompressionMethod::Stored && expected_size != expected_compressed {
+            return Err(FigError::malformed(format!(
+                "corrupt archive entry {name}: stored size {expected_size} differs from compressed size {expected_compressed}"
+            )));
+        }
         let codec = match method {
             zip::CompressionMethod::Stored => {
                 EntryCodecCheck::Stored(BoundedCrcWriter::new(expected_size))
@@ -250,7 +298,13 @@ impl EntryCheck {
         })
     }
 
-    fn update(&mut self, buf: &[u8]) -> io::Result<()> {
+    /// Feeds the next raw (still compressed) payload chunk into the verifier.
+    pub fn update(&mut self, buf: &[u8]) -> Result<(), FigError> {
+        self.update_io(buf)
+            .map_err(|e| FigError::malformed(format!("corrupt archive entry {}: {e}", self.name)))
+    }
+
+    pub(crate) fn update_io(&mut self, buf: &[u8]) -> io::Result<()> {
         self.compressed_read = self
             .compressed_read
             .checked_add(buf.len() as u64)
@@ -281,7 +335,8 @@ impl EntryCheck {
         }
     }
 
-    fn finish(self) -> Result<(), FigError> {
+    /// Finalizes decoding and checks compressed length, uncompressed length, and CRC32.
+    pub fn finish(self) -> Result<(), FigError> {
         if self.compressed_read != self.expected_compressed {
             return Err(FigError::malformed(format!(
                 "corrupt archive entry {}: read {} of {} compressed bytes",
@@ -314,11 +369,11 @@ impl EntryCheck {
 /// `raw_copy_file` pass in constant memory without a second read of the payload.
 struct PayloadVerifyReader<R> {
     inner: R,
-    active: Rc<RefCell<Option<EntryCheck>>>,
+    active: Rc<RefCell<Option<EntryVerifier>>>,
 }
 
 impl<R> PayloadVerifyReader<R> {
-    fn new(inner: R, active: Rc<RefCell<Option<EntryCheck>>>) -> Self {
+    fn new(inner: R, active: Rc<RefCell<Option<EntryVerifier>>>) -> Self {
         Self { inner, active }
     }
 
@@ -333,7 +388,7 @@ impl<R: Read> Read for PayloadVerifyReader<R> {
         if n > 0
             && let Some(check) = self.active.borrow_mut().as_mut()
         {
-            check.update(&buf[..n])?;
+            check.update_io(&buf[..n])?;
         }
         Ok(n)
     }
@@ -400,7 +455,7 @@ impl Document {
         dst: W,
     ) -> Result<W, FigError> {
         let expected_count = self.verify_lazy_source(&mut src)?;
-        let active_check: Rc<RefCell<Option<EntryCheck>>> = Rc::new(RefCell::new(None));
+        let active_check: Rc<RefCell<Option<EntryVerifier>>> = Rc::new(RefCell::new(None));
         let reader = PayloadVerifyReader::new(src, Rc::clone(&active_check));
         let mut src_zip = zip::ZipArchive::new(reader).map_err(zip_read_err)?;
         if src_zip.offset() != 0 || src_zip.len() != expected_count {
@@ -433,7 +488,7 @@ impl Document {
             };
             record_entry_name(&mut seen_names, entry_name.clone())?;
             let entry = src_zip.by_index_raw(i).map_err(zip_read_err)?;
-            let check = EntryCheck::new(
+            let check = EntryVerifier::new(
                 entry_name,
                 entry.compression(),
                 entry.crc32(),
@@ -614,7 +669,7 @@ impl LazyArchiveMeta {
         write_canvas_thumb_and_images_dir(doc, &mut dst_zip, &mut seen_names)?;
 
         for i in 0..src_zip.len() {
-            let entry_name = {
+            let (entry_name, header_offset) = {
                 let meta = src_zip.by_index_data(i).map_err(zip_read_err)?;
                 if meta.encrypted() {
                     return Err(FigError::malformed(
@@ -625,20 +680,20 @@ impl LazyArchiveMeta {
                 if !should_copy_source_entry(doc, &name) {
                     continue;
                 }
-                name.into_owned()
+                (name.into_owned(), meta.header_start())
             };
             record_entry_name(&mut seen_names, entry_name.clone())?;
             let entry = src_zip.by_index_raw(i).map_err(zip_read_err)?;
             check_chunk_limit(&entry_name, entry.size())?;
-            if !matches!(
-                entry.compression(),
-                zip::CompressionMethod::Stored | zip::CompressionMethod::Deflated
-            ) {
-                return Err(FigError::malformed(format!(
-                    "{entry_name} uses unsupported compression {:?}",
-                    entry.compression()
-                )));
-            }
+            let method = match entry.compression() {
+                zip::CompressionMethod::Stored => 0,
+                zip::CompressionMethod::Deflated => 8,
+                m => {
+                    return Err(FigError::malformed(format!(
+                        "{entry_name} uses unsupported compression {m:?}"
+                    )));
+                }
+            };
             let data_start = entry.data_start().ok_or_else(|| {
                 FigError::malformed("could not determine archive entry data offset")
             })?;
@@ -651,7 +706,19 @@ impl LazyArchiveMeta {
                     "archive entry payload lies outside the source file",
                 ));
             }
-            bridge.borrow_mut().arm(data_start, compressed_size);
+            let planned_entry = crate::archive::Entry {
+                name: entry_name,
+                method,
+                crc32: entry.crc32(),
+                compressed_size,
+                size: entry.size(),
+                header_offset,
+            };
+            if compressed_size == 0 {
+                // Verify 0-byte compressed entries up front since they emit no SourceRange.
+                EntryVerifier::from_entry(&planned_entry)?.finish()?;
+            }
+            bridge.borrow_mut().arm(data_start, planned_entry);
             let copied = dst_zip.raw_copy_file(entry).map_err(zip_err);
             let verified = bridge.borrow_mut().disarm_and_verify(compressed_size);
             copied?;
@@ -693,15 +760,15 @@ struct PayloadBridge {
     /// Set once `ZipArchive` finishes parsing the central directory; afterwards only fetched
     /// `local_headers` and armed payload ranges are readable (never `tail`/`cd`).
     cd_parsed: bool,
-    armed: Option<(u64, u64)>,
+    armed: Option<(u64, crate::archive::Entry)>,
     in_payload: bool,
     emitted: bool,
     skipped: u64,
 }
 
 impl PayloadBridge {
-    fn arm(&mut self, data_start: u64, compressed_size: u64) {
-        self.armed = Some((data_start, compressed_size));
+    fn arm(&mut self, data_start: u64, entry: crate::archive::Entry) {
+        self.armed = Some((data_start, entry));
         self.in_payload = false;
         self.emitted = false;
         self.skipped = 0;
@@ -743,7 +810,10 @@ impl Read for MetadataOnlyReader<'_> {
         }
         let (cd_parsed, armed) = {
             let b = self.bridge.borrow();
-            (b.cd_parsed, b.armed)
+            (
+                b.cd_parsed,
+                b.armed.as_ref().map(|(s, e)| (*s, e.compressed_size)),
+            )
         };
         if let Some((start, len)) = armed {
             let end = start
@@ -864,8 +934,9 @@ impl Write for PartWriter {
                 ));
             }
             let mut bridge = self.bridge.borrow_mut();
-            let Some((src_offset, expected_len)) = bridge.armed else {
-                return Err(io::Error::other("payload write without armed source range"));
+            let (src_offset, expected_len) = match bridge.armed.as_ref() {
+                Some((off, entry)) => (*off, entry.compressed_size),
+                None => return Err(io::Error::other("payload write without armed source range")),
             };
             if !bridge.emitted {
                 if !self.buf.is_empty() {
@@ -873,9 +944,15 @@ impl Write for PartWriter {
                         .push(ArchivePart::Bytes(std::mem::take(&mut self.buf)));
                 }
                 if expected_len > 0 {
+                    let entry = bridge
+                        .armed
+                        .as_ref()
+                        .map(|(_, e)| e.clone())
+                        .ok_or_else(|| io::Error::other("payload write without armed entry"))?;
                     self.parts.push(ArchivePart::SourceRange {
                         offset: src_offset,
                         len: expected_len,
+                        entry,
                     });
                 }
                 bridge.emitted = true;

@@ -14,8 +14,8 @@ pub(crate) struct TextPaths {
     pub glyphs: Vec<GeomPath>,
     pub decorations: Vec<GeomPath>,
     /// True when a requested decoration was missing from stored `derivedTextData.decorations`,
-    /// used an unsupported `textDecorationStyle` (`DOTTED`/`WAVY`), or carried an unknown
-    /// `textDecoration` variant.
+    /// contained unusable stored rectangles, used an unsupported `textDecorationStyle`
+    /// (`DOTTED`/`WAVY`), or carried an unknown `textDecoration` variant.
     pub decoration_approximated: bool,
 }
 
@@ -307,12 +307,11 @@ pub(crate) fn stored(data: &Val, blobs: &[Vec<u8>], tokens: &Tokens) -> TextPath
         .path(&["derivedTextData", "decorations"])
         .map(Val::items)
         .unwrap_or_default();
-    // Only map per-glyph run style IDs when stored decorations are present and a text style
-    // override actually replaces fillPaints; undecorated text keeps zero per-glyph overhead.
-    let needs_glyph_styles = !stored_decs.is_empty()
-        && data
-            .path(&["textData", "styleOverrideTable"])
-            .is_some_and(|t| t.items().iter().any(|e| e.get("fillPaints").is_some()));
+    // Map per-glyph run style IDs whenever any text style override replaces fillPaints; plain
+    // text without run fill overrides keeps zero per-glyph overhead.
+    let needs_glyph_styles = data
+        .path(&["textData", "styleOverrideTable"])
+        .is_some_and(|t| t.items().iter().any(|e| e.get("fillPaints").is_some()));
     let char_ids = if needs_glyph_styles {
         data.path(&["textData", "characterStyleIDs"])
             .map(Val::items)
@@ -369,6 +368,7 @@ pub(crate) fn stored(data: &Val, blobs: &[Vec<u8>], tokens: &Tokens) -> TextPath
         return out;
     }
 
+    let mut unusable_rect = false;
     if !stored_decs.is_empty() {
         for dec in stored_decs {
             let style = dec.get("styleID").and_then(Val::as_u32).unwrap_or(0);
@@ -380,6 +380,7 @@ pub(crate) fn stored(data: &Val, blobs: &[Vec<u8>], tokens: &Tokens) -> TextPath
                 let (Some(x), Some(y), Some(w), Some(h)) =
                     (r.num("x"), r.num("y"), r.num("w"), r.num("h"))
                 else {
+                    unusable_rect = true;
                     continue;
                 };
                 let (x, y, w, h) = (f64::from(x), f64::from(y), f64::from(w), f64::from(h));
@@ -395,11 +396,15 @@ pub(crate) fn stored(data: &Val, blobs: &[Vec<u8>], tokens: &Tokens) -> TextPath
                         rule: Fill::NonZero,
                         style,
                     });
+                } else {
+                    unusable_rect = true;
                 }
             }
         }
     }
-    if out.decorations.is_empty() && wants_decoration(data, tokens) {
+    if (unusable_rect && !out.decorations.is_empty())
+        || ((out.decorations.is_empty() || unusable_rect) && wants_decoration(data, tokens))
+    {
         out.decoration_approximated = true;
     }
     out
@@ -786,6 +791,9 @@ mod system {
                 || override_map.values().any(|ov| {
                     decoration_from_scope(ov, tokens).is_some_and(|d| d != TextDecoration::None)
                 });
+            let has_run_fills = override_map
+                .values()
+                .any(|ov| ov.get("fillPaints").is_some());
 
             let (data_bytes, index) = self.face_data(primary)?;
             let (ascent, descent, natural, primary_metrics) = {
@@ -1030,7 +1038,11 @@ mod system {
                     out.glyphs.push(GeomPath {
                         path,
                         rule: Fill::NonZero,
-                        style: if has_decorations { placed.style_id } else { 0 },
+                        style: if has_decorations || has_run_fills {
+                            placed.style_id
+                        } else {
+                            0
+                        },
                     });
                 }
             }
