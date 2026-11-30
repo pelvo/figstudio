@@ -26,6 +26,12 @@ pub struct VectorEditing {
     drag: Option<Drag>,
 }
 
+impl VectorEditing {
+    pub(super) fn is_dragging(&self) -> bool {
+        self.drag.is_some()
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Drag {
     Vertex(u32),

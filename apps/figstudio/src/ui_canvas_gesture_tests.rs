@@ -183,3 +183,32 @@ fn arrow_keys_nudge_by_one_and_shift_by_ten() {
     assert_eq!(xy(&h, A), (1.0, 10.0));
     assert_eq!(xy(&h, B), (101.0, 10.0));
 }
+
+#[test]
+fn an_edit_keeps_the_last_complete_picture_under_the_new_tiles() {
+    let mut h = harness();
+    let (A, _, _) = layout(&mut h);
+    super::wait(&mut h, &mut Vec::new(), "the page's tiles", |a| {
+        a.tabs[0].complete_doc == Some(a.tabs[0].doc.instance)
+    });
+    let before = h.state().tabs[0].doc.instance;
+    // An edit gives the document a new number, whose tiles are not rendered yet.
+    crate::editor::apply_tab_ops(
+        &mut h.state_mut().tabs[0],
+        &[figstudio_fig::edit::EditOp::Move {
+            target: A,
+            x: 0.0,
+            y: 300.0,
+            relative: false,
+        }],
+        None,
+        None,
+    )
+    .unwrap();
+    h.step();
+    assert_ne!(h.state().tabs[0].doc.instance, before);
+    assert!(
+        h.state().tiles.count(before).1 > 0,
+        "the last complete picture's tiles are drawn under the edited document's"
+    );
+}

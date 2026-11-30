@@ -330,3 +330,25 @@ Engine first (E0–E3), then the controls (U1–U8). Stacked on PR #90 (`feat/ed
   text); snapping guides and distance labels mid-gesture; the final reverse-stack drop
   adjustment in a real window (unit test only). Seen but left: a vertex can be dragged
   outside a clipping parent.
+
+### 2026-11-30T120000Z editing-engine-real-window-qa-2
+- What changed and how it was checked: a second real-window pass on a bundled build (fresh
+  HOME, a public fixture plus a test-made reverse-stack frame, slow window-scoped drags from a
+  native automation driver). Two bugs found and fixed, each with a test that fails when its fix
+  is reverted:
+  - The canvas went blank during a drag: every drag tick is an edit, which gives the document
+    a new number with no rendered tiles yet. The last complete picture now stays drawn under
+    the edited document's tiles until they arrive, as Preview already did for its states.
+  - A vector point drag took two undos: the inspector sealed the undo step when egui marked
+    the canvas as dragged, after the drag's first edit. It no longer seals during a vector
+    gesture.
+  Seen working in the window, each undone by one ⌘Z: a row dragged to the top of a
+  reverse-stack frame (paints in front, list and canvas agree), a snapped move (guide and
+  distance label captured mid-drag), Shift-resize (square and 3:2), Shift-rotate to 45°, a
+  component dropped from Assets, blend mode, a colour from the picker, typing at the canvas
+  caret, and a vector point drag (all four bounds restored exactly).
+  Gate: `FIGSTUDIO_TOOLCHAIN=1.99.0 scripts/check.sh` passed on this source, run as the lint
+  half, the release slice and the test half with task-owned target directories (the disk
+  filled on single runs).
+- Not verified: the input method's candidate window at the canvas caret. Japanese composition
+  showed (marked text) in the Design panel's text field only.

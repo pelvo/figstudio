@@ -88,11 +88,15 @@ fn double_click_edits_points_and_a_click_away_leaves() {
     super::text_select::double_click(&mut h, &mut Vec::new(), inside);
     h.run_steps(2);
     assert!(h.state().tabs[0].vector_edit.is_some(), "edit mode");
-    // Drag the right point (200, 100) to (240, 90).
+    let original = figstudio_render::node_bounds(&h.state().tabs[0].doc, id).unwrap();
+    // Drag the right point (200, 100) to (240, 90). Begin with a movement smaller than
+    // egui's drag threshold, so the edit starts before egui marks the canvas as dragged.
     let (from, to) = (screen(&h, 200.0, 100.0), screen(&h, 240.0, 90.0));
     h.event(Event::PointerMoved(from));
     h.run_steps(1);
     button(&mut h, from, true);
+    h.event(Event::PointerMoved(from + egui::vec2(1.0, 0.0)));
+    h.run_steps(1);
     for i in 1..=4 {
         h.event(Event::PointerMoved(from + (to - from) * (i as f32 / 4.0)));
         h.run_steps(1);
@@ -105,6 +109,11 @@ fn double_click_edits_points_and_a_click_away_leaves() {
         (b.x1 - 240.0).abs() < 0.6 && (b.y0 - 90.0).abs() < 0.6,
         "{b:?} {v:?}"
     );
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    h.run_steps(3);
+    let restored = figstudio_render::node_bounds(&h.state().tabs[0].doc, id).unwrap();
+    assert_eq!(restored, original, "one undo restores the original bounds");
+
     // A click far away leaves edit mode.
     let away = screen(&h, 600.0, 600.0);
     click(&mut h, away);
