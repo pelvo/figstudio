@@ -556,8 +556,8 @@ const IMAGES_START: &str = "<!--(figstudio-images)";
 const IMAGES_END: &str = "(/figstudio-images)-->";
 
 /// Pastes a decoded [`ClipboardPayload`] (or raw `fig-kiwi` bytes via [`Document::from_bytes`])
-/// into `target_doc` under `target_parent` (a `CANVAS`, `FRAME`, `SECTION`, or `GROUP`),
-/// shifting top-level pasted roots by `offset = (dx, dy)`.
+/// into `target_doc` under `target_parent` (a `CANVAS`, `FRAME`, `SECTION`, `GROUP`, `SYMBOL`,
+/// or `BOOLEAN_OPERATION`), shifting top-level pasted roots by `offset = (dx, dy)`.
 ///
 /// Returns `(txn, pasted_root_guids)` ready to execute via [`History::execute`](crate::edit::History::execute).
 pub fn paste_kiwi_into(
@@ -575,6 +575,13 @@ pub fn paste_kiwi_into(
     )
 }
 
+fn is_paste_container(kind: &str) -> bool {
+    matches!(
+        kind,
+        "CANVAS" | "FRAME" | "SECTION" | "GROUP" | "SYMBOL" | "BOOLEAN_OPERATION"
+    )
+}
+
 /// [`paste_kiwi_into`] drawing new guids from `alloc`, so a batch that pastes and then
 /// creates more nodes never hands out the same guid twice.
 pub(crate) fn paste_kiwi_into_with(
@@ -584,9 +591,15 @@ pub(crate) fn paste_kiwi_into_with(
     offset: (f64, f64),
     alloc: &mut GuidAlloc,
 ) -> Result<(Txn, Vec<Guid>), FigError> {
-    if target_doc.node(target_parent).is_none() {
+    let Some(parent_node) = target_doc.node(target_parent) else {
         return Err(FigError::malformed(format!(
             "target parent {target_parent} does not exist"
+        )));
+    };
+    if !is_paste_container(&parent_node.kind) {
+        return Err(FigError::malformed(format!(
+            "cannot paste into {} node {target_parent}; expected CANVAS, FRAME, SECTION, GROUP, SYMBOL, or BOOLEAN_OPERATION",
+            parent_node.kind
         )));
     }
     let src_doc = Document::from_bytes(kiwi_bytes)?;

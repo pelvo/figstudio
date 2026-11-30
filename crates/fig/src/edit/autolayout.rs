@@ -39,9 +39,21 @@ struct Padding {
     bottom: f64,
 }
 
+/// Maximum bottom-up/top-down fixed-point passes when nested `WRAP` + `HUG` stacks change
+/// width/height under their parents' allocation.
+const MAX_WRAP_LAYOUT_PASSES: usize = 8;
+
 /// Computes Auto-Layout updates across `doc` (scoped to the highest stack ancestor of
 /// `scope_root` when `Some`, or across all pages when `None`).
 pub fn compute_auto_layout(doc: &Document, scope_root: Option<Guid>) -> Vec<LayoutUpdate> {
+    compute_auto_layout_inner(doc, scope_root, false).unwrap_or_default()
+}
+
+fn compute_auto_layout_inner(
+    doc: &Document,
+    scope_root: Option<Guid>,
+    strict_baseline: bool,
+) -> Result<Vec<LayoutUpdate>, FigError> {
     let mut sizes: HashMap<Guid, (f64, f64)> = HashMap::new();
     let mut positions: HashMap<Guid, (f64, f64)> = HashMap::new();
 
@@ -57,8 +69,66 @@ pub fn compute_auto_layout(doc: &Document, scope_root: Option<Guid>) -> Vec<Layo
 
     let mut touched_order = Vec::new();
     for root in &roots {
-        measure_bottom_up(doc, *root, &mut sizes);
-        layout_top_down(doc, *root, &mut sizes, &mut positions, &mut touched_order);
+        let preorder = subtree_preorder(doc, *root);
+        if strict_baseline {
+            for &id in &preorder {
+                validate_baseline_support(doc, id)?;
+            }
+        }
+        let wrapped_hug: Vec<(Guid, AxisMode)> = preorder
+            .iter()
+            .copied()
+            .filter_map(|id| is_wrapped_counter_hug(doc, id).map(|m| (id, m)))
+            .collect();
+        let mut assigned_primary: HashMap<Guid, f64> = HashMap::new();
+        let mut pass_touched = Vec::new();
+        let max_passes = if wrapped_hug.is_empty() {
+            1
+        } else {
+            MAX_WRAP_LAYOUT_PASSES
+        };
+
+        for pass in 0..max_passes {
+            if pass > 0 {
+                for &id in &preorder {
+                    if let Some(n) = doc.node(id) {
+                        sizes.insert(id, read_size(&n.data));
+                        positions.insert(id, read_pos(&n.data));
+                    }
+                }
+            }
+            for &id in preorder.iter().rev() {
+                measure_node(doc, id, &mut sizes, &assigned_primary);
+            }
+            let measured_primary: Vec<(Guid, AxisMode, f64)> = wrapped_hug
+                .iter()
+                .map(|&(id, mode)| {
+                    let (w, h) = sizes[&id];
+                    let p = assigned_primary
+                        .get(&id)
+                        .copied()
+                        .unwrap_or(if mode == AxisMode::Horizontal { w } else { h });
+                    (id, mode, p)
+                })
+                .collect();
+            pass_touched.clear();
+            for &id in &preorder {
+                layout_node(doc, id, &mut sizes, &mut positions, &mut pass_touched);
+            }
+            let mut changed = false;
+            for (id, mode, meas_p) in measured_primary {
+                let (w, h) = sizes[&id];
+                let final_p = if mode == AxisMode::Horizontal { w } else { h };
+                if coord_changed(meas_p, final_p, 1e-3) {
+                    assigned_primary.insert(id, final_p);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        touched_order.extend(pass_touched);
     }
 
     let mut out = Vec::new();
@@ -82,7 +152,7 @@ pub fn compute_auto_layout(doc: &Document, scope_root: Option<Guid>) -> Vec<Layo
             });
         }
     }
-    out
+    Ok(out)
 }
 
 /// Appends minimal Auto-Layout `NodePatch`es onto `txn` for `doc` and returns how many nodes
@@ -98,13 +168,14 @@ pub fn append_auto_layout_patches(
 
 /// Fallible Auto-Layout patch builder: fails closed atomically (leaving `txn` untouched) if
 /// Auto-Layout computes a size change on a `BOOLEAN_OPERATION` child whose derived geometry
-/// cannot yet be rescaled.
+/// cannot yet be rescaled, or encounters an unsupported `BASELINE` alignment (non-horizontal
+/// stack or a `TEXT` flow child without stored `derivedTextData.baselines`).
 pub fn try_append_auto_layout_patches(
     doc: &Document,
     scope_root: Option<Guid>,
     txn: &mut Txn,
 ) -> Result<usize, FigError> {
-    let updates = compute_auto_layout(doc, scope_root);
+    let updates = compute_auto_layout_inner(doc, scope_root, true)?;
     for u in &updates {
         if u.pos_changed {
             require_finite_f32(u.x, "auto-layout x")?;
@@ -346,27 +417,104 @@ fn subtree_preorder(doc: &Document, root: Guid) -> Vec<Guid> {
     order
 }
 
-/// Measures every node under `root`, each after all of its descendants.
-fn measure_bottom_up(doc: &Document, root: Guid, sizes: &mut HashMap<Guid, (f64, f64)>) {
-    for id in subtree_preorder(doc, root).into_iter().rev() {
-        measure_node(doc, id, sizes);
+fn is_wrapped_counter_hug(doc: &Document, id: Guid) -> Option<AxisMode> {
+    let node = doc.node(id)?;
+    if matches!(node.kind.as_str(), "INSTANCE" | "BOOLEAN_OPERATION") {
+        return None;
+    }
+    let mode = stack_mode(&node.data)?;
+    if !matches!(mode, AxisMode::Horizontal | AxisMode::Vertical) {
+        return None;
+    }
+    if node.data.text("stackWrap") == Some("WRAP")
+        && !primary_is_hug(&node.data, mode)
+        && counter_is_hug(&node.data, mode)
+    {
+        Some(mode)
+    } else {
+        None
     }
 }
 
-/// Lays out every node under `root`, each before its children.
-fn layout_top_down(
+fn counter_align_of(data: &Val) -> &str {
+    data.text("stackCounterAlignItems")
+        .or_else(|| data.text("stackAlign"))
+        .unwrap_or("MIN")
+}
+
+fn effective_self_align<'a>(doc: &'a Document, id: Guid, counter_align: &'a str) -> &'a str {
+    doc.node(id)
+        .and_then(|cn| cn.data.text("stackChildAlignSelf"))
+        .filter(|&a| a != "AUTO")
+        .unwrap_or(counter_align)
+}
+
+fn text_baseline_offset(data: &Val) -> Option<f64> {
+    let first = data
+        .path(&["derivedTextData", "baselines"])?
+        .items()
+        .first()?;
+    let y = if let Some(py) = first.path(&["position", "y"]).and_then(Val::as_f32) {
+        f64::from(py)
+    } else {
+        let line_y = f64::from(first.num("lineY")?);
+        let line_ascent = f64::from(first.num("lineAscent")?);
+        line_y + line_ascent
+    };
+    (y.is_finite() && y >= 0.0).then_some(y)
+}
+
+fn child_baseline_offset(doc: &Document, id: Guid, height: f64) -> f64 {
+    doc.node(id)
+        .filter(|n| n.kind == "TEXT")
+        .and_then(|n| text_baseline_offset(&n.data))
+        .unwrap_or(height)
+}
+
+fn validate_baseline_support(doc: &Document, id: Guid) -> Result<(), FigError> {
+    let Some(node) = doc.node(id) else {
+        return Ok(());
+    };
+    if matches!(node.kind.as_str(), "INSTANCE" | "BOOLEAN_OPERATION") {
+        return Ok(());
+    }
+    let Some(mode) = stack_mode(&node.data) else {
+        return Ok(());
+    };
+    let counter_align = counter_align_of(&node.data);
+    let kids = flow_children(doc, id);
+    let uses_baseline = counter_align == "BASELINE"
+        || kids
+            .iter()
+            .any(|&cid| effective_self_align(doc, cid, counter_align) == "BASELINE");
+    if !uses_baseline {
+        return Ok(());
+    }
+    if mode != AxisMode::Horizontal {
+        return Err(FigError::malformed(format!(
+            "cannot solve BASELINE alignment on non-HORIZONTAL Auto-Layout container {id}"
+        )));
+    }
+    for cid in kids {
+        if effective_self_align(doc, cid, counter_align) == "BASELINE"
+            && let Some(cn) = doc.node(cid)
+            && cn.kind == "TEXT"
+            && text_baseline_offset(&cn.data).is_none()
+        {
+            return Err(FigError::malformed(format!(
+                "cannot solve BASELINE Auto-Layout on container {id}: TEXT child {cid} has no stored derivedTextData.baselines"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn measure_node(
     doc: &Document,
-    root: Guid,
+    id: Guid,
     sizes: &mut HashMap<Guid, (f64, f64)>,
-    positions: &mut HashMap<Guid, (f64, f64)>,
-    touched: &mut Vec<Guid>,
+    assigned_primary: &HashMap<Guid, f64>,
 ) {
-    for id in subtree_preorder(doc, root) {
-        layout_node(doc, id, sizes, positions, touched);
-    }
-}
-
-fn measure_node(doc: &Document, id: Guid, sizes: &mut HashMap<Guid, (f64, f64)>) {
     let Some(node) = doc.node(id) else { return };
     // An INSTANCE's children live under its SYMBOL master rather than `doc.children(id)`,
     // so treating it as an empty stack container would collapse HUG instances to padding.
@@ -408,10 +556,16 @@ fn measure_node(doc: &Document, id: Guid, sizes: &mut HashMap<Guid, (f64, f64)>)
             let gap = f64::from(node.data.num("stackSpacing").unwrap_or(0.0));
             let wrap = node.data.text("stackWrap") == Some("WRAP") && !hug_p;
             let c_gap = f64::from(node.data.num("stackCounterSpacing").unwrap_or(gap as f32));
+            let counter_align = counter_align_of(&node.data);
+            let eff_p =
+                assigned_primary
+                    .get(&id)
+                    .copied()
+                    .unwrap_or(if horiz { cur_w } else { cur_h });
             let avail_p = if horiz {
-                (cur_w - pad.left - pad.right).max(0.0)
+                (eff_p - pad.left - pad.right).max(0.0)
             } else {
-                (cur_h - pad.top - pad.bottom).max(0.0)
+                (eff_p - pad.top - pad.bottom).max(0.0)
             };
 
             let lines = split_wrap_lines(&kids, sizes, horiz, gap, wrap, avail_p);
@@ -430,7 +584,7 @@ fn measure_node(doc: &Document, id: Guid, sizes: &mut HashMap<Guid, (f64, f64)>)
                     lp += if horiz { cw } else { ch };
                 }
                 max_line_p = max_line_p.max(lp);
-                total_c += line_natural_counter_size(doc, line, sizes, horiz);
+                total_c += line_natural_counter_size(doc, line, sizes, horiz, counter_align);
             }
 
             let mut nw = cur_w;
@@ -522,11 +676,7 @@ fn layout_node(
                     .text("stackPrimaryAlignItems")
                     .or_else(|| node.data.text("stackJustify"))
                     .unwrap_or("MIN");
-                let counter_align = node
-                    .data
-                    .text("stackCounterAlignItems")
-                    .or_else(|| node.data.text("stackAlign"))
-                    .unwrap_or("MIN");
+                let counter_align = counter_align_of(&node.data);
 
                 // Compute each line's counter size after resolving primary FILL sizes.
                 let mut line_counter_sizes = Vec::with_capacity(lines.len());
@@ -535,7 +685,7 @@ fn layout_node(
                     let lc = if lines.len() == 1 && !counter_is_hug(&node.data, mode) {
                         inner_c
                     } else {
-                        line_natural_counter_size(doc, line, sizes, horiz)
+                        line_natural_counter_size(doc, line, sizes, horiz, counter_align)
                     };
                     line_counter_sizes.push(lc);
                 }
@@ -593,17 +743,23 @@ fn layout_node(
                     };
                     cur_p += if horiz { pad.left } else { pad.top };
 
+                    let baseline_ascent = if horiz {
+                        line_baseline_metrics(doc, line, sizes, counter_align).map(|(a, _)| a)
+                    } else {
+                        None
+                    };
                     for &cid in line {
                         let (cw, ch) = sizes[&cid];
                         let (cp, cc) = if horiz { (cw, ch) } else { (ch, cw) };
-                        let self_align = doc
-                            .node(cid)
-                            .and_then(|cn| cn.data.text("stackChildAlignSelf"))
-                            .filter(|&a| a != "AUTO")
-                            .unwrap_or(counter_align);
+                        let self_align = effective_self_align(doc, cid, counter_align);
                         let offset_c = match self_align {
                             "CENTER" => (line_c - cc) * 0.5,
-                            "MAX" | "BASELINE" => line_c - cc,
+                            "MAX" => line_c - cc,
+                            "BASELINE" if horiz => {
+                                let bl = child_baseline_offset(doc, cid, cc);
+                                baseline_ascent.map_or(0.0, |max_a| (max_a - bl).max(0.0))
+                            }
+                            "BASELINE" => line_c - cc,
                             _ => 0.0,
                         };
                         let pos = if horiz {
@@ -685,15 +841,47 @@ fn counter_min(data: &Val, horiz: bool) -> f64 {
         .unwrap_or(0.0)
 }
 
+fn line_baseline_metrics(
+    doc: &Document,
+    line: &[Guid],
+    sizes: &HashMap<Guid, (f64, f64)>,
+    counter_align: &str,
+) -> Option<(f64, f64)> {
+    let mut found = false;
+    let mut max_ascent = 0.0_f64;
+    let mut max_descent = 0.0_f64;
+    for &cid in line {
+        if effective_self_align(doc, cid, counter_align) != "BASELINE" {
+            continue;
+        }
+        let ch = sizes[&cid].1;
+        let ascent = child_baseline_offset(doc, cid, ch);
+        let descent = (ch - ascent).max(0.0);
+        max_ascent = max_ascent.max(ascent);
+        max_descent = max_descent.max(descent);
+        found = true;
+    }
+    found.then_some((max_ascent, max_descent))
+}
+
 fn line_natural_counter_size(
     doc: &Document,
     line: &[Guid],
     sizes: &HashMap<Guid, (f64, f64)>,
     horiz: bool,
+    counter_align: &str,
 ) -> f64 {
     let has_non_stretch = line.iter().any(|&cid| !is_counter_stretch(doc, cid));
-    let mut lc = 0.0_f64;
+    let mut lc = if horiz {
+        line_baseline_metrics(doc, line, sizes, counter_align)
+            .map_or(0.0, |(ascent, descent)| ascent + descent)
+    } else {
+        0.0_f64
+    };
     for &cid in line {
+        if horiz && effective_self_align(doc, cid, counter_align) == "BASELINE" {
+            continue;
+        }
         let c = if has_non_stretch && is_counter_stretch(doc, cid) {
             doc.node(cid).map_or(0.0, |cn| counter_min(&cn.data, horiz))
         } else {

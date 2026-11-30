@@ -10,7 +10,7 @@ use crate::edit::geometry::{
 };
 use crate::edit::schema_check::{intern_node_enum, require_finite_f32};
 use crate::edit::text_runs::create_text_node;
-use crate::edit::{GuidAlloc, Txn, fractional};
+use crate::edit::{GuidAlloc, NodePatch, Txn, fractional};
 use crate::{Document, FigError, Guid, Obj, Val, intern};
 
 use super::EditOp;
@@ -240,8 +240,16 @@ pub(super) fn compile_single_op(
             width,
             height,
         } => {
+            let before_patches = txn.patches.len();
             resize_node_with_constraints(doc, txn, *target, *width, *height)?;
             layout_touched.push(*target);
+            for (id, patch) in &txn.patches[before_patches..] {
+                if *id != *target
+                    && matches!(patch, NodePatch::Modify { set, .. } if set.contains_key("size"))
+                {
+                    layout_touched.push(*id);
+                }
+            }
         }
         EditOp::Rotate { target, degrees } => {
             let node = ensure_exists(doc, *target)?;

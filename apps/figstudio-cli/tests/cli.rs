@@ -515,3 +515,37 @@ fn clip_decode_preserves_images_in_archive_and_keeps_raw_canvas_without_images()
     assert!(!raw_plain_fig.starts_with(b"PK"));
     assert!(Document::open(&plain_fig).unwrap().images.is_empty());
 }
+
+#[test]
+fn clip_decode_rejects_invalid_image_free_canvas_without_overwriting_output() {
+    let dir = TempDir::new();
+    let bad_html = dir.file("bad.html");
+    let out_fig = dir.file("existing.fig");
+    let sentinel = b"keep-existing-output-untouched";
+    fs::write(&out_fig, sentinel).unwrap();
+    // Valid base64 of "not-a-fig" with no (figstudio-images) span.
+    fs::write(
+        &bad_html,
+        "<meta charset=\"utf-8\"><span data-buffer=\"<!--(figma)bm90LWEtZmln(/figma)-->\"></span>",
+    )
+    .unwrap();
+
+    let output = cli(&[
+        "clip",
+        bad_html.to_str().unwrap(),
+        "-o",
+        out_fig.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "expected runtime failure on invalid canvas bytes, stdout={} stderr={}",
+        text(&output.stdout),
+        text(&output.stderr)
+    );
+    assert_eq!(
+        fs::read(&out_fig).unwrap(),
+        sentinel,
+        "invalid image-free clip decode must not overwrite existing output"
+    );
+}

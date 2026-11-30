@@ -392,6 +392,7 @@ impl Document {
         let mut staged_nodes = self.nodes.clone();
         let mut staged_index = self.index.clone();
         let mut hierarchy_touched: HashSet<Guid> = HashSet::new();
+        let mut parent_touched: HashSet<Guid> = HashSet::new();
         let mut dirty = Dirty::default();
         let mut inv_patches: Vec<(Guid, NodePatch)> = Vec::with_capacity(txn.patches.len());
 
@@ -446,15 +447,22 @@ impl Document {
                     let rebuilt = Node::from_data(node.data.clone()).ok_or_else(|| {
                         FigError::malformed(format!("node {id}: invalid node after modify"))
                     })?;
-                    if matches!(floats, FloatPolicy::FiniteF32)
-                        && old_kind == "DOCUMENT"
-                        && rebuilt.kind != "DOCUMENT"
-                    {
-                        return Err(FigError::malformed(format!(
-                            "node {id}: cannot change type of DOCUMENT root"
-                        )));
+                    if matches!(floats, FloatPolicy::FiniteF32) {
+                        if old_kind == "DOCUMENT" && rebuilt.kind != "DOCUMENT" {
+                            return Err(FigError::malformed(format!(
+                                "node {id}: cannot change type of DOCUMENT root"
+                            )));
+                        }
+                        if old_kind == "CANVAS" && rebuilt.kind != "CANVAS" {
+                            return Err(FigError::malformed(format!(
+                                "node {id}: cannot change type of CANVAS page"
+                            )));
+                        }
                     }
-                    if touched_keys.contains("parentIndex") || touched_keys.contains("type") {
+                    if touched_keys.contains("parentIndex") {
+                        parent_touched.insert(*id);
+                        hierarchy_touched.insert(*id);
+                    } else if touched_keys.contains("type") {
                         hierarchy_touched.insert(*id);
                     }
                     *node = rebuilt;
@@ -471,6 +479,7 @@ impl Document {
                         FigError::malformed(format!("node {id}: invalid created node"))
                     })?;
                     hierarchy_touched.insert(*id);
+                    parent_touched.insert(*id);
                     match at_index {
                         Some(pos) if *pos <= staged_nodes.len() => {
                             staged_nodes.insert(*pos, node);
@@ -503,7 +512,12 @@ impl Document {
         // form cycles. Verify cycle-freedom using the same check as `Document::set_nodes`.
         crate::doc::check_parent_links(&staged_nodes, &staged_index)?;
         if matches!(floats, FloatPolicy::FiniteF32) {
-            check_page_hierarchy(&staged_nodes, &staged_index, &hierarchy_touched)?;
+            check_page_hierarchy(
+                &staged_nodes,
+                &staged_index,
+                &hierarchy_touched,
+                &parent_touched,
+            )?;
         }
 
         // Inverse patches must run in reverse order of application!
@@ -579,6 +593,7 @@ fn check_page_hierarchy(
     nodes: &[Node],
     index: &HashMap<Guid, usize>,
     touched: &HashSet<Guid>,
+    parent_touched: &HashSet<Guid>,
 ) -> Result<(), FigError> {
     if touched.is_empty() {
         return Ok(());
@@ -627,6 +642,18 @@ fn check_page_hierarchy(
                     return Err(FigError::malformed(format!(
                         "node {id}: {other} cannot be parented directly under DOCUMENT"
                     )));
+                }
+                if parent_touched.contains(&id) {
+                    let Some(pid) = node.parent else {
+                        return Err(FigError::malformed(format!(
+                            "node {id}: {other} must have a parentIndex"
+                        )));
+                    };
+                    if !index.contains_key(&pid) {
+                        return Err(FigError::malformed(format!(
+                            "node {id}: parent {pid} does not exist"
+                        )));
+                    }
                 }
             }
         }

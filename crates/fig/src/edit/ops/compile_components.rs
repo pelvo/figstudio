@@ -255,7 +255,7 @@ pub(super) fn compile_component_or_vector_op(
             )?;
         }
         EditOp::PatchRaw { target, set, unset } => {
-            ensure_exists(doc, *target)?;
+            let old_parent = ensure_exists(doc, *target)?.parent;
             let schema = doc.decoded_schema()?;
             let at = format!("node {target}");
             let mut obj = Obj::new();
@@ -263,7 +263,12 @@ pub(super) fn compile_component_or_vector_op(
                 let (field_name, coerced) = coerce_json_node_field(&schema, k, jv, &at)?;
                 obj.insert(field_name, coerced);
             }
+            let touches_parent =
+                obj.contains_key("parentIndex") || unset.iter().any(|k| k == "parentIndex");
             txn.modify(*target, obj, unset.clone());
+            if touches_parent && let Some(old_p) = old_parent {
+                layout_touched.push(old_p);
+            }
             layout_touched.push(*target);
         }
         _ => {}
