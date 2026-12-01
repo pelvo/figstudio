@@ -512,3 +512,13 @@ Engine first (E0–E3), then the controls (U1–U8). Stacked on PR #90 (`feat/ed
   cubic minimum. All 13 focused vector tests and the full Rust 1.99.0 gate passed.
 - All ten public fixture renders were inspected. In the macOS release app, a new open path's
   box reached the curve between the endpoints. One Command-Z removed the entire path.
+
+### 2026-12-01T141952Z editing-engine-drag-prototype-connection
+- A selected layer has a canvas connection handle. Dragging previews the connection and
+  dropping on an eligible frame appends On Click → Navigate in one undo step. Invalid targets
+  leave the document and selection unchanged. Unreadable actions keep the handle hidden.
+- The baseline drag created no reaction. All 21 focused prototype and canvas tests and the
+  full Rust 1.99.0 gate passed.
+- In the macOS release app, dragging from the source to the destination produced a visible
+  connection and the expected panel settings. One Command-Z removed it. The native check
+  covered editing the connection.
