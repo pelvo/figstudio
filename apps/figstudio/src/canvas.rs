@@ -213,9 +213,21 @@ pub fn show(
     tab.view = shown;
     tab.shown = shown;
 
+    let prototype = if !inert
+        && !panning
+        && tool == Tool::Select
+        && tab.edit_drag.is_none()
+        && !tab.marquee.is_dragging()
+    {
+        crate::editor::proto_connection_input(ui, tab, rect)
+    } else {
+        None
+    };
     // Input: gizmos, selection, zoom tool, text selection, marquee and context menus.
     let mut active_tool = tool;
-    let (cursor_page, point, deep, gizmo) = if inert {
+    let (cursor_page, point, deep, gizmo) = if inert
+        || prototype.is_some_and(|handle| handle.captures_pointer)
+    {
         CanvasClick::clear(ui.ctx());
         crate::editor::end_edit_drag(tab);
         tab.marquee.cancel_drag();
@@ -447,6 +459,9 @@ pub fn show(
     crate::editor::canvas_gizmos_paint(&painter, rect, tab, active_tool, &gizmo);
     marquee::paint(&painter, tab, origin);
     crate::editor::proto_noodles(&painter, tab, origin);
+    if let Some(handle) = prototype {
+        handle.paint(&painter);
+    }
     crate::icons::focus_ring(ui, &response, rect, radius as u8);
     crate::canvas_a11y::layers(ui, &response, tab, origin);
     crate::shader_code::markers(ui, &painter, tab, |id| corners(tab, origin, id));

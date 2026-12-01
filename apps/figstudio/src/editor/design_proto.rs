@@ -1,7 +1,7 @@
 //! The Design panel's Boolean & mask buttons and Prototype section (interactions, flow start,
 //! scrolling), and the selection's connections drawn on the canvas.
 
-use egui::{Color32, Pos2, Stroke, Ui, pos2, vec2};
+use egui::{Color32, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2};
 use figstudio_fig::edit::vector_net::BooleanOp;
 use figstudio_fig::edit::{Action, EditOp, MaskKind, ReactionSpec, Trigger, reactions_of};
 use figstudio_fig::{Document, Guid};
@@ -203,9 +203,16 @@ fn destinations(tab: &Tab, id: Guid, scroll: bool) -> Vec<(Guid, String)> {
     doc.children(tab.page)
         .iter()
         .filter_map(|c| doc.node(*c))
-        .filter(|n| matches!(n.kind.as_str(), "FRAME" | "SYMBOL" | "INSTANCE" | "SECTION"))
+        .filter(|n| navigation_frame(n))
         .map(|n| (n.id, n.name.clone()))
         .collect()
+}
+
+fn navigation_frame(node: &figstudio_fig::Node) -> bool {
+    matches!(
+        node.kind.as_str(),
+        "FRAME" | "SYMBOL" | "INSTANCE" | "SECTION"
+    )
 }
 
 /// The Prototype section: interactions, and for frames the flow start and scrolling.
@@ -624,23 +631,139 @@ pub(crate) fn connections(tab: &Tab, origin: Pos2) -> Vec<(Pos2, Pos2)> {
         .collect()
 }
 
+/// The draggable source handle and the live pointer endpoint, both in screen points.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ConnectionHandle {
+    anchor: Pos2,
+    centre: Pos2,
+    preview: Option<Pos2>,
+    pub captures_pointer: bool,
+}
+
+impl ConnectionHandle {
+    pub(crate) fn paint(self, painter: &egui::Painter) {
+        let accent = crate::theme::ACCENT;
+        let stroke = Stroke::new(1.5, accent);
+        if let Some(to) = self.preview {
+            draw_connection(painter, self.centre, to);
+        }
+        painter.line_segment([self.anchor, self.centre], stroke);
+        painter.circle_filled(self.centre, 7.0, accent);
+        painter.line_segment(
+            [self.centre - vec2(3.0, 0.0), self.centre + vec2(3.0, 0.0)],
+            Stroke::new(1.25, Color32::WHITE),
+        );
+        painter.line_segment(
+            [self.centre - vec2(0.0, 3.0), self.centre + vec2(0.0, 3.0)],
+            Stroke::new(1.25, Color32::WHITE),
+        );
+    }
+}
+
+pub(crate) fn connection_input(
+    ui: &mut Ui,
+    tab: &mut Tab,
+    canvas: Rect,
+) -> Option<ConnectionHandle> {
+    if !tab.also.is_empty()
+        || tab.inner.is_some()
+        || tab.text_select.is_some()
+        || tab.vector_edit.is_some()
+    {
+        return None;
+    }
+    let source = tab.selection?;
+    let node = tab.doc.node(source)?;
+    if matches!(node.kind.as_str(), "DOCUMENT" | "CANVAS")
+        || figstudio_render::hit_skippable(&node.data, true)
+        || tab.doc.page_of(source) != Some(tab.page)
+    {
+        return None;
+    }
+    let bounds = figstudio_render::node_bounds(&tab.doc, source)?;
+    let anchor = tab
+        .view
+        .to_screen(canvas.min, pos2(bounds.x1 as f32, bounds.center().y as f32));
+    let centre = anchor + vec2(18.0, 0.0);
+    let handle = Rect::from_center_size(centre, vec2(16.0, 16.0));
+    if !canvas.contains_rect(handle) {
+        return None;
+    }
+    let mut reactions = reactions_of(&tab.doc, source)?;
+    let response = ui.interact(
+        handle,
+        ui.id().with(("prototype-source", tab.id, source)),
+        Sense::drag(),
+    );
+    crate::a11y::name_field(&response, "Drag prototype connection");
+    crate::a11y::author(&response, format!("prototype.connection.{source}"));
+    let response = response.on_hover_cursor(egui::CursorIcon::Grab);
+    let released = response.drag_stopped_by(egui::PointerButton::Primary);
+    let cursor = ui
+        .input(|input| input.pointer.interact_pos())
+        .filter(|p| canvas.contains(*p));
+    if released && let Some(pos) = cursor {
+        let p = tab.view.to_page(canvas.min, pos);
+        let point = figstudio_render::kurbo::Point::new(f64::from(p.x), f64::from(p.y));
+        let hit = tab.pick_cache.page_chain(tab, point).last().copied();
+        if let Some(target) = hit.and_then(|id| top_frame(&tab.doc, id))
+            && target != source
+            && let Some(frame) = tab.doc.node(target)
+            && navigation_frame(frame)
+            && figstudio_render::hits_layer(
+                &tab.doc,
+                target,
+                figstudio_render::absolute_transform(&tab.doc, target),
+                point,
+                crate::canvas::hit_options(tab.view.zoom),
+            )
+        {
+            reactions.push(ReactionSpec {
+                trigger: Trigger::OnClick,
+                action: Action::Navigate { to: target },
+                transition: None,
+                duration: None,
+                easing: None,
+            });
+            run_op(
+                tab,
+                EditOp::SetReactions {
+                    target: source,
+                    reactions,
+                },
+                "Connect prototype",
+            );
+        }
+    }
+    Some(ConnectionHandle {
+        anchor,
+        centre,
+        preview: cursor.filter(|_| response.dragged_by(egui::PointerButton::Primary)),
+        captures_pointer: response.is_pointer_button_down_on() || response.dragged() || released,
+    })
+}
+
 /// Draws [`connections`]: a curve with a dot at the start and an arrow at the end.
 pub(crate) fn noodles(painter: &egui::Painter, tab: &Tab, origin: Pos2) {
-    let stroke = Stroke::new(1.5, crate::theme::ACCENT);
     for (a, z) in connections(tab, origin) {
-        let dir = if z.x >= a.x { 1.0 } else { -1.0 };
-        let bend = ((z.x - a.x).abs() / 2.0).max(40.0) * dir;
-        painter.add(egui::epaint::CubicBezierShape::from_points_stroke(
-            [a, a + vec2(bend, 0.0), z - vec2(bend, 0.0), z],
-            false,
-            Color32::TRANSPARENT,
-            stroke,
-        ));
-        painter.circle_filled(a, 3.5, crate::theme::ACCENT);
-        painter.add(egui::Shape::convex_polygon(
-            vec![z, z + vec2(-8.0 * dir, -5.0), z + vec2(-8.0 * dir, 5.0)],
-            crate::theme::ACCENT,
-            Stroke::NONE,
-        ));
+        draw_connection(painter, a, z);
     }
+}
+
+fn draw_connection(painter: &egui::Painter, a: Pos2, z: Pos2) {
+    let stroke = Stroke::new(1.5, crate::theme::ACCENT);
+    let dir = if z.x >= a.x { 1.0 } else { -1.0 };
+    let bend = ((z.x - a.x).abs() / 2.0).max(40.0) * dir;
+    painter.add(egui::epaint::CubicBezierShape::from_points_stroke(
+        [a, a + vec2(bend, 0.0), z - vec2(bend, 0.0), z],
+        false,
+        Color32::TRANSPARENT,
+        stroke,
+    ));
+    painter.circle_filled(a, 3.5, crate::theme::ACCENT);
+    painter.add(egui::Shape::convex_polygon(
+        vec![z, z + vec2(-8.0 * dir, -5.0), z + vec2(-8.0 * dir, 5.0)],
+        crate::theme::ACCENT,
+        Stroke::NONE,
+    ));
 }

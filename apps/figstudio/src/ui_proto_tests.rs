@@ -75,6 +75,54 @@ fn interactions_are_added_and_edited_from_the_panel() {
 }
 
 #[test]
+fn dragging_a_canvas_connection_creates_one_navigation_and_undoes() {
+    use egui::{Event, Key, Modifiers, PointerButton};
+
+    let mut h = harness_fixture(FIXTURE, 1.0 / 60.0);
+    let (A, B, F) = layout(&mut h);
+    select(&mut h, &[A]);
+    let tab = &h.state().tabs[0];
+    let b = figstudio_render::node_bounds(&tab.doc, A).unwrap();
+    let origin = tab.canvas_rect.unwrap().min;
+    let from = tab
+        .view
+        .to_screen(origin, Pos2::new(b.x1 as f32, b.center().y as f32))
+        + egui::vec2(18.0, 0.0);
+    let frame_target = centre_of(&h, F);
+    let invalid_target = centre_of(&h, B);
+    let depth = tab.history.undo_len();
+    let drag_to = |h: &mut Harness<'_, App>, to| {
+        h.event(Event::PointerMoved(from));
+        h.step();
+        press(h, from, PointerButton::Primary, true);
+        h.step();
+        for i in 1..=6 {
+            h.event(Event::PointerMoved(from + (to - from) * (i as f32 / 6.0)));
+            h.step();
+        }
+        press(h, to, PointerButton::Primary, false);
+        h.run_steps(3);
+    };
+    drag_to(&mut h, invalid_target);
+    assert!(reactions_of(&h.state().tabs[0].doc, A).unwrap().is_empty());
+    assert_eq!(h.state().tabs[0].selection, Some(A));
+    drag_to(&mut h, frame_target);
+    let tab = &h.state().tabs[0];
+    let reactions = reactions_of(&tab.doc, A).unwrap();
+    assert_eq!(
+        reactions.len(),
+        1,
+        "dragging the handle creates a navigation reaction"
+    );
+    assert_eq!(reactions[0].trigger, Trigger::OnClick);
+    assert_eq!(reactions[0].action, Action::Navigate { to: F });
+    assert_eq!(tab.history.undo_len(), depth + 1);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    h.run_steps(3);
+    assert!(reactions_of(&h.state().tabs[0].doc, A).unwrap().is_empty());
+}
+
+#[test]
 fn a_frame_starts_a_flow_and_scrolls() {
     let mut h = harness();
     let (_, _, F) = layout(&mut h);
@@ -155,6 +203,7 @@ fn interactions_the_panel_cannot_say_are_shown_and_kept() {
     tab.history.execute(doc, txn).unwrap();
     h.run_steps(3);
     assert!(h.query_by_label("Add interaction").is_none(), "no editing");
+    assert!(h.query_by_label("Drag prototype connection").is_none());
     assert!(h.query_by_label_contains("cannot edit").is_some());
     let kept = h.state().tabs[0]
         .doc
