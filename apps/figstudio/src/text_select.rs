@@ -11,6 +11,17 @@ pub struct Selection {
     pub head: usize,
 }
 
+impl Selection {
+    pub(crate) fn bounded(self, text: &str) -> Self {
+        let boundary = |i: usize| text.floor_char_boundary(i.min(text.len()));
+        Self {
+            anchor: boundary(self.anchor),
+            head: boundary(self.head),
+            ..self
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Glyph {
     index: usize,
