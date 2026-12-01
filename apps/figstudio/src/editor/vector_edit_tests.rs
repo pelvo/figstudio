@@ -77,11 +77,74 @@ fn the_pen_makes_a_stroked_vector_with_mirrored_handles() {
         (3, 3, 1)
     );
     let b = figstudio_render::node_bounds(&tab.doc, id).unwrap();
-    assert_eq!((b.x0, b.y0), (100.0, 100.0));
+    // The closing segment has x(t) = 150 - 180t² + 130t³, with its minimum at 12/13.
+    let t = 12.0_f64 / 13.0;
+    let min_x = 150.0 - 180.0 * t.powi(2) + 130.0 * t.powi(3);
+    assert!((b.x0 - min_x).abs() < 1e-3 && (b.y0 - 100.0).abs() < 1e-3);
     assert!(tab.reset_tool_to_select, "the toolbar goes back to Select");
     // One undo removes the whole path.
     crate::editor::undo_tab(&mut tab).unwrap();
     assert!(tab.doc.node(id).is_none());
+}
+
+#[test]
+fn pen_layer_bounds_include_curve_extrema_between_vertices() {
+    let mut tab = tab();
+    tab.pen = Some(PenPath {
+        points: vec![
+            (pos2(100.0, 100.0), vec2(0.0, -80.0)),
+            (pos2(200.0, 100.0), Vec2::ZERO),
+        ],
+        ..Default::default()
+    });
+    let undo_depth = tab.history.undo_len();
+    finish_pen(&mut tab, false);
+    let id = tab.selection.expect("drawn vector");
+    let data = &tab.doc.node(id).unwrap().data;
+    let tf = figstudio_render::absolute_transform(&tab.doc, id);
+    let origin = tf * Point::ZERO;
+    let height = 80.0 * 4.0 / 9.0;
+    assert!(
+        (origin.y - (100.0 - height)).abs() < 1e-3,
+        "Pen layer starts at the curve's top"
+    );
+    let (w, h) = figstudio_fig::edit::space::size(data);
+    assert!((w - 100.0).abs() < 1e-3 && (h - height).abs() < 1e-3);
+    let (net, scale) = figstudio_fig::edit::outline::network(&tab.doc, data).unwrap();
+    let tf = tf * scale;
+    for (vertex, expected) in net
+        .vertices
+        .iter()
+        .zip([Point::new(100.0, 100.0), Point::new(200.0, 100.0)])
+    {
+        let page = tf * Point::new(f64::from(vertex.x), f64::from(vertex.y));
+        assert!(page.distance(expected) < 1e-3);
+    }
+    assert_eq!(tab.history.undo_len(), undo_depth + 1);
+    crate::editor::undo_tab(&mut tab).unwrap();
+    assert!(tab.doc.node(id).is_none());
+}
+
+#[test]
+fn rejecting_an_invalid_pen_curve_leaves_no_empty_layer() {
+    let mut tab = tab();
+    let nodes = tab.doc.nodes.len();
+    let depth = tab.history.undo_len();
+    tab.pen = Some(PenPath {
+        points: vec![
+            (pos2(0.0, 0.0), vec2(f32::NAN, 0.0)),
+            (pos2(100.0, 100.0), Vec2::ZERO),
+        ],
+        ..Default::default()
+    });
+    finish_pen(&mut tab, false);
+    assert_eq!(
+        tab.doc.nodes.len(),
+        nodes,
+        "a rejected Pen curve leaves no empty layer"
+    );
+    assert_eq!(tab.history.undo_len(), depth);
+    assert!(tab.pending_edit_error.is_some());
 }
 
 #[test]

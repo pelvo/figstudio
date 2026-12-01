@@ -503,3 +503,12 @@ Engine first (E0–E3), then the controls (U1–U8). Stacked on PR #90 (`feat/ed
   tests and the full Rust 1.99.0 gate passed. All ten fixture renders were inspected.
 - In the macOS release app, Option-drag curved the edges around the anchored tip. One
   Command-Z restored the straight edges. Endpoint and junction cases were checked in tests.
+
+### 2026-12-01T140200Z editing-engine-pen-curve-bounds
+- New Pen paths fit the actual curve extrema. Rebasing the network keeps the vertices in
+  the same page positions. Creating and styling the path is one atomic undo entry.
+- The old code missed the curve origin and could leave an empty layer after a rejected path.
+  Both cases failed before the fix. The closed-curve regression now checks the calculated
+  cubic minimum. All 13 focused vector tests and the full Rust 1.99.0 gate passed.
+- All ten public fixture renders were inspected. In the macOS release app, a new open path's
+  box reached the curve between the endpoints. One Command-Z removed the entire path.
