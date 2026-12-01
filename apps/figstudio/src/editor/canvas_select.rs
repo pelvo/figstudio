@@ -691,7 +691,23 @@ pub(super) fn drag_tick(
             if state.is_none() && distance <= if *inside { click_dist } else { 2.0 } {
                 return true;
             }
-            let rect = resize_box(&tab.doc, layers, *handle, dx, dy, modifiers.shift);
+            let scale = if modifiers.alt { 2.0 } else { 1.0 };
+            let mut rect = resize_box(
+                &tab.doc,
+                layers,
+                *handle,
+                dx * scale,
+                dy * scale,
+                modifiers.shift,
+            );
+            if modifiers.alt {
+                let centre = if let [layer] = layers.as_slice() {
+                    Point::new(layer.w * 0.5, layer.h * 0.5)
+                } else {
+                    union(layers).unwrap_or_default().center()
+                };
+                rect = KRect::from_center_size(centre, rect.size());
+            }
             let size = (rect.x0, rect.y0, rect.x1, rect.y1);
             if *last_box == Some(size) {
                 return true;

@@ -378,3 +378,12 @@ Engine first (E0–E3), then the controls (U1–U8). Stacked on PR #90 (`feat/ed
   community fixtures were rendered at quarter scale.
 - Not verified: the 20 replayed commits were not built or tested one by one; only the final
   head was. No real-window pass was done after the rebase.
+
+### 2026-12-01T021512Z editing-engine-centred-resize
+- Alt-resize keeps the starting centre for a single layer or a multi-selection. Shift and
+  the single-layer aspect lock still constrain proportions. Both new gesture tests failed
+  on the rebased app and passed after the change. All 22 focused canvas tests passed.
+- In the macOS release app, an Option-drag widened a test rectangle from 180 to 205 while
+  its centre stayed at (190, 170). One Command-Z restored its original position and size.
+  Multi-selection with Shift was checked in the gesture harness. The full repository gate
+  passed on Rust 1.99.0, and all ten public fixture renders were inspected.
