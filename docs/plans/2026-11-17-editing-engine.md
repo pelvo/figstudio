@@ -408,3 +408,13 @@ Engine first (E0–E3), then the controls (U1–U8). Stacked on PR #90 (`feat/ed
 - In the macOS release app, the dropped instance appeared under the rotated nested frame in
   the canvas accessibility tree. One Command-Z removed the instance. The live check covered
   a regular frame. Placement in Auto Layout uses the existing layout solver.
+
+### 2026-12-01T034151Z editing-engine-layers-autoscroll
+- Holding a dragged row near either vertical edge scrolls the Layers list. The speed follows
+  the pointer’s distance into the edge zone. Releasing outside the viewport cancels the drop.
+- The Layers gesture test failed before the change and now checks both edges and an unchanged
+  document revision after the outside release. All 12 focused Layers tests and the full gate
+  passed on Rust 1.99.0.
+- In the macOS release app, dragging near the bottom scrolled the 48-row fixture down and
+  dragging near the top returned it to the start. Both releases were outside the list. The
+  accessibility tree kept all rows in their original order and no undo entry appeared.
