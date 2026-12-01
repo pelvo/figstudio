@@ -615,20 +615,123 @@ fn to_range(doc: &figstudio_fig::Document, op: EditOp, start: usize, end: usize)
     })
 }
 
+#[derive(Clone, Copy)]
+struct TextRun<'a> {
+    layer: &'a Val,
+    style: Option<&'a Val>,
+}
+
+impl<'a> TextRun<'a> {
+    fn field(self, name: &str) -> Option<&'a Val> {
+        self.style
+            .and_then(|s| s.get(name))
+            .or_else(|| self.layer.get(name))
+    }
+
+    fn font(self, name: &str) -> String {
+        let path = ["fontName", name];
+        self.style
+            .and_then(|s| s.path(&path))
+            .or_else(|| self.layer.path(&path))
+            .and_then(Val::as_str)
+            .unwrap_or("")
+            .to_owned()
+    }
+
+    fn size(self) -> f64 {
+        self.field("fontSize")
+            .and_then(Val::as_f32)
+            .map_or(12.0, f64::from)
+    }
+}
+
+fn shared_run_value<T: PartialEq>(
+    runs: &[TextRun<'_>],
+    read: impl Fn(TextRun<'_>) -> T,
+) -> Option<T> {
+    let mut values = runs.iter().copied().map(read);
+    let first = values.next()?;
+    values.all(|value| value == first).then_some(first)
+}
+
 fn text(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
+    let range = crate::text_edit::utf16_range(tab).filter(|(target, _, _)| ids == [*target]);
+    ui.push_id(("text-range", range), |ui| text_fields(ui, tab, ids, range));
+}
+
+fn text_fields(ui: &mut Ui, tab: &mut Tab, ids: &[Guid], range: Option<(Guid, usize, usize)>) {
+    let runs: Vec<_> = if let Some((target, start, end)) = range
+        && let Some(node) = tab.doc.node(target)
+    {
+        crate::text_edit::range_styles(&node.data, start, end)
+            .map(|style| TextRun {
+                layer: &node.data,
+                style,
+            })
+            .collect()
+    } else {
+        ids.iter()
+            .filter_map(|id| tab.doc.node(*id))
+            .map(|node| TextRun {
+                layer: &node.data,
+                style: None,
+            })
+            .collect()
+    };
+    let family = shared_run_value(&runs, |run| run.font("family"));
+    let style = shared_run_value(&runs, |run| run.font("style"));
+    let size = shared(&runs.iter().map(|run| run.size()).collect::<Vec<_>>());
+    // In pixels; Figma's Auto (100%) is -1, shown empty with an "Auto" hint.
+    let line = shared(
+        &runs
+            .iter()
+            .map(|run| {
+                let value = run.field("lineHeight");
+                match (
+                    value.and_then(|v| v.text("units")),
+                    value.and_then(|v| v.num("value")).map(f64::from),
+                ) {
+                    (Some("PIXELS"), Some(v)) => v,
+                    (Some("PERCENT"), Some(v)) if v != 100.0 => v / 100.0 * run.size(),
+                    (Some("RAW"), Some(v)) if v != 1.0 => v * run.size(),
+                    _ => -1.0,
+                }
+            })
+            .collect::<Vec<_>>(),
+    );
+    let spacing = shared(
+        &runs
+            .iter()
+            .map(|run| {
+                let value = run.field("letterSpacing");
+                let amount = value.and_then(|v| v.num("value")).map_or(0.0, f64::from);
+                if range.is_none() {
+                    return amount;
+                }
+                // Range edits in `to_range` convert the field's percentage using the layer size.
+                let pixels = if value.and_then(|v| v.text("units")) == Some("PERCENT") {
+                    amount / 100.0 * run.size()
+                } else {
+                    amount
+                };
+                let layer_size = run.layer.num("fontSize").map_or(12.0, f64::from).max(1.0);
+                pixels / layer_size * 100.0
+            })
+            .collect::<Vec<_>>(),
+    );
+    let deco = shared_run_value(&runs, |run| {
+        run.field("textDecoration")
+            .and_then(Val::as_str)
+            .unwrap_or("NONE")
+            .to_owned()
+    });
+    let case = shared_run_value(&runs, |run| {
+        run.field("textCase")
+            .and_then(Val::as_str)
+            .unwrap_or("ORIGINAL")
+            .to_owned()
+    });
     section(ui, "Text", |ui| {
-        let family = same(tab, ids, |d| {
-            d.path(&["fontName", "family"])
-                .and_then(Val::as_str)
-                .unwrap_or("")
-                .to_string()
-        });
-        let style = same(tab, ids, |d| {
-            d.path(&["fontName", "style"])
-                .and_then(Val::as_str)
-                .unwrap_or("")
-                .to_string()
-        });
         for (label, value, is_family) in [("Font", family, true), ("Font style", style, false)] {
             let id = ui.make_persistent_id(("design-font", label));
             let shown = value.clone().unwrap_or_default();
@@ -667,26 +770,6 @@ fn text(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
                 });
             }
         }
-        let size = nums(tab, ids, |d| d.num("fontSize").map_or(12.0, f64::from));
-        // In pixels; Figma's Auto (100%) is -1, shown empty with an "Auto" hint.
-        let line = nums(tab, ids, |d| {
-            let size = d.num("fontSize").map_or(12.0, f64::from);
-            let v = d
-                .path(&["lineHeight", "value"])
-                .and_then(Val::as_f32)
-                .map(f64::from);
-            match (d.path(&["lineHeight", "units"]).and_then(Val::as_str), v) {
-                (Some("PIXELS"), Some(v)) => v,
-                (Some("PERCENT"), Some(v)) if v != 100.0 => v / 100.0 * size,
-                (Some("RAW"), Some(v)) if v != 1.0 => v * size,
-                _ => -1.0,
-            }
-        });
-        let spacing = nums(tab, ids, |d| {
-            d.path(&["letterSpacing", "value"])
-                .and_then(Val::as_f32)
-                .map_or(0.0, f64::from)
-        });
         ui.horizontal(|ui| {
             if let Some(v) = num_field(ui, "Aa", "Font size", size, 0.5, 36.0) {
                 each_text(tab, ids, "Font size", Some("design:font-size"), |id| {
@@ -784,9 +867,6 @@ fn text(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
                     })
                 });
             }
-            let deco = same(tab, ids, |d| {
-                d.text("textDecoration").unwrap_or("NONE").to_string()
-            });
             let decos = [
                 ("NONE", "No line"),
                 ("UNDERLINE", "Underline"),
@@ -801,9 +881,6 @@ fn text(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
                     })
                 });
             }
-        });
-        let case = same(tab, ids, |d| {
-            d.text("textCase").unwrap_or("ORIGINAL").to_string()
         });
         let cases = [
             ("ORIGINAL", "As typed"),

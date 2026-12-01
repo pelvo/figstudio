@@ -194,6 +194,33 @@ fn replace(tab: &mut Tab, id: Guid, text: &str, lo: usize, hi: usize, insert: &s
     }
 }
 
+/// The distinct run overrides in a UTF-16 range. Unstyled or unresolved runs yield `None`.
+pub(crate) fn range_styles(
+    data: &figstudio_fig::Val,
+    start: usize,
+    end: usize,
+) -> impl Iterator<Item = Option<&figstudio_fig::Val>> {
+    use figstudio_fig::Val;
+
+    let ids = data
+        .path(&["textData", "characterStyleIDs"])
+        .map_or(&[][..], Val::items);
+    let table = data
+        .path(&["textData", "styleOverrideTable"])
+        .map_or(&[][..], Val::items);
+    let mut seen = std::collections::HashSet::new();
+    ids[start.min(ids.len())..end.min(ids.len())]
+        .iter()
+        .map(|v| v.as_u32().unwrap_or(0))
+        .chain((end > ids.len()).then_some(0))
+        .filter(move |id| seen.insert(*id))
+        .map(move |id| {
+            table
+                .iter()
+                .find(|entry| id != 0 && entry.get("styleID").and_then(Val::as_u32) == Some(id))
+        })
+}
+
 /// The range being edited in UTF-16 units, for styling part of the text from the panel.
 pub(crate) fn utf16_range(tab: &Tab) -> Option<(Guid, usize, usize)> {
     let sel = editing(tab)?;

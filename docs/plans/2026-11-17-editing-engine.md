@@ -465,3 +465,12 @@ Engine first (E0–E3), then the controls (U1–U8). Stacked on PR #90 (`feat/ed
   text and Design-focused tests and the full Rust 1.99.0 gate passed.
 - In the macOS release app, using the picker coloured only the selected word. One Command-Z
   restored its original colour. The hex field was verified in the app harness.
+
+### 2026-12-01T055548Z editing-engine-selected-run-typography
+- The Text panel reads run-capable typography from the selected characters. Font family,
+  style, size, line height, letter spacing, decoration and case show Mixed by property when
+  values differ. Alignment, resizing and text content still read from the layer.
+- The baseline showed the layer size instead of the selected run size. All 36 focused tests
+  and the full Rust 1.99.0 gate passed. Invalid or missing run IDs fall back to layer values.
+- In the macOS release app, layer selection showed Regular and 28. The styled word showed
+  Bold, size 40 and line height 50. Selecting both words showed Mixed for all three fields.
