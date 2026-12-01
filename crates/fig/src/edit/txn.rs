@@ -393,6 +393,7 @@ impl Document {
         let mut staged_index = self.index.clone();
         let mut hierarchy_touched: HashSet<Guid> = HashSet::new();
         let mut parent_touched: HashSet<Guid> = HashSet::new();
+        let mut deleted_ids: HashSet<Guid> = HashSet::new();
         let mut dirty = Dirty::default();
         let mut inv_patches: Vec<(Guid, NodePatch)> = Vec::with_capacity(txn.patches.len());
 
@@ -495,6 +496,7 @@ impl Document {
                 NodePatch::Delete => {
                     let idx = staged_index[id];
                     let removed = staged_nodes.remove(idx);
+                    deleted_ids.insert(*id);
                     rebuild_index(&staged_nodes, &mut staged_index);
                     inv_patches.push((
                         *id,
@@ -507,9 +509,7 @@ impl Document {
             }
         }
 
-        // Reject dangling children pointing to deleted parents? Wait: in Figma if a subtree is
-        // deleted, all descendants should be deleted in the same Txn, or orphaned nodes must not
-        // form cycles. Verify cycle-freedom using the same check as `Document::set_nodes`.
+        // Verify cycle-freedom and hierarchy integrity before committing staged state.
         crate::doc::check_parent_links(&staged_nodes, &staged_index)?;
         if matches!(floats, FloatPolicy::FiniteF32) {
             check_page_hierarchy(
@@ -517,6 +517,7 @@ impl Document {
                 &staged_index,
                 &hierarchy_touched,
                 &parent_touched,
+                &deleted_ids,
             )?;
         }
 
@@ -594,7 +595,21 @@ fn check_page_hierarchy(
     index: &HashMap<Guid, usize>,
     touched: &HashSet<Guid>,
     parent_touched: &HashSet<Guid>,
+    deleted_ids: &HashSet<Guid>,
 ) -> Result<(), FigError> {
+    if !deleted_ids.is_empty() {
+        for node in nodes {
+            if let Some(pid) = node.parent
+                && deleted_ids.contains(&pid)
+                && !index.contains_key(&pid)
+            {
+                return Err(FigError::malformed(format!(
+                    "node {}: parent {pid} was deleted without deleting or reparenting its children",
+                    node.id
+                )));
+            }
+        }
+    }
     if touched.is_empty() {
         return Ok(());
     }
@@ -644,7 +659,22 @@ fn check_page_hierarchy(
                         "node {id}: {other} cannot be parented directly under DOCUMENT"
                     )));
                 }
+                if other == "TEXT"
+                    && let Some(bad_child) = nodes.iter().find(|c| c.parent == Some(id))
+                {
+                    return Err(FigError::malformed(format!(
+                        "node {id}: TEXT node cannot have child {}",
+                        bad_child.id
+                    )));
+                }
                 if parent_touched.contains(&id) {
+                    if let Some(pid) = node.parent
+                        && index.get(&pid).is_some_and(|&pi| nodes[pi].kind == "TEXT")
+                    {
+                        return Err(FigError::malformed(format!(
+                            "node {id}: cannot parent {other} under TEXT node {pid}"
+                        )));
+                    }
                     // Cycles have already been rejected. Check shared ancestors once per batch.
                     let mut ancestor = node;
                     while reachable.insert(ancestor.id) {

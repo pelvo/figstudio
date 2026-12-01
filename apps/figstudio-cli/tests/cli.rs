@@ -558,3 +558,70 @@ fn clip_decode_rejects_invalid_image_free_canvas_without_overwriting_output() {
         "invalid image-free clip decode must not overwrite existing output"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn clip_decode_preserves_existing_output_when_write_fails() {
+    let dir = TempDir::new();
+    let doc = Document::open(FIXTURE).unwrap();
+    let page = doc.pages[0];
+    let node = doc.children(page)[0];
+
+    let html_path = dir.file("valid.html");
+    assert_success(cli(&[
+        "clip",
+        FIXTURE,
+        "--node",
+        &node.to_string(),
+        "-o",
+        html_path.to_str().unwrap(),
+    ]));
+    let payload =
+        figstudio_fig::clipboard::decode_clipboard_html(&fs::read_to_string(&html_path).unwrap())
+            .unwrap();
+    assert!(
+        payload.kiwi_bytes.len() > 1024,
+        "expected decoded clip payload > 1024 bytes, got {}",
+        payload.kiwi_bytes.len()
+    );
+
+    let out_fig = dir.file("existing.fig");
+    let sentinel = b"keep-existing-output-untouched";
+    fs::write(&out_fig, sentinel).unwrap();
+
+    // Limit file writes to 1 block (512 or 1024 bytes) while ignoring SIGXFSZ so `write` returns
+    // EFBIG cleanly; atomic temp+sync+rename must fail without truncating `existing.fig`.
+    let output = Command::new("sh")
+        .args([
+            "-c",
+            "trap '' XFSZ; ulimit -f 1; exec \"$@\"",
+            "--",
+            env!("CARGO_BIN_EXE_figstudio-cli"),
+            "clip",
+            html_path.to_str().unwrap(),
+            "-o",
+            out_fig.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !output.status.success(),
+        "expected clip decode to fail under RLIMIT_FSIZE, stdout={} stderr={}",
+        text(&output.stdout),
+        text(&output.stderr)
+    );
+    assert_eq!(
+        fs::read(&out_fig).unwrap(),
+        sentinel,
+        "failed write during clip decode must preserve existing output file intact"
+    );
+    let leftovers: Vec<_> = fs::read_dir(&dir.0)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().contains(".saving"))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "failed clip decode must clean up staged temp files: {leftovers:?}"
+    );
+}

@@ -83,6 +83,7 @@ fn compute_auto_layout_inner(
             MAX_WRAP_LAYOUT_PASSES
         };
 
+        let mut converged = true;
         for pass in 0..max_passes {
             if pass > 0 {
                 for &id in &preorder {
@@ -120,8 +121,15 @@ fn compute_auto_layout_inner(
                 }
             }
             if !changed {
+                converged = true;
                 break;
             }
+            converged = false;
+        }
+        if !converged {
+            return Err(FigError::malformed(format!(
+                "auto-layout WRAP solve under {root} did not converge within {max_passes} passes"
+            )));
         }
         if strict_baseline {
             for &id in &preorder {
@@ -168,8 +176,10 @@ pub fn append_auto_layout_patches(
 
 /// Fallible Auto-Layout patch builder: fails closed atomically (leaving `txn` untouched) if
 /// Auto-Layout computes a size change on a `BOOLEAN_OPERATION` child whose derived geometry
-/// cannot yet be rescaled, or encounters an unsupported `BASELINE` alignment (non-horizontal
-/// stack or a `TEXT` flow child without stored `derivedTextData.baselines`).
+/// cannot yet be rescaled, encounters an unsupported `BASELINE` alignment (non-horizontal
+/// stack, a `TEXT` flow child without stored `derivedTextData.baselines`, or a baseline-aligned
+/// `TEXT` child whose size would change and clear `derivedTextData`), or fails to converge a
+/// nested `WRAP` fixed-point solve.
 pub fn try_append_auto_layout_patches(
     doc: &Document,
     scope_root: Option<Guid>,
@@ -184,9 +194,8 @@ pub fn try_append_auto_layout_patches(
         if u.size_changed {
             require_finite_f32(u.width, "auto-layout width")?;
             require_finite_f32(u.height, "auto-layout height")?;
-            if doc
-                .node(u.id)
-                .is_some_and(|n| n.kind == "BOOLEAN_OPERATION")
+            if let Some(node) = doc.node(u.id)
+                && node.kind == "BOOLEAN_OPERATION"
             {
                 return Err(FigError::malformed(format!(
                     "cannot resize BOOLEAN_OPERATION {} during Auto-Layout: derived boolean geometry cannot be resized without operand scaling",
@@ -287,26 +296,19 @@ fn is_hug(val: Option<&str>) -> bool {
 }
 
 fn primary_is_hug(data: &Val, mode: AxisMode) -> bool {
-    is_hug(data.text("stackPrimarySizing")).or_else_bool(|| match mode {
-        AxisMode::Horizontal | AxisMode::Grid => is_hug(data.text("stackWidth")),
-        AxisMode::Vertical => is_hug(data.text("stackHeight")),
-    })
+    let sizing = data.text("stackPrimarySizing").or_else(|| match mode {
+        AxisMode::Horizontal | AxisMode::Grid => data.text("stackWidth"),
+        AxisMode::Vertical => data.text("stackHeight"),
+    });
+    is_hug(sizing)
 }
 
 fn counter_is_hug(data: &Val, mode: AxisMode) -> bool {
-    is_hug(data.text("stackCounterSizing")).or_else_bool(|| match mode {
-        AxisMode::Horizontal | AxisMode::Grid => is_hug(data.text("stackHeight")),
-        AxisMode::Vertical => is_hug(data.text("stackWidth")),
-    })
-}
-
-trait BoolExt {
-    fn or_else_bool(self, f: impl FnOnce() -> bool) -> bool;
-}
-impl BoolExt for bool {
-    fn or_else_bool(self, f: impl FnOnce() -> bool) -> bool {
-        if self { true } else { f() }
-    }
+    let sizing = data.text("stackCounterSizing").or_else(|| match mode {
+        AxisMode::Horizontal | AxisMode::Grid => data.text("stackHeight"),
+        AxisMode::Vertical => data.text("stackWidth"),
+    });
+    is_hug(sizing)
 }
 
 fn padding_of(data: &Val) -> Padding {
@@ -420,10 +422,7 @@ fn is_wrapped_counter_hug(doc: &Document, id: Guid) -> Option<AxisMode> {
     if !matches!(mode, AxisMode::Horizontal | AxisMode::Vertical) {
         return None;
     }
-    if node.data.text("stackWrap") == Some("WRAP")
-        && !primary_is_hug(&node.data, mode)
-        && counter_is_hug(&node.data, mode)
-    {
+    if node.data.text("stackWrap") == Some("WRAP") && counter_is_hug(&node.data, mode) {
         Some(mode)
     } else {
         None
@@ -539,19 +538,13 @@ fn measure_node(
 
     let pad = padding_of(&node.data);
     let kids = flow_children(doc, id);
+    let (hug_w, hug_h) = match mode {
+        AxisMode::Horizontal | AxisMode::Grid => (hug_p, hug_c),
+        AxisMode::Vertical => (hug_c, hug_p),
+    };
     if kids.is_empty() {
-        let nw = if (mode == AxisMode::Horizontal && hug_p) || (mode == AxisMode::Vertical && hug_c)
-        {
-            pad.left + pad.right
-        } else {
-            cur_w
-        };
-        let nh = if (mode == AxisMode::Vertical && hug_p) || (mode == AxisMode::Horizontal && hug_c)
-        {
-            pad.top + pad.bottom
-        } else {
-            cur_h
-        };
+        let nw = if hug_w { pad.left + pad.right } else { cur_w };
+        let nh = if hug_h { pad.top + pad.bottom } else { cur_h };
         sizes.insert(id, clamp_min_max(&node.data, nw, nh));
         return;
     }
@@ -560,36 +553,48 @@ fn measure_node(
         AxisMode::Horizontal | AxisMode::Vertical => {
             let horiz = mode == AxisMode::Horizontal;
             let gap = f64::from(node.data.num("stackSpacing").unwrap_or(0.0));
-            let wrap = node.data.text("stackWrap") == Some("WRAP") && !hug_p;
+            let is_wrap = node.data.text("stackWrap") == Some("WRAP");
             let c_gap = f64::from(node.data.num("stackCounterSpacing").unwrap_or(gap as f32));
             let counter_align = counter_align_of(&node.data);
-            let eff_p =
-                assigned_primary
-                    .get(&id)
-                    .copied()
-                    .unwrap_or(if horiz { cur_w } else { cur_h });
-            let avail_p = if horiz {
-                (eff_p - pad.left - pad.right).max(0.0)
+            let pad_p = if horiz {
+                pad.left + pad.right
             } else {
-                (eff_p - pad.top - pad.bottom).max(0.0)
+                pad.top + pad.bottom
+            };
+            let pad_c = if horiz {
+                pad.top + pad.bottom
+            } else {
+                pad.left + pad.right
             };
 
-            let lines = split_wrap_lines(&kids, sizes, horiz, gap, wrap, avail_p);
-            let mut max_line_p = 0.0_f64;
+            let raw_p = if hug_p {
+                let kids_p: f64 = kids
+                    .iter()
+                    .map(|cid| {
+                        let (cw, ch) = sizes[cid];
+                        if horiz { cw } else { ch }
+                    })
+                    .sum();
+                pad_p + kids_p + gap * kids.len().saturating_sub(1) as f64
+            } else if horiz {
+                cur_w
+            } else {
+                cur_h
+            };
+            let clamped_p = if horiz {
+                clamp_min_max(&node.data, raw_p, cur_h).0
+            } else {
+                clamp_min_max(&node.data, cur_w, raw_p).1
+            };
+            let eff_p = assigned_primary.get(&id).copied().unwrap_or(clamped_p);
+            let avail_p = (eff_p - pad_p).max(0.0);
+
+            let lines = split_wrap_lines(&kids, sizes, horiz, gap, is_wrap, avail_p);
             let mut total_c = 0.0_f64;
             for (li, line) in lines.iter().enumerate() {
                 if li > 0 {
                     total_c += c_gap;
                 }
-                let mut lp = 0.0;
-                for (i, &cid) in line.iter().enumerate() {
-                    if i > 0 {
-                        lp += gap;
-                    }
-                    let (cw, ch) = sizes[&cid];
-                    lp += if horiz { cw } else { ch };
-                }
-                max_line_p = max_line_p.max(lp);
                 total_c += line_natural_counter_size(doc, line, sizes, horiz, counter_align);
             }
 
@@ -597,17 +602,17 @@ fn measure_node(
             let mut nh = cur_h;
             if horiz {
                 if hug_p {
-                    nw = pad.left + max_line_p + pad.right;
+                    nw = clamped_p;
                 }
                 if hug_c {
-                    nh = pad.top + total_c + pad.bottom;
+                    nh = pad_c + total_c;
                 }
             } else {
                 if hug_p {
-                    nh = pad.top + max_line_p + pad.bottom;
+                    nh = clamped_p;
                 }
                 if hug_c {
-                    nw = pad.left + total_c + pad.right;
+                    nw = pad_c + total_c;
                 }
             }
             sizes.insert(id, clamp_min_max(&node.data, nw, nh));
@@ -910,6 +915,7 @@ fn split_wrap_lines(
     if !wrap || kids.is_empty() {
         return vec![kids.to_vec()];
     }
+    let avail_p = avail_p.max(0.0);
     let mut lines: Vec<Vec<Guid>> = Vec::new();
     let mut cur: Vec<Guid> = Vec::new();
     let mut cur_len = 0.0;

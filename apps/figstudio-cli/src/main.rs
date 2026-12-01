@@ -351,7 +351,7 @@ fn run(args: Args) -> Result<()> {
             doc.images.extend(decoded.images);
             doc.to_bytes()?
         };
-        std::fs::write(&out, &out_bytes)?;
+        write_bytes_atomic(&out, &out_bytes)?;
         println!(
             "{} ({} bytes, pasteID={})",
             out.display(),
@@ -682,6 +682,68 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Publishes `bytes` to `path` via a same-directory temporary file, `sync_all`, and `rename`,
+/// so a write failure never truncates or destroys an existing destination file.
+fn write_bytes_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let base = path
+        .file_name()
+        .map_or_else(|| "figstudio".into(), |n| n.to_os_string());
+    let mut created = None;
+    let mut last_err = None;
+    for _ in 0..16 {
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let mut name = base.clone();
+        name.push(format!(".{}.{n}.saving", std::process::id()));
+        let tmp = path.with_file_name(name);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(file) => {
+                created = Some((tmp, file));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last_err = Some(e),
+            Err(e) => return Err(anyhow!("{}: {e}", tmp.display())),
+        }
+    }
+    let Some((tmp, mut file)) = created else {
+        return match last_err {
+            Some(e) => Err(anyhow!(
+                "{}: cannot create a temporary file: {e}",
+                path.display()
+            )),
+            None => bail!(
+                "{}: cannot create a temporary file: name clash",
+                path.display()
+            ),
+        };
+    };
+
+    let written = file
+        .write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(|e| anyhow!("{}: {e}", tmp.display()));
+    drop(file);
+    let result = written.and_then(|()| {
+        if let Ok(meta) = std::fs::symlink_metadata(path)
+            && !meta.file_type().is_symlink()
+        {
+            let _ = std::fs::set_permissions(&tmp, meta.permissions());
+        }
+        std::fs::rename(&tmp, path).map_err(|e| anyhow!("{}: {e}", path.display()))
+    });
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
 }
 
 /// The motion export an output file name asks for (`.mp4`, `.webm`, `.gif`, `.zip`).
