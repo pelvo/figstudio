@@ -213,7 +213,6 @@ pub fn layers(ui: &mut Ui, tab: &mut Tab, filter: &str) {
                         );
                     }
                 }
-                crate::layers_edit::drag_rows(ui, tab, &pass.rows);
             } else {
                 let mut shown = 0;
                 search(ui, tab, &doc, tab.page, &filter, &mut shown, &mut pass);
@@ -225,6 +224,7 @@ pub fn layers(ui: &mut Ui, tab: &mut Tab, filter: &str) {
                     });
                 }
             }
+            crate::layers_edit::drag_rows(ui, tab, &pass.rows, filter.is_empty());
             crate::layers_edit::finish_selection(tab, &pass);
         });
     tab.reveal = None;
@@ -260,7 +260,7 @@ fn search(
 }
 
 /// One layer row: chevron (when `tree` and it has children), type icon, name, and the eye
-/// and lock buttons. In the tree, rows drag to reorder and reparent.
+/// and lock buttons. Rows drag to reorder and reparent in both views.
 fn row(
     ui: &mut Ui,
     tab: &mut Tab,
@@ -278,13 +278,10 @@ fn row(
     let hidden = node.data.flag("visible") == Some(false);
     let name = display_name(node);
 
-    let sense = if tree {
-        Sense::click_and_drag()
-    } else {
-        Sense::click()
-    };
-    let (rect, response) =
-        ui.allocate_exact_size(vec2(ui.available_width().max(180.0), ROW), sense);
+    let (rect, response) = ui.allocate_exact_size(
+        vec2(ui.available_width().max(180.0), ROW),
+        Sense::click_and_drag(),
+    );
     pass.rows.push(crate::layers_edit::Row { id, depth, rect });
     response.widget_info(|| {
         egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, &name)
