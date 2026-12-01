@@ -191,6 +191,36 @@ fn a_move_snaps_to_a_neighbour_edge_unless_snapping_is_off() {
 }
 
 #[test]
+fn resize_snaps_the_dragged_edge_and_can_be_bypassed() {
+    let mut h = harness();
+    let (A, _, _) = layout(&mut h);
+    h.state_mut().tabs[0].select(Some(A));
+    h.run_steps(2);
+    let from = (60.0, 20.0);
+    let to = (99.0, 20.0);
+    gesture(&mut h, from, to, Modifiers::NONE);
+    assert_eq!((xy(&h, A), wh(&h, A)), ((0.0, 0.0), (100.0, 40.0)));
+    undo(&mut h);
+    assert_eq!(wh(&h, A), (60.0, 40.0));
+    gesture(&mut h, from, to, Modifiers::COMMAND);
+    assert_eq!(wh(&h, A), (99.0, 40.0));
+    undo(&mut h);
+    h.state_mut().prefs.snapping = false;
+    gesture(&mut h, from, to, Modifiers::NONE);
+    assert_eq!(wh(&h, A), (99.0, 40.0));
+}
+
+#[test]
+fn centred_resize_snaps_without_moving_its_centre() {
+    let mut h = harness();
+    let (A, _, _) = layout(&mut h);
+    h.state_mut().tabs[0].select(Some(A));
+    h.run_steps(2);
+    gesture(&mut h, (60.0, 20.0), (99.0, 20.0), Modifiers::ALT);
+    assert_eq!((xy(&h, A), wh(&h, A)), ((-40.0, 0.0), (140.0, 40.0)));
+}
+
+#[test]
 fn arrow_keys_nudge_by_one_and_shift_by_ten() {
     let mut h = harness();
     let (A, B, _) = layout(&mut h);

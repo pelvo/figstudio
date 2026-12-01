@@ -135,6 +135,50 @@ fn several_layers_rotate_about_their_shared_centre() {
 }
 
 #[test]
+fn resize_snaps_a_rotated_handle_along_its_axis() {
+    let original = KRect::new(0.0, 0.0, 60.0, 40.0);
+    let candidate = KRect::new(0.0, 0.0, 99.0, 40.0);
+    let axes = Affine::rotate(std::f64::consts::FRAC_PI_2);
+    let neighbours = [KRect::new(10.0, 100.0, 70.0, 140.0)];
+    let (resized, guides) = snap_resize(
+        candidate,
+        original,
+        axes,
+        Handle::E,
+        egui::Modifiers::NONE,
+        &neighbours,
+        5.0,
+    );
+    assert_eq!(resized.origin(), original.origin());
+    near(resized.width(), 100.0);
+    near(resized.height(), 40.0);
+    assert_eq!(guides.len(), 1);
+    assert!(!guides[0].vertical);
+    near(guides[0].at, 100.0);
+}
+
+#[test]
+fn resize_snaps_an_aspect_locked_corner_without_distorting_its_box() {
+    let original = KRect::new(0.0, 0.0, 60.0, 40.0);
+    let candidate = KRect::new(0.0, 0.0, 99.0, 66.0);
+    let neighbours = [KRect::new(100.0, 120.0, 160.0, 160.0)];
+    let (resized, guides) = snap_resize(
+        candidate,
+        original,
+        Affine::IDENTITY,
+        Handle::SE,
+        egui::Modifiers::SHIFT,
+        &neighbours,
+        5.0,
+    );
+    assert_eq!(resized.origin(), original.origin());
+    near(resized.width(), 100.0);
+    near(resized.width() / resized.height(), 1.5);
+    assert_eq!(guides.len(), 1);
+    assert!(guides[0].vertical);
+}
+
+#[test]
 fn the_selection_box_of_one_rotated_layer_is_its_own_turned_box() {
     let (mut doc, mut history, ids) = page_with(&[(0.0, 0.0, 100.0, 20.0)]);
     execute_edit_ops(

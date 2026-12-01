@@ -49,7 +49,7 @@ impl Handle {
         }
     }
 
-    fn local_dir(self) -> (f64, f64) {
+    pub(super) fn local_dir(self) -> (f64, f64) {
         match self {
             Self::NW => (-1.0, -1.0),
             Self::N => (0.0, -1.0),

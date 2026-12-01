@@ -387,3 +387,14 @@ Engine first (E0–E3), then the controls (U1–U8). Stacked on PR #90 (`feat/ed
   its centre stayed at (190, 170). One Command-Z restored its original position and size.
   Multi-selection with Shift was checked in the gesture harness. The full repository gate
   passed on Rust 1.99.0, and all ten public fixture renders were inspected.
+
+### 2026-12-01T030000Z editing-engine-resize-snapping
+- Resize handles snap to sibling and parent guides. The resize follows the handle's axes,
+  keeps the opposite edge or Alt centre anchored, and respects Shift and the aspect lock.
+  Command or Control bypasses snapping, as does the Canvas setting.
+- The two new gesture tests failed before the change. All 26 focused canvas tests passed,
+  including the rotated-handle and aspect tests. The full gate passed on Rust 1.99.0, and
+  all ten public fixture renders were inspected.
+- In the macOS release app, a rectangle at X 100 snapped to a neighbour at X 340, making
+  its width 240. One Command-Z restored width 180 at the same position. Live guide
+  pixels were not captured during the drag; guide coordinates were checked in tests.
