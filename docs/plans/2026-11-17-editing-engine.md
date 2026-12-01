@@ -398,3 +398,13 @@ Engine first (E0–E3), then the controls (U1–U8). Stacked on PR #90 (`feat/ed
 - In the macOS release app, a rectangle at X 100 snapped to a neighbour at X 340, making
   its width 240. One Command-Z restored width 180 at the same position. Live guide
   pixels were not captured during the drag; guide coordinates were checked in tests.
+
+### 2026-12-01T040000Z editing-engine-component-drop
+- Dragging a component from Assets places the instance in the deepest frame under the pointer.
+  The placement uses the frame’s local coordinates. Clicking an asset still places it on the page.
+- The app test reproduced placement on the page before the fix. It now checks the rotated
+  nested parent, the page-space centre, and one-step undo. All seven focused tests and the full
+  Rust 1.99.0 gate passed. All ten public fixture renders were inspected.
+- In the macOS release app, the dropped instance appeared under the rotated nested frame in
+  the canvas accessibility tree. One Command-Z removed the instance. The live check covered
+  a regular frame. Placement in Auto Layout uses the existing layout solver.

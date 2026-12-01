@@ -54,6 +54,87 @@ fn the_assets_tab_places_a_component_and_applies_a_style() {
 }
 
 #[test]
+fn dropping_an_asset_into_a_rotated_nested_frame_places_it_at_the_pointer() {
+    use figstudio_render::{absolute_transform, kurbo::Point};
+
+    let mut h = harness();
+    let page = ops(
+        &mut h,
+        &[EditOp::CreatePage {
+            id: None,
+            name: "Asset drop".into(),
+        }],
+    )[0];
+    let frame = |parent, x, y, width, height| EditOp::CreateShape {
+        id: None,
+        kind: "FRAME".into(),
+        parent,
+        name: None,
+        x,
+        y,
+        width,
+        height,
+        corner_radius: 0.0,
+        fill_hex: None,
+        count: None,
+        star_inner_scale: None,
+    };
+    let outer = ops(&mut h, &[frame(page, 0.0, 0.0, 500.0, 350.0)])[0];
+    let inner = ops(&mut h, &[frame(outer, 130.0, 80.0, 180.0, 140.0)])[0];
+    ops(
+        &mut h,
+        &[EditOp::Rotate {
+            target: inner,
+            degrees: 30.0,
+            pivot: Default::default(),
+        }],
+    );
+    h.state_mut().tabs[0].set_page(page);
+    h.state_mut().tabs[0].fit_pending = true;
+    h.run_steps(6);
+    show_assets(&mut h);
+    reveal(&mut h, "Place Component 1");
+    let from = h.get_by_label("Place Component 1").rect().center();
+    let tab = &h.state().tabs[0];
+    let at = absolute_transform(&tab.doc, inner) * Point::new(70.0, 60.0);
+    let to = tab.view.to_screen(
+        tab.canvas_rect.unwrap().min,
+        Pos2::new(at.x as f32, at.y as f32),
+    );
+    let before = tab.history.undo_len();
+
+    h.event(egui::Event::PointerMoved(from));
+    h.step();
+    press(&h, from, egui::PointerButton::Primary, true);
+    h.step();
+    for i in 1..=6 {
+        h.event(egui::Event::PointerMoved(
+            from + (to - from) * (i as f32 / 6.0),
+        ));
+        h.step();
+    }
+    press(&h, to, egui::PointerButton::Primary, false);
+    h.run_steps(3);
+
+    let tab = &mut h.state_mut().tabs[0];
+    let placed = tab.selection.expect("the dropped instance is selected");
+    let node = tab.doc.node(placed).unwrap();
+    assert_eq!(node.kind, "INSTANCE");
+    assert_eq!(node.parent, Some(inner));
+    assert!(
+        (figstudio_render::node_bounds(&tab.doc, placed)
+            .unwrap()
+            .center()
+            - at)
+            .hypot()
+            < 1.0
+    );
+    assert_eq!(tab.history.undo_len(), before + 1);
+    crate::editor::undo_tab(tab).unwrap();
+    assert!(tab.doc.node(placed).is_none());
+}
+
+#[test]
 fn the_variables_table_adds_a_collection_a_variable_and_edits_a_value() {
     let mut h = harness();
     show_assets(&mut h);

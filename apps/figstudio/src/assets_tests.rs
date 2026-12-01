@@ -95,7 +95,8 @@ fn the_index_lists_components_styles_and_variables_by_mode() {
 fn a_placed_component_is_centred_on_the_point_and_selected() {
     let mut tab = tab();
     let symbol = Guid(1, 37);
-    place(&mut tab, symbol, Pos2::new(500.0, 300.0));
+    let page = tab.page;
+    place(&mut tab, symbol, page, (500.0, 300.0));
     let id = tab.selection.expect("selected");
     let n = tab.doc.node(id).unwrap();
     assert_eq!(n.kind, "INSTANCE");

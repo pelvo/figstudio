@@ -204,20 +204,19 @@ pub fn assets(ui: &mut Ui, tab: &mut Tab, filter: &str) {
         });
 }
 
-/// Places an instance of `symbol` centred on page point `at`, on the current page, selected.
-pub(crate) fn place(tab: &mut Tab, symbol: Guid, at: Pos2) {
+/// Places and selects an instance centred on `at` in its parent's coordinates.
+fn place(tab: &mut Tab, symbol: Guid, parent: Guid, at: (f64, f64)) {
     let (w, h) = tab.doc.node(symbol).map_or((0.0, 0.0), |n| {
         let (_, _, w, h) = crate::editor::local_xywh(&n.data);
         (w, h)
     });
-    let page = tab.page;
     if let Ok(ids) = apply_tab_ops(
         tab,
         &[EditOp::InstantiateComponent {
             symbol,
-            parent: page,
-            x: (f64::from(at.x) - w / 2.0).round(),
-            y: (f64::from(at.y) - h / 2.0).round(),
+            parent,
+            x: (at.0 - w / 2.0).round(),
+            y: (at.1 - h / 2.0).round(),
         }],
         Some("Place component"),
         None,
@@ -225,6 +224,30 @@ pub(crate) fn place(tab: &mut Tab, symbol: Guid, at: Pos2) {
     {
         tab.select(Some(id));
     }
+}
+
+fn drop_component(tab: &mut Tab, symbol: Guid, at: Pos2) {
+    use figstudio_fig::edit::space::{size, world_transform};
+    use figstudio_render::kurbo::Point;
+
+    let point = (f64::from(at.x), f64::from(at.y));
+    let (parent, local) = tab
+        .pick_cache
+        .page_chain(tab, Point::from(point))
+        .into_iter()
+        .rev()
+        .find_map(|id| {
+            let node = tab.doc.node(id)?;
+            if node.kind != "FRAME" || figstudio_fig::edit::groups::is_group(node) {
+                return None;
+            }
+            let (x, y) = world_transform(&tab.doc, id).inverse()?.apply(point);
+            let (w, h) = size(&node.data);
+            // An unclipped child can be hit beyond its frame; drop only inside the frame itself.
+            ((0.0..=w).contains(&x) && (0.0..=h).contains(&y)).then_some((id, (x, y)))
+        })
+        .unwrap_or((tab.page, point));
+    place(tab, symbol, parent, local);
 }
 
 fn component_row(ui: &mut Ui, tab: &mut Tab, id: Guid, label: &str) {
@@ -244,7 +267,7 @@ fn component_row(ui: &mut Ui, tab: &mut Tab, id: Guid, label: &str) {
         && let Some(c) = canvas
     {
         let at = tab.view.to_page(c.min, c.center());
-        place(tab, id, at);
+        place(tab, id, tab.page, (f64::from(at.x), f64::from(at.y)));
     }
     if r.dragged()
         && let Some(pos) = ui.ctx().pointer_latest_pos()
@@ -264,7 +287,7 @@ fn component_row(ui: &mut Ui, tab: &mut Tab, id: Guid, label: &str) {
         && c.contains(pos)
     {
         let at = tab.view.to_page(c.min, pos);
-        place(tab, id, at);
+        drop_component(tab, id, at);
     }
 }
 
