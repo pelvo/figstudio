@@ -279,6 +279,74 @@ fn hovering_a_dragged_row_over_a_closed_frame_opens_the_frame() {
 }
 
 #[test]
+fn dragging_filtered_rows_keeps_the_unmatched_siblings_in_the_tree() {
+    use figstudio_fig::edit::EditOp;
+
+    let mut h = harness();
+    let (A, B, F) = layout(&mut h);
+    let tab = &mut h.state_mut().tabs[0];
+    let page = tab.page;
+    crate::editor::apply_tab_ops(
+        tab,
+        &[
+            EditOp::Rename {
+                target: A,
+                name: "Match A".into(),
+            },
+            EditOp::Rename {
+                target: B,
+                name: "Match B".into(),
+            },
+            EditOp::Reparent {
+                target: F,
+                new_parent: page,
+                index: Some(1),
+                keep_position: false,
+            },
+        ],
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(tab.doc.children(page), &[A, F, B]);
+    h.run_steps(2);
+    h.get_by_label("Filter layers").click();
+    h.run_steps(2);
+    h.event(Event::Text("Match".into()));
+    h.run_steps(3);
+    assert_eq!(h.state().layer_filter, "Match");
+    let unmatched = row(F);
+    assert!(
+        !h.root()
+            .children_recursive()
+            .any(|n| n.accesskit_node().data().author_id() == Some(unmatched.as_str())),
+        "the unmatched sibling is hidden in Layers"
+    );
+    let from = at(&h, &row(A));
+    let to = at(&h, &row(B)) - egui::vec2(0.0, 6.0);
+    h.event(Event::PointerMoved(from));
+    h.step();
+    press(&h, from, PointerButton::Primary, true);
+    h.step();
+    for step in 1..=6 {
+        h.event(Event::PointerMoved(
+            from + (to - from) * (step as f32 / 6.0),
+        ));
+        h.step();
+    }
+    press(&h, to, PointerButton::Primary, false);
+    h.run_steps(3);
+    let tab = &mut h.state_mut().tabs[0];
+    assert_eq!(
+        tab.doc.children(page),
+        &[F, B, A],
+        "filtered drop reorders using the full sibling list"
+    );
+    crate::editor::undo_tab(tab).unwrap();
+    assert_eq!(tab.doc.children(page), &[A, F, B]);
+}
+
+#[test]
 fn the_tree_lists_the_frontmost_layer_first() {
     let mut h = harness();
     // Made in this order, so F is in front of B, which is in front of A.

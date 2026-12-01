@@ -427,3 +427,12 @@ Engine first (E0–E3), then the controls (U1–U8). Stacked on PR #90 (`feat/ed
   Rust 1.99.0 gate passed, including the timer reset and one-step drop undo.
 - In the macOS release app, a drag opened a frame and revealed its child before an outside
   release canceled the drop without an undo entry. A subsequent drop was undone in one step.
+
+### 2026-12-01T042603Z editing-engine-filtered-layers-drag
+- Dragging works in the filtered Layers list. Targets use the full document hierarchy, so
+  layers omitted by the filter keep their relative order. The filtered list stays flat.
+- The reorder assertion failed before the fix. All 14 focused Layers tests and the full
+  Rust 1.99.0 gate passed, including one-step undo.
+- In the macOS release app, dragging a matching row above the other result reordered both
+  in the full list after clearing the filter. The omitted sibling was preserved, and one
+  Command-Z restored the original order. Native verification covered sibling reorder.

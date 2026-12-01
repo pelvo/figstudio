@@ -424,7 +424,7 @@ pub(crate) fn drop_ops(
 }
 
 /// While rows are dragged: marks the drop and applies it on release.
-pub(crate) fn drag_rows(ui: &mut Ui, tab: &mut Tab, rows: &[Row]) {
+pub(crate) fn drag_rows(ui: &mut Ui, tab: &mut Tab, rows: &[Row], tree: bool) {
     let Some(mut drag) = ui.data(|d| d.get_temp::<RowDrag>(drag_id())) else {
         return;
     };
@@ -476,8 +476,7 @@ pub(crate) fn drag_rows(ui: &mut Ui, tab: &mut Tab, rows: &[Row]) {
     if released {
         ui.data_mut(|d| d.remove::<RowDrag>(drag_id()));
         if let Some((drop, _)) = target {
-            let expanded = tab.expanded.clone();
-            let ops = drop_ops(&doc, dragged, drop, &|g| expanded.contains(&g));
+            let ops = drop_ops(&doc, dragged, drop, &|g| tree && tab.expanded.contains(&g));
             if !ops.is_empty() {
                 let label = if dragged.len() == 1 {
                     "Move layer"
@@ -491,8 +490,8 @@ pub(crate) fn drag_rows(ui: &mut Ui, tab: &mut Tab, rows: &[Row]) {
         }
     } else {
         const HOVER_DELAY: f64 = 0.5;
-        let hovered = match target {
-            Some((Drop::Into(id), _))
+        let hovered = match (tree, target) {
+            (true, Some((Drop::Into(id), _)))
                 if !tab.expanded.contains(&id)
                     && !doc.children(id).is_empty()
                     && !is_or_inside(&doc, id, dragged) =>
