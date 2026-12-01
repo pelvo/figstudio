@@ -484,3 +484,13 @@ Engine first (E0–E3), then the controls (U1–U8). Stacked on PR #90 (`feat/ed
   Tests exercised a saved and reopened override, sibling and component isolation, and undo.
 - In the macOS release app, editing the first instance updated only its text. One Command-Z
   restored it. This slice implements character overrides. Range styling stays on plain layers.
+
+### 2026-12-01T090510Z editing-engine-option-split-segment
+- In vector edit mode, Option-click splits the nearest segment within the handle hit distance.
+  Double-click still enters edit mode or drills into the current selection. The split keeps the
+  straight or cubic path, appends the point and second half, and preserves fill-loop traversal.
+- The Option-click regression failed with the handler removed. Seven vector gesture tests,
+  eleven engine and renderer tests, and the full Rust 1.99.0 gate passed. The tests check one
+  undo, both fill-loop directions and sampled cubic geometry. All ten fixture renders were inspected.
+- The macOS release app reached vector edit mode. The native input service stopped before
+  the insertion could be verified. The gesture and undo are covered by the app harness.

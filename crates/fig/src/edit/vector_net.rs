@@ -1,6 +1,7 @@
 //! Lossless `vectorNetworkBlob` codec and the boolean operation kinds (computed in
 //! [`crate::edit::outline`]).
 
+use kurbo::{CubicBez, Line, PathSeg, Point, Vec2};
 use serde::{Deserialize, Serialize};
 
 use crate::FigError;
@@ -38,6 +39,25 @@ pub struct VectorNetwork {
     pub vertices: Vec<VectorVertex>,
     pub segments: Vec<VectorSegment>,
     pub regions: Vec<VectorRegion>,
+}
+
+impl VectorNetwork {
+    /// A segment's path in network coordinates, including its two relative tangents.
+    pub fn segment_path(&self, index: usize) -> Option<PathSeg> {
+        let edge = self.segments.get(index)?;
+        let start = self.vertices.get(edge.start as usize)?;
+        let end = self.vertices.get(edge.end as usize)?;
+        let p = Point::new(f64::from(start.x), f64::from(start.y));
+        let q = Point::new(f64::from(end.x), f64::from(end.y));
+        let tangent = |(x, y): (f32, f32)| Vec2::new(f64::from(x), f64::from(y));
+        let a = tangent(edge.tangent_start);
+        let b = tangent(edge.tangent_end);
+        Some(if a == Vec2::ZERO && b == Vec2::ZERO {
+            PathSeg::Line(Line::new(p, q))
+        } else {
+            PathSeg::Cubic(CubicBez::new(p, p + a, q + b, q))
+        })
+    }
 }
 
 /// Decodes a `vectorNetworkBlob` byte slice into a [`VectorNetwork`].

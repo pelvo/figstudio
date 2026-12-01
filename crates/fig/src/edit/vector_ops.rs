@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 
-use kurbo::{Affine, BezPath, Rect};
+use kurbo::{Affine, BezPath, ParamCurve, PathSeg, Rect, Vec2};
 use serde::{Deserialize, Serialize};
 
 use crate::edit::geometry::{
@@ -51,6 +51,12 @@ pub enum VectorEdit {
     AddSegment {
         start: u32,
         end: u32,
+    },
+    /// Splits a segment at its interior curve parameter. The new vertex and second half append
+    /// to the network, and fill loops keep their traversal direction.
+    SplitSegment {
+        segment: u32,
+        t: f64,
     },
     /// Removes a segment and every loop using it.
     RemoveSegment {
@@ -148,6 +154,7 @@ pub fn apply_edits(net: &mut VectorNetwork, edits: &[VectorEdit]) -> Result<(), 
                     tangent_end: (0.0, 0.0),
                 });
             }
+            VectorEdit::SplitSegment { segment, t } => split_segment(net, *segment, *t)?,
             VectorEdit::RemoveSegment { index } => {
                 if *index as usize >= net.segments.len() {
                     return Err(missing("segment", *index, net.segments.len()));
@@ -175,6 +182,93 @@ pub fn apply_edits(net: &mut VectorNetwork, edits: &[VectorEdit]) -> Result<(), 
         }
     }
     validate_vector_network(net)
+}
+
+fn split_segment(net: &mut VectorNetwork, segment: u32, t: f64) -> Result<(), FigError> {
+    if !(t > 0.0 && t < 1.0) {
+        return Err(FigError::malformed(
+            "split parameter must lie inside the segment",
+        ));
+    }
+    let index = segment as usize;
+    let original = *net
+        .segments
+        .get(index)
+        .ok_or_else(|| missing("segment", segment, net.segments.len()))?;
+    let path = net
+        .segment_path(index)
+        .ok_or_else(|| FigError::malformed("segment has an invalid vertex"))?;
+    let vertex = u32::try_from(net.vertices.len())
+        .map_err(|_| FigError::malformed("too many vector vertices"))?;
+    let appended = u32::try_from(net.segments.len())
+        .map_err(|_| FigError::malformed("too many vector segments"))?;
+    let point = path.eval(t);
+    let coord = |v| require_finite_f32(v, "split segment coordinate").map(|v| v as f32);
+    let added = VectorVertex {
+        style: 0,
+        x: coord(point.x)?,
+        y: coord(point.y)?,
+    };
+    let tangent = |v: Vec2| Ok::<_, FigError>((coord(v.x)?, coord(v.y)?));
+    let edge = |half: PathSeg, start, end| {
+        let (tangent_start, tangent_end) = if let PathSeg::Cubic(c) = half {
+            (tangent(c.p1 - c.p0)?, tangent(c.p2 - c.p3)?)
+        } else {
+            ((0.0, 0.0), (0.0, 0.0))
+        };
+        Ok::<_, FigError>(VectorSegment {
+            start,
+            end,
+            tangent_start,
+            tangent_end,
+            style: original.style,
+        })
+    };
+    let left = edge(path.subsegment(0.0..t), original.start, vertex)?;
+    let right = edge(path.subsegment(t..1.0), vertex, original.end)?;
+
+    let mut regions = net.regions.clone();
+    for loop_edges in regions.iter_mut().flat_map(|region| &mut region.loops) {
+        if loop_edges.contains(&segment) {
+            *loop_edges = split_loop(net, loop_edges, segment, appended)
+                .ok_or_else(|| FigError::malformed("cannot split a disconnected vector loop"))?;
+        }
+    }
+    net.vertices.push(added);
+    net.segments[index] = left;
+    net.segments.push(right);
+    net.regions = regions;
+    Ok(())
+}
+
+fn split_loop(net: &VectorNetwork, edges: &[u32], split: u32, appended: u32) -> Option<Vec<u32>> {
+    let first = net.segments.get(*edges.first()? as usize)?;
+    let walk = |start| {
+        let mut out = Vec::new();
+        let mut current = start;
+        for &index in edges {
+            let edge = net.segments.get(index as usize)?;
+            let reverse = if edge.start == current {
+                current = edge.end;
+                false
+            } else if edge.end == current {
+                current = edge.start;
+                true
+            } else {
+                return None;
+            };
+            // Reversed traversal enters through the appended half.
+            if index == split && reverse {
+                out.push(appended);
+            }
+            out.push(index);
+            if index == split && !reverse {
+                out.push(appended);
+            }
+        }
+        (current == start).then_some(out)
+    };
+    walk(first.start).or_else(|| walk(first.end))
 }
 
 /// Removes segment `index`, the loops using it (and regions left empty), renumbering the rest.
