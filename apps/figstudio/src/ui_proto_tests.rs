@@ -123,6 +123,28 @@ fn dragging_a_canvas_connection_creates_one_navigation_and_undoes() {
 }
 
 #[test]
+fn easing_is_saved_for_an_animated_prototype_interaction() {
+    let mut h = harness();
+    let (A, _, _) = layout(&mut h);
+    select(&mut h, &[A]);
+    click(&mut h, "Add interaction");
+    assert!(h.query_by_label("Interaction 1 easing").is_none());
+    pick(&mut h, "Interaction 1 animation", "Dissolve");
+    assert!(
+        h.query_by_label("Interaction 1 easing").is_some(),
+        "animated interactions expose an easing control"
+    );
+    pick(&mut h, "Interaction 1 easing", "Ease in and out");
+    let tab = &mut h.state_mut().tabs[0];
+    let reopened = figstudio_fig::Document::from_bytes(&tab.doc.to_bytes().unwrap()).unwrap();
+    let reactions = reactions_of(&reopened, A).unwrap();
+    assert_eq!(reactions[0].easing.as_deref(), Some("ease_in_and_out"));
+    assert_eq!(reactions[0].transition.as_deref(), Some("dissolve"));
+    crate::editor::undo_tab(tab).unwrap();
+    assert_eq!(reactions_of(&tab.doc, A).unwrap()[0].easing, None);
+}
+
+#[test]
 fn a_frame_starts_a_flow_and_scrolls() {
     let mut h = harness();
     let (_, _, F) = layout(&mut h);

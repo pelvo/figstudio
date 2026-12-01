@@ -546,6 +546,7 @@ fn interaction(
             }
         }
     });
+    let current = r.transition.clone().unwrap_or_else(|| "instant".into());
     ui.horizontal(|ui| {
         let transitions: Vec<(String, String)> = [
             ("instant", "Instant"),
@@ -558,7 +559,6 @@ fn interaction(
         .iter()
         .map(|(k, l)| (k.to_string(), l.to_string()))
         .collect();
-        let current = r.transition.clone().unwrap_or_else(|| "instant".into());
         if let Some(t) = pick(
             ui,
             &format!("Interaction {n} animation"),
@@ -600,6 +600,37 @@ fn interaction(
             );
         }
     });
+    if current != "instant" {
+        ui.horizontal(|ui| {
+            ui.label("Easing");
+            let options: Vec<_> = [
+                ("default", "Default"),
+                ("linear", "Linear"),
+                ("ease_in", "Ease in"),
+                ("ease_out", "Ease out"),
+                ("ease_in_and_out", "Ease in and out"),
+            ]
+            .into_iter()
+            .map(|(key, label)| (key, label.to_owned()))
+            .collect();
+            let easing = r.easing.as_deref().unwrap_or("default");
+            if let Some(value) = pick(
+                ui,
+                &format!("Interaction {n} easing"),
+                Some(&easing),
+                &options,
+            ) {
+                write(
+                    tab,
+                    ReactionSpec {
+                        easing: (value != "default").then(|| value.to_owned()),
+                        ..r.clone()
+                    },
+                    "Interaction easing",
+                );
+            }
+        });
+    }
 }
 
 /// The selected layer's connections to frames on this page, in screen points: between the

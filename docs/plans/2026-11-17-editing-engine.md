@@ -522,3 +522,11 @@ Engine first (E0–E3), then the controls (U1–U8). Stacked on PR #90 (`feat/ed
 - In the macOS release app, dragging from the source to the destination produced a visible
   connection and the expected panel settings. One Command-Z removed it. The native check
   covered editing the connection.
+
+### 2026-12-01T143536Z editing-engine-prototype-easing
+- Animated interactions offer Default, Linear, Ease in, Ease out and Ease in and out.
+  Changing the choice preserves the other reaction settings and is one undo step.
+- The missing chooser failed the baseline test; all ten focused prototype tests and the
+  full Rust 1.99.0 gate passed. The test checks saving, reopening and undo.
+- In the macOS release app, Ease in and out appeared after selection, and one Command-Z
+  restored Default. The preview's playback of easing was not verified.
