@@ -84,6 +84,38 @@ fn the_pen_makes_a_stroked_vector_with_mirrored_handles() {
     assert!(tab.doc.node(id).is_none());
 }
 
+#[test]
+fn straight_endpoints_get_one_handle_and_junctions_do_not_bend() {
+    let mut net = pen_network(
+        &[
+            (pos2(0.0, 0.0), Vec2::ZERO),
+            (pos2(30.0, 0.0), Vec2::ZERO),
+            (pos2(60.0, 20.0), Vec2::ZERO),
+            (pos2(90.0, 40.0), Vec2::ZERO),
+        ],
+        false,
+        Pos2::ZERO,
+    );
+    assert!(matches!(
+        start_bend(&net, 0, Pos2::ZERO),
+        Some(Drag::Bend { .. })
+    ));
+    assert!(bend_edits(&net, 0, (0.0, 0.0)).is_empty());
+    let edits = bend_edits(&net, 0, (12.0, -5.0));
+    assert_eq!(edits.len(), 1);
+    figstudio_fig::edit::vector_ops::apply_edits(&mut net, &edits).unwrap();
+    assert_eq!(net.segments[0].tangent_start, (12.0, -5.0));
+    assert_eq!(net.segments[0].tangent_end, (0.0, 0.0));
+    assert!(start_bend(&net, 0, Pos2::ZERO).is_none());
+
+    let branch = VectorSegment {
+        end: 3,
+        ..net.segments[1]
+    };
+    net.segments.push(branch);
+    assert!(start_bend(&net, 1, Pos2::ZERO).is_none());
+}
+
 fn press(tab: &mut Tab, key: Key, modifiers: Modifiers) {
     let ctx = egui::Context::default();
     ctx.begin_pass(egui::RawInput {

@@ -494,3 +494,12 @@ Engine first (E0–E3), then the controls (U1–U8). Stacked on PR #90 (`feat/ed
   undo, both fill-loop directions and sampled cubic geometry. All ten fixture renders were inspected.
 - The macOS release app reached vector edit mode. The native input service stopped before
   the insertion could be verified. The gesture and undo are covered by the app harness.
+
+### 2026-12-01T101009Z editing-engine-option-bend-vertex
+- In vector edit mode, Option-drag at a straight vertex pulls out handles and leaves the
+  vertex anchored. A simple interior point gets opposite handles, an endpoint gets one,
+  and a branched junction is left unchanged. Each drag is one undo step.
+- The baseline moved the point and failed the anchor assertion. All eleven focused vector
+  tests and the full Rust 1.99.0 gate passed. All ten fixture renders were inspected.
+- In the macOS release app, Option-drag curved the edges around the anchored tip. One
+  Command-Z restored the straight edges. Endpoint and junction cases were checked in tests.

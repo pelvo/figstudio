@@ -259,6 +259,61 @@ fn option_click_splits_a_cubic_segment_without_changing_its_curve() {
     }
 }
 
+#[test]
+fn option_dragging_a_straight_vertex_pulls_out_handles_without_moving_it() {
+    use figstudio_render::kurbo::Point;
+
+    let mut h = harness_fixture(FIXTURE, 1.0 / 60.0);
+    let id = draw_triangle(&mut h);
+    h.key_press(Key::Enter);
+    h.run_steps(2);
+    let before = network(&h, id);
+    let depth = h.state().tabs[0].history.undo_len();
+    let (from, to) = (screen(&h, 200.0, 100.0), screen(&h, 224.0, 118.0));
+    h.event(Event::ModifiersChanged(Modifiers::ALT));
+    h.event(Event::PointerMoved(from));
+    h.step();
+    h.event(Event::PointerButton {
+        pos: from,
+        button: PointerButton::Primary,
+        pressed: true,
+        modifiers: Modifiers::ALT,
+    });
+    h.step();
+    for i in 1..=6 {
+        h.event(Event::PointerMoved(from + (to - from) * (i as f32 / 6.0)));
+        h.step();
+    }
+    h.event(Event::PointerButton {
+        pos: to,
+        button: PointerButton::Primary,
+        pressed: false,
+        modifiers: Modifiers::ALT,
+    });
+    h.step();
+    h.event(Event::ModifiersChanged(Modifiers::NONE));
+    h.run_steps(2);
+
+    let tab = &h.state().tabs[0];
+    let (net, scale) =
+        figstudio_fig::edit::outline::network(&tab.doc, &tab.doc.node(id).unwrap().data).unwrap();
+    let tf = figstudio_render::absolute_transform(&tab.doc, id) * scale;
+    let v = net.vertices[1];
+    let page = tf * Point::new(f64::from(v.x), f64::from(v.y));
+    assert!(
+        page.distance(Point::new(200.0, 100.0)) < 0.5,
+        "Option-drag leaves the vertex in place"
+    );
+    let incoming = net.segments[0].tangent_end;
+    let outgoing = net.segments[1].tangent_start;
+    assert!(incoming.0.hypot(incoming.1) > 10.0);
+    assert!((incoming.0 + outgoing.0).abs() < 0.5 && (incoming.1 + outgoing.1).abs() < 0.5);
+    assert_eq!(tab.history.undo_len(), depth + 1);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    h.run_steps(3);
+    assert_eq!(network(&h, id), before);
+}
+
 fn drag(h: &mut Harness<'_, App>, from: Pos2, to: Pos2) {
     h.event(Event::PointerMoved(from));
     h.run_steps(1);
