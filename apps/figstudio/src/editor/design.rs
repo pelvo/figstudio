@@ -3,6 +3,7 @@
 //! undo step; a value the layers do not share shows `Mixed`.
 
 use egui::Ui;
+use figstudio_fig::edit::text_runs::TextStyleRunPatch;
 use figstudio_fig::edit::{
     AlignEdge, Axis, EditOp, EffectPatch, EffectSpec, PaintPatch, PaintSlot, PaintSpec, Pivot,
 };
@@ -12,7 +13,9 @@ use crate::panels::{section, section_body, section_title};
 use crate::tab::Tab;
 
 use super::commands::{self, EditCmd};
-use super::widgets::{ColourChange, button, colour_row, num_field, rgba_of, shared, toggle};
+use super::widgets::{
+    ColourChange, button, colour_hex, colour_row, num_field, rgba_of, shared, toggle,
+};
 use super::{apply_tab_ops_ui, record_tab_error};
 
 /// Figma's blend modes in its menu order (`PASS_THROUGH` only for containers).
@@ -126,7 +129,9 @@ pub fn design_sections(ui: &mut Ui, tab: &mut Tab) {
         appearance(ui, tab, &ids);
         super::design_proto::boolean_mask(ui, tab, &ids);
         super::design_more::kind_sections(ui, tab, &ids);
-        paints(ui, tab, &ids, PaintSlot::Fill);
+        if !text_range_fill(ui, tab, &ids) {
+            paints(ui, tab, &ids, PaintSlot::Fill);
+        }
         paints(ui, tab, &ids, PaintSlot::Stroke);
         effects(ui, tab, &ids);
         super::design_more::export(ui, tab, &ids);
@@ -450,6 +455,87 @@ fn paint_lists(tab: &Tab, ids: &[Guid], slot: PaintSlot) -> Vec<Vec<Val>> {
 
 fn same_lists(lists: &[Vec<Val>]) -> bool {
     lists.first().is_some_and(|f| lists.iter().all(|l| l == f))
+}
+
+/// The shared fill list for the selected UTF-16 units, with missing run fills inheriting the
+/// layer's paint list. An error means the runs have different fills.
+fn range_paints(data: &Val, start: usize, end: usize) -> Result<Option<&Val>, ()> {
+    let base = data.get("fillPaints");
+    let Some(text_data) = data.get("textData") else {
+        return Ok(base);
+    };
+    let ids = text_data
+        .get("characterStyleIDs")
+        .map_or(&[][..], Val::items);
+    let styles = text_data
+        .get("styleOverrideTable")
+        .map_or(&[][..], Val::items);
+    let mut seen = std::collections::HashSet::new();
+    let mut fills = ids[start.min(ids.len())..end.min(ids.len())]
+        .iter()
+        .map(|v| v.as_u32().unwrap_or(0))
+        .chain((end > ids.len()).then_some(0))
+        .filter(|id| seen.insert(*id))
+        .map(|id| {
+            styles
+                .iter()
+                .find(|entry| id != 0 && entry.get("styleID").and_then(Val::as_u32) == Some(id))
+                .and_then(|entry| entry.get("fillPaints"))
+                .or(base)
+        });
+    let first = fills.next().flatten();
+    if fills.all(|fill| fill == first) {
+        Ok(first)
+    } else {
+        Err(())
+    }
+}
+
+/// A selected text range edits its own solid fill. Whole-layer paint lists use `paints`.
+fn text_range_fill(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) -> bool {
+    let Some((target, start, end)) = crate::text_edit::utf16_range(tab) else {
+        return false;
+    };
+    if ids != [target] {
+        return false;
+    }
+    let Some(node) = tab.doc.node(target) else {
+        return false;
+    };
+    let fills = range_paints(&node.data, start, end);
+    let rgba = fills.ok().flatten().and_then(|fill| {
+        let [paint] = fill.items() else {
+            return None;
+        };
+        (paint.text("type") == Some("SOLID") && paint.flag("visible") != Some(false))
+            .then(|| rgba_of(paint.get("color"), 1.0))
+    });
+    let mixed = fills.is_err();
+    let mut hex = None;
+    section(ui, "Fill", |ui| {
+        ui.push_id(("range-fill", tab.id, target, start, end), |ui| {
+            ui.horizontal(|ui| {
+                hex = colour_hex(ui, "Fill", rgba, tab.doc.revision);
+                if mixed {
+                    ui.label("Mixed");
+                }
+            });
+        });
+    });
+    if let Some(hex) = hex {
+        let op = EditOp::StyleTextRange {
+            target,
+            utf16_start: start,
+            utf16_end: end,
+            style: TextStyleRunPatch {
+                fill_hex: Some(hex),
+                ..Default::default()
+            },
+        };
+        let key = format!("design:range-fill:{target}:{start}:{end}");
+        let _ = apply_tab_ops_ui(tab, &[op], Some("Edit text fill"), Some(&key));
+    }
+    true
 }
 
 fn paints(ui: &mut Ui, tab: &mut Tab, ids: &[Guid], slot: PaintSlot) {

@@ -198,8 +198,30 @@ pub(crate) fn colour_row(
     rgba: [u8; 4],
     revision: u64,
 ) -> Option<ColourChange> {
+    let mut out = colour_hex(ui, name, Some(rgba), revision).map(ColourChange::Hex);
+    let pct = f64::from(rgba[3]) / 255.0 * 100.0;
+    if let Some(v) = num_field(
+        ui,
+        "%",
+        &format!("{name} opacity"),
+        Some(pct.round()),
+        1.0,
+        34.0,
+    ) {
+        out = Some(ColourChange::Opacity((v / 100.0).clamp(0.0, 1.0)));
+    }
+    out
+}
+
+/// The solid-colour picker and hex field. A range with no common solid colour starts blank.
+pub(super) fn colour_hex(
+    ui: &mut Ui,
+    name: &str,
+    rgba: Option<[u8; 4]>,
+    revision: u64,
+) -> Option<String> {
     let mut out = None;
-    let mut colour = Color32::from_rgb(rgba[0], rgba[1], rgba[2]);
+    let mut colour = rgba.map_or(Color32::GRAY, |c| Color32::from_rgb(c[0], c[1], c[2]));
     let swatch = egui::color_picker::color_edit_button_srgba(
         ui,
         &mut colour,
@@ -211,12 +233,12 @@ pub(crate) fn colour_row(
         format!("design.{}.swatch", crate::a11y::slug(name)),
     );
     if swatch.changed() {
-        out = Some(ColourChange::Hex(format!(
+        out = Some(format!(
             "#{:02X}{:02X}{:02X}",
             colour.r(),
             colour.g(),
             colour.b()
-        )));
+        ));
     }
     // Discard stale drafts when the document changes under the focused field.
     let field_id = ui.make_persistent_id(("design-hex", name));
@@ -226,7 +248,7 @@ pub(crate) fn colour_row(
         .then(|| ui.data(|d| d.get_temp::<(u64, String)>(draft_id)))
         .flatten()
         .filter(|(rev, _)| *rev == revision)
-        .map_or_else(|| hex_of(rgba), |(_, text)| text);
+        .map_or_else(|| rgba.map(hex_of).unwrap_or_default(), |(_, text)| text);
     let field = ui.add(
         TextEdit::singleline(&mut hex)
             .id(field_id)
@@ -242,18 +264,7 @@ pub(crate) fn colour_row(
     let trimmed = hex.trim();
     let digits = trimmed.strip_prefix('#').unwrap_or(trimmed);
     if field.changed() && digits.len() == 6 {
-        out = Some(ColourChange::Hex(format!("#{digits}")));
-    }
-    let pct = f64::from(rgba[3]) / 255.0 * 100.0;
-    if let Some(v) = num_field(
-        ui,
-        "%",
-        &format!("{name} opacity"),
-        Some(pct.round()),
-        1.0,
-        34.0,
-    ) {
-        out = Some(ColourChange::Opacity((v / 100.0).clamp(0.0, 1.0)));
+        out = Some(format!("#{digits}"));
     }
     out
 }

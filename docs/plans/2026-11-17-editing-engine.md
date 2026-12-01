@@ -455,3 +455,13 @@ Engine first (E0–E3), then the controls (U1–U8). Stacked on PR #90 (`feat/ed
   Rust 1.99.0 gate passed. The gesture harness verified selection, replacement and undo.
 - Native pointer automation reached the text caret but did not confirm the second click
   pair, so live word selection remains unverified.
+
+### 2026-12-01T053644Z editing-engine-text-range-fill
+- The Fill hex field and picker apply a solid fill to the selected characters. The layer
+  fill and unselected characters keep their existing paints. A range with different fill
+  lists displays Mixed with a blank hex field.
+- The baseline changed the base fill and failed the range assertion. The fixed test covers
+  the unchanged base fill, the run override, the Mixed display and one-step undo. All 35
+  text and Design-focused tests and the full Rust 1.99.0 gate passed.
+- In the macOS release app, using the picker coloured only the selected word. One Command-Z
+  restored its original colour. The hex field was verified in the app harness.
