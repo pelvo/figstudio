@@ -9,22 +9,23 @@ use figstudio_render::{absolute_transform, kurbo::Affine};
 impl Tab {
     /// Transient text data and its node-local to page transform, exactly as rendered.
     pub fn text_layout(&self) -> Option<(Guid, Affine, Val)> {
-        if let Some(path) = &self.inner {
-            return self.pick_cache.with(&self.doc, |renderer, definitions| {
+        let (id, tf, mut data) = if let Some(path) = &self.inner {
+            self.pick_cache.with(&self.doc, |renderer, definitions| {
                 let resolved = resolve::resolve_path_with(&self.doc, definitions, path).ok()?;
                 if self.doc.node(resolved.node)?.kind != "TEXT" {
                     return None;
                 }
                 let (tf, data) = renderer.path_layout(&self.doc, path)?;
                 Some((resolved.node, tf, data))
-            });
-        }
-        let id = self.selection?;
-        let node = self.doc.node(id)?;
-        if node.kind != "TEXT" {
-            return None;
-        }
-        let mut data = node.data.clone();
+            })?
+        } else {
+            let id = self.selection?;
+            let node = self.doc.node(id)?;
+            if node.kind != "TEXT" {
+                return None;
+            }
+            (id, absolute_transform(&self.doc, id), node.data.clone())
+        };
         // An edit drops the stored glyphs: lay the text out again for carets and hit tests.
         let stored = data
             .path(&["derivedTextData", "glyphs"])
@@ -38,7 +39,7 @@ impl Tab {
                 Val::Obj(figstudio_fig::Obj::from([("glyphs", glyphs)])),
             );
         }
-        Some((id, absolute_transform(&self.doc, id), data))
+        Some((id, tf, data))
     }
 
     pub fn set_inner(&mut self, path: Option<InstancePath>) {
@@ -160,21 +161,18 @@ impl Tab {
             self.inner = None;
             self.text_select = None;
         }
-        if let Some(sel) = self.text_select
-            && self.inner.is_none()
-        {
-            self.text_select = doc
-                .node(sel.node)
-                .filter(|node| node.kind == "TEXT")
-                .map(|node| {
-                    let text = crate::text_select::characters(&node.data);
-                    let bound = |i: usize| text.floor_char_boundary(i.min(text.len()));
-                    crate::text_select::Selection {
-                        anchor: bound(sel.anchor),
-                        head: bound(sel.head),
-                        ..sel
-                    }
-                });
+        if let Some(sel) = self.text_select {
+            let bounded = |data: &Val| sel.bounded(crate::text_select::characters(data));
+            self.text_select = if let Some(path) = &self.inner {
+                self.pick_cache.with(doc, |_, definitions| {
+                    let resolved = resolve::resolve_path_with(doc, definitions, path).ok()?;
+                    (resolved.node == sel.node).then(|| bounded(&resolved.data))
+                })
+            } else {
+                doc.node(sel.node)
+                    .filter(|node| node.kind == "TEXT")
+                    .map(|node| bounded(&node.data))
+            };
         }
     }
 

@@ -59,6 +59,54 @@ fn instances_drill_to_text_then_copy_the_resolved_characters() {
 }
 
 #[test]
+fn typing_in_an_instance_edits_only_that_instances_text_and_undoes() {
+    use egui::Event;
+
+    let (mut h, mut c) = (harness_for(38), Vec::new());
+    let text = path(38, &[42]);
+    let other = path(45, &[42]);
+    let resolved = |doc: &figstudio_fig::Document, path: &InstancePath| {
+        crate::text_select::characters(&resolve::resolve_path(doc, path).unwrap().data).to_owned()
+    };
+    let at = inner_centre(&h, &text);
+    pick::click(&mut h, at, Modifiers::COMMAND);
+    text_select::double_click(&mut h, &mut c, at);
+    assert!(h.state().tabs[0].text_select.is_some());
+    let undo_depth = h.state().tabs[0].history.undo_len();
+    text_select::key(&mut h, &mut c, Key::A, Modifiers::COMMAND);
+    h.event(Event::Text("Edit".into()));
+    h.step();
+    h.event(Event::Text("ed".into()));
+    h.run_steps(3);
+    let tab = &h.state().tabs[0];
+    assert_eq!(tab.history.undo_len(), undo_depth + 1);
+    let (_, _, layout) = tab.text_layout().unwrap();
+    assert!(
+        layout.path(&["derivedTextData", "glyphs"]).is_some(),
+        "edited override has fallback carets"
+    );
+    let doc = &tab.doc;
+    assert_eq!(
+        resolved(doc, &text),
+        "Edited",
+        "typing edits the instance's override"
+    );
+    assert_eq!(resolved(doc, &other), "ABC");
+    assert_eq!(
+        crate::text_select::characters(&doc.node(Guid(1, 42)).unwrap().data),
+        "ABC"
+    );
+    let reopened = figstudio_fig::Document::from_bytes(&doc.to_bytes().unwrap()).unwrap();
+    assert_eq!(resolved(&reopened, &text), "Edited");
+    text_select::key(&mut h, &mut c, Key::Z, Modifiers::COMMAND);
+    assert_eq!(resolved(&h.state().tabs[0].doc, &text), "XYZ");
+    let selection = h.state().tabs[0]
+        .text_select
+        .expect("instance text mode survives undo");
+    assert_eq!((selection.anchor, selection.head), (3, 3));
+}
+
+#[test]
 fn inner_sibling_click_parent_key_and_escape_preserve_outer_contract() {
     let (mut h, mut c) = (harness_for(38), Vec::new());
     let text = path(38, &[42]);

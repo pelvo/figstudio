@@ -1,6 +1,6 @@
 //! Editing a text layer in place: typing (and IME commits), deleting, the caret keys, select
-//! all and the clipboard, as `SpliceText` edits on the layer. A typing run is one undo step.
-//! Text inside an instance stays read-only (its characters come from the component).
+//! all and the clipboard. Plain layers use `SpliceText`; instance text uses a character override.
+//! A typing run is one undo step.
 
 use egui::{Event, Key};
 use figstudio_fig::Guid;
@@ -10,12 +10,12 @@ use unicode_segmentation::UnicodeSegmentation;
 use crate::tab::Tab;
 use crate::text_select::{self, Selection};
 
-/// The layer and selection being edited: a plain text layer in text mode.
+/// The active text selection, including a resolved text layer within a selected instance.
 pub(crate) fn editing(tab: &Tab) -> Option<Selection> {
     let sel = tab.text_select?;
-    let editable = tab.inner.is_none()
-        && tab.selection == Some(sel.node)
-        && tab.doc.node(sel.node).is_some_and(|n| n.kind == "TEXT");
+    let outer = tab.inner.as_ref().map_or(sel.node, |path| path.instance());
+    let editable =
+        tab.selection == Some(outer) && tab.doc.node(sel.node).is_some_and(|n| n.kind == "TEXT");
     editable.then_some(sel)
 }
 
@@ -31,6 +31,11 @@ pub(crate) fn keys(ctx: &egui::Context, tab: &mut Tab) -> bool {
             let ours = match e {
                 Event::Text(_) | Event::Paste(_) | Event::Copy | Event::Cut => true,
                 Event::Ime(egui::ImeEvent::Commit(_)) => true,
+                Event::Key {
+                    key: Key::Enter,
+                    modifiers,
+                    ..
+                } if tab.inner.is_some() && modifiers.shift => false,
                 // Every plain key (letters would pick tools); with ⌘/Ctrl only the text's own.
                 Event::Key { key, modifiers, .. } => {
                     !modifiers.command
@@ -60,10 +65,11 @@ pub(crate) fn keys(ctx: &egui::Context, tab: &mut Tab) -> bool {
 
 fn apply(ctx: &egui::Context, tab: &mut Tab, e: &Event) {
     let Some(sel) = editing(tab) else { return };
-    let Some((_, _, data)) = tab.text_layout() else {
+    let Some((_, _, data)) = tab.text_layout().filter(|(id, _, _)| *id == sel.node) else {
         return;
     };
     let text = text_select::characters(&data).to_string();
+    let sel = sel.bounded(&text);
     let (lo, hi) = (sel.anchor.min(sel.head), sel.anchor.max(sel.head));
     let set = |tab: &mut Tab, anchor: usize, head: usize| {
         tab.text_select = Some(Selection {
@@ -175,16 +181,34 @@ fn replace(tab: &mut Tab, id: Guid, text: &str, lo: usize, hi: usize, insert: &s
     if lo == hi && insert.is_empty() {
         return;
     }
-    let op = EditOp::SpliceText {
-        target: id,
-        utf16_start: text[..lo].encode_utf16().count(),
-        utf16_delete_len: text[lo..hi].encode_utf16().count(),
-        insert: insert.to_string(),
+    let (op, key) = if let Some(path) = &tab.inner {
+        let mut characters = text.to_owned();
+        characters.replace_range(lo..hi, insert);
+        (
+            EditOp::SetInstanceOverride {
+                instance: path.instance(),
+                override_path: path.keys().to_vec(),
+                characters: Some(characters),
+                visible: None,
+                fill_hex: None,
+                opacity: None,
+                fields: None,
+            },
+            format!("text:{path}"),
+        )
+    } else {
+        (
+            EditOp::SpliceText {
+                target: id,
+                utf16_start: text[..lo].encode_utf16().count(),
+                utf16_delete_len: text[lo..hi].encode_utf16().count(),
+                insert: insert.to_string(),
+            },
+            format!("text:{id}"),
+        )
     };
-    // A typing run is one undo step; any other gesture seals it.
-    if crate::editor::apply_tab_ops(tab, &[op], Some("Edit text"), Some(&format!("text:{id}")))
-        .is_ok()
-    {
+    // Each target, including each path within an instance, has its own typing run.
+    if crate::editor::apply_tab_ops(tab, &[op], Some("Edit text"), Some(&key)).is_ok() {
         let caret = lo + insert.len();
         tab.text_select = Some(Selection {
             node: id,
@@ -223,6 +247,10 @@ pub(crate) fn range_styles(
 
 /// The range being edited in UTF-16 units, for styling part of the text from the panel.
 pub(crate) fn utf16_range(tab: &Tab) -> Option<(Guid, usize, usize)> {
+    // Instance editing supports character overrides. Run styling applies to plain text layers.
+    if tab.inner.is_some() {
+        return None;
+    }
     let sel = editing(tab)?;
     let (lo, hi) = (sel.anchor.min(sel.head), sel.anchor.max(sel.head));
     if lo == hi {

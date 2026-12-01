@@ -474,3 +474,13 @@ Engine first (E0–E3), then the controls (U1–U8). Stacked on PR #90 (`feat/ed
   and the full Rust 1.99.0 gate passed. Invalid or missing run IDs fall back to layer values.
 - In the macOS release app, layer selection showed Regular and 28. The styled word showed
   Bold, size 40 and line height 50. Selecting both words showed Mixed for all three fields.
+
+### 2026-12-01T061724Z editing-engine-instance-text
+- Canvas typing inside an instance writes a character override on its nested path. The main
+  component and sibling instances keep their text. A typing run shares one undo entry.
+- Resolved text paths regenerate carets after stored glyphs become stale. Undo clamps the
+  range to the restored text. Shift-Enter still navigates to the parent inside an instance.
+- The baseline ignored typing. All 54 focused tests and the full Rust 1.99.0 gate passed.
+  Tests exercised a saved and reopened override, sibling and component isolation, and undo.
+- In the macOS release app, editing the first instance updated only its text. One Command-Z
+  restored it. This slice implements character overrides. Range styling stays on plain layers.
