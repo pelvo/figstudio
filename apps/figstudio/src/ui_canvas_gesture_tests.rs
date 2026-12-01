@@ -119,6 +119,36 @@ fn the_right_handle_scales_several_layers_inside_their_box() {
 }
 
 #[test]
+fn alt_resize_keeps_the_layer_centre_and_undoes_in_one_step() {
+    let mut h = harness();
+    let (A, _, _) = layout(&mut h);
+    h.state_mut().tabs[0].select(Some(A));
+    h.run_steps(2);
+    gesture(&mut h, (60.0, 20.0), (80.0, 20.0), Modifiers::ALT);
+    assert_eq!((xy(&h, A), wh(&h, A)), ((-20.0, 0.0), (100.0, 40.0)));
+    undo(&mut h);
+    assert_eq!((xy(&h, A), wh(&h, A)), ((0.0, 0.0), (60.0, 40.0)));
+}
+
+#[test]
+fn alt_shift_resize_scales_the_selection_about_its_centre() {
+    let mut h = harness();
+    let (A, B, _) = layout(&mut h);
+    h.state_mut().tabs[0].select_all_of(&[A, B]);
+    h.run_steps(2);
+    gesture(
+        &mut h,
+        (160.0, 20.0),
+        (200.0, 20.0),
+        Modifiers::ALT | Modifiers::SHIFT,
+    );
+    assert_eq!((xy(&h, A), wh(&h, A)), ((-40.0, -10.0), (90.0, 60.0)));
+    assert_eq!((xy(&h, B), wh(&h, B)), ((110.0, -10.0), (90.0, 60.0)));
+    undo(&mut h);
+    assert_eq!((xy(&h, B), wh(&h, B)), ((100.0, 0.0), (60.0, 40.0)));
+}
+
+#[test]
 fn dragging_just_outside_a_corner_rotates() {
     let mut h = harness();
     let (A, _, _) = layout(&mut h);
