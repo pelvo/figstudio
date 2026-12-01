@@ -5,8 +5,10 @@
 
 use egui::{Color32, CursorIcon, Key, Pos2, Rect, Stroke, Vec2, pos2, vec2};
 use figstudio_fig::Guid;
-use figstudio_fig::edit::vector_net::{VectorNetwork, VectorRegion, VectorSegment, VectorVertex};
-use figstudio_fig::edit::{EditOp, PaintSlot, VectorEdit as Edit};
+use figstudio_fig::edit::vector_net::{
+    VectorNetwork, VectorRegion, VectorSegment, VectorVertex, network_bounds,
+};
+use figstudio_fig::edit::{EditOp, GuidAlloc, PaintSlot, VectorEdit as Edit};
 use figstudio_render::absolute_transform;
 use figstudio_render::kurbo::{Affine, ParamCurveNearest, PathSeg, Point};
 
@@ -576,58 +578,50 @@ pub(crate) fn finish_pen(tab: &mut Tab, closed: bool) {
     if path.points.len() < 2 {
         return;
     }
-    let (min, max) = path.points.iter().fold(
-        (pos2(f32::MAX, f32::MAX), pos2(f32::MIN, f32::MIN)),
-        |(lo, hi), (q, _)| (lo.min(*q), hi.max(*q)),
-    );
+    let mut network = pen_network(&path.points, closed, Pos2::ZERO);
+    let Some((x0, y0, x1, y1)) = network_bounds(&network) else {
+        return;
+    };
+    for vertex in &mut network.vertices {
+        vertex.x = (f64::from(vertex.x) - x0) as f32;
+        vertex.y = (f64::from(vertex.y) - y0) as f32;
+    }
+    let id = GuidAlloc::for_document(&tab.doc).next_guid();
     let page = tab.page;
-    let key = format!("pen:{}", tab.doc.revision);
-    let Some(ids) = apply_tab_ops_ui(
-        tab,
-        &[EditOp::CreateShape {
-            id: None,
+    let ops = [
+        EditOp::CreateShape {
+            id: Some(id),
             kind: "VECTOR".into(),
             parent: page,
             name: None,
-            x: f64::from(min.x),
-            y: f64::from(min.y),
-            width: f64::from((max.x - min.x).max(1.0)),
-            height: f64::from((max.y - min.y).max(1.0)),
+            x: x0,
+            y: y0,
+            width: (x1 - x0).max(1.0),
+            height: (y1 - y0).max(1.0),
             corner_radius: 0.0,
             fill_hex: None,
             count: None,
             star_inner_scale: None,
-        }],
-        Some("Draw path"),
-        Some(&key),
-    ) else {
-        return;
-    };
-    let Some(&id) = ids.first() else { return };
-    let _ = apply_tab_ops_ui(
-        tab,
-        &[
-            EditOp::SetVectorNetwork {
-                target: id,
-                network: pen_network(&path.points, closed, min),
-            },
-            EditOp::SetPaints {
-                target: id,
-                slot: PaintSlot::Fill,
-                paints: Vec::new(),
-            },
-            EditOp::SetStroke {
-                target: id,
-                hex: Some("#000000".into()),
-                weight: Some(1.0),
-                align: Some("CENTER".into()),
-            },
-        ],
-        Some("Draw path"),
-        Some(&key),
-    );
-    tab.history.seal_coalesce();
-    tab.select(Some(id));
+        },
+        EditOp::SetVectorNetwork {
+            target: id,
+            network,
+        },
+        EditOp::SetPaints {
+            target: id,
+            slot: PaintSlot::Fill,
+            paints: Vec::new(),
+        },
+        EditOp::SetStroke {
+            target: id,
+            hex: Some("#000000".into()),
+            weight: Some(1.0),
+            align: Some("CENTER".into()),
+        },
+    ];
+    if apply_tab_ops_ui(tab, &ops, Some("Draw path"), None).is_some() {
+        tab.select(Some(id));
+    }
 }
 
 #[cfg(test)]
