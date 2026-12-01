@@ -8,7 +8,7 @@ use egui::{
 use figstudio_fig::edit::{EditOp, Pivot};
 use figstudio_fig::{Document, Guid};
 use figstudio_render::absolute_transform;
-use figstudio_render::kurbo::{Affine, Point, Rect as KRect};
+use figstudio_render::kurbo::{Affine, Point, Rect as KRect, Size, Vec2};
 
 use super::canvas_gizmos::{
     CanvasDrag, GizmoFrame, Handle, moved_to, moved_to_from_page, page_point_to_parent_local,
@@ -700,13 +700,27 @@ pub(super) fn drag_tick(
                 dy * scale,
                 modifiers.shift,
             );
+            let original = if let [layer] = layers.as_slice() {
+                KRect::new(0.0, 0.0, layer.w, layer.h)
+            } else {
+                union(layers).unwrap_or_default()
+            };
             if modifiers.alt {
-                let centre = if let [layer] = layers.as_slice() {
-                    Point::new(layer.w * 0.5, layer.h * 0.5)
-                } else {
-                    union(layers).unwrap_or_default().center()
-                };
-                rect = KRect::from_center_size(centre, rect.size());
+                rect = KRect::from_center_size(original.center(), rect.size());
+            }
+            if snapping && !(modifiers.command || modifiers.ctrl) {
+                let ids: Vec<_> = layers.iter().map(|s| s.id).collect();
+                let mut mode = modifiers;
+                mode.shift = keep_resize_aspect(&tab.doc, layers, modifiers.shift);
+                (rect, frame.guides) = snap_resize(
+                    rect,
+                    original,
+                    axes,
+                    *handle,
+                    mode,
+                    &snap_targets(&tab.doc, &ids),
+                    SNAP_PX / zoom,
+                );
             }
             let size = (rect.x0, rect.y0, rect.x1, rect.y1);
             if *last_box == Some(size) {
@@ -715,7 +729,7 @@ pub(super) fn drag_tick(
             *last_box = Some(size);
             tab.marquee.clear();
             (
-                resize_to_box(&tab.doc, layers, rect),
+                resize_to_box(&tab.doc, layers, rect, frame.guides.is_empty()),
                 if layers.len() == 1 {
                     "Resize layer"
                 } else {
@@ -783,6 +797,108 @@ fn normalised(deg: f64) -> f64 {
     if d > 180.0 { d - 360.0 } else { d }
 }
 
+fn keep_resize_aspect(doc: &Document, layers: &[Start], shift: bool) -> bool {
+    shift
+        || matches!(layers, [layer] if doc.node(layer.id).is_some_and(|n| n.data.flag("proportionsLocked") == Some(true)))
+}
+
+/// Snap the dragged handle on its available page-space line (edge or aspect lock), or on both
+/// axes for an unconstrained corner. Changing the dimensions leaves the resize anchor fixed.
+fn snap_resize(
+    rect: KRect,
+    original: KRect,
+    axes: Affine,
+    handle: Handle,
+    mode: egui::Modifiers,
+    targets: &[KRect],
+    tol: f64,
+) -> (KRect, Vec<Guide>) {
+    let (hx, hy) = handle.local_dir();
+    let point = |r: KRect| {
+        axes * Point::new(
+            r.x0 + (hx + 1.0) * r.width() * 0.5,
+            r.y0 + (hy + 1.0) * r.height() * 0.5,
+        )
+    };
+    let anchor = |lo, hi, size, side| if side < 0.0 { hi - size } else { lo };
+    let place = |size: Size| {
+        if mode.alt {
+            KRect::from_center_size(rect.center(), size)
+        } else {
+            KRect::from_origin_size(
+                Point::new(
+                    anchor(rect.x0, rect.x1, size.width, hx),
+                    anchor(rect.y0, rect.y1, size.height, hy),
+                ),
+                size,
+            )
+        }
+    };
+    let handle_at = point(rect);
+    let point_box = |p: Point| KRect::from_origin_size(p, Size::ZERO);
+    let (sx, sy, hits) = snap(point_box(handle_at), targets, tol);
+    if hits.is_empty() || axes.determinant().abs() < 1e-12 {
+        return (rect, Vec::new());
+    }
+    let aspect = mode.shift && original.width() > 0.0 && original.height() > 0.0;
+    let (delta, along) = if !aspect && hx != 0.0 && hy != 0.0 {
+        let (x, y) = vector_in_affine(axes, sx, sy);
+        let factor = if mode.alt { 2.0 } else { 1.0 };
+        (
+            Vec2::new(x * hx * factor, y * hy * factor),
+            Vec2::new(1.0, 1.0),
+        )
+    } else {
+        let (w, h) = (original.width(), original.height());
+        let step = if aspect {
+            Vec2::new(w, h) / w.max(h)
+        } else {
+            Vec2::new(hx.abs(), hy.abs())
+        };
+        let along = point(place(Size::new(
+            rect.width() + step.x,
+            rect.height() + step.y,
+        ))) - handle_at;
+        let scale = hits
+            .iter()
+            .filter_map(|hit| {
+                let (component, offset) = if hit.vertical {
+                    (along.x, sx)
+                } else {
+                    (along.y, sy)
+                };
+                (component.abs() > 1e-9).then(|| offset / component)
+            })
+            .filter(|step| step.abs() * along.hypot() <= tol)
+            .min_by(|a, b| a.abs().total_cmp(&b.abs()));
+        let Some(scale) = scale else {
+            return (rect, Vec::new());
+        };
+        (step * scale, along)
+    };
+    let size = Size::new(rect.width() + delta.x, rect.height() + delta.y);
+    if !size.is_finite()
+        || (delta.x != 0.0 && size.width < 1.0)
+        || (delta.y != 0.0 && size.height < 1.0)
+    {
+        return (rect, Vec::new());
+    }
+    let snapped = place(size);
+    let (_, _, mut guides) = snap(point_box(point(snapped)), targets, 1e-6);
+    let page = axes.transform_rect_bbox(snapped);
+    guides.retain_mut(|guide| {
+        let (lo, hi, direction) = if guide.vertical {
+            (page.y0, page.y1, along.x)
+        } else {
+            (page.x0, page.x1, along.y)
+        };
+        guide.from = guide.from.min(lo);
+        guide.to = guide.to.max(hi);
+        direction.abs() > 1e-9
+    });
+    (snapped, guides)
+}
+
 /// One layer resizes along its own axes (rotated layers too); several scale inside their
 /// shared page box.
 fn resize_box(
@@ -793,23 +909,15 @@ fn resize_box(
     dy: f64,
     shift: bool,
 ) -> KRect {
+    let aspect = keep_resize_aspect(doc, layers, shift);
     if let [s] = layers {
-        let locked = doc
-            .node(s.id)
-            .is_some_and(|n| n.data.flag("proportionsLocked") == Some(true));
-        if !(shift || locked) {
+        if !aspect {
             let (x, y, w, h) =
                 super::canvas_gizmos::resized_local_box(s.abs, handle, (s.w, s.h), dx, dy, true);
             return KRect::new(x, y, x + w, y + h);
         }
         let (lx, ly) = vector_in_affine(s.abs, dx, dy);
-        let raw = box_resized(
-            KRect::new(0.0, 0.0, s.w, s.h),
-            handle,
-            lx,
-            ly,
-            shift || locked,
-        );
+        let raw = box_resized(KRect::new(0.0, 0.0, s.w, s.h), handle, lx, ly, aspect);
         let (w, h) = (raw.width().round().max(1.0), raw.height().round().max(1.0));
         let x = if matches!(handle, Handle::W | Handle::NW | Handle::SW) {
             s.w - w
@@ -823,7 +931,7 @@ fn resize_box(
         };
         return KRect::new(x, y, x + w, y + h);
     }
-    box_resized(union(layers).unwrap_or_default(), handle, dx, dy, shift)
+    box_resized(union(layers).unwrap_or_default(), handle, dx, dy, aspect)
 }
 
 #[cfg(test)]
@@ -835,10 +943,15 @@ pub(super) fn resize_ops(
     dy: f64,
     shift: bool,
 ) -> Vec<EditOp> {
-    resize_to_box(doc, layers, resize_box(doc, layers, handle, dx, dy, shift))
+    resize_to_box(
+        doc,
+        layers,
+        resize_box(doc, layers, handle, dx, dy, shift),
+        true,
+    )
 }
 
-fn resize_to_box(doc: &Document, layers: &[Start], new: KRect) -> Vec<EditOp> {
+fn resize_to_box(doc: &Document, layers: &[Start], new: KRect, round: bool) -> Vec<EditOp> {
     if let [s] = layers {
         let anchor = Point::new(new.x0, new.y0);
         let (x, y) = page_point_to_parent_local(doc, s.id, s.abs * anchor, s.local * anchor);
@@ -864,6 +977,7 @@ fn resize_to_box(doc: &Document, layers: &[Start], new: KRect) -> Vec<EditOp> {
         b1.width() / b0.width().max(1e-9),
         b1.height() / b0.height().max(1e-9),
     );
+    let quantize = |v: f64| if round { v.round() } else { v };
     // shortcut: a rotated layer among several keeps its own shape and only scales its box's
     // size along its axes; Figma would skew it. Upgrade with a matrix scale in the engine.
     layers
@@ -884,14 +998,14 @@ fn resize_to_box(doc: &Document, layers: &[Start], new: KRect) -> Vec<EditOp> {
             [
                 EditOp::Move {
                     target: s.id,
-                    x: x.round(),
-                    y: y.round(),
+                    x: quantize(x),
+                    y: quantize(y),
                     relative: false,
                 },
                 EditOp::Resize {
                     target: s.id,
-                    width: (s.w * kx).round().max(1.0),
-                    height: (s.h * ky).round().max(1.0),
+                    width: quantize(s.w * kx).max(1.0),
+                    height: quantize(s.h * ky).max(1.0),
                 },
             ]
         })
