@@ -123,6 +123,142 @@ fn double_click_edits_points_and_a_click_away_leaves() {
     assert!(h.state().tabs[0].vector_edit.is_none());
 }
 
+#[test]
+fn option_clicking_a_segment_in_vector_mode_splits_it_and_keeps_the_region() {
+    let mut h = harness_fixture(FIXTURE, 1.0 / 60.0);
+    let id = draw_triangle(&mut h);
+    h.key_press(Key::Enter);
+    h.run_steps(2);
+    assert!(h.state().tabs[0].vector_edit.is_some());
+    let before = network(&h, id);
+    let bounds = figstudio_render::node_bounds(&h.state().tabs[0].doc, id).unwrap();
+    let depth = h.state().tabs[0].history.undo_len();
+    let on_segment = screen(&h, 150.0, 100.0);
+    h.event(Event::ModifiersChanged(Modifiers::ALT));
+    h.event(Event::PointerMoved(on_segment));
+    h.step();
+    for pressed in [true, false] {
+        h.event(Event::PointerButton {
+            pos: on_segment,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::ALT,
+        });
+        h.step();
+    }
+    h.event(Event::ModifiersChanged(Modifiers::NONE));
+    h.run_steps(2);
+    let after = network(&h, id);
+    assert_eq!(
+        after.vertices.len(),
+        before.vertices.len() + 1,
+        "Option-click adds a point on the segment"
+    );
+    assert_eq!(after.segments.len(), before.segments.len() + 1);
+    assert_eq!(after.regions.len(), before.regions.len());
+    assert_eq!(after.regions[0].loops[0].len(), 4);
+    let added = after.vertices.last().unwrap();
+    assert!(
+        (added.x - 50.0).abs() < 1.0 && added.y.abs() < 1.0,
+        "point lies on the clicked edge"
+    );
+    assert_eq!(
+        h.state().tabs[0].vector_edit.as_ref().unwrap().selected,
+        Some(3)
+    );
+    assert_eq!(
+        figstudio_render::node_bounds(&h.state().tabs[0].doc, id),
+        Some(bounds)
+    );
+    assert_eq!(h.state().tabs[0].history.undo_len(), depth + 1);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    h.run_steps(3);
+    assert_eq!(network(&h, id), before);
+    assert_ne!(
+        h.state().tabs[0]
+            .vector_edit
+            .as_ref()
+            .and_then(|s| s.selected),
+        Some(3),
+        "undo clears the inserted point's selection"
+    );
+}
+
+#[test]
+fn option_click_splits_a_cubic_segment_without_changing_its_curve() {
+    use figstudio_render::kurbo::{ParamCurve, ParamCurveNearest};
+
+    let mut h = harness_fixture(FIXTURE, 1.0 / 60.0);
+    let tab = &mut h.state_mut().tabs[0];
+    tab.pen = Some(crate::editor::PenPath {
+        points: vec![
+            (Pos2::new(100.0, 100.0), egui::vec2(30.0, 20.0)),
+            (Pos2::new(200.0, 100.0), egui::Vec2::ZERO),
+            (Pos2::new(150.0, 180.0), egui::Vec2::ZERO),
+        ],
+        ..Default::default()
+    });
+    crate::editor::vector_edit_finish_pen(tab, false);
+    let id = tab.selection.unwrap();
+    h.run_steps(2);
+    let tab = &mut h.state_mut().tabs[0];
+    crate::editor::enter_vector_edit(tab, id);
+    let original = network(&h, id);
+    let before_path = original.segment_path(0).unwrap();
+    let tf = figstudio_render::absolute_transform(&h.state().tabs[0].doc, id);
+    let midpoint = tf * before_path.eval(0.5);
+    let bounds = figstudio_render::node_bounds(&h.state().tabs[0].doc, id).unwrap();
+    let at = screen(&h, midpoint.x as f32, midpoint.y as f32);
+    h.event(Event::ModifiersChanged(Modifiers::ALT));
+    h.event(Event::PointerMoved(at));
+    h.run_steps(1);
+    for pressed in [true, false] {
+        h.event(Event::PointerButton {
+            pos: at,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::ALT,
+        });
+        h.step();
+    }
+    h.event(Event::ModifiersChanged(Modifiers::NONE));
+    let after = network(&h, id);
+    assert_eq!(after.segments.len(), original.segments.len() + 1);
+    assert_eq!(after.regions, original.regions);
+    let left = after.segment_path(0).unwrap();
+    let right = after.segment_path(after.segments.len() - 1).unwrap();
+    let split = before_path.nearest(left.eval(1.0), 1e-9).t;
+    // Picking starts from screen coordinates, which need not map to exactly t=0.5.
+    assert!((split - 0.5).abs() < 1e-4);
+    for i in 0..=16 {
+        let t = f64::from(i) / 16.0;
+        let expected = before_path.eval(t * split);
+        let actual = left.eval(t);
+        assert!(
+            actual.distance(expected) < 1e-4,
+            "left half {t}: {actual:?} != {expected:?}"
+        );
+        let expected = before_path.eval(split + t * (1.0 - split));
+        let actual = right.eval(t);
+        assert!(
+            actual.distance(expected) < 1e-4,
+            "right half {t}: {actual:?} != {expected:?}"
+        );
+    }
+    let after_bounds = figstudio_render::node_bounds(&h.state().tabs[0].doc, id).unwrap();
+    for (before, after) in [
+        (bounds.x0, after_bounds.x0),
+        (bounds.y0, after_bounds.y0),
+        (bounds.x1, after_bounds.x1),
+        (bounds.y1, after_bounds.y1),
+    ] {
+        assert!(
+            (before - after).abs() < 1e-4,
+            "split changed the path bounds"
+        );
+    }
+}
+
 fn drag(h: &mut Harness<'_, App>, from: Pos2, to: Pos2) {
     h.event(Event::PointerMoved(from));
     h.run_steps(1);

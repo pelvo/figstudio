@@ -380,6 +380,68 @@ fn boolean_combine_wire_takes_targets_or_the_legacy_pair() {
 }
 
 #[test]
+fn splitting_a_curve_keeps_shape_and_both_loop_directions() {
+    use figstudio_fig::edit::vector_net::{
+        VectorNetwork, VectorRegion, VectorSegment, VectorVertex,
+    };
+    use figstudio_fig::edit::vector_ops::apply_edits;
+    use kurbo::ParamCurve;
+
+    let straight = |start, end| VectorSegment {
+        style: 0,
+        start,
+        end,
+        tangent_start: (0.0, 0.0),
+        tangent_end: (0.0, 0.0),
+    };
+    let mut net = VectorNetwork {
+        vertices: [(10.0, 15.0), (130.0, 15.0), (15.0, 90.0)]
+            .map(|(x, y)| VectorVertex { style: 0, x, y })
+            .into(),
+        segments: vec![
+            VectorSegment {
+                style: 3,
+                tangent_start: (20.0, 50.0),
+                tangent_end: (-30.0, 10.0),
+                ..straight(0, 1)
+            },
+            straight(1, 2),
+            straight(2, 0),
+        ],
+        regions: vec![VectorRegion {
+            winding_nonzero: false,
+            style_id: 2,
+            loops: vec![vec![0, 1, 2], vec![2, 1, 0]],
+        }],
+    };
+    let before = net.clone();
+    let path = before.segment_path(0).unwrap();
+    let split = 0.37;
+    apply_edits(
+        &mut net,
+        &[VectorEdit::SplitSegment {
+            segment: 0,
+            t: split,
+        }],
+    )
+    .unwrap();
+    assert_eq!(net.vertices.len(), 4);
+    assert_eq!(net.segments.len(), 4);
+    assert_eq!(net.vertices[..3], before.vertices);
+    assert_eq!(net.segments[1..3], before.segments[1..]);
+    assert_eq!(net.segments[0].style, 3);
+    assert_eq!(net.segments[3].style, 3);
+    assert_eq!(net.regions[0].loops, [vec![0, 3, 1, 2], vec![2, 1, 3, 0]]);
+    let left = net.segment_path(0).unwrap();
+    let right = net.segment_path(3).unwrap();
+    for i in 0..=16 {
+        let t = f64::from(i) / 16.0;
+        assert!(left.eval(t).distance(path.eval(t * split)) < 1e-4);
+        assert!(right.eval(t).distance(path.eval(split + t * (1.0 - split))) < 1e-4);
+    }
+}
+
+#[test]
 fn a_legacy_pair_subtracts_b_from_a_even_when_a_is_on_top() {
     let mut f = Fx::new();
     let b = f.shape("RECTANGLE", 50.0, 50.0, 50.0, 50.0);

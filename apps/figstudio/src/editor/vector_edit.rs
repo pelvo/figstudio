@@ -8,7 +8,7 @@ use figstudio_fig::Guid;
 use figstudio_fig::edit::vector_net::{VectorNetwork, VectorRegion, VectorSegment, VectorVertex};
 use figstudio_fig::edit::{EditOp, PaintSlot, VectorEdit as Edit};
 use figstudio_render::absolute_transform;
-use figstudio_render::kurbo::{Affine, Point};
+use figstudio_render::kurbo::{Affine, ParamCurveNearest, PathSeg, Point};
 
 use super::apply_tab_ops_ui;
 use super::canvas_select::Pointer;
@@ -69,9 +69,9 @@ pub(crate) fn enter(tab: &mut Tab, node: Guid) {
     }
 }
 
-fn apply(tab: &mut Tab, node: Guid, edits: Vec<Edit>, key: bool) {
+fn apply(tab: &mut Tab, node: Guid, edits: Vec<Edit>, key: bool) -> bool {
     let key = key.then(|| format!("vector:{node}"));
-    let _ = apply_tab_ops_ui(
+    apply_tab_ops_ui(
         tab,
         &[EditOp::EditVectorNetwork {
             target: node,
@@ -79,7 +79,8 @@ fn apply(tab: &mut Tab, node: Guid, edits: Vec<Edit>, key: bool) {
         }],
         Some("Edit vector"),
         key.as_deref(),
-    );
+    )
+    .is_some()
 }
 
 /// The handle points of the segments at `vertex`: `(segment, at_start, point)` in network units.
@@ -189,6 +190,13 @@ pub(super) fn gestures(rect: Rect, tab: &mut Tab, p: &Pointer) -> Option<CursorI
         tab.vector_edit = None;
         return None;
     };
+    if state
+        .selected
+        .is_some_and(|v| v as usize >= net.vertices.len())
+    {
+        state.selected = None;
+        tab.vector_edit = Some(state.clone());
+    }
     let origin = rect.min;
     let screen = network_screen(tab, rect, tf);
     let hs = visible_handles(&net, &state, &screen);
@@ -249,6 +257,35 @@ pub(super) fn gestures(rect: Rect, tab: &mut Tab, p: &Pointer) -> Option<CursorI
         .iter()
         .position(|v| near(v.x, v.y))
         .map(|i| i as u32);
+    if p.pressed && p.modifiers.alt && on_handle.is_none() && on_vertex.is_none() {
+        let page = tab.view.to_page(origin, pos);
+        let point = Point::new(f64::from(page.x), f64::from(page.y));
+        let zoom = f64::from(tab.view.zoom).max(1e-3);
+        let tolerance = f64::from(HIT) / zoom;
+        let nearest = net
+            .segments
+            .iter()
+            .enumerate()
+            .filter_map(|(index, _)| {
+                let path: PathSeg = tf * net.segment_path(index)?;
+                let nearest = path.nearest(point, 0.05 / zoom);
+                (nearest.distance_sq <= tolerance * tolerance && nearest.t > 0.0 && nearest.t < 1.0)
+                    .then_some((index as u32, nearest.t, nearest.distance_sq))
+            })
+            .min_by(|a, b| a.2.total_cmp(&b.2));
+        if let Some((segment, t, _)) = nearest {
+            if apply(
+                tab,
+                state.node,
+                vec![Edit::SplitSegment { segment, t }],
+                false,
+            ) {
+                state.selected = Some(net.vertices.len() as u32);
+                tab.vector_edit = Some(state);
+            }
+            return Some(CursorIcon::PointingHand);
+        }
+    }
     if p.pressed {
         if let Some(d) = on_handle {
             state.drag = Some(d);
@@ -338,7 +375,9 @@ pub(crate) fn keys(ctx: &egui::Context, tab: &mut Tab, tool_pen: bool) -> bool {
             let inv = tf.inverse();
             let o = inv * Point::ZERO;
             let s = inv * Point::new(f64::from(d.x), f64::from(d.y));
-            let vx = net.vertices[v as usize];
+            let Some(vx) = net.vertices.get(v as usize) else {
+                return true;
+            };
             let (x, y) = (vx.x + (s.x - o.x) as f32, vx.y + (s.y - o.y) as f32);
             apply(
                 tab,
