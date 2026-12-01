@@ -132,6 +132,7 @@ pub fn char_at(data: &Val, x: f64, y: f64) -> Option<(usize, char)> {
 pub fn caret(data: &Val, index: usize) -> Option<(f64, f64, f64)> {
     let glyphs = laid_out(data);
     let text = characters(data);
+    let index = text.floor_char_boundary(index.min(text.len()));
     let Some(last) = glyphs
         .iter()
         .filter(|g| g.index < index)
@@ -147,8 +148,7 @@ pub fn caret(data: &Val, index: usize) -> Option<(f64, f64, f64)> {
     if let Some(g) = glyphs.iter().find(|g| g.index == index) {
         return Some((g.rect.x0, g.rect.y0, g.rect.y1));
     }
-    let before = &text[..index.min(text.len())];
-    let newlines = before[last.index.min(before.len())..].matches('\n').count();
+    let newlines = text[last.index..index].matches('\n').count();
     if newlines == 0 {
         return Some((last.rect.x1, last.rect.y0, last.rect.y1));
     }
@@ -170,7 +170,7 @@ fn line_step(glyphs: &[Glyph]) -> Option<f64> {
 /// The start or end (`end`) of the line holding byte `index`, as a byte index.
 pub fn line_edge(data: &Val, index: usize, end: bool) -> usize {
     let text = characters(data);
-    let i = index.min(text.len());
+    let i = text.floor_char_boundary(index.min(text.len()));
     // Lines break at newlines and where layout wraps: take the laid-out line when known.
     if let Some((_, top, bottom)) = caret(data, i)
         && let Some((hit, _)) = char_at(data, if end { 1e9 } else { -1e9 }, (top + bottom) / 2.0)

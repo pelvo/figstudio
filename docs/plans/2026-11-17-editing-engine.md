@@ -436,3 +436,12 @@ Engine first (E0–E3), then the controls (U1–U8). Stacked on PR #90 (`feat/ed
 - In the macOS release app, dragging a matching row above the other result reordered both
   in the full list after clearing the filter. The omitted sibling was preserved, and one
   Command-Z restored the original order. Native verification covered sibling reorder.
+
+### 2026-12-01T044740Z editing-engine-word-caret
+- Option on Mac and Control on other platforms move the canvas text caret by Unicode word.
+  Shift extends the selection. The editor uses the existing Unicode segmentation library.
+- Native testing exposed an undo crash when restored text put the old caret offset inside a
+  multibyte character. The app now repairs selection offsets after edits and undo or redo.
+- Both regressions failed before their fixes. All 33 focused text tests and the full Rust 1.99.0
+  gate passed. The macOS release app verified Option-Left insertion, Shift-Option-Left word
+  replacement, and undo of both. The Control chord was verified in the app harness.

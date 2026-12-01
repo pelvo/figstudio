@@ -5,6 +5,7 @@
 use egui::{Event, Key};
 use figstudio_fig::Guid;
 use figstudio_fig::edit::EditOp;
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::tab::Tab;
 use crate::text_select::{self, Selection};
@@ -108,10 +109,21 @@ fn apply(ctx: &egui::Context, tab: &mut Tab, e: &Event) {
                 | Key::ArrowDown
                 | Key::Home
                 | Key::End => {
+                    let word = if ctx.os().is_mac() { m.alt } else { m.ctrl };
                     let to = match key {
                         // Collapsing a range goes to its edge.
                         Key::ArrowLeft if lo < hi && !m.shift => lo,
                         Key::ArrowRight if lo < hi && !m.shift => hi,
+                        Key::ArrowLeft if word => text
+                            .unicode_word_indices()
+                            .take_while(|&(start, _)| start < sel.head)
+                            .last()
+                            .map_or(0, |(start, _)| start),
+                        Key::ArrowRight if word => text
+                            .unicode_word_indices()
+                            .map(|(start, word)| start + word.len())
+                            .find(|&end| end > sel.head)
+                            .unwrap_or(text.len()),
                         Key::ArrowLeft if m.command => {
                             text_select::line_edge(&data, sel.head, false)
                         }

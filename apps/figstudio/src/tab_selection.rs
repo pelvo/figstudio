@@ -151,7 +151,7 @@ impl Tab {
             .collect();
     }
 
-    /// Drops selected layers that no longer exist (after an edit or undo), keeping a primary.
+    /// Repair layer and text selections after document edits, undo, or redo.
     pub fn prune_selection(&mut self) {
         let doc = &self.doc;
         self.also.retain(|g| doc.node(*g).is_some());
@@ -159,6 +159,22 @@ impl Tab {
             self.selection = (!self.also.is_empty()).then(|| self.also.remove(0));
             self.inner = None;
             self.text_select = None;
+        }
+        if let Some(sel) = self.text_select
+            && self.inner.is_none()
+        {
+            self.text_select = doc
+                .node(sel.node)
+                .filter(|node| node.kind == "TEXT")
+                .map(|node| {
+                    let text = crate::text_select::characters(&node.data);
+                    let bound = |i: usize| text.floor_char_boundary(i.min(text.len()));
+                    crate::text_select::Selection {
+                        anchor: bound(sel.anchor),
+                        head: bound(sel.head),
+                        ..sel
+                    }
+                });
         }
     }
 

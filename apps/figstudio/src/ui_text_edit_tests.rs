@@ -53,6 +53,73 @@ fn typing_edits_the_text_and_backspace_never_deletes_the_layer() {
 }
 
 #[test]
+fn word_arrows_move_and_extend_the_caret_without_editing_text() {
+    use egui::os::OperatingSystem;
+
+    let (mut h, mut c) = edit_text();
+    let text = "café  λambda";
+    key(&mut h, &mut c, Key::A, Modifiers::COMMAND);
+    h.event(Event::Text(text.into()));
+    h.run_steps(2);
+    assert_eq!(characters(&h), text);
+    let revision = h.state().tabs[0].doc.revision;
+    let caret = |h: &Harness<'_, App>| {
+        let selection = h.state().tabs[0].text_select.unwrap();
+        (selection.anchor, selection.head)
+    };
+
+    h.ctx.set_os(OperatingSystem::Mac);
+    key(&mut h, &mut c, Key::ArrowLeft, Modifiers::ALT);
+    assert_eq!(
+        caret(&h),
+        ("café  ".len(), "café  ".len()),
+        "Option-Left reaches the previous word start"
+    );
+    key(&mut h, &mut c, Key::ArrowLeft, Modifiers::ALT);
+    assert_eq!(caret(&h), (0, 0));
+    key(
+        &mut h,
+        &mut c,
+        Key::ArrowRight,
+        Modifiers::ALT | Modifiers::SHIFT,
+    );
+    assert_eq!(caret(&h), (0, "café".len()));
+
+    h.ctx.set_os(OperatingSystem::Windows);
+    key(
+        &mut h,
+        &mut c,
+        Key::ArrowRight,
+        Modifiers::CTRL | Modifiers::COMMAND | Modifiers::SHIFT,
+    );
+    assert_eq!(caret(&h), (0, text.len()));
+    assert_eq!(h.state().tabs[0].doc.revision, revision);
+}
+
+#[test]
+fn undo_after_inserting_at_a_word_boundary_keeps_a_valid_utf8_caret() {
+    let (mut h, mut c) = edit_text();
+    let text = "café  λambda";
+    h.ctx.set_os(egui::os::OperatingSystem::Mac);
+    key(&mut h, &mut c, Key::A, Modifiers::COMMAND);
+    h.event(Event::Text(text.into()));
+    h.run_steps(2);
+    key(&mut h, &mut c, Key::ArrowLeft, Modifiers::ALT);
+    h.event(Event::Text("x".into()));
+    h.run_steps(2);
+    assert_eq!(characters(&h), "café  xλambda");
+    key(&mut h, &mut c, Key::Z, Modifiers::COMMAND);
+    assert_eq!(characters(&h), text);
+    let selection = h.state().tabs[0]
+        .text_select
+        .expect("text mode stays active");
+    assert_eq!(
+        (selection.anchor, selection.head),
+        ("café  ".len(), "café  ".len())
+    );
+}
+
+#[test]
 fn the_panel_styles_only_the_selected_range() {
     let (mut h, _) = edit_text();
     h.state_mut().tabs[0].text_select = Some(crate::text_select::Selection {
