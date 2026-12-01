@@ -445,3 +445,13 @@ Engine first (E0–E3), then the controls (U1–U8). Stacked on PR #90 (`feat/ed
 - Both regressions failed before their fixes. All 33 focused text tests and the full Rust 1.99.0
   gate passed. The macOS release app verified Option-Left insertion, Shift-Option-Left word
   replacement, and undo of both. The Control chord was verified in the app harness.
+
+### 2026-12-01T050600Z editing-engine-double-click-word
+- In text mode, double-click selects the Unicode word under the clicked glyph. The first
+  double-click enters text mode. Selection ends the typing run so replacing the word has
+  its own undo entry.
+- The gesture failed with an empty selection before the fix. A second regression caught
+  the replacement undo rolling back earlier typing. All 35 focused text tests and the full
+  Rust 1.99.0 gate passed. The gesture harness verified selection, replacement and undo.
+- Native pointer automation reached the text caret but did not confirm the second click
+  pair, so live word selection remains unverified.
