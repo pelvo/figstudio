@@ -11,9 +11,9 @@ use figstudio_fig::{Guid, Val};
 use crate::panels::{section, section_body, section_title};
 use crate::tab::Tab;
 
-use super::apply_tab_ops;
 use super::commands::{self, EditCmd};
 use super::widgets::{ColourChange, button, colour_row, num_field, rgba_of, shared, toggle};
+use super::{apply_tab_ops_ui, record_tab_error};
 
 /// Figma's blend modes in its menu order (`PASS_THROUGH` only for containers).
 const BLENDS: [(&str, &str); 17] = [
@@ -78,7 +78,7 @@ fn each(
         .filter_map(|&id| tab.doc.node(id).and_then(|n| op(id, &n.data)))
         .collect();
     if !ops.is_empty() {
-        let _ = apply_tab_ops(tab, &ops, Some(label), key);
+        let _ = apply_tab_ops_ui(tab, &ops, Some(label), key);
     }
 }
 
@@ -113,22 +113,25 @@ fn layer_props(target: Guid, prop: Prop) -> EditOp {
 
 /// The Design panel for the selection.
 pub fn design_sections(ui: &mut Ui, tab: &mut Tab) {
+    super::inspector::update_edit_session(ui, tab);
     let ids = targets(tab);
     if ids.is_empty() {
         return;
     }
-    // Figma's order, with the layer-type sections after the geometry.
-    super::design_more::name(ui, tab, &ids);
-    position(ui, tab, &ids);
-    layout(ui, tab, &ids);
-    appearance(ui, tab, &ids);
-    super::design_proto::boolean_mask(ui, tab, &ids);
-    super::design_more::kind_sections(ui, tab, &ids);
-    paints(ui, tab, &ids, PaintSlot::Fill);
-    paints(ui, tab, &ids, PaintSlot::Stroke);
-    effects(ui, tab, &ids);
-    super::design_more::export(ui, tab, &ids);
-    super::design_proto::prototype(ui, tab, &ids);
+    ui.push_id(("design", tab.id, &ids), |ui| {
+        // Figma's order, with the layer-type sections after the geometry.
+        super::design_more::name(ui, tab, &ids);
+        position(ui, tab, &ids);
+        layout(ui, tab, &ids);
+        appearance(ui, tab, &ids);
+        super::design_proto::boolean_mask(ui, tab, &ids);
+        super::design_more::kind_sections(ui, tab, &ids);
+        paints(ui, tab, &ids, PaintSlot::Fill);
+        paints(ui, tab, &ids, PaintSlot::Stroke);
+        effects(ui, tab, &ids);
+        super::design_more::export(ui, tab, &ids);
+        super::design_proto::prototype(ui, tab, &ids);
+    });
 }
 
 fn position(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
@@ -145,7 +148,8 @@ fn position(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
                 let cmd = EditCmd::Align(edge);
                 let r = ui.add_enabled_ui(cmd.enabled(tab), |ui| button(ui, text, name));
                 if r.inner.clicked() {
-                    let _ = commands::run(tab, cmd);
+                    let res = commands::run(tab, cmd);
+                    record_tab_error(tab, res);
                 }
             }
         });
@@ -196,7 +200,8 @@ fn position(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
                 ("⇅", Axis::Vertical, "Flip vertical"),
             ] {
                 if button(ui, text, name).clicked() {
-                    let _ = commands::run(tab, EditCmd::Flip(axis));
+                    let res = commands::run(tab, EditCmd::Flip(axis));
+                    record_tab_error(tab, res);
                 }
             }
         });
@@ -300,7 +305,8 @@ fn appearance(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
                 });
             }
             if toggle(ui, if visible { "👁" } else { "–" }, "Visible", visible).clicked() {
-                let _ = commands::run(tab, EditCmd::ToggleVisible);
+                let res = commands::run(tab, EditCmd::ToggleVisible);
+                record_tab_error(tab, res);
             }
         });
         let blend = {
@@ -369,7 +375,7 @@ fn corners(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
         .iter()
         .filter_map(|id| tab.doc.node(*id).map(|n| corner_values(&n.data)))
         .collect();
-    let independent_id = egui::Id::new(("design-corners-split", ids.first().copied()));
+    let independent_id = ui.make_persistent_id("design-corners-split");
     let differ = sets
         .iter()
         .any(|c| c.iter().any(|v| (v - c[0]).abs() > 1e-6));
@@ -535,7 +541,7 @@ fn paint_row(
     ui.horizontal(|ui| {
         if kind == "SOLID" {
             let rgba = rgba_of(paint.get("color"), opacity);
-            match colour_row(ui, &label, rgba) {
+            match colour_row(ui, &label, rgba, tab.doc.revision) {
                 Some(ColourChange::Hex(hex)) => update(
                     tab,
                     PaintPatch {
@@ -833,32 +839,31 @@ fn effect_row(ui: &mut Ui, tab: &mut Tab, ids: &[Guid], index: usize, effect: &V
             .path(&["color", "a"])
             .and_then(Val::as_f32)
             .map_or(1.0, f64::from);
-        ui.horizontal(
-            |ui| match colour_row(ui, &label, rgba_of(effect.get("color"), alpha)) {
-                Some(ColourChange::Hex(hex)) => {
-                    let a = (alpha * 255.0).round() as u8;
-                    update(
-                        tab,
-                        EffectPatch {
-                            hex: Some(format!("{hex}{a:02X}")),
-                            ..Default::default()
-                        },
-                        Some(&format!("design:{label}:hex")),
-                    );
-                }
-                Some(ColourChange::Opacity(o)) => {
-                    let rgb = super::widgets::hex_of(rgba_of(effect.get("color"), 1.0));
-                    update(
-                        tab,
-                        EffectPatch {
-                            hex: Some(format!("{rgb}{:02X}", (o * 255.0).round() as u8)),
-                            ..Default::default()
-                        },
-                        Some(&format!("design:{label}:hex")),
-                    );
-                }
-                None => {}
-            },
-        );
+        let rgba = rgba_of(effect.get("color"), alpha);
+        ui.horizontal(|ui| match colour_row(ui, &label, rgba, tab.doc.revision) {
+            Some(ColourChange::Hex(hex)) => {
+                let a = (alpha * 255.0).round() as u8;
+                update(
+                    tab,
+                    EffectPatch {
+                        hex: Some(format!("{hex}{a:02X}")),
+                        ..Default::default()
+                    },
+                    Some(&format!("design:{label}:hex")),
+                );
+            }
+            Some(ColourChange::Opacity(o)) => {
+                let rgb = super::widgets::hex_of(rgba_of(effect.get("color"), 1.0));
+                update(
+                    tab,
+                    EffectPatch {
+                        hex: Some(format!("{rgb}{:02X}", (o * 255.0).round() as u8)),
+                        ..Default::default()
+                    },
+                    Some(&format!("design:{label}:hex")),
+                );
+            }
+            None => {}
+        });
     }
 }

@@ -63,6 +63,10 @@ pub(crate) fn parse(text: &str, current: Option<f64>) -> Option<f64> {
     v.is_finite().then_some(v)
 }
 
+fn has_draft_focus(ui: &Ui, id: Id) -> bool {
+    ui.memory(|m| m.has_focus(id) || m.had_focus_last_frame(id))
+}
+
 /// A number field: `label` (one or two characters) scrubs the value when dragged; the text
 /// box takes a number or a small expression and commits on Enter or when it loses focus.
 /// `None` shows `Mixed`. Returns the new value while scrubbing or once committed.
@@ -94,6 +98,7 @@ pub(crate) fn num_field_or(
         let scrub =
             ui.add(egui::Label::new(RichText::new(label).color(p.text_faint)).sense(Sense::drag()));
         let scrub = scrub.on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+        crate::a11y::name_field(&scrub, &format!("{name} scrub"));
         crate::a11y::author(&scrub, format!("design.{}.scrub", crate::a11y::slug(name)));
         if scrub.dragged() {
             let d = f64::from(scrub.drag_delta().x) * speed;
@@ -101,11 +106,16 @@ pub(crate) fn num_field_or(
                 out = Some(value.unwrap_or(0.0) + d);
             }
         }
-        let id = Id::new(("design-field", name));
+        let field_id = ui.make_persistent_id(("design-field", name));
+        let draft_id = field_id.with("draft");
         let shown = value.map(fmt).unwrap_or_default();
-        let mut text: String = ui.data(|d| d.get_temp(id)).unwrap_or_else(|| shown.clone());
+        let mut text: String = has_draft_focus(ui, field_id)
+            .then(|| ui.data(|d| d.get_temp(draft_id)))
+            .flatten()
+            .unwrap_or_else(|| shown.clone());
         let edit = ui.add(
             TextEdit::singleline(&mut text)
+                .id(field_id)
                 .desired_width(width)
                 .hint_text(if value.is_none() { hint } else { "" }),
         );
@@ -114,9 +124,9 @@ pub(crate) fn num_field_or(
         let commit = edit.lost_focus()
             || (edit.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
         if edit.has_focus() && !commit {
-            ui.data_mut(|d| d.insert_temp(id, text.clone()));
+            ui.data_mut(|d| d.insert_temp(draft_id, text.clone()));
         } else {
-            ui.data_mut(|d| d.remove::<String>(id));
+            ui.data_mut(|d| d.remove::<String>(draft_id));
         }
         if commit
             && text != shown
@@ -131,19 +141,25 @@ pub(crate) fn num_field_or(
 /// A one-line text field showing `current` that keeps a draft while focused and returns the
 /// new text on Enter or when it loses focus (unchanged or blank text returns nothing).
 pub(crate) fn text_field(ui: &mut Ui, name: &str, current: &str, width: f32) -> Option<String> {
-    let id = Id::new(("design-text", name));
-    let mut text: String = ui
-        .data(|d| d.get_temp(id))
+    let field_id = ui.make_persistent_id(("design-text", name));
+    let draft_id = field_id.with("draft");
+    let mut text: String = has_draft_focus(ui, field_id)
+        .then(|| ui.data(|d| d.get_temp(draft_id)))
+        .flatten()
         .unwrap_or_else(|| current.to_string());
-    let edit = ui.add(TextEdit::singleline(&mut text).desired_width(width));
+    let edit = ui.add(
+        TextEdit::singleline(&mut text)
+            .id(field_id)
+            .desired_width(width),
+    );
     crate::a11y::name_field(&edit, name);
     crate::a11y::author(&edit, format!("design.{}", crate::a11y::slug(name)));
     let commit =
         edit.lost_focus() || (edit.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
     if edit.has_focus() && !commit {
-        ui.data_mut(|d| d.insert_temp(id, text.clone()));
+        ui.data_mut(|d| d.insert_temp(draft_id, text.clone()));
     } else {
-        ui.data_mut(|d| d.remove::<String>(id));
+        ui.data_mut(|d| d.remove::<String>(draft_id));
     }
     let t = text.trim();
     (commit && t != current && !t.is_empty()).then(|| t.to_string())
@@ -176,7 +192,12 @@ pub(crate) enum ColourChange {
 
 /// Swatch (opens a picker), hex field (kept as a draft while typed, committed when complete)
 /// and opacity %. `name` labels the controls for screen readers.
-pub(crate) fn colour_row(ui: &mut Ui, name: &str, rgba: [u8; 4]) -> Option<ColourChange> {
+pub(crate) fn colour_row(
+    ui: &mut Ui,
+    name: &str,
+    rgba: [u8; 4],
+    revision: u64,
+) -> Option<ColourChange> {
     let mut out = None;
     let mut colour = Color32::from_rgb(rgba[0], rgba[1], rgba[2]);
     let swatch = egui::color_picker::color_edit_button_srgba(
@@ -197,25 +218,31 @@ pub(crate) fn colour_row(ui: &mut Ui, name: &str, rgba: [u8; 4]) -> Option<Colou
             colour.b()
         )));
     }
-    // A partial hex (a deleted digit, a replacement being typed) stays while focused.
-    let draft_id = Id::new(("design-hex", name));
-    let mut hex: String = ui
-        .data(|d| d.get_temp(draft_id))
-        .unwrap_or_else(|| hex_of(rgba));
-    let field = ui.add(TextEdit::singleline(&mut hex).desired_width(64.0));
+    // Discard stale drafts when the document changes under the focused field.
+    let field_id = ui.make_persistent_id(("design-hex", name));
+    let draft_id = field_id.with("draft");
+    let mut hex = ui
+        .memory(|m| m.has_focus(field_id))
+        .then(|| ui.data(|d| d.get_temp::<(u64, String)>(draft_id)))
+        .flatten()
+        .filter(|(rev, _)| *rev == revision)
+        .map_or_else(|| hex_of(rgba), |(_, text)| text);
+    let field = ui.add(
+        TextEdit::singleline(&mut hex)
+            .id(field_id)
+            .desired_width(64.0),
+    );
     crate::a11y::name_field(&field, &format!("{name} colour hex"));
     crate::a11y::author(&field, format!("design.{}.hex", crate::a11y::slug(name)));
     if field.has_focus() {
-        ui.data_mut(|d| d.insert_temp(draft_id, hex.clone()));
+        ui.data_mut(|d| d.insert_temp(draft_id, (revision, hex.clone())));
     } else {
-        ui.data_mut(|d| d.remove::<String>(draft_id));
+        ui.data_mut(|d| d.remove::<(u64, String)>(draft_id));
     }
-    let digits = hex.trim().trim_start_matches('#');
-    if field.changed() && digits.len() == 6 && digits.chars().all(|c| c.is_ascii_hexdigit()) {
-        out = Some(ColourChange::Hex(format!(
-            "#{}",
-            digits.to_ascii_uppercase()
-        )));
+    let trimmed = hex.trim();
+    let digits = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    if field.changed() && digits.len() == 6 {
+        out = Some(ColourChange::Hex(format!("#{digits}")));
     }
     let pct = f64::from(rgba[3]) / 255.0 * 100.0;
     if let Some(v) = num_field(

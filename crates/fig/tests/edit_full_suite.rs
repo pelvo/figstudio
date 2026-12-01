@@ -269,6 +269,7 @@ fn end_to_end_batch_creates_autolayout_card_with_rich_text_component_and_undo() 
                 operation: BooleanOp::Union,
                 targets: vec![ca, cb],
                 name: Some("Merged Circles".into()),
+                ordered: false,
             },
         ],
         Some("Boolean union"),

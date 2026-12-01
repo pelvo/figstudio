@@ -1,4 +1,4 @@
-//! Accessible bidirectional Properties Inspector (`Edit Layer` collapsible section & history bar).
+//! History controls and inner-instance text editing for the Properties panel.
 
 use egui::Ui;
 use figstudio_fig::Val;
@@ -7,7 +7,7 @@ use figstudio_fig::edit::EditOp;
 use crate::tab::Tab;
 use crate::theme;
 
-use super::{apply_tab_ops, redo_tab, undo_tab};
+use super::{apply_tab_ops_ui, record_tab_error, redo_tab, undo_tab};
 
 /// Renders Undo / Redo buttons when the tab has edit history.
 pub fn properties_history_bar(ui: &mut Ui, tab: &mut Tab) {
@@ -22,13 +22,13 @@ pub fn properties_history_bar(ui: &mut Ui, tab: &mut Tab) {
         crate::a11y::author(&u_btn, "editor.undo");
         if u_btn.clicked() {
             let res = undo_tab(tab);
-            let _ = record_tab_error(tab, res);
+            record_tab_error(tab, res);
         }
         let r_btn = ui.add_enabled(can_r, egui::Button::new("↷ Redo"));
         crate::a11y::author(&r_btn, "editor.redo");
         if r_btn.clicked() {
             let res = redo_tab(tab);
-            let _ = record_tab_error(tab, res);
+            record_tab_error(tab, res);
         }
         if tab.dirty_unsaved {
             ui.colored_label(p.text_dim, format!("• rev {}", tab.doc.revision));
@@ -36,30 +36,32 @@ pub fn properties_history_bar(ui: &mut Ui, tab: &mut Tab) {
     });
 }
 
-/// The history bar, the session seal for coalesced edits, and the text override of an inner
-/// instance layer. The Design sections are `editor::design`.
-pub fn properties_edit_controls(ui: &mut Ui, tab: &mut Tab) {
-    // One undo step per edit session: when the focused field or the dragged control changes
-    // (to another one or to none), or the selection does, the last coalesced entry is sealed.
-    let session = ui
-        .ctx()
-        .memory(|m| m.focused())
-        .or_else(|| ui.ctx().dragged_id())
-        .map(|id| id.with(tab.selection));
+/// Seal the previous coalesced edit before drawing the next session's controls.
+pub(super) fn update_edit_session(ui: &Ui, tab: &mut Tab) {
     // Canvas gestures seal their own step on release.
-    if tab.edit_drag.is_none()
-        && !tab
+    if tab.edit_drag.is_some()
+        || tab
             .vector_edit
             .as_ref()
             .is_some_and(super::VectorEditing::is_dragging)
-        && tab.edit_session != session
     {
+        return;
+    }
+    let focused = ui.ctx().memory(|m| m.focused());
+    let dragged = ui.ctx().dragged_id();
+    let inner = tab.inner.as_ref().map(|path| path.keys());
+    let session = (focused.is_some() || dragged.is_some())
+        .then(|| egui::Id::new((focused, dragged, tab.id, tab.selection, &tab.also, inner)));
+    if tab.edit_session != session {
         tab.history.seal_coalesce();
         tab.edit_session = session;
     }
+}
+
+/// Draws the history bar and the text override for a selected inner instance layer.
+pub fn properties_edit_controls(ui: &mut Ui, tab: &mut Tab) {
     properties_history_bar(ui, tab);
 
-    // Inner-instance text override quick editor when an inner node inside an INSTANCE is selected.
     if let (Some(inst_id), Some(inner)) = (tab.selection, tab.inner.clone())
         && let Ok(resolved) = tab.pick_cache.with(&tab.doc, |_, defs| {
             figstudio_fig::resolve::resolve_path_with(&tab.doc, defs, &inner)

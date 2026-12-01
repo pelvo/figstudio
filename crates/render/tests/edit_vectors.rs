@@ -56,6 +56,7 @@ fn a_subtract_boolean_draws_a_hole_and_follows_an_operand_move() {
             operation: BooleanOp::Subtract,
             targets: vec![outer, hole],
             name: None,
+            ordered: false,
         }],
     );
     let alpha = |doc: &Document, x: usize, y: usize| {

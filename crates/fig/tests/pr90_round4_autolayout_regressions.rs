@@ -366,9 +366,9 @@ fn layout_driven_fill_frame_rejects_boolean_resize_atomically_but_allows_positio
         &mut history,
         &[EditOp::BooleanCombine {
             operation: BooleanOp::Union,
-            a,
-            b,
+            targets: vec![a, b],
             name: Some("Union".into()),
+            ordered: true,
         }],
     )[0];
     let orig_pos = pos_of(&doc, bool_id);
@@ -495,9 +495,9 @@ fn hug_stack_propagates_constraints_to_absolute_children_and_rejects_boolean_res
         &mut history,
         &[EditOp::BooleanCombine {
             operation: BooleanOp::Union,
-            a: ba,
-            b: bb,
+            targets: vec![ba, bb],
             name: Some("AbsUnion".into()),
+            ordered: true,
         }],
     )[0];
     run_ops(

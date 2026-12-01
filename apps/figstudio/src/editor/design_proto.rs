@@ -9,13 +9,13 @@ use figstudio_fig::{Document, Guid};
 use crate::panels::section;
 use crate::tab::Tab;
 
-use super::apply_tab_ops;
 use super::commands::{EditCmd, run};
 use super::design_component::pick;
 use super::widgets::{button, num_field, text_field};
+use super::{apply_tab_ops_ui, record_tab_error};
 
 fn run_op(tab: &mut Tab, op: EditOp, label: &str) {
-    let _ = apply_tab_ops(tab, &[op], Some(label), None);
+    let _ = apply_tab_ops_ui(tab, &[op], Some(label), None);
 }
 
 /// Union, Subtract, Intersect, Exclude and Use as mask for the selection; for a mask, its kind.
@@ -51,7 +51,8 @@ pub(super) fn boolean_mask(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
                         .add_enabled_ui(cmd.enabled(tab), |ui| button(ui, text, cmd.label()))
                         .inner;
                     if r.clicked() {
-                        let _ = run(tab, cmd);
+                        let res = run(tab, cmd);
+                        record_tab_error(tab, res);
                     }
                 }
             });

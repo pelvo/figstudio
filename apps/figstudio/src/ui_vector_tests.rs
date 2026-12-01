@@ -84,7 +84,8 @@ fn double_click_edits_points_and_a_click_away_leaves() {
     let mut h = harness_fixture(FIXTURE, 1.0 / 60.0);
     let id = draw_triangle(&mut h);
     h.run_steps(30);
-    let inside = screen(&h, 150.0, 120.0);
+    // On the top edge: an unfilled path is hit on its stroke only.
+    let inside = screen(&h, 150.0, 100.0);
     super::text_select::double_click(&mut h, &mut Vec::new(), inside);
     h.run_steps(2);
     assert!(h.state().tabs[0].vector_edit.is_some(), "edit mode");
@@ -114,8 +115,10 @@ fn double_click_edits_points_and_a_click_away_leaves() {
     let restored = figstudio_render::node_bounds(&h.state().tabs[0].doc, id).unwrap();
     assert_eq!(restored, original, "one undo restores the original bounds");
 
-    // A click far away leaves edit mode.
-    let away = screen(&h, 600.0, 600.0);
+    // A click on empty canvas away from the path leaves edit mode (presses off the canvas
+    // belong to the panels).
+    let away = screen(&h, 250.0, 250.0);
+    assert!(h.state().tabs[0].canvas_rect.unwrap().contains(away));
     click(&mut h, away);
     assert!(h.state().tabs[0].vector_edit.is_none());
 }

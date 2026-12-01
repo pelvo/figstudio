@@ -8,10 +8,13 @@ use egui::{
 use figstudio_fig::edit::{EditOp, Pivot};
 use figstudio_fig::{Document, Guid};
 use figstudio_render::absolute_transform;
-use figstudio_render::kurbo::{Point, Rect as KRect};
+use figstudio_render::kurbo::{Affine, Point, Rect as KRect};
 
-use super::canvas_gizmos::{CanvasDrag, Handle, moved_to, resized_to};
-use super::{apply_tab_ops, local_xywh};
+use super::canvas_gizmos::{
+    CanvasDrag, GizmoFrame, Handle, moved_to, moved_to_from_page, page_point_to_parent_local,
+    vector_in_affine,
+};
+use super::{apply_tab_ops_ui, local_xywh};
 use crate::tab::Tab;
 use crate::theme;
 
@@ -26,6 +29,8 @@ pub struct Start {
     pub id: Guid,
     x: f64,
     y: f64,
+    abs: Affine,
+    local: Affine,
     w: f64,
     h: f64,
     rot: f64,
@@ -41,8 +46,6 @@ pub(super) struct Pointer {
     pub down: bool,
     pub released: bool,
     pub modifiers: egui::Modifiers,
-    /// A primary double-click this frame.
-    pub double: bool,
 }
 
 /// The selected layers a gesture moves: unlocked, not the page, none inside another one.
@@ -70,7 +73,7 @@ fn ancestors(doc: &Document, id: Guid) -> impl Iterator<Item = Guid> + '_ {
     })
 }
 
-fn starts(doc: &Document, ids: &[Guid]) -> Vec<Start> {
+pub(super) fn starts(doc: &Document, ids: &[Guid]) -> Vec<Start> {
     ids.iter()
         .filter_map(|&id| {
             let n = doc.node(id)?;
@@ -78,6 +81,8 @@ fn starts(doc: &Document, ids: &[Guid]) -> Vec<Start> {
             let b = figstudio_render::node_bounds(doc, id)?;
             Some(Start {
                 id,
+                abs: absolute_transform(doc, id),
+                local: figstudio_render::geom::affine(n.data.get("transform")),
                 x,
                 y,
                 w,
@@ -359,46 +364,61 @@ fn paint_guides(
 }
 
 /// Selection gestures with the Select tool. Returns the cursor when one owns the pointer.
+pub(super) fn paint(painter: &egui::Painter, tab: &Tab, origin: Pos2, frame: &GizmoFrame) {
+    if let Some(q) = quad(tab, origin, &movable(tab)) {
+        paint_box(painter, &q);
+    }
+    paint_guides(painter, tab, origin, &frame.guides, &frame.gaps);
+    if let Some((at, text)) = &frame.label {
+        let galley =
+            painter.layout_no_wrap(text.clone(), FontId::proportional(11.0), Color32::WHITE);
+        let r = Rect::from_min_size(*at, galley.size() + vec2(8.0, 4.0));
+        painter.rect_filled(r, CornerRadius::same(3), theme::ACCENT);
+        painter.galley(r.min + vec2(4.0, 2.0), galley, Color32::WHITE);
+    }
+}
+
 pub(super) fn gestures(
-    painter: &egui::Painter,
     rect: Rect,
     tab: &mut Tab,
     p: &Pointer,
     snapping: bool,
-) -> Option<CursorIcon> {
+    click_dist: f64,
+) -> GizmoFrame {
     let origin = rect.min;
-    if tab.vector_edit.is_some() {
-        return super::vector_edit::gestures(painter, rect, tab, p);
-    }
-    // A double-click on a selected vector edits its points.
-    if p.double
-        && let (Some(id), true) = (tab.selection, tab.also.is_empty())
-        && super::vector_edit::editable(tab, id)
-    {
-        super::vector_edit::enter(tab, id);
-        return None;
-    }
-    // 1. A gesture under way.
-    if let Some(drag) = tab.edit_drag.clone() {
-        if p.down
+    let mut frame = GizmoFrame::default();
+    if let Some(mut drag) = tab.edit_drag.take() {
+        let mut ok = true;
+        if (p.down || p.released)
             && let Some(pos) = p.pos
         {
-            return drag_tick(
-                painter,
-                origin,
+            ok = drag_tick(
                 tab,
-                drag,
+                &mut drag,
                 tab.view.to_page(origin, pos),
-                p,
+                p.modifiers,
                 snapping,
+                click_dist,
+                &mut frame,
             );
         }
-        if p.released || !p.down {
+        frame.consumed_click = match drag {
+            CanvasDrag::Move { moved, .. } => moved,
+            CanvasDrag::Resize { inside, state, .. } => !inside || state.is_some(),
+            _ => true,
+        };
+        frame.blocks_marquee = true;
+        frame.blocks_text = frame.consumed_click;
+        if !ok || p.released || !p.down {
             tab.history.seal_coalesce();
-            tab.edit_drag = None;
+        } else {
+            tab.edit_drag = Some(drag);
         }
+        return frame;
     }
-
+    if tab.marquee.is_dragging() {
+        return frame;
+    }
     // 2. The selection box: handles resize, just outside a corner rotates, inside moves.
     let ids = movable(tab);
     let q = if ids.is_empty() {
@@ -406,22 +426,49 @@ pub(super) fn gestures(
     } else {
         quad(tab, origin, &ids)
     };
-    if let Some(q) = &q {
-        paint_box(painter, q);
-    }
-    let pos = p.pos.filter(|pos| rect.contains(*pos))?;
+    let Some(pos) = p.pos.filter(|pos| rect.contains(*pos)) else {
+        return frame;
+    };
     let page = tab.view.to_page(origin, pos);
+    // An off-stroke press inside a hollow selection's box neither moves it nor drags what is beneath.
+    let mut off_body = false;
     if let Some(q) = q {
+        // A hollow layer (line, vector, group) is its painted stroke, not its box.
+        let body = match ids.as_slice() {
+            [one]
+                if tab
+                    .doc
+                    .node(*one)
+                    .is_some_and(|n| figstudio_render::is_hollow_layer(&n.kind, &n.data)) =>
+            {
+                figstudio_render::hits_layer(
+                    &tab.doc,
+                    *one,
+                    absolute_transform(&tab.doc, *one),
+                    Point::new(f64::from(page.x), f64::from(page.y)),
+                    crate::canvas::hit_options(tab.view.zoom),
+                )
+            }
+            _ => inside(&q, pos),
+        };
         for h in Handle::ALL {
             if Rect::from_center_size(handle_pos(h, &q), vec2(10.0, 10.0)).contains(pos) {
                 if p.pressed {
+                    let inside = body;
                     tab.edit_drag = Some(CanvasDrag::Resize {
                         layers: starts(&tab.doc, &ids),
                         handle: h,
                         start_pointer_page: page,
+                        inside,
+                        last_box: None,
+                        state: None,
                     });
+                    frame.blocks_marquee = true;
+                    frame.consumed_click = !inside;
+                    frame.blocks_text = !inside;
                 }
-                return Some(h.cursor());
+                frame.cursor = Some(h.cursor_for(selection_axes(&tab.doc, &ids)));
+                return frame;
             }
         }
         let near_corner = [q[0], q[1], q[2], q[3]]
@@ -441,26 +488,28 @@ pub(super) fn gestures(
                     layers,
                     start_pointer_page: page,
                     centre,
+                    state: None,
                 });
+                frame.consumed_click = true;
+                frame.blocks_text = true;
+                frame.blocks_marquee = true;
             }
-            painter.text(
-                pos + vec2(12.0, 12.0),
-                Align2::LEFT_TOP,
-                "↻",
-                FontId::proportional(14.0),
-                theme::ACCENT,
-            );
-            return Some(CursorIcon::Crosshair);
+            frame.label = Some((pos + vec2(12.0, 12.0), "↻".into()));
+            frame.cursor = Some(CursorIcon::Crosshair);
+            return frame;
         }
-        if p.pressed && inside(&q, pos) && !p.modifiers.shift {
-            start_move(tab, &ids, page, None);
-            return None;
+        off_body = !body && inside(&q, pos);
+        if p.pressed && body && !p.modifiers.shift {
+            tab.edit_drag = new_move(&tab.doc, &ids, page, None);
+            frame.blocks_marquee = true;
+            return frame;
         }
     }
     // Pressing an unselected layer drags it (it is selected once the drag starts). As in
     // Figma, the empty area of a top-level frame or section with layers draws a box instead.
     if p.pressed
         && !p.modifiers.shift
+        && !off_body
         && let Some(h) = tab.hover
         && !tab.selected().contains(&h)
         && !is_board(&tab.doc, h)
@@ -469,9 +518,18 @@ pub(super) fn gestures(
             .node(h)
             .is_some_and(|n| n.data.flag("locked") != Some(true))
     {
-        start_move(tab, &[h], page, Some(h));
+        tab.edit_drag = new_move(&tab.doc, &[h], page, Some(h));
+        frame.blocks_marquee = true;
     }
-    None
+    frame
+}
+
+fn selection_axes(doc: &Document, ids: &[Guid]) -> Affine {
+    if let [id] = ids {
+        absolute_transform(doc, *id)
+    } else {
+        Affine::IDENTITY
+    }
 }
 
 /// A frame or section with layers right on the page or in a section.
@@ -485,53 +543,69 @@ fn is_board(doc: &Document, id: Guid) -> bool {
         && matches!(parent_kind, Some("CANVAS" | "SECTION"))
 }
 
-fn start_move(tab: &mut Tab, ids: &[Guid], page: Pos2, select: Option<Guid>) {
-    let layers = starts(&tab.doc, ids);
-    let key = format!(
-        "gui:move:{}",
-        ids.first().map(Guid::to_string).unwrap_or_default()
-    );
-    tab.edit_drag = Some(CanvasDrag::Move {
+pub(super) fn new_move(
+    doc: &Document,
+    ids: &[Guid],
+    start_pointer_page: Pos2,
+    select: Option<Guid>,
+) -> Option<CanvasDrag> {
+    let layers = starts(doc, ids);
+    let key = format!("gui:move:{}", layers.first()?.id);
+    Some(CanvasDrag::Move {
         layers,
-        start_pointer_page: page,
+        start_pointer_page,
+        select,
         moved: false,
         key,
-        select,
-    });
+        last_delta: None,
+        state: None,
+    })
 }
 
-fn drag_tick(
-    painter: &egui::Painter,
-    origin: Pos2,
+pub(super) fn drag_tick(
     tab: &mut Tab,
-    drag: CanvasDrag,
+    drag: &mut CanvasDrag,
     cur: Pos2,
-    p: &Pointer,
+    modifiers: egui::Modifiers,
     snapping: bool,
-) -> Option<CursorIcon> {
-    let zoom = f64::from(tab.view.zoom);
-    match drag {
+    click_dist: f64,
+    frame: &mut GizmoFrame,
+) -> bool {
+    let start = match drag {
         CanvasDrag::Move {
-            mut layers,
-            start_pointer_page,
+            start_pointer_page, ..
+        }
+        | CanvasDrag::Resize {
+            start_pointer_page, ..
+        }
+        | CanvasDrag::Rotate {
+            start_pointer_page, ..
+        } => *start_pointer_page,
+        CanvasDrag::Create { .. } => return false,
+    };
+    let (mut dx, mut dy) = (f64::from(cur.x - start.x), f64::from(cur.y - start.y));
+    let zoom = f64::from(tab.view.zoom);
+    let distance = dx.hypot(dy) * zoom;
+    let (ops, label, key, state) = match drag {
+        CanvasDrag::Move {
+            layers,
             moved,
             key,
             select,
+            last_delta,
+            state,
+            ..
         } => {
-            let (mut dx, mut dy) = (
-                f64::from(cur.x - start_pointer_page.x),
-                f64::from(cur.y - start_pointer_page.y),
-            );
-            if !moved && dx.hypot(dy) * zoom < 3.0 {
-                return None;
+            if !*moved && distance <= click_dist {
+                return true;
             }
-            if !moved {
-                if let Some(id) = select {
+            tab.marquee.clear();
+            if !*moved {
+                if let Some(id) = select.take() {
                     tab.select(Some(id));
                 }
-                // Alt-drag moves copies; the originals stay. One undo step with the move.
-                if p.modifiers.alt {
-                    let ops: Vec<EditOp> = layers
+                if modifiers.alt {
+                    let ops: Vec<_> = layers
                         .iter()
                         .map(|s| EditOp::DuplicateNode {
                             target: s.id,
@@ -539,121 +613,152 @@ fn drag_tick(
                             dy: 0.0,
                         })
                         .collect();
-                    if let Ok(copies) =
-                        apply_tab_ops(tab, &ops, Some("Duplicate layers"), Some(&key))
-                        && copies.len() == layers.len()
-                    {
-                        for (s, c) in layers.iter_mut().zip(&copies) {
-                            s.id = *c;
-                        }
-                        tab.select_all_of(&copies);
-                    }
+                    let Some(copies) =
+                        apply_tab_ops_ui(tab, &ops, Some("Duplicate layers"), Some(key))
+                    else {
+                        return false;
+                    };
+                    *state = Some(tab.history.state_id());
+                    *layers = starts(&tab.doc, &copies);
+                    tab.select_all_of(&copies);
                 }
+                *moved = true;
             }
-            let ids: Vec<Guid> = layers.iter().map(|s| s.id).collect();
-            let mut guides = Vec::new();
-            let mut spacing = Vec::new();
-            if let Some(b) = union(&layers) {
-                let moving = b + figstudio_render::kurbo::Vec2::new(dx, dy);
-                // ⌘/Ctrl held moves freely.
-                if snapping && !(p.modifiers.command || p.modifiers.ctrl) {
-                    let (sx, sy, g) = snap(moving, &snap_targets(&tab.doc, &ids), SNAP_PX / zoom);
+            frame.cursor = Some(CursorIcon::Grabbing);
+            let ids: Vec<_> = layers.iter().map(|s| s.id).collect();
+            dx = dx.round();
+            dy = dy.round();
+            if let Some(b) = union(layers) {
+                if snapping && !(modifiers.command || modifiers.ctrl) {
+                    let moving = b + figstudio_render::kurbo::Vec2::new(dx, dy);
+                    let (sx, sy, guides) =
+                        snap(moving, &snap_targets(&tab.doc, &ids), SNAP_PX / zoom);
                     dx += sx;
                     dy += sy;
-                    guides = g;
+                    frame.guides = guides;
                 }
-                let moved_box = b + figstudio_render::kurbo::Vec2::new(dx, dy);
-                spacing = gaps(moved_box, &siblings(&tab.doc, &ids));
+                frame.gaps = gaps(
+                    b + figstudio_render::kurbo::Vec2::new(dx, dy),
+                    &siblings(&tab.doc, &ids),
+                );
             }
-            let ops: Vec<EditOp> = layers
+            let prev = last_delta.unwrap_or_default();
+            if (prev.0 - dx).abs() <= 1e-6 && (prev.1 - dy).abs() <= 1e-6 {
+                return true;
+            }
+            *last_delta = Some((dx, dy));
+            let ops = layers
                 .iter()
                 .map(|s| {
-                    let (x, y) = moved_to(&tab.doc, s.id, s.x, s.y, dx, dy);
+                    let (x, y) =
+                        moved_to_from_page(&tab.doc, s.id, s.abs * Point::ZERO, (s.x, s.y), dx, dy);
                     EditOp::Move {
                         target: s.id,
-                        x: x.round(),
-                        y: y.round(),
+                        x,
+                        y,
                         relative: false,
                     }
                 })
                 .collect();
-            let label = if ops.len() == 1 {
-                "Move layer"
-            } else {
-                "Move layers"
-            };
-            let _ = apply_tab_ops(tab, &ops, Some(label), Some(&key));
-            paint_guides(painter, tab, origin, &guides, &spacing);
-            tab.edit_drag = Some(CanvasDrag::Move {
-                layers,
-                start_pointer_page,
-                moved: true,
-                key,
-                select: None,
-            });
-            Some(CursorIcon::Grabbing)
+            (
+                ops,
+                if layers.len() == 1 {
+                    "Move layer"
+                } else {
+                    "Move layers"
+                },
+                key.clone(),
+                state,
+            )
         }
         CanvasDrag::Resize {
             layers,
             handle,
-            start_pointer_page,
+            inside,
+            state,
+            last_box,
+            ..
         } => {
-            let (dx, dy) = (
-                f64::from(cur.x - start_pointer_page.x),
-                f64::from(cur.y - start_pointer_page.y),
-            );
-            let key = format!(
-                "gui:resize:{}",
-                layers.first().map(|s| s.id.to_string()).unwrap_or_default()
-            );
-            let ops = resize_ops(&tab.doc, &layers, handle, dx, dy, p.modifiers.shift);
-            let label = if layers.len() == 1 {
-                "Resize layer"
-            } else {
-                "Resize layers"
+            let Some(first) = layers.first() else {
+                return false;
             };
-            let _ = apply_tab_ops(tab, &ops, Some(label), Some(&key));
-            Some(handle.cursor())
+            let axes = if layers.len() == 1 {
+                first.abs
+            } else {
+                Affine::IDENTITY
+            };
+            frame.cursor = Some(handle.cursor_for(axes));
+            if state.is_none() && distance <= if *inside { click_dist } else { 2.0 } {
+                return true;
+            }
+            let rect = resize_box(&tab.doc, layers, *handle, dx, dy, modifiers.shift);
+            let size = (rect.x0, rect.y0, rect.x1, rect.y1);
+            if *last_box == Some(size) {
+                return true;
+            }
+            *last_box = Some(size);
+            tab.marquee.clear();
+            (
+                resize_to_box(&tab.doc, layers, rect),
+                if layers.len() == 1 {
+                    "Resize layer"
+                } else {
+                    "Resize layers"
+                },
+                format!("gui:resize:{}", first.id),
+                state,
+            )
         }
         CanvasDrag::Rotate {
             layers,
-            start_pointer_page,
             centre,
+            state,
+            ..
         } => {
+            let Some(first) = layers.first() else {
+                return false;
+            };
+            frame.cursor = Some(CursorIcon::Crosshair);
+            if state.is_none() && distance <= click_dist {
+                return true;
+            }
             let angle = |p: Pos2| (f64::from(p.y) - centre.y).atan2(f64::from(p.x) - centre.x);
-            let mut delta = (angle(cur) - angle(start_pointer_page)).to_degrees();
-            // Shift turns in 15° steps (of the first layer's angle).
-            if p.modifiers.shift
-                && let Some(first) = layers.first()
-            {
+            let mut delta = (angle(cur) - angle(start)).to_degrees();
+            if modifiers.shift {
                 delta = ((first.rot + delta) / 15.0).round() * 15.0 - first.rot;
             }
-            let key = format!(
-                "gui:rotate:{}",
-                layers.first().map(|s| s.id.to_string()).unwrap_or_default()
-            );
-            let ops = rotate_ops(&tab.doc, &layers, centre, delta);
-            let label = if layers.len() == 1 {
-                "Rotate layer"
-            } else {
-                "Rotate layers"
-            };
-            let _ = apply_tab_ops(tab, &ops, Some(label), Some(&key));
-            let at = tab.view.to_screen(origin, cur) + vec2(14.0, 14.0);
-            let text = format!(
-                "{}°",
-                super::widgets::fmt(
-                    normalised(layers.first().map_or(0.0, |s| s.rot) + delta).round()
-                )
-            );
-            let galley = painter.layout_no_wrap(text, FontId::proportional(11.0), Color32::WHITE);
-            let r = Rect::from_min_size(at, galley.size() + vec2(8.0, 4.0));
-            painter.rect_filled(r, CornerRadius::same(3), theme::ACCENT);
-            painter.galley(r.min + vec2(4.0, 2.0), galley, Color32::WHITE);
-            Some(CursorIcon::Crosshair)
+            let at = tab
+                .view
+                .to_screen(tab.canvas_rect.map_or(Pos2::ZERO, |r| r.min), cur)
+                + vec2(14.0, 14.0);
+            frame.label = Some((
+                at,
+                format!(
+                    "{}°",
+                    super::widgets::fmt(normalised(first.rot + delta).round())
+                ),
+            ));
+            (
+                rotate_ops(&tab.doc, layers, *centre, delta),
+                if layers.len() == 1 {
+                    "Rotate layer"
+                } else {
+                    "Rotate layers"
+                },
+                format!("gui:rotate:{}", first.id),
+                state,
+            )
         }
-        CanvasDrag::Create { .. } => None,
+        CanvasDrag::Create { .. } => return false,
+    };
+    let before = tab.history.state_id();
+    if apply_tab_ops_ui(tab, &ops, Some(label), Some(&key)).is_none() {
+        return false;
     }
+    if before != tab.history.state_id() {
+        *state = Some(tab.history.state_id());
+    }
+    true
 }
 
 /// An angle in (-180, 180].
@@ -664,6 +769,48 @@ fn normalised(deg: f64) -> f64 {
 
 /// One layer resizes along its own axes (rotated layers too); several scale inside their
 /// shared page box.
+fn resize_box(
+    doc: &Document,
+    layers: &[Start],
+    handle: Handle,
+    dx: f64,
+    dy: f64,
+    shift: bool,
+) -> KRect {
+    if let [s] = layers {
+        let locked = doc
+            .node(s.id)
+            .is_some_and(|n| n.data.flag("proportionsLocked") == Some(true));
+        if !(shift || locked) {
+            let (x, y, w, h) =
+                super::canvas_gizmos::resized_local_box(s.abs, handle, (s.w, s.h), dx, dy, true);
+            return KRect::new(x, y, x + w, y + h);
+        }
+        let (lx, ly) = vector_in_affine(s.abs, dx, dy);
+        let raw = box_resized(
+            KRect::new(0.0, 0.0, s.w, s.h),
+            handle,
+            lx,
+            ly,
+            shift || locked,
+        );
+        let (w, h) = (raw.width().round().max(1.0), raw.height().round().max(1.0));
+        let x = if matches!(handle, Handle::W | Handle::NW | Handle::SW) {
+            s.w - w
+        } else {
+            0.0
+        };
+        let y = if matches!(handle, Handle::N | Handle::NW | Handle::NE) {
+            s.h - h
+        } else {
+            0.0
+        };
+        return KRect::new(x, y, x + w, y + h);
+    }
+    box_resized(union(layers).unwrap_or_default(), handle, dx, dy, shift)
+}
+
+#[cfg(test)]
 pub(super) fn resize_ops(
     doc: &Document,
     layers: &[Start],
@@ -672,37 +819,31 @@ pub(super) fn resize_ops(
     dy: f64,
     shift: bool,
 ) -> Vec<EditOp> {
+    resize_to_box(doc, layers, resize_box(doc, layers, handle, dx, dy, shift))
+}
+
+fn resize_to_box(doc: &Document, layers: &[Start], new: KRect) -> Vec<EditOp> {
     if let [s] = layers {
-        let locked = doc
-            .node(s.id)
-            .is_some_and(|n| n.data.flag("proportionsLocked") == Some(true));
-        let (nx, ny, nw, nh) = resized_to(
-            doc,
-            s.id,
-            handle,
-            (s.x, s.y, s.w, s.h),
-            dx,
-            dy,
-            shift || locked,
-        );
+        let anchor = Point::new(new.x0, new.y0);
+        let (x, y) = page_point_to_parent_local(doc, s.id, s.abs * anchor, s.local * anchor);
         return vec![
             EditOp::Move {
                 target: s.id,
-                x: nx.round(),
-                y: ny.round(),
+                x,
+                y,
                 relative: false,
             },
             EditOp::Resize {
                 target: s.id,
-                width: nw.round(),
-                height: nh.round(),
+                width: new.width(),
+                height: new.height(),
             },
         ];
     }
     let Some(b0) = union(layers) else {
         return Vec::new();
     };
-    let b1 = box_resized(b0, handle, dx, dy, shift);
+    let b1 = new;
     let (kx, ky) = (
         b1.width() / b0.width().max(1e-9),
         b1.height() / b0.height().max(1e-9),
@@ -716,7 +857,14 @@ pub(super) fn resize_ops(
                 b1.x0 + (s.bounds.x0 - b0.x0) * kx,
                 b1.y0 + (s.bounds.y0 - b0.y0) * ky,
             );
-            let (x, y) = moved_to(doc, s.id, s.x, s.y, to.x - s.bounds.x0, to.y - s.bounds.y0);
+            let (x, y) = moved_to_from_page(
+                doc,
+                s.id,
+                s.abs * Point::ZERO,
+                (s.x, s.y),
+                to.x - s.bounds.x0,
+                to.y - s.bounds.y0,
+            );
             [
                 EditOp::Move {
                     target: s.id,
@@ -759,7 +907,11 @@ pub(super) fn rotate_ops(
             (w, h)
         });
         let now = absolute_transform(doc, s.id) * Point::new(w / 2.0, h / 2.0);
-        let (ox, oy) = moved_to(doc, s.id, 0.0, 0.0, want.x - now.x, want.y - now.y);
+        let parent = doc
+            .node(s.id)
+            .and_then(|n| n.parent)
+            .map_or(Affine::IDENTITY, |p| absolute_transform(doc, p));
+        let (ox, oy) = vector_in_affine(parent, want.x - now.x, want.y - now.y);
         if ox.abs() > 1e-9 || oy.abs() > 1e-9 {
             ops.push(EditOp::Move {
                 target: s.id,
@@ -789,7 +941,7 @@ pub(crate) fn nudge(tab: &mut Tab, dx: f64, dy: f64) {
         })
         .collect();
     if !ops.is_empty() {
-        let _ = apply_tab_ops(tab, &ops, Some("Nudge"), None);
+        let _ = apply_tab_ops_ui(tab, &ops, Some("Nudge"), None);
     }
 }
 

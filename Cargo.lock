@@ -2244,6 +2244,7 @@ dependencies = [
  "kiwi-schema",
  "kurbo",
  "linesweeper",
+ "rustix 1.1.5",
  "ruzstd",
  "same-file",
  "serde",

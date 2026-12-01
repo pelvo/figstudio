@@ -1,7 +1,7 @@
 //! Component, instance, style, variable, vector network, and Boolean [`EditOp`] compilation.
 
 use crate::edit::component_props;
-use crate::edit::geometry::{encode_path_commands, make_path_entry};
+use crate::edit::geometry::{encode_path_commands, make_styled_path_entry};
 use crate::edit::instances::{
     convert_frame_to_component, detach_instance, existing_override_field, instantiate_component,
     reset_instance_override, set_component_prop_assignment, set_instance_override,
@@ -13,9 +13,13 @@ use crate::edit::styles_vars::{
     set_explicit_variable_mode, set_variable_mode_value,
 };
 use crate::edit::text_runs::replace_characters;
-use crate::edit::vector_net::{encode_vector_network, network_to_fill_paths};
+use crate::edit::vector_net::{
+    network_bounds, network_to_styled_fill_paths, try_encode_vector_network,
+};
 use crate::edit::vector_ops;
+pub(super) use crate::edit::vector_ops::recompute_boolean_node;
 use crate::edit::{GuidAlloc, Txn};
+use crate::resolve::{InstancePath, resolve_path};
 use crate::{Document, FigError, Guid, Obj, Val};
 
 use super::EditOp;
@@ -211,7 +215,7 @@ pub(super) fn compile_component_or_vector_op(
             let encoded_net = try_encode_vector_network(network)?;
             let styled_paths = network_to_styled_fill_paths(network);
             for fp in &styled_paths {
-                require_finite_cmds(&fp.cmds, "set_vector_network fillGeometry")?;
+                crate::edit::outline::check_path(&crate::edit::outline::to_bez(&fp.cmds))?;
             }
             let (new_w, new_h) = network_bounds(network)
                 .map_or((0.0, 0.0), |(_, _, max_x, max_y)| {
@@ -260,11 +264,20 @@ pub(super) fn compile_component_or_vector_op(
             operation,
             targets,
             name,
+            ordered,
         } => {
-            let id =
-                vector_ops::make_boolean(doc, txn, alloc, *operation, targets, name.as_deref())?;
+            let id = vector_ops::make_boolean(
+                doc,
+                txn,
+                alloc,
+                *operation,
+                targets,
+                name.as_deref(),
+                *ordered,
+            )?;
             created_ids.push(id);
             layout_touched.push(id);
+            layout_touched.extend(targets.iter().filter_map(|id| doc.node(*id)?.parent));
         }
         EditOp::ConvertToVector { target } => {
             vector_ops::convert_to_vector(doc, txn, *target)?;
@@ -430,4 +443,19 @@ fn grow_to_fit(
         );
     }
     Ok(())
+}
+
+/// The `textData` the instance shows at `override_path` (master text with overrides applied).
+fn shown_text_data(doc: &Document, instance: Guid, override_path: &[Guid]) -> Obj {
+    let guids = std::iter::once(instance)
+        .chain(override_path.iter().copied())
+        .collect();
+    InstancePath::new(guids)
+        .and_then(|path| resolve_path(doc, &path).ok())
+        .and_then(|shown| shown.data.get("textData").cloned().map(Val::into_owned))
+        .and_then(|td| match td {
+            Val::Obj(o) => Some(o),
+            _ => None,
+        })
+        .unwrap_or_default()
 }

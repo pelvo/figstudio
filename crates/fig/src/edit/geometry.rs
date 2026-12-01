@@ -133,9 +133,13 @@ pub fn matrix_2x3(x: f64, y: f64, rotation_deg: f64) -> Val {
 }
 
 /// Rotates `existing`'s 2x2 linear part to target angle `degrees` (`R(target - current) * L`),
-/// preserving translation, scale, reflection, and shear. Rejects non-finite inputs or a
-/// degenerate zero X-basis vector where the current angle is undefined.
-pub(crate) fn rotate_transform(existing: Option<&Val>, degrees: f64) -> Result<Val, FigError> {
+/// keeping the local pivot fixed and preserving scale, reflection, and shear. Rejects non-finite
+/// inputs or a degenerate zero X-basis vector where the current angle is undefined.
+pub(crate) fn rotate_transform(
+    existing: Option<&Val>,
+    degrees: f64,
+    (px, py): (f64, f64),
+) -> Result<Val, FigError> {
     require_finite_f32(degrees, "rotate degrees")?;
     let get = |k: &str, default: f64| existing.and_then(|t| t.num(k)).map_or(default, f64::from);
     let (m00, m01, m02) = (get("m00", 1.0), get("m01", 0.0), get("m02", 0.0));
@@ -155,16 +159,18 @@ pub(crate) fn rotate_transform(existing: Option<&Val>, degrees: f64) -> Result<V
     let n01 = c * m01 - s * m11;
     let n10 = s * m00 + c * m10;
     let n11 = s * m01 + c * m11;
-    for v in [n00, n01, n10, n11] {
+    let nx = m02 + (m00 - n00) * px + (m01 - n01) * py;
+    let ny = m12 + (m10 - n10) * px + (m11 - n11) * py;
+    for v in [n00, n01, n10, n11, nx, ny] {
         require_finite_f32(v, "rotated transform")?;
     }
     Ok(Val::Obj(Obj::from([
         ("m00", Val::Float(n00)),
         ("m01", Val::Float(n01)),
-        ("m02", Val::Float(m02)),
+        ("m02", Val::Float(nx)),
         ("m10", Val::Float(n10)),
         ("m11", Val::Float(n11)),
-        ("m12", Val::Float(m12)),
+        ("m12", Val::Float(ny)),
     ])))
 }
 
@@ -499,7 +505,10 @@ pub fn create_shape_node(
         other => other,
     };
     let schema = doc.decoded_schema()?;
-    let type_enum = intern_node_enum(&schema, "type", normalized_kind, "create_shape")?;
+    // Figma stores a group as a frame that resizes to fit its children.
+    let group = normalized_kind == "GROUP";
+    let stored_kind = if group { "FRAME" } else { normalized_kind };
+    let type_enum = intern_node_enum(&schema, "type", stored_kind, "create_shape")?;
     let last_pos = doc
         .children(params.parent)
         .last()
@@ -510,12 +519,7 @@ pub fn create_shape_node(
     let mut obj = Obj::new();
     obj.insert("guid", new_id.to_val());
     obj.insert("phase", Val::Enum(intern("CREATED")));
-    // Figma stores a group as a frame that resizes to fit its children (`edit::groups`).
-    let group = normalized_kind == "GROUP";
-    obj.insert(
-        "type",
-        Val::Enum(intern(if group { "FRAME" } else { normalized_kind })),
-    );
+    obj.insert("type", type_enum);
     if group {
         obj.insert("resizeToFit", Val::Bool(true));
     }
@@ -1048,22 +1052,6 @@ pub(crate) fn sync_derived_caches_in_txn(doc: &Document, txn: &mut Txn) {
     }
 }
 
-/// Updates `[lo, hi]` with the interior extremum of a 1D quadratic Bezier `(p0, c, p2)`.
-pub(crate) fn quad_extrema(p0: f64, c: f64, p2: f64, lo: &mut f64, hi: &mut f64) {
-    let denom = p0 - 2.0 * c + p2;
-    if denom.abs() > 1e-12 {
-        let t = (p0 - c) / denom;
-        if t > 0.0 && t < 1.0 {
-            let mt = 1.0 - t;
-            let v = mt * mt * p0 + 2.0 * mt * t * c + t * t * p2;
-            if v.is_finite() {
-                *lo = lo.min(v);
-                *hi = hi.max(v);
-            }
-        }
-    }
-}
-
 /// Updates `[lo, hi]` with the interior extrema of a 1D cubic Bezier `(p0, c1, c2, p3)`.
 pub(crate) fn cubic_extrema(p0: f64, c1: f64, c2: f64, p3: f64, lo: &mut f64, hi: &mut f64) {
     let a = -p0 + 3.0 * c1 - 3.0 * c2 + p3;
@@ -1142,6 +1130,34 @@ mod tests {
         let bytes = encode_path_commands(&cmds);
         let decoded = decode_path_commands(&bytes).expect("decode");
         assert_eq!(decoded, cmds);
+    }
+
+    #[test]
+    fn centered_rotation_preserves_scale_shear_and_reflection() {
+        use crate::edit::space::Xform;
+
+        let old = Xform {
+            m00: 2.0,
+            m01: 1.0,
+            m02: 10.0,
+            m10: 0.0,
+            m11: -3.0,
+            m12: 20.0,
+        };
+        let pivot = (4.0, 3.0);
+        let rotated = rotate_transform(Some(&old.to_val()), 90.0, pivot).unwrap();
+        let new = Xform::of(&Val::Obj(Obj::from([("transform", rotated)])));
+        let (x, y) = old.apply(pivot);
+        let (nx, ny) = new.apply(pivot);
+        assert!((x - nx).abs() < 1e-6 && (y - ny).abs() < 1e-6);
+        for (v, expected) in [
+            (new.m00, 0.0),
+            (new.m10, 2.0),
+            (new.m01, 3.0),
+            (new.m11, 1.0),
+        ] {
+            assert!((v - expected).abs() < 1e-6);
+        }
     }
 
     #[test]

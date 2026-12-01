@@ -603,13 +603,18 @@ pub enum EditOp {
     },
     /// Wraps two or more sibling layers in a live `BOOLEAN_OPERATION` (`Union`, `Subtract` =
     /// the bottom layer minus the rest, `Intersect`, `Exclude`). Its result is recomputed
-    /// whenever an operand changes; paints come from the bottom operand.
+    /// whenever an operand changes; paints come from the bottom operand. The wire form also
+    /// accepts the legacy pair `{ a, b }` as `targets: [a, b]`.
+    #[serde(deserialize_with = "boolean_combine_wire")]
     BooleanCombine {
         operation: BooleanOp,
         #[serde(with = "guid_wire::vec")]
         targets: Vec<Guid>,
         #[serde(default)]
         name: Option<String>,
+        /// Keep `targets` in the given order (bottom first) instead of z order; set by `{ a, b }`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        ordered: bool,
     },
     /// Turns a rectangle, ellipse, polygon, star or line into an editable vector in place.
     ConvertToVector {
@@ -807,6 +812,40 @@ pub struct EditBatchReport {
     pub auto_layout_adjustments: usize,
     pub undo_depth: usize,
     pub redo_depth: usize,
+}
+
+/// `BooleanCombine`'s fields in declaration order.
+type BooleanCombineFields = (BooleanOp, Vec<Guid>, Option<String>, bool);
+
+/// `boolean_combine` fields: `targets`, or the legacy pair `a`, `b` (exactly one form).
+fn boolean_combine_wire<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<BooleanCombineFields, D::Error> {
+    #[derive(Deserialize)]
+    struct Wire {
+        operation: BooleanOp,
+        #[serde(default, with = "guid_wire::opt_vec")]
+        targets: Option<Vec<Guid>>,
+        #[serde(default, with = "guid_wire::opt")]
+        a: Option<Guid>,
+        #[serde(default, with = "guid_wire::opt")]
+        b: Option<Guid>,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        ordered: bool,
+    }
+    let w = Wire::deserialize(d)?;
+    let (targets, ordered) = match (w.targets, w.a, w.b) {
+        (Some(t), None, None) => (t, w.ordered),
+        (None, Some(a), Some(b)) => (vec![a, b], true),
+        _ => {
+            return Err(serde::de::Error::custom(
+                "boolean_combine needs either `targets` or both `a` and `b`",
+            ));
+        }
+    };
+    Ok((w.operation, targets, w.name, ordered))
 }
 
 fn default_font_family() -> String {

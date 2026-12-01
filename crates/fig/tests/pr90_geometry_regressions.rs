@@ -283,6 +283,7 @@ fn boolean_combine_honours_rotation_scale_cross_parent_and_local_bounds() {
         &[EditOp::Rotate {
             target: a_id,
             degrees: 90.0,
+            pivot: Default::default(),
         }],
         None,
         None,
@@ -374,9 +375,9 @@ fn boolean_combine_honours_rotation_scale_cross_parent_and_local_bounds() {
         &mut history,
         &[EditOp::BooleanCombine {
             operation: BooleanOp::Union,
-            a: a_id,
-            b: b_id,
+            targets: vec![a_id, b_id],
             name: Some("Cross Union".into()),
+            ordered: true,
         }],
         None,
         None,
@@ -499,9 +500,9 @@ fn boolean_combine_honours_rotation_scale_cross_parent_and_local_bounds() {
         &mut history,
         &[EditOp::BooleanCombine {
             operation: BooleanOp::Intersect,
-            a: da,
-            b: db,
+            targets: vec![da, db],
             name: None,
+            ordered: true,
         }],
         None,
         None,
@@ -521,9 +522,9 @@ fn boolean_combine_honours_rotation_scale_cross_parent_and_local_bounds() {
             &mut history,
             &[EditOp::BooleanCombine {
                 operation: BooleanOp::Union,
-                a: bool_id,
-                b: bool_id,
+                targets: vec![bool_id, bool_id],
                 name: None,
+                ordered: true,
             }],
             None,
             None,
@@ -537,9 +538,9 @@ fn boolean_combine_honours_rotation_scale_cross_parent_and_local_bounds() {
             &mut history,
             &[EditOp::BooleanCombine {
                 operation: BooleanOp::Union,
-                a: a_id,
-                b: bool_id,
+                targets: vec![a_id, bool_id],
                 name: None,
+                ordered: true,
             }],
             None,
             None,
@@ -788,6 +789,7 @@ fn geometry_and_stroke_edits_invalidate_stale_stroke_geometry_and_style_refs() {
                 drop_shadow: None,
                 blur_radius: Some(4.0),
                 background_blur: false,
+                effects: None,
             },
         ],
         None,
@@ -1151,6 +1153,7 @@ fn derived_cache_invalidation_covers_text_patch_raw_hidden_stroke_and_bind_style
                 font_size: Some(28.0),
                 align_horizontal: None,
                 auto_resize: None,
+                extra: Default::default(),
             },
         ),
     ] {
@@ -1673,9 +1676,9 @@ fn boolean_combine_rejects_ancestor_descendant_in_both_orders() {
         &mut history,
         &[EditOp::BooleanCombine {
             operation: BooleanOp::Union,
-            a: r1,
-            b: r2,
+            targets: vec![r1, r2],
             name: Some("Outer Bool".into()),
+            ordered: true,
         }],
         None,
         None,
@@ -1697,9 +1700,9 @@ fn boolean_combine_rejects_ancestor_descendant_in_both_orders() {
             &mut history,
             &[EditOp::BooleanCombine {
                 operation: BooleanOp::Union,
-                a,
-                b,
+                targets: vec![a, b],
                 name: None,
+                ordered: true,
             }],
             None,
             None,
@@ -1714,45 +1717,13 @@ fn boolean_combine_rejects_ancestor_descendant_in_both_orders() {
     }
 }
 
-fn signed_area_of_ring(ring: &[(f64, f64)]) -> f64 {
-    let mut a = 0.0;
-    for i in 0..ring.len() {
-        let (x0, y0) = ring[i];
-        let (x1, y1) = ring[(i + 1) % ring.len()];
-        a += x0 * y1 - x1 * y0;
-    }
-    a * 0.5
-}
-
 fn contour_signed_areas(cmds: &[PathCmd]) -> Vec<f64> {
-    let mut areas = Vec::new();
-    let mut cur: Vec<(f64, f64)> = Vec::new();
-    for &c in cmds {
-        match c {
-            PathCmd::MoveTo(x, y) => {
-                if cur.len() >= 3 {
-                    areas.push(signed_area_of_ring(&cur));
-                }
-                cur.clear();
-                cur.push((f64::from(x), f64::from(y)));
-            }
-            PathCmd::LineTo(x, y)
-            | PathCmd::QuadTo(_, _, x, y)
-            | PathCmd::CubicTo(_, _, _, _, x, y) => {
-                cur.push((f64::from(x), f64::from(y)));
-            }
-            PathCmd::Close => {
-                if cur.len() >= 3 {
-                    areas.push(signed_area_of_ring(&cur));
-                }
-                cur.clear();
-            }
-        }
-    }
-    if cur.len() >= 3 {
-        areas.push(signed_area_of_ring(&cur));
-    }
-    areas
+    use kurbo::Shape;
+
+    // Exact booleans retain Bézier segments, so endpoint polygons underestimate curved holes.
+    cmds.split_inclusive(|cmd| matches!(cmd, PathCmd::Close))
+        .map(|contour| figstudio_fig::edit::outline::to_bez(contour).area())
+        .collect()
 }
 
 #[test]
@@ -1781,9 +1752,9 @@ fn boolean_combine_preserves_holes_in_chained_booleans_donuts_and_odd_vectors() 
         &mut history,
         &[EditOp::BooleanCombine {
             operation: BooleanOp::Subtract,
-            a: outer,
-            b: inner,
+            targets: vec![outer, inner],
             name: Some("Hollow".into()),
+            ordered: true,
         }],
         None,
         None,
@@ -1797,9 +1768,9 @@ fn boolean_combine_preserves_holes_in_chained_booleans_donuts_and_odd_vectors() 
         &mut history,
         &[EditOp::BooleanCombine {
             operation: BooleanOp::Union,
-            a: hollow,
-            b: tab,
+            targets: vec![hollow, tab],
             name: Some("HollowPlusTab".into()),
+            ordered: true,
         }],
         None,
         None,
@@ -1870,9 +1841,9 @@ fn boolean_combine_preserves_holes_in_chained_booleans_donuts_and_odd_vectors() 
         &mut history,
         &[EditOp::BooleanCombine {
             operation: BooleanOp::Union,
-            a: donut,
-            b: donut_tab,
+            targets: vec![donut, donut_tab],
             name: Some("DonutPlusTab".into()),
+            ordered: true,
         }],
         None,
         None,
@@ -2075,9 +2046,9 @@ fn boolean_combine_preserves_holes_in_chained_booleans_donuts_and_odd_vectors() 
         &mut vhist,
         &[EditOp::BooleanCombine {
             operation: BooleanOp::Union,
-            a: vec_id,
-            b: vtab,
+            targets: vec![vec_id, vtab],
             name: Some("OddVectorUnion".into()),
+            ordered: true,
         }],
         None,
         None,
@@ -2531,9 +2502,9 @@ fn rsz(target: Guid, width: f64, height: f64) -> EditOp {
 fn comb(operation: BooleanOp, a: Guid, b: Guid) -> EditOp {
     EditOp::BooleanCombine {
         operation,
-        a,
-        b,
+        targets: vec![a, b],
         name: None,
+        ordered: true,
     }
 }
 fn shape_op(kind: &str, parent: Guid, x: f64, y: f64, w: f64, h: f64) -> EditOp {
@@ -2578,6 +2549,7 @@ fn set_vis(target: Guid, visible: bool) -> EditOp {
         opacity: None,
         blend_mode: None,
         clip_content: None,
+        proportions_locked: None,
     }
 }
 
@@ -2607,6 +2579,7 @@ fn boolean_operand_edits_recompute_geometry_bounds_rebasing_nested_and_undo() {
         EditOp::Rotate {
             target: bid,
             degrees: 90.0,
+            pivot: Default::default(),
         },
     ]);
     let world = |d: &Document, id: Guid| -> (f64, f64) {
@@ -2693,12 +2666,14 @@ fn boolean_sequential_batch_ops_observe_recomputed_state() {
         EditOp::Rotate {
             target: b1,
             degrees: 90.0,
+            pivot: Default::default(),
         },
     ]);
     c2.run(&[mv(x2, -50.0, 0.0)]);
     c2.run(&[EditOp::Rotate {
         target: b2,
         degrees: 90.0,
+        pivot: Default::default(),
     }]);
     let (p1, p2) = (c1.pos(b1), c2.pos(b2));
     assert!((p1.0 - p2.0).abs() < 1e-3 && (p1.1 - p2.1).abs() < 1e-3);
@@ -2789,6 +2764,7 @@ fn boolean_autolayout_vector_resize_and_creation_compatibility() {
         target: vid,
         new_parent: vc.p,
         index: None,
+        keep_position: false,
     };
     let net = EditOp::SetVectorNetwork {
         target: vid,
@@ -2911,6 +2887,7 @@ fn boolean_unsupported_edits_fail_closed_atomically_and_preserve_noops() {
             target: txt,
             new_parent: bid,
             index: None,
+            keep_position: false,
         }],
         "TEXT",
     );

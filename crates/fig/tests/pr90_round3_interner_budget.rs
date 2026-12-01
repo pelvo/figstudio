@@ -83,6 +83,7 @@ fn rejected_enum_and_patch_raw_edits_do_not_exhaust_schema_interner_budget() {
             opacity: None,
             blend_mode: Some(big("blend")),
             clip_content: None,
+            proportions_locked: None,
         },
         EditOp::SetConstraints {
             target: frame,
@@ -122,6 +123,7 @@ fn rejected_enum_and_patch_raw_edits_do_not_exhaust_schema_interner_budget() {
             font_size: None,
             align_horizontal: Some(big("tah")),
             auto_resize: Some(big("tar")),
+            extra: Default::default(),
         },
         EditOp::CreateShape {
             id: None,

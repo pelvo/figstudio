@@ -132,6 +132,7 @@ fn set_chars(doc: &mut Document, history: &mut History, instance: Guid, path: &[
             visible: None,
             fill_hex: None,
             opacity: None,
+            fields: None,
         }],
     );
 }

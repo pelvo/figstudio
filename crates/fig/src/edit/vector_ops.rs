@@ -3,18 +3,22 @@
 
 use std::collections::HashSet;
 
-use kurbo::{Affine, BezPath};
+use kurbo::{Affine, BezPath, Rect};
 use serde::{Deserialize, Serialize};
 
-use crate::edit::geometry::{encode_path_commands, make_path_entry};
-use crate::edit::outline::{
-    affine, bounds, combine, fill_outline, from_bez, network, network_from_path, stroke_outline,
-    to_bez,
+use crate::edit::geometry::{
+    corner_radii_of, encode_path_commands, has_visible_paints, make_path_entry,
+    make_styled_path_entry,
 };
-use crate::edit::space::{Bounds, Xform, bounds_in_parent, size};
+use crate::edit::outline::{
+    affine, bounds, check_path, combine, fill_outline, from_bez, network, network_from_path,
+    stroke_outline, to_bez,
+};
+use crate::edit::schema_check::require_finite_f32;
+use crate::edit::space::{Xform, size};
 use crate::edit::vector_net::{
-    BooleanOp, VectorNetwork, VectorRegion, VectorSegment, VectorVertex, encode_vector_network,
-    network_to_fill_paths,
+    BooleanOp, VectorNetwork, VectorRegion, VectorSegment, VectorVertex,
+    network_to_styled_fill_paths, try_encode_vector_network, validate_vector_network,
 };
 use crate::edit::{GuidAlloc, Txn, fractional};
 use crate::{Document, FigError, Guid, Node, Obj, Val, intern};
@@ -170,27 +174,7 @@ pub fn apply_edits(net: &mut VectorNetwork, edits: &[VectorEdit]) -> Result<(), 
             }
         }
     }
-    // A loop must still close for its region to fill.
-    let closed = |net: &VectorNetwork, lp: &[u32]| {
-        let probe = VectorNetwork {
-            vertices: net.vertices.clone(),
-            segments: net.segments.clone(),
-            regions: vec![VectorRegion {
-                winding_nonzero: true,
-                style_id: 0,
-                loops: vec![lp.to_vec()],
-            }],
-        };
-        !network_to_fill_paths(&probe).is_empty()
-    };
-    for (i, r) in net.regions.iter().enumerate() {
-        if let Some(lp) = r.loops.iter().find(|lp| !closed(net, lp)) {
-            return Err(FigError::malformed(format!(
-                "region {i} has a loop that does not close: {lp:?}"
-            )));
-        }
-    }
-    Ok(())
+    validate_vector_network(net)
 }
 
 /// Removes segment `index`, the loops using it (and regions left empty), renumbering the rest.
@@ -218,9 +202,11 @@ fn network_fields(
     vector_data: Option<&Val>,
     normalized: (f64, f64),
     scale: Affine,
-) -> Obj {
+) -> Result<Obj, FigError> {
+    require_finite_f32(normalized.0, "normalized vector width")?;
+    require_finite_f32(normalized.1, "normalized vector height")?;
     let net_idx = doc.blobs.len() + txn.add_blobs.len();
-    txn.add_blobs.push(encode_vector_network(net));
+    let mut blobs = vec![try_encode_vector_network(net)?];
     let mut vd = vector_data
         .cloned()
         .map(Val::into_owned)
@@ -234,16 +220,21 @@ fn network_fields(
         ])),
     );
     let mut fills = Vec::new();
-    for (cmds, even_odd) in network_to_fill_paths(net) {
-        let i = doc.blobs.len() + txn.add_blobs.len();
-        txn.add_blobs
-            .push(encode_path_commands(&from_bez(&(scale * to_bez(&cmds)))));
-        fills.push(make_path_entry(i, even_odd));
+    for fp in network_to_styled_fill_paths(net) {
+        let path = scale * to_bez(&fp.cmds);
+        check_path(&path)?;
+        fills.push(make_styled_path_entry(
+            net_idx + blobs.len(),
+            fp.even_odd,
+            fp.style_id,
+        ));
+        blobs.push(encode_path_commands(&from_bez(&path)));
     }
+    txn.add_blobs.extend(blobs);
     let mut o = Obj::new();
     o.insert("vectorData", vd);
     o.insert("fillGeometry", Val::Arr(fills));
-    o
+    Ok(o)
 }
 
 /// Applies `edits` to vector `target`'s network and rebuilds its geometry.
@@ -259,6 +250,7 @@ pub fn edit_network(
     }
     let (mut net, scale) = network(doc, &node.data)
         .ok_or_else(|| FigError::malformed(format!("{target} has no readable vector network")))?;
+    validate_vector_network(&net)?;
     apply_edits(&mut net, edits)?;
     let normalized = node
         .data
@@ -281,7 +273,7 @@ pub fn edit_network(
             let mut moved = t;
             moved.m02 = at.0;
             moved.m12 = at.1;
-            set.insert("transform", moved.to_val());
+            set.insert("transform", checked_transform(moved)?.to_val());
             set.insert(
                 "size",
                 Val::Obj(Obj::from([("x", Val::Float(w)), ("y", Val::Float(h))])),
@@ -297,7 +289,7 @@ pub fn edit_network(
         node.data.get("vectorData"),
         normalized,
         scale,
-    );
+    )?;
     for (k, v) in fields.iter() {
         set.insert(k, v.clone());
     }
@@ -422,7 +414,7 @@ pub fn convert_to_vector(doc: &Document, txn: &mut Txn, target: Guid) -> Result<
         )));
     }
     let net = shape_network(n)?;
-    let mut set = network_fields(doc, txn, &net, None, size(&n.data), Affine::IDENTITY);
+    let mut set = network_fields(doc, txn, &net, None, size(&n.data), Affine::IDENTITY)?;
     set.insert("type", Val::Enum(intern("VECTOR")));
     // Parametric fields no longer drive the shape.
     let unset: Vec<String> = [
@@ -509,9 +501,109 @@ fn look_of(src: &Node, o: &mut Obj) {
     }
 }
 
-/// Wraps sibling `targets` in a live `BOOLEAN_OPERATION` at the topmost one's place. Its
-/// result geometry is computed by the derive pass ([`refresh_boolean`]), like every later edit
-/// of its operands. Paints come from the bottom operand.
+fn checked_transform(t: Xform) -> Result<Xform, FigError> {
+    for v in affine(t).as_coeffs() {
+        require_finite_f32(v, "boolean or vector transform")?;
+    }
+    Ok(t)
+}
+
+/// Transform to the canvas, also checking cycles and ancestor/descendant selections.
+fn to_page(doc: &Document, n: &Node, selected: &HashSet<Guid>) -> Result<(Guid, Xform), FigError> {
+    let mut seen = HashSet::new();
+    let mut t = Xform::IDENTITY;
+    let mut cur = n;
+    while cur.kind != "CANVAS" {
+        if !seen.insert(cur.id) || (cur.id != n.id && selected.contains(&cur.id)) {
+            return Err(FigError::malformed(
+                "boolean operands cannot include an ancestor or cycle",
+            ));
+        }
+        t = Xform::of(&cur.data).compose(t);
+        cur = cur
+            .parent
+            .and_then(|id| doc.node(id))
+            .ok_or_else(|| FigError::malformed("boolean operand has no canvas"))?;
+    }
+    Ok((cur.id, t))
+}
+
+/// Geometry and bounds in the common coordinate space. A visible TEXT with no outline
+/// can retain the renderer's operand fallback when the boolean has no baked result yet.
+fn boolean_shape(
+    doc: &Document,
+    op: BooleanOp,
+    operands: &[(&Node, Xform)],
+    allow_text: bool,
+) -> Result<(Option<BezPath>, Rect), FigError> {
+    let mut paths = Vec::new();
+    let mut extent: Option<Rect> = None;
+    let mut fallback = false;
+    for &(n, t) in operands {
+        if n.data.flag("visible") == Some(false) {
+            continue;
+        }
+        let b = if allow_text
+            && n.kind == "TEXT"
+            && n.data.get("fillGeometry").is_none()
+            && n.data.path(&["vectorData", "vectorNetworkBlob"]).is_none()
+        {
+            fallback = true;
+            let (w, h) = size(&n.data);
+            Some(affine(t).transform_rect_bbox(Rect::new(0., 0., w, h)))
+        } else {
+            let path = affine(t) * fill_outline(doc, n.id)?;
+            check_path(&path)?;
+            let b = bounds(&path);
+            paths.push(path);
+            b
+        };
+        if let Some(b) = b {
+            for v in [b.x0, b.y0, b.x1, b.y1] {
+                require_finite_f32(v, "boolean operand bounds")?;
+            }
+            extent = Some(extent.map_or(b, |r| r.union(b)));
+        }
+    }
+    let extent = extent.unwrap_or_default();
+    let (path, b) = if fallback {
+        (None, extent)
+    } else {
+        let path = combine(op, &paths)?;
+        check_path(&path)?;
+        let b =
+            bounds(&path).unwrap_or_else(|| Rect::new(extent.x0, extent.y0, extent.x0, extent.y0));
+        (Some(path), b)
+    };
+    require_finite_f32(b.width(), "boolean width")?;
+    require_finite_f32(b.height(), "boolean height")?;
+    Ok((path, b))
+}
+
+fn size_field(b: Rect) -> Val {
+    Val::Obj(Obj::from([
+        ("x", Val::Float(b.width())),
+        ("y", Val::Float(b.height())),
+    ]))
+}
+
+fn boolean_fill(
+    doc: &Document,
+    txn: &mut Txn,
+    path: &BezPath,
+    back: Xform,
+) -> Result<Val, FigError> {
+    if path.elements().is_empty() {
+        return Ok(Val::Arr(Vec::new()));
+    }
+    let local = affine(back) * path.clone();
+    check_path(&local)?;
+    let idx = doc.blobs.len() + txn.add_blobs.len();
+    txn.add_blobs.push(encode_path_commands(&from_bez(&local)));
+    Ok(Val::Arr(vec![make_path_entry(idx, false)]))
+}
+
+/// Wraps operands in a live boolean, preserving sibling z order and cross-parent page transforms.
 pub fn make_boolean(
     doc: &Document,
     txn: &mut Txn,
@@ -519,89 +611,150 @@ pub fn make_boolean(
     op: BooleanOp,
     targets: &[Guid],
     name: Option<&str>,
+    ordered: bool,
 ) -> Result<Guid, FigError> {
-    let (parent, ordered) = siblings(doc, targets)?;
-    if ordered.len() < 2 {
+    if targets.len() < 2 {
         return Err(FigError::malformed("a boolean needs at least two layers"));
     }
-    let union = ordered
-        .iter()
-        .filter_map(|&t| doc.node(t).and_then(|n| bounds_in_parent(&n.data)))
-        .reduce(Bounds::union)
-        .ok_or_else(|| FigError::malformed("the layers have no bounds"))?;
-    let bottom = node(doc, ordered[0])?;
-    let top = *ordered
-        .last()
-        .ok_or_else(|| FigError::malformed("no targets"))?;
+    let selected: HashSet<_> = targets.iter().copied().collect();
+    if selected.len() != targets.len() {
+        return Err(FigError::malformed("boolean operands must be distinct"));
+    }
+    let first = node(doc, targets[0])?;
+    let parent = first
+        .parent
+        .ok_or_else(|| FigError::malformed("boolean operand has no parent"))?;
+    let (page, parent_tf) = to_page(doc, node(doc, parent)?, &selected)?;
+    let inv = parent_tf
+        .inverse()
+        .ok_or_else(|| FigError::malformed("boolean operand parent transform is not invertible"))?;
+    let mut operands = Vec::with_capacity(targets.len());
+    for &id in targets {
+        let n = node(doc, id)?;
+        if matches!(n.kind.as_str(), "CANVAS" | "DOCUMENT") {
+            return Err(FigError::malformed("boolean operands must be layers"));
+        }
+        let (operand_page, world) = to_page(doc, n, &selected)?;
+        if page != operand_page {
+            return Err(FigError::malformed(
+                "boolean operands must be on the same page",
+            ));
+        }
+        let t = if n.parent == Some(parent) {
+            Xform::of(&n.data)
+        } else {
+            inv.compose(world)
+        };
+        operands.push((n, checked_transform(t)?));
+    }
+    let siblings = operands.iter().all(|(n, _)| n.parent == Some(parent));
+    // `ordered` (the legacy `a`/`b` pair) keeps `targets[0]` at the bottom and in its place.
+    let position = if siblings && !ordered {
+        operands.sort_by_key(|(n, _)| (&n.position, n.id));
+        operands[operands.len() - 1].0.position.clone()
+    } else {
+        first.position.clone()
+    };
+    let (path, b) = boolean_shape(doc, op, &operands, true)?;
+    let back = Xform::translate(-b.x0, -b.y0);
+    for (_, tf) in &mut operands {
+        *tf = checked_transform(back.compose(*tf))?;
+    }
     let id = alloc.next_guid();
     let mut o = layer(
         id,
         "BOOLEAN_OPERATION",
         name.unwrap_or(op.figma_name()),
         parent,
-        node(doc, top)?.position.clone(),
+        position,
     );
+    if ordered {
+        if let Some(paints) = operands[0].0.data.get("fillPaints") {
+            o.insert("fillPaints", paints.clone().into_owned());
+        }
+    } else {
+        look_of(operands[0].0, &mut o);
+    }
     o.insert("booleanOperation", Val::Enum(intern(op.figma_name())));
-    o.insert("transform", Xform::translate(union.x0, union.y0).to_val());
-    o.insert(
-        "size",
-        Val::Obj(Obj::from([
-            ("x", Val::Float(union.width())),
-            ("y", Val::Float(union.height())),
-        ])),
-    );
-    look_of(bottom, &mut o);
+    o.insert("transform", Xform::translate(b.x0, b.y0).to_val());
+    o.insert("size", size_field(b));
+    if let Some(path) = path {
+        o.insert("fillGeometry", boolean_fill(doc, txn, &path, back)?);
+    }
     txn.create_node(id, Val::Obj(o));
-    let back = Xform::translate(-union.x0, -union.y0);
-    for (t, pos) in ordered
-        .iter()
-        .zip(fractional::n_between(None, None, ordered.len()))
-    {
-        let n = node(doc, *t)?;
-        let mut set = Obj::new();
-        set.insert("transform", back.compose(Xform::of(&n.data)).to_val());
-        set.insert(
-            "parentIndex",
-            Val::Obj(Obj::from([
-                ("guid", id.to_val()),
-                ("position", Val::Str(pos)),
-            ])),
+    let positions = fractional::n_between(None, None, operands.len());
+    for ((n, t), pos) in operands.into_iter().zip(positions) {
+        txn.modify(
+            n.id,
+            Obj::from([
+                ("transform", t.to_val()),
+                (
+                    "parentIndex",
+                    Val::Obj(Obj::from([
+                        ("guid", id.to_val()),
+                        ("position", Val::Str(pos)),
+                    ])),
+                ),
+            ]),
+            Vec::new(),
         );
-        txn.modify(*t, set, Vec::new());
     }
     Ok(id)
 }
 
-/// Writes `boolean`'s result geometry from its current operands. An operand that cannot be
-/// outlined (text) drops the stored result, so the renderer draws the operands and counts it.
-pub fn refresh_boolean(doc: &Document, txn: &mut Txn, boolean: Guid) {
-    let Some(n) = doc.node(boolean) else { return };
-    match fill_outline(doc, boolean) {
-        Ok(path) => {
-            let i = doc.blobs.len() + txn.add_blobs.len();
-            txn.add_blobs.push(encode_path_commands(&from_bez(&path)));
-            let mut set = Obj::new();
-            set.insert(
-                "fillGeometry",
-                Val::Arr(if path.elements().is_empty() {
-                    Vec::new()
-                } else {
-                    vec![make_path_entry(i, false)]
-                }),
+/// Recompute, rebase children and update cached geometry as one transaction.
+pub(crate) fn recompute_boolean_node(
+    doc: &Document,
+    id: Guid,
+    txn: &mut Txn,
+) -> Result<(), FigError> {
+    let n = node(doc, id)?;
+    if has_visible_paints(n.data.get("strokePaints")) {
+        return Err(FigError::malformed(format!(
+            "cannot safely recompute stroked BOOLEAN_OPERATION {id}"
+        )));
+    }
+    if corner_radii_of(&n.data).iter().any(|&r| r.abs() > 1e-6) {
+        return Err(FigError::malformed(format!(
+            "cannot safely recompute BOOLEAN_OPERATION {id} with a non-zero corner radius"
+        )));
+    }
+    let op = n
+        .data
+        .text("booleanOperation")
+        .and_then(BooleanOp::from_figma_name)
+        .ok_or_else(|| FigError::malformed("unsupported booleanOperation"))?;
+    let operands = doc
+        .children(id)
+        .iter()
+        .map(|&c| {
+            let child = node(doc, c)?;
+            Ok((child, checked_transform(Xform::of(&child.data))?))
+        })
+        .collect::<Result<Vec<_>, FigError>>()?;
+    let (path, b) = boolean_shape(doc, op, &operands, n.data.get("fillGeometry").is_none())?;
+    let mut set = Obj::new();
+    let mut back = Xform::IDENTITY;
+    if path.as_ref().is_none_or(|p| !p.elements().is_empty())
+        && (b.x0.abs() > 1e-6 || b.y0.abs() > 1e-6)
+    {
+        back = Xform::translate(-b.x0, -b.y0);
+        let moved = checked_transform(Xform::of(&n.data).compose(Xform::translate(b.x0, b.y0)))?;
+        set.insert("transform", moved.to_val());
+        for (child, t) in operands {
+            txn.set_field(
+                child.id,
+                "transform",
+                checked_transform(back.compose(t))?.to_val(),
             );
-            txn.modify(boolean, set, stale_stroke(n));
-        }
-        Err(_) => {
-            let unset: Vec<String> = ["fillGeometry", "strokeGeometry"]
-                .into_iter()
-                .filter(|f| n.data.get(f).is_some())
-                .map(str::to_string)
-                .collect();
-            if !unset.is_empty() {
-                txn.modify(boolean, Obj::new(), unset);
-            }
         }
     }
+    if let Some(path) = path {
+        set.insert("fillGeometry", boolean_fill(doc, txn, &path, back)?);
+    }
+    set.insert("size", size_field(b));
+    txn.modify(id, set, stale_stroke(n));
+    Ok(())
 }
 
 /// Where a new layer goes: its parent, sibling position, and the transform from the space its
@@ -632,14 +785,14 @@ fn vector_for(
     let mut o = layer(id, "VECTOR", name, parent, position);
     o.insert(
         "transform",
-        to_parent.compose(Xform::translate(b.x0, b.y0)).to_val(),
+        checked_transform(to_parent.compose(Xform::translate(b.x0, b.y0)))?.to_val(),
     );
     let (w, h) = (b.width().max(0.01), b.height().max(0.01));
     o.insert(
         "size",
         Val::Obj(Obj::from([("x", Val::Float(w)), ("y", Val::Float(h))])),
     );
-    for (k, v) in network_fields(doc, txn, &net, None, (w, h), Affine::IDENTITY).iter() {
+    for (k, v) in network_fields(doc, txn, &net, None, (w, h), Affine::IDENTITY)?.iter() {
         o.insert(k, v.clone());
     }
     Ok(o)

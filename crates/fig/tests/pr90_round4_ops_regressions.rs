@@ -140,6 +140,7 @@ fn height_auto_resize_text_preserves_fixed_width_across_text_edits() {
                 font_size: None,
                 align_horizontal: None,
                 auto_resize: Some("HEIGHT".into()),
+                extra: Default::default(),
             },
             EditOp::Resize {
                 target: text_id,
@@ -164,6 +165,7 @@ fn height_auto_resize_text_preserves_fixed_width_across_text_edits() {
             font_size: Some(48.0),
             align_horizontal: None,
             auto_resize: None,
+            extra: Default::default(),
         }],
         None,
         None,
@@ -261,6 +263,7 @@ fn boolean_combine_and_recompute_reject_unrepresentable_derived_coordinates_atom
                 opacity: None,
                 blend_mode: None,
                 clip_content: None,
+                proportions_locked: None,
             },
         ],
         None,
@@ -274,9 +277,9 @@ fn boolean_combine_and_recompute_reject_unrepresentable_derived_coordinates_atom
         &mut history,
         &[EditOp::BooleanCombine {
             operation: BooleanOp::Union,
-            a: big_a,
-            b: hidden_b,
+            targets: vec![big_a, hidden_b],
             name: None,
+            ordered: true,
         }],
     );
 
@@ -291,6 +294,7 @@ fn boolean_combine_and_recompute_reject_unrepresentable_derived_coordinates_atom
             opacity: None,
             blend_mode: None,
             clip_content: None,
+            proportions_locked: None,
         }],
         None,
         None,
@@ -302,9 +306,9 @@ fn boolean_combine_and_recompute_reject_unrepresentable_derived_coordinates_atom
         &mut history,
         &[EditOp::BooleanCombine {
             operation: BooleanOp::Union,
-            a: big_a,
-            b: hidden_b,
+            targets: vec![big_a, hidden_b],
             name: None,
+            ordered: true,
         }],
     );
 
@@ -316,9 +320,9 @@ fn boolean_combine_and_recompute_reject_unrepresentable_derived_coordinates_atom
         &mut history,
         &[EditOp::BooleanCombine {
             operation: BooleanOp::Union,
-            a: norm_a,
-            b: norm_b,
+            targets: vec![norm_a, norm_b],
             name: Some("Combined".into()),
+            ordered: true,
         }],
         None,
         None,
@@ -360,9 +364,9 @@ fn boolean_combine_and_recompute_reject_unrepresentable_derived_coordinates_atom
         &mut history,
         &[EditOp::BooleanCombine {
             operation: BooleanOp::Union,
-            a: left_far,
-            b: right_far,
+            targets: vec![left_far, right_far],
             name: None,
+            ordered: true,
         }],
     );
 }
@@ -430,21 +434,25 @@ fn page_hierarchy_rejects_invalid_document_and_canvas_parenting_atomically() {
             target: page2,
             new_parent: page1,
             index: None,
+            keep_position: false,
         },
         EditOp::Reparent {
             target: page2,
             new_parent: rect,
             index: None,
+            keep_position: false,
         },
         EditOp::Reparent {
             target: root,
             new_parent: page1,
             index: None,
+            keep_position: false,
         },
         EditOp::Reparent {
             target: rect,
             new_parent: root,
             index: None,
+            keep_position: false,
         },
         EditOp::CreateShape {
             id: None,
@@ -504,6 +512,7 @@ fn page_hierarchy_rejects_invalid_document_and_canvas_parenting_atomically() {
             target: page1,
             new_parent: root,
             index: None,
+            keep_position: false,
         }],
         None,
         None,
@@ -551,6 +560,7 @@ fn text_edit_ops_and_commit_text_data_reject_non_text_targets_atomically() {
                 font_size: Some(24.0),
                 align_horizontal: None,
                 auto_resize: None,
+                extra: Default::default(),
             },
         ] {
             assert_atomic_err(&mut doc, &mut history, &[bad]);
@@ -595,6 +605,7 @@ fn dry_run_reports_same_dirty_pages_as_commit_for_cross_page_moves() {
         target: rect,
         new_parent: page2,
         index: None,
+        keep_position: false,
     }];
     let rev_before = doc.revision;
     let (dry, dry_dirty) =
