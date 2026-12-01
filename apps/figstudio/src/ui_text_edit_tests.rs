@@ -120,6 +120,38 @@ fn undo_after_inserting_at_a_word_boundary_keeps_a_valid_utf8_caret() {
 }
 
 #[test]
+fn double_click_in_text_mode_selects_the_clicked_word() {
+    let (mut h, mut c) = edit_text();
+    let text = "café  λambda";
+    key(&mut h, &mut c, Key::A, Modifiers::COMMAND);
+    h.event(Event::Text(text.into()));
+    h.run_steps(24);
+
+    let tab = &h.state().tabs[0];
+    let (_, transform, data) = tab.text_layout().unwrap();
+    let start = "café  ".len();
+    let (left, top, bottom) = crate::text_select::caret(&data, start).unwrap();
+    let (right, _, _) = crate::text_select::caret(&data, start + 'λ'.len_utf8()).unwrap();
+    let page =
+        transform * figstudio_render::kurbo::Point::new((left + right) / 2.0, (top + bottom) / 2.0);
+    let at = tab.view.to_screen(
+        tab.canvas_rect.unwrap().min,
+        Pos2::new(page.x as f32, page.y as f32),
+    );
+    double_click(&mut h, &mut c, at);
+    assert_eq!(
+        h.state().tabs[0].selected_text().as_deref(),
+        Some("λambda"),
+        "double-click selects the clicked word"
+    );
+    h.event(Event::Text("x".into()));
+    h.run_steps(2);
+    assert_eq!(characters(&h), "café  x");
+    key(&mut h, &mut c, Key::Z, Modifiers::COMMAND);
+    assert_eq!(characters(&h), text);
+}
+
+#[test]
 fn the_panel_styles_only_the_selected_range() {
     let (mut h, _) = edit_text();
     h.state_mut().tabs[0].text_select = Some(crate::text_select::Selection {
