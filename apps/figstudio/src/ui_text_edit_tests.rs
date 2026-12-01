@@ -152,6 +152,83 @@ fn double_click_in_text_mode_selects_the_clicked_word() {
 }
 
 #[test]
+fn editing_fill_colour_with_text_selected_only_colours_that_range() {
+    let (mut h, _) = edit_text();
+    let tab = &mut h.state_mut().tabs[0];
+    crate::editor::apply_tab_ops(
+        tab,
+        &[figstudio_fig::edit::EditOp::SetSolidFill {
+            target: TEXT,
+            hex: Some("#000000".into()),
+        }],
+        None,
+        None,
+    )
+    .unwrap();
+    let before = tab
+        .doc
+        .node(TEXT)
+        .unwrap()
+        .data
+        .get("fillPaints")
+        .unwrap()
+        .clone();
+    let undo_depth = tab.history.undo_len();
+    tab.text_select = Some(crate::text_select::Selection {
+        node: TEXT,
+        anchor: 1,
+        head: 3,
+    });
+    h.run_steps(2);
+    type_into(&mut h, "Fill colour hex", "#FF0000");
+    let tab = &mut h.state_mut().tabs[0];
+    let data = &tab.doc.node(TEXT).unwrap().data;
+    assert_eq!(
+        data.get("fillPaints"),
+        Some(&before),
+        "range fill must leave the layer's base fill intact"
+    );
+    let runs = data
+        .path(&["textData", "characterStyleIDs"])
+        .unwrap()
+        .items();
+    assert_eq!(runs[0].as_u32(), Some(0));
+    let run = runs[1].as_u32().filter(|&id| id != 0).unwrap();
+    assert_eq!(runs[2].as_u32(), Some(run));
+    let style = data
+        .path(&["textData", "styleOverrideTable"])
+        .unwrap()
+        .items()
+        .iter()
+        .find(|style| style.get("styleID").and_then(figstudio_fig::Val::as_u32) == Some(run))
+        .unwrap();
+    let colour = style.get("fillPaints").unwrap().items()[0]
+        .get("color")
+        .unwrap();
+    assert_eq!(
+        (colour.num("r"), colour.num("g"), colour.num("b")),
+        (Some(1.0), Some(0.0), Some(0.0))
+    );
+    assert_eq!(tab.history.undo_len(), undo_depth + 1);
+    tab.text_select.as_mut().unwrap().anchor = 0;
+    h.run_steps(2);
+    assert!(
+        h.query_by_label("Mixed").is_some(),
+        "the range has the layer fill and the run fill"
+    );
+    let tab = &mut h.state_mut().tabs[0];
+    crate::editor::undo_tab(tab).unwrap();
+    assert!(
+        tab.doc
+            .node(TEXT)
+            .unwrap()
+            .data
+            .path(&["textData", "styleOverrideTable"])
+            .is_none()
+    );
+}
+
+#[test]
 fn the_panel_styles_only_the_selected_range() {
     let (mut h, _) = edit_text();
     h.state_mut().tabs[0].text_select = Some(crate::text_select::Selection {
