@@ -422,8 +422,28 @@ pub(crate) fn drag_rows(ui: &mut Ui, tab: &mut Tab, rows: &[Row]) {
     let Some(dragged) = ui.data(|d| d.get_temp::<Vec<Guid>>(drag_id())) else {
         return;
     };
-    let pointer = ui.input(|i| i.pointer.latest_pos());
+    let viewport = ui.clip_rect();
+    let pointer = ui
+        .input(|i| i.pointer.latest_pos())
+        .filter(|p| viewport.contains(*p));
     let released = ui.input(|i| !i.pointer.primary_down());
+    if let Some(p) = pointer
+        && !released
+        && !dragged.is_empty()
+    {
+        let margin = (viewport.height() * 0.5).clamp(1.0, 24.0);
+        let from_top = (1.0 - (p.y - viewport.top()) / margin).max(0.0);
+        let from_bottom = (1.0 - (viewport.bottom() - p.y) / margin).max(0.0);
+        let pressure = from_top - from_bottom;
+        if pressure != 0.0 {
+            let dt = ui.input(|i| i.stable_dt).clamp(0.0, 0.05);
+            ui.scroll_with_delta_animation(
+                vec2(0.0, pressure * 480.0 * dt),
+                egui::style::ScrollAnimation::none(),
+            );
+            ui.ctx().request_repaint();
+        }
+    }
     // In list order (front first), whatever order they were selected in.
     let mut dragged = dragged;
     dragged.sort_by_key(|g| rows.iter().position(|r| r.id == *g).unwrap_or(usize::MAX));

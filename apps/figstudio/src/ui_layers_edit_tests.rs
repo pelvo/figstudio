@@ -181,6 +181,63 @@ fn dragging_a_row_onto_a_frame_moves_the_layer_into_it_in_place() {
 }
 
 #[test]
+fn holding_a_layer_drag_near_the_bottom_scrolls_the_list() {
+    let mut h = harness_fixture(FIXTURE, 1.0 / 60.0);
+    layout(&mut h);
+    let tab = &mut h.state_mut().tabs[0];
+    let page = tab.page;
+    let shapes: Vec<_> = (0..28)
+        .map(|n| figstudio_fig::edit::EditOp::CreateShape {
+            id: None,
+            kind: "RECTANGLE".into(),
+            parent: page,
+            name: Some(format!("Layer {n}")),
+            x: 0.0,
+            y: 0.0,
+            width: 30.0,
+            height: 20.0,
+            corner_radius: 0.0,
+            fill_hex: None,
+            count: None,
+            star_inner_scale: None,
+        })
+        .collect();
+    let ids = crate::editor::apply_tab_ops(tab, &shapes, None, None).unwrap();
+    let revision = tab.doc.revision;
+    h.run_steps(4);
+    let from = at(&h, &row(ids[27]));
+    let tracked = row(ids[20]);
+    let before = at(&h, &tracked).y;
+    let edge = Pos2::new(from.x, SIZE.y - 52.0);
+    h.event(Event::PointerMoved(from));
+    h.step();
+    press(&h, from, PointerButton::Primary, true);
+    h.step();
+    h.event(Event::PointerMoved(edge));
+    h.run_steps(24);
+    let after = at(&h, &tracked).y;
+    assert!(after < before - 10.0, "drag should scroll the list");
+    let top = Pos2::new(from.x, from.y - 8.0);
+    h.event(Event::PointerMoved(top));
+    h.run_steps(24);
+    assert!(
+        at(&h, &tracked).y > after + 10.0,
+        "drag at the top should scroll back"
+    );
+    assert_eq!(h.state().tabs[0].doc.revision, revision);
+    let outside = Pos2::new(from.x + 400.0, edge.y);
+    h.event(Event::PointerMoved(outside));
+    h.step();
+    press(&h, outside, PointerButton::Primary, false);
+    h.run_steps(3);
+    assert_eq!(
+        h.state().tabs[0].doc.revision,
+        revision,
+        "release outside the list cancels the drop"
+    );
+}
+
+#[test]
 fn the_tree_lists_the_frontmost_layer_first() {
     let mut h = harness();
     // Made in this order, so F is in front of B, which is in front of A.
