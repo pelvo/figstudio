@@ -418,3 +418,12 @@ Engine first (E0–E3), then the controls (U1–U8). Stacked on PR #90 (`feat/ed
 - In the macOS release app, dragging near the bottom scrolled the 48-row fixture down and
   dragging near the top returned it to the start. Both releases were outside the list. The
   accessibility tree kept all rows in their original order and no undo entry appeared.
+
+### 2026-12-01T035212Z editing-engine-layers-open-on-hover
+- Holding a row over the centre of an eligible collapsed container for 500 ms opens it.
+  Leaving the target resets the timer. Opening changes the Layers list and leaves the document
+  and undo history untouched.
+- The expansion assertion failed before the fix. All 13 focused Layers tests and the full
+  Rust 1.99.0 gate passed, including the timer reset and one-step drop undo.
+- In the macOS release app, a drag opened a frame and revealed its child before an outside
+  release canceled the drop without an undo entry. A subsequent drop was undone in one step.

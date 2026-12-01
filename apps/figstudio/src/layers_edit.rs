@@ -224,6 +224,12 @@ pub(crate) fn toggles(ui: &mut Ui, tab: &mut Tab, id: Guid, name: &str, rect: Re
 
 // --- Drag to reorder and reparent ---------------------------------------------------------
 
+#[derive(Clone)]
+struct RowDrag {
+    ids: Vec<Guid>,
+    hover: Option<(Guid, f64)>,
+}
+
 fn drag_id() -> Id {
     Id::new("layers-drag")
 }
@@ -296,7 +302,7 @@ pub(crate) fn start_drag(ui: &Ui, tab: &mut Tab, id: Guid) {
         tab.select(Some(id));
         vec![id]
     };
-    ui.data_mut(|d| d.insert_temp(drag_id(), ids));
+    ui.data_mut(|d| d.insert_temp(drag_id(), RowDrag { ids, hover: None }));
 }
 
 /// The drop under page-space `y` in the panel, with the rect to mark.
@@ -419,7 +425,7 @@ pub(crate) fn drop_ops(
 
 /// While rows are dragged: marks the drop and applies it on release.
 pub(crate) fn drag_rows(ui: &mut Ui, tab: &mut Tab, rows: &[Row]) {
-    let Some(dragged) = ui.data(|d| d.get_temp::<Vec<Guid>>(drag_id())) else {
+    let Some(mut drag) = ui.data(|d| d.get_temp::<RowDrag>(drag_id())) else {
         return;
     };
     let viewport = ui.clip_rect();
@@ -429,7 +435,7 @@ pub(crate) fn drag_rows(ui: &mut Ui, tab: &mut Tab, rows: &[Row]) {
     let released = ui.input(|i| !i.pointer.primary_down());
     if let Some(p) = pointer
         && !released
-        && !dragged.is_empty()
+        && !drag.ids.is_empty()
     {
         let margin = (viewport.height() * 0.5).clamp(1.0, 24.0);
         let from_top = (1.0 - (p.y - viewport.top()) / margin).max(0.0);
@@ -445,10 +451,10 @@ pub(crate) fn drag_rows(ui: &mut Ui, tab: &mut Tab, rows: &[Row]) {
         }
     }
     // In list order (front first), whatever order they were selected in.
-    let mut dragged = dragged;
+    let dragged = &mut drag.ids;
     dragged.sort_by_key(|g| rows.iter().position(|r| r.id == *g).unwrap_or(usize::MAX));
     let doc = tab.doc.clone();
-    let target = pointer.and_then(|p| drop_at(&doc, rows, &dragged, p.y));
+    let target = pointer.and_then(|p| drop_at(&doc, rows, dragged, p.y));
     if let Some((drop, rect)) = target {
         let depth = rows.iter().find(|r| r.rect == rect).map_or(0, |r| r.depth);
         let left = rect.left() + 6.0 + depth as f32 * 14.0;
@@ -468,10 +474,10 @@ pub(crate) fn drag_rows(ui: &mut Ui, tab: &mut Tab, rows: &[Row]) {
         }
     }
     if released {
-        ui.data_mut(|d| d.remove::<Vec<Guid>>(drag_id()));
+        ui.data_mut(|d| d.remove::<RowDrag>(drag_id()));
         if let Some((drop, _)) = target {
             let expanded = tab.expanded.clone();
-            let ops = drop_ops(&doc, &dragged, drop, &|g| expanded.contains(&g));
+            let ops = drop_ops(&doc, dragged, drop, &|g| expanded.contains(&g));
             if !ops.is_empty() {
                 let label = if dragged.len() == 1 {
                     "Move layer"
@@ -479,10 +485,40 @@ pub(crate) fn drag_rows(ui: &mut Ui, tab: &mut Tab, rows: &[Row]) {
                     "Move layers"
                 };
                 if crate::editor::apply_tab_ops(tab, &ops, Some(label), None).is_ok() {
-                    tab.select_all_of(&dragged);
+                    tab.select_all_of(dragged);
                 }
             }
         }
+    } else {
+        const HOVER_DELAY: f64 = 0.5;
+        let hovered = match target {
+            Some((Drop::Into(id), _))
+                if !tab.expanded.contains(&id)
+                    && !doc.children(id).is_empty()
+                    && !is_or_inside(&doc, id, dragged) =>
+            {
+                Some(id)
+            }
+            _ => None,
+        };
+        drag.hover = hovered.and_then(|id| {
+            let now = ui.input(|i| i.time);
+            let since = drag
+                .hover
+                .filter(|&(previous, _)| previous == id)
+                .map_or(now, |(_, start)| start);
+            let remaining = HOVER_DELAY - (now - since);
+            if remaining <= 0.0 {
+                tab.expanded.insert(id);
+                ui.ctx().request_repaint();
+                None
+            } else {
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_secs_f64(remaining));
+                Some((id, since))
+            }
+        });
+        ui.data_mut(|d| d.insert_temp(drag_id(), drag));
     }
 }
 

@@ -238,6 +238,47 @@ fn holding_a_layer_drag_near_the_bottom_scrolls_the_list() {
 }
 
 #[test]
+fn hovering_a_dragged_row_over_a_closed_frame_opens_the_frame() {
+    let mut h = harness_fixture(FIXTURE, 1.0 / 60.0);
+    let (A, _, F) = layout(&mut h);
+    h.state_mut().tabs[0].expanded.remove(&F);
+    h.run_steps(3);
+    let revision = h.state().tabs[0].doc.revision;
+    let from = at(&h, &row(A));
+    let to = at(&h, &row(F));
+    h.event(Event::PointerMoved(from));
+    h.step();
+    press(&h, from, PointerButton::Primary, true);
+    h.step();
+    h.event(Event::PointerMoved(to));
+    h.run_steps(10);
+    assert!(
+        !h.state().tabs[0].expanded.contains(&F),
+        "a quick pass leaves the frame closed"
+    );
+    h.event(Event::PointerMoved(from));
+    h.step();
+    h.event(Event::PointerMoved(to));
+    h.run_steps(25);
+    assert!(
+        !h.state().tabs[0].expanded.contains(&F),
+        "leaving the target resets the hover timer"
+    );
+    h.run_steps(12);
+    assert!(
+        h.state().tabs[0].expanded.contains(&F),
+        "a sustained drag hover opens the frame"
+    );
+    assert_eq!(h.state().tabs[0].doc.revision, revision);
+    press(&h, to, PointerButton::Primary, false);
+    h.run_steps(2);
+    let tab = &mut h.state_mut().tabs[0];
+    assert_eq!(tab.doc.node(A).unwrap().parent, Some(F));
+    crate::editor::undo_tab(tab).unwrap();
+    assert_eq!(tab.doc.node(A).unwrap().parent, Some(tab.page));
+}
+
+#[test]
 fn the_tree_lists_the_frontmost_layer_first() {
     let mut h = harness();
     // Made in this order, so F is in front of B, which is in front of A.
