@@ -277,8 +277,12 @@ pub(super) fn compile_prop_op(
             let node = ensure_exists(doc, *target)?;
             let schema = doc.decoded_schema()?;
             let at = format!("node {target}");
-            let scale_enum =
-                intern_node_enum_path(&schema, &["fillPaints", "imageScaleMode"], scale_mode, &at)?;
+            let scale_enum = intern_node_enum_path(
+                &schema,
+                &["fillPaints", "imageScaleMode"],
+                crate::edit::styles_vars::image_scale_mode(scale_mode),
+                &at,
+            )?;
             let paint = image_paint_with_scale_mode(sha1_hex, scale_enum, *opacity)?;
             let mut set = Obj::with_capacity(1);
             set.insert("fillPaints", Val::Arr(vec![paint]));

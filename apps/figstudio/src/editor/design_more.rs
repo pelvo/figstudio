@@ -9,8 +9,8 @@ use figstudio_fig::{Guid, Val};
 use crate::panels::{section, section_body, section_title};
 use crate::tab::Tab;
 
-use super::apply_tab_ops;
-use super::widgets::{button, num_field, num_field_or, shared, toggle};
+use super::apply_tab_ops_ui;
+use super::widgets::{button, num_field, num_field_or, shared, text_field, toggle};
 
 /// The value every target has for `f`, or `None` when they differ.
 fn same<T: PartialEq + Clone>(tab: &Tab, ids: &[Guid], f: impl Fn(&Val) -> T) -> Option<T> {
@@ -42,7 +42,7 @@ fn kinds_all(tab: &Tab, ids: &[Guid], kinds: &[&str]) -> bool {
 fn each(tab: &mut Tab, ids: &[Guid], label: &str, key: Option<&str>, op: impl Fn(Guid) -> EditOp) {
     let ops: Vec<EditOp> = ids.iter().map(|&id| op(id)).collect();
     if !ops.is_empty() {
-        let _ = apply_tab_ops(tab, &ops, Some(label), key);
+        let _ = apply_tab_ops_ui(tab, &ops, Some(label), key);
     }
 }
 
@@ -119,24 +119,11 @@ pub(super) fn name(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
     let [id] = ids else { return };
     let id = *id;
     let current = tab.doc.node(id).map(|n| n.name.clone()).unwrap_or_default();
-    let draft_id = egui::Id::new(("design-name", id));
-    let mut text: String = ui.data(|d| d.get_temp(draft_id)).unwrap_or(current.clone());
-    let r = ui.add(egui::TextEdit::singleline(&mut text).desired_width(f32::INFINITY));
-    crate::a11y::name_field(&r, "Layer name");
-    crate::a11y::author(&r, "design.layer-name");
-    let commit = r.lost_focus() || (r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
-    if r.has_focus() && !commit {
-        ui.data_mut(|d| d.insert_temp(draft_id, text.clone()));
-    } else {
-        ui.data_mut(|d| d.remove::<String>(draft_id));
-    }
-    if commit && text.trim() != current && !text.trim().is_empty() {
-        let _ = apply_tab_ops(
+    // Scoped by tab and selection (`design_sections` pushes both), so drafts do not leak.
+    if let Some(name) = text_field(ui, "Layer name", &current, f32::INFINITY) {
+        let _ = apply_tab_ops_ui(
             tab,
-            &[EditOp::Rename {
-                target: id,
-                name: text.trim().to_string(),
-            }],
+            &[EditOp::Rename { target: id, name }],
             Some("Rename layer"),
             None,
         );
@@ -158,6 +145,7 @@ fn sizing(d: &Val, field: &str) -> &'static str {
 /// `SetAutoLayout` keeping everything but the given changes.
 #[derive(Default, Clone)]
 struct Stack {
+    add_defaults: bool,
     mode: Option<String>,
     spacing: Option<f64>,
     padding: Option<[Option<f64>; 4]>,
@@ -186,16 +174,33 @@ fn set_stack(tab: &mut Tab, ids: &[Guid], label: &str, key: Option<&str>, s: Sta
         .filter_map(|&id| {
             let d = &tab.doc.node(id)?.data;
             let pad = padding_of(d);
+            let add_pad = s.add_defaults
+                && [
+                    "stackVerticalPadding",
+                    "stackHorizontalPadding",
+                    "stackPaddingRight",
+                    "stackPaddingBottom",
+                ]
+                .into_iter()
+                .all(|field| d.num(field).is_none());
+            let sizing = |value: Option<&str>, field| {
+                value
+                    .or_else(|| (s.add_defaults && d.text(field).is_none()).then_some("HUG"))
+                    .map(str::to_string)
+            };
             Some(EditOp::SetAutoLayout {
                 target: id,
                 mode: s.mode.clone().unwrap_or_else(|| stack_mode(d)),
-                spacing: s.spacing,
+                spacing: s.spacing.or_else(|| {
+                    (s.add_defaults && d.num("stackSpacing").is_none()).then_some(10.0)
+                }),
                 counter_spacing: None,
                 padding: s
                     .padding
-                    .map(|p| [0, 1, 2, 3].map(|i| p[i].unwrap_or(pad[i]))),
-                primary_sizing: s.primary_sizing.map(str::to_string),
-                counter_sizing: s.counter_sizing.map(str::to_string),
+                    .map(|p| [0, 1, 2, 3].map(|i| p[i].unwrap_or(pad[i])))
+                    .or_else(|| add_pad.then_some([10.0; 4])),
+                primary_sizing: sizing(s.primary_sizing, "stackPrimarySizing"),
+                counter_sizing: sizing(s.counter_sizing, "stackCounterSizing"),
                 primary_align: s.primary_align.map(str::to_string),
                 counter_align: s.counter_align.map(str::to_string),
                 wrap: s.wrap,
@@ -203,7 +208,7 @@ fn set_stack(tab: &mut Tab, ids: &[Guid], label: &str, key: Option<&str>, s: Sta
         })
         .collect();
     if !ops.is_empty() {
-        let _ = apply_tab_ops(tab, &ops, Some(label), key);
+        let _ = apply_tab_ops_ui(tab, &ops, Some(label), key);
     }
 }
 
@@ -212,18 +217,15 @@ fn auto_layout(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
     let on = mode.as_deref().is_some_and(|m| m != "NONE");
     let add = if on { None } else { Some("Add auto layout") };
     if section_title(ui, "Auto layout", add) {
-        // Figma's default: vertical, 10 gap, 10 padding, hugging both ways.
+        // New layouts start vertical with a gap, padding, and hugging on both axes.
         set_stack(
             tab,
             ids,
             "Add auto layout",
             None,
             Stack {
+                add_defaults: true,
                 mode: Some("VERTICAL".into()),
-                spacing: Some(10.0),
-                padding: Some([Some(10.0); 4]),
-                primary_sizing: Some("HUG"),
-                counter_sizing: Some("HUG"),
                 ..Stack::default()
             },
         );
@@ -551,7 +553,7 @@ fn each_text(
         && ids == [target]
         && let Some(range) = to_range(&tab.doc, op(target), start, end)
     {
-        let _ = apply_tab_ops(tab, &[range], Some(label), key);
+        let _ = apply_tab_ops_ui(tab, &[range], Some(label), key);
         return;
     }
     each(tab, ids, label, key, op);
@@ -628,7 +630,7 @@ fn text(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
                 .to_string()
         });
         for (label, value, is_family) in [("Font", family, true), ("Font style", style, false)] {
-            let id = egui::Id::new(("design-font", label));
+            let id = ui.make_persistent_id(("design-font", label));
             let shown = value.clone().unwrap_or_default();
             let mut t: String = ui.data(|d| d.get_temp(id)).unwrap_or(shown.clone());
             let r = ui.add(
@@ -840,7 +842,7 @@ fn text(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
             crate::a11y::name_field(&r, "Text content");
             crate::a11y::author(&r, "design.text-content");
             if r.changed() && t != chars {
-                let _ = apply_tab_ops(
+                let _ = apply_tab_ops_ui(
                     tab,
                     &[EditOp::SetText {
                         target: id,

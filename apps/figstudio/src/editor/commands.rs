@@ -193,6 +193,7 @@ pub(crate) fn run(tab: &mut Tab, cmd: EditCmd) -> Result<String, String> {
             operation,
             targets: sel.clone(),
             name: None,
+            ordered: false,
         }],
         Flatten => vec![EditOp::Flatten {
             targets: sel.clone(),

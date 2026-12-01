@@ -22,7 +22,10 @@ use figstudio_fig::{Guid, Val};
 
 use crate::tab::Tab;
 
-pub use canvas_gizmos::{CanvasDrag, canvas_gizmos_and_input};
+pub use canvas_gizmos::{
+    CanvasDrag, GizmoFrame, cancel_edit_drag, canvas_gizmos_input, canvas_gizmos_paint,
+    end_edit_drag,
+};
 pub(crate) use canvas_select::nudge;
 pub use clipboard_io::{copy_selection_for_figma, paste_from_clipboard_or_text};
 pub use design::design_sections;
@@ -39,6 +42,7 @@ pub use mcp_dispatch::handle_wasm_mutation;
 pub(crate) use vector_edit::finish_pen as vector_edit_finish_pen;
 pub(crate) use vector_edit::keys as vector_keys;
 pub(crate) use vector_edit::{PenPath, VectorEditing};
+pub(crate) use vector_edit::{editable as vector_editable, enter as enter_vector_edit};
 pub(crate) use widgets::{button, num_field, rgba_of, text_field};
 
 /// Applies `ops` onto `tab.doc` via `tab.history`, invalidating derived caches and syncing
@@ -153,12 +157,16 @@ pub fn duplicate_selection(tab: &mut Tab) -> Result<String, String> {
         "Duplicate layers"
     };
     let copies = apply_tab_ops(tab, &ops, Some(label), None)?;
+    end_edit_drag(tab);
     tab.select_all_of(&copies);
     Ok(format!("Duplicated {}", describe(tab, &ids)))
 }
 
 /// Deletes the selected layers on `tab`.
 pub fn delete_selection(tab: &mut Tab) -> Result<String, String> {
+    if tab.selection == Some(tab.page) {
+        return Err("Cannot delete the current page root".into());
+    }
     let ids = selection_for(tab, "delete")?;
     let what = describe(tab, &ids);
     // A layer inside another selected one goes with it; deleting it again would fail.
@@ -173,6 +181,7 @@ pub fn delete_selection(tab: &mut Tab) -> Result<String, String> {
         "Delete layers"
     };
     apply_tab_ops(tab, &ops, Some(label), None)?;
+    end_edit_drag(tab);
     tab.select(None);
     Ok(format!("Deleted {what}"))
 }

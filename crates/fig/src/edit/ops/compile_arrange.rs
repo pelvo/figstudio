@@ -5,7 +5,6 @@ use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
 
-use crate::edit::geometry::matrix_2x3;
 use crate::edit::groups::is_group;
 use crate::edit::space::{Bounds, Xform, bounds_in_parent, layer_bounds, size, world_transform};
 use crate::edit::{GuidAlloc, Txn, fractional};
@@ -155,23 +154,6 @@ fn finite(t: Xform, id: Guid) -> Result<Xform, FigError> {
         Err(FigError::malformed(format!(
             "{id} has a non-finite transform"
         )))
-    }
-}
-
-/// Rotation for [`EditOp::Rotate`]: sets the rotation to `degrees` (dropping any scale or flip,
-/// as the plain op always has) about `pivot`.
-pub(super) fn rotated(data: &Val, degrees: f64, pivot: Pivot) -> Val {
-    let t = Xform::of(data);
-    match pivot {
-        Pivot::TopLeft => matrix_2x3(t.m02, t.m12, degrees),
-        Pivot::Center => {
-            let (w, h) = size(data);
-            let centre = t.apply((w / 2.0, h / 2.0));
-            // Where the centre lands under the bare rotation (same convention as `matrix_2x3`).
-            let (sin, cos) = degrees.to_radians().sin_cos();
-            let off = (cos * w / 2.0 - sin * h / 2.0, sin * w / 2.0 + cos * h / 2.0);
-            matrix_2x3(centre.0 - off.0, centre.1 - off.1, degrees)
-        }
     }
 }
 

@@ -1384,17 +1384,6 @@ impl App {
             self.welcome_keys(ctx);
             return;
         }
-        // The unsaved-edits question is modal: its own buttons and Escape only.
-        if self.unsaved.is_some() {
-            return;
-        }
-        // Editing text on the canvas: its keys go to the text first.
-        if !self.command.is_up(ctx)
-            && let Some(tab) = self.tabs.get_mut(self.active)
-        {
-            text_edit::keys(ctx, tab);
-            editor::vector_keys(ctx, tab, self.tool == canvas::Tool::Pen);
-        }
         let keys = |b: keymap::Binding| self.prefs.keymap.get(b);
         // The command bar is modal, also while it fades out (it still covers the app): only
         // its own shortcut (which closes or reopens it) gets through, so nothing changes the
@@ -1428,10 +1417,16 @@ impl App {
             .tabs
             .get(self.active)
             .is_some_and(|t| t.preview.is_some());
-        let modal_open = self.command.is_up(ctx)
-            || self.find.is_open()
-            || self.link.window
-            || self.settings.is_up(ctx);
+        let modal_open = self.find.is_open() || self.link.window || self.settings.is_up(ctx);
+        // Canvas editing modes take their keys before document shortcuts when the canvas can edit.
+        if !quiet
+            && !modal_open
+            && !in_preview
+            && let Some(tab) = self.tabs.get_mut(self.active)
+        {
+            text_edit::keys(ctx, tab);
+            editor::vector_keys(ctx, tab, self.tool == canvas::Tool::Pen);
+        }
         let mut captured_paste: Option<String> = None;
         let mut run = Vec::new();
         for (binding, shortcut) in bindings {
@@ -1526,8 +1521,8 @@ impl App {
         for action in run {
             self.apply(action, ctx);
         }
-        // Escape closes the find bar first, also when its field no longer has focus (a
-        // click on the canvas took it); the next one clears the selection.
+        // Escape cancels an active canvas drag first (keeping selection), then Preview, then
+        // the find bar, and finally clears the selection.
         if !quiet
             && !layers_edit::is_renaming(ctx)
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape))
@@ -1788,7 +1783,9 @@ impl App {
         crate::a11y::restore_focus(&ctx, "welcome", self.onboarding.sheet_open());
         crate::a11y::restore_focus(&ctx, "command-bar", self.command.is_open());
         crate::a11y::restore_focus(&ctx, "settings", self.settings.is_open());
-        self.shortcuts(&ctx);
+        if !unsaved_blocked {
+            self.shortcuts(&ctx);
+        }
         // The right-click menus show shortcuts from the user's keymap.
         let keymap = self.prefs.keymap.clone();
         ctx.data_mut(|d| d.insert_temp(crate::menu_egui::keymap_id(), keymap));

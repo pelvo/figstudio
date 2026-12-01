@@ -13,8 +13,8 @@ use figstudio_fig::{Document, Guid, Val};
 use crate::panels::section;
 use crate::tab::Tab;
 
-use super::apply_tab_ops;
 use super::widgets::{button, text_field};
+use super::{apply_tab_ops_ui, record_tab_error};
 
 /// Every local component with a label: `Set / Variant` for a variant, else its name; sorted.
 pub(crate) fn local_components(doc: &Document) -> Vec<(Guid, String)> {
@@ -69,7 +69,7 @@ fn prop_key(p: &PropView) -> String {
 }
 
 fn run(tab: &mut Tab, op: EditOp, label: &str) {
-    let _ = apply_tab_ops(tab, &[op], Some(label), None);
+    let _ = apply_tab_ops_ui(tab, &[op], Some(label), None);
 }
 
 /// The instance section: main component (swap), variants, property values, reset, detach.
@@ -123,10 +123,11 @@ pub(super) fn instance(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
                         field: None,
                     })
                     .collect();
-                let _ = apply_tab_ops(tab, &ops, Some("Reset overrides"), None);
+                let _ = apply_tab_ops_ui(tab, &ops, Some("Reset overrides"), None);
             }
             if button(ui, "Detach", "Detach instance").clicked() {
-                let _ = super::commands::run(tab, super::commands::EditCmd::DetachInstance);
+                let res = super::commands::run(tab, super::commands::EditCmd::DetachInstance);
+                record_tab_error(tab, res);
             }
         });
     });
@@ -290,7 +291,7 @@ pub(super) fn component(ui: &mut Ui, tab: &mut Tab, id: Guid) {
 pub(super) fn combine(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
     section(ui, "Components", |ui| {
         if button(ui, "Combine as variants", "Combine as variants").clicked()
-            && let Ok(created) = apply_tab_ops(
+            && let Some(created) = apply_tab_ops_ui(
                 tab,
                 &[EditOp::CombineAsVariants {
                     components: ids.to_vec(),

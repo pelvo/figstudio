@@ -3,14 +3,17 @@
 use egui::{CursorIcon, Pos2, Rect, Stroke, StrokeKind, Ui, pos2};
 use figstudio_fig::edit::EditOp;
 use figstudio_fig::{Document, Guid};
+use figstudio_render::absolute_transform;
+#[cfg(test)]
+use figstudio_render::geom;
 use figstudio_render::kurbo::{Affine, Point};
-use figstudio_render::{absolute_transform, geom};
 
 use crate::canvas::Tool;
-use crate::tab::{Tab, View};
+use crate::tab::Tab;
 use crate::theme;
 
-use super::apply_tab_ops;
+use super::apply_tab_ops_ui;
+use super::canvas_select::{self, Pointer, Start};
 
 /// Which of the 8 resize handles around a selected layer is being dragged.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,30 +48,64 @@ impl Handle {
             Self::E | Self::W => CursorIcon::ResizeHorizontal,
         }
     }
+
+    fn local_dir(self) -> (f64, f64) {
+        match self {
+            Self::NW => (-1.0, -1.0),
+            Self::N => (0.0, -1.0),
+            Self::NE => (1.0, -1.0),
+            Self::E => (1.0, 0.0),
+            Self::SE => (1.0, 1.0),
+            Self::S => (0.0, 1.0),
+            Self::SW => (-1.0, 1.0),
+            Self::W => (-1.0, 0.0),
+        }
+    }
+
+    /// Resize cursor rotated into screen space for a node with absolute transform `tf`.
+    pub(super) fn cursor_for(self, tf: Affine) -> CursorIcon {
+        let (ux, uy) = self.local_dir();
+        let d = tf * Point::new(ux, uy) - tf * Point::ZERO;
+        if d.hypot() < 1e-9 {
+            return self.cursor();
+        }
+        let angle = d.y.atan2(d.x).rem_euclid(std::f64::consts::PI);
+        let octant = (angle / std::f64::consts::FRAC_PI_4).round() as i32 % 4;
+        match octant {
+            0 => CursorIcon::ResizeHorizontal,
+            1 => CursorIcon::ResizeNwSe,
+            2 => CursorIcon::ResizeVertical,
+            _ => CursorIcon::ResizeNeSw,
+        }
+    }
 }
 
-/// Active interactive gesture on the canvas.
+/// The page-space gesture and its last successful edit, used to avoid repeated writes and
+/// to ensure that Escape can undo only this gesture's transaction.
 #[derive(Clone, Debug)]
 pub enum CanvasDrag {
-    /// Moving the selection (or, once it moves, the unselected layer `select` pressed).
     Move {
-        layers: Vec<super::canvas_select::Start>,
+        layers: Vec<Start>,
         start_pointer_page: Pos2,
-        moved: bool,
-        /// The undo step's coalesce key (an Alt-drag's copies share it).
-        key: String,
         select: Option<Guid>,
+        key: String,
+        moved: bool,
+        last_delta: Option<(f64, f64)>,
+        state: Option<u64>,
     },
     Resize {
-        layers: Vec<super::canvas_select::Start>,
+        layers: Vec<Start>,
+        start_pointer_page: Pos2,
         handle: Handle,
-        start_pointer_page: Pos2,
+        inside: bool,
+        last_box: Option<(f64, f64, f64, f64)>,
+        state: Option<u64>,
     },
-    /// Turning the selection about `centre` (page space).
     Rotate {
-        layers: Vec<super::canvas_select::Start>,
+        layers: Vec<Start>,
         start_pointer_page: Pos2,
-        centre: figstudio_render::kurbo::Point,
+        centre: Point,
+        state: Option<u64>,
     },
     Create {
         tool: Tool,
@@ -77,48 +114,8 @@ pub enum CanvasDrag {
     },
 }
 
-impl CanvasDrag {
-    fn start_move(doc: &Document, target: Guid, start_pointer_page: Pos2) -> Option<Self> {
-        let node = doc.node(target)?;
-        let (ox, oy, _, _) = local_xywh(&node.data);
-        Some(Self::Move {
-            target,
-            start_pointer_page,
-            orig_origin_page: absolute_transform(doc, target) * Point::ZERO,
-            orig_local: (ox, oy),
-            moved: false,
-            last_applied: None,
-            drag_state_id: None,
-        })
-    }
-
-    fn start_resize(
-        doc: &Document,
-        target: Guid,
-        handle: Handle,
-        start_pointer_page: Pos2,
-        inside_node: bool,
-    ) -> Option<Self> {
-        let node = doc.node(target)?;
-        let (_, _, orig_w, orig_h) = local_xywh(&node.data);
-        Some(Self::Resize {
-            target,
-            handle,
-            start_pointer_page,
-            orig_abs: absolute_transform(doc, target),
-            orig_local: geom::affine(node.data.get("transform")),
-            orig_w,
-            orig_h,
-            mutated: false,
-            inside_node,
-            last_applied: None,
-            drag_state_id: None,
-        })
-    }
-}
-
 /// Per-frame gizmo arbitration outcome returned to `canvas::show` before click, text, and marquee handling.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Debug, Default)]
 pub struct GizmoFrame {
     pub cursor: Option<CursorIcon>,
     /// True when gizmos owned the click (creation tool, resize handle, or completed move drag).
@@ -127,60 +124,10 @@ pub struct GizmoFrame {
     pub blocks_marquee: bool,
     /// True when canvas text-selection input must not run this frame.
     pub blocks_text: bool,
-}
-
-struct SelectionHandles {
-    tf: Affine,
-    w: f64,
-    h: f64,
-    points: [Pos2; 8],
-}
-
-impl SelectionHandles {
-    fn for_node(canvas_rect: Rect, tab: &Tab, node_id: Guid) -> Option<Self> {
-        let node = tab.doc.node(node_id)?;
-        if tab.doc.page_of(node_id) != Some(tab.page) {
-            return None;
-        }
-        let tf = absolute_transform(&tab.doc, node_id);
-        let (w, h) = geom::size(&node.data);
-        let points = Handle::ALL.map(|handle| {
-            let (u, v) = handle.local_uv();
-            let p = tf * Point::new(u * w, v * h);
-            tab.view
-                .to_screen(canvas_rect.min, pos2(p.x as f32, p.y as f32))
-        });
-        Some(Self { tf, w, h, points })
-    }
-
-    fn contains_screen(&self, canvas_rect: Rect, view: View, pos: Pos2) -> bool {
-        if self.tf.determinant().abs() > 1e-12 {
-            let page = view.to_page(canvas_rect.min, pos);
-            let local = self.tf.inverse() * Point::new(f64::from(page.x), f64::from(page.y));
-            let axis_pad = |axis: Point, size: f64| -> f64 {
-                if size >= 1.0 {
-                    return 0.0;
-                }
-                let scale = (self.tf * axis - self.tf * Point::ZERO).hypot();
-                if scale > 1e-9 {
-                    4.0 / (f64::from(view.zoom) * scale)
-                } else {
-                    0.0
-                }
-            };
-            let px = axis_pad(Point::new(1.0, 0.0), self.w);
-            let py = axis_pad(Point::new(0.0, 1.0), self.h);
-            return local.x >= -px
-                && local.x <= self.w + px
-                && local.y >= -py
-                && local.y <= self.h + py;
-        }
-        let mut bounds = Rect::NOTHING;
-        for p in self.points {
-            bounds.extend_with(p);
-        }
-        bounds.contains(pos)
-    }
+    pub(super) guides: Vec<canvas_select::Guide>,
+    pub(super) gaps: Vec<(Point, Point)>,
+    pub(super) label: Option<(Pos2, String)>,
+    pub(super) pointer: Option<Pos2>,
 }
 
 /// Finishes any active canvas drag and seals coalesced undo history so the next drag
@@ -199,17 +146,10 @@ pub fn cancel_edit_drag(tab: &mut Tab) -> bool {
         return false;
     };
     let drag_state = match drag {
-        CanvasDrag::Move {
-            moved: true,
-            drag_state_id: Some(id),
-            ..
-        }
-        | CanvasDrag::Resize {
-            mutated: true,
-            drag_state_id: Some(id),
-            ..
-        } => Some(id),
-        _ => None,
+        CanvasDrag::Move { state, .. }
+        | CanvasDrag::Resize { state, .. }
+        | CanvasDrag::Rotate { state, .. } => state,
+        CanvasDrag::Create { .. } => None,
     };
     if drag_state.is_some_and(|id| id == tab.history.state_id()) {
         let res = super::undo_tab(tab);
@@ -229,10 +169,14 @@ pub fn canvas_gizmos_input(
     tool: &mut Tool,
     panning: bool,
     snapping: bool,
-) -> Option<CursorIcon> {
+) -> GizmoFrame {
     if panning || tab.preview.is_some() {
         end_edit_drag(tab);
         return GizmoFrame::default();
+    }
+    // Another tool picked mid-path: the path so far is kept.
+    if *tool != Tool::Pen && tab.pen.is_some() {
+        super::vector_edit::finish_pen(tab, false);
     }
     if tab.edit_drag.is_some() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
         cancel_edit_drag(tab);
@@ -241,11 +185,8 @@ pub fn canvas_gizmos_input(
             consumed_click: true,
             blocks_marquee: true,
             blocks_text: true,
+            ..Default::default()
         };
-    }
-    // Another tool picked mid-path: the path so far is kept.
-    if *tool != Tool::Pen && tab.pen.is_some() {
-        super::vector_edit::finish_pen(tab, false);
     }
 
     let pointer_pos = ui.input(|i| i.pointer.interact_pos());
@@ -258,23 +199,34 @@ pub fn canvas_gizmos_input(
     let canvas_owns_drag =
         response.is_pointer_button_down_on() || response.dragged_by(egui::PointerButton::Primary);
 
-    let pointer = super::canvas_select::Pointer {
-        pos: pointer_pos,
-        pressed: primary_pressed,
-        down: primary_down,
+    let pointer = Pointer {
+        pos: pointer_pos.filter(|_| {
+            canvas_hovered
+                || ((canvas_owns_drag || primary_released)
+                    && (tab.edit_drag.is_some()
+                        || tab.vector_edit.as_ref().is_some_and(|s| s.is_dragging())
+                        || tab.pen.as_ref().is_some_and(|p| p.dragging)))
+        }),
+        pressed: primary_pressed && canvas_owns_press && canvas_hovered,
+        down: primary_down && canvas_owns_drag,
         released: primary_released,
         modifiers: ui.input(|i| i.modifiers),
-        double: ui.input(|i| {
-            i.pointer
-                .button_double_clicked(egui::PointerButton::Primary)
-        }),
     };
-    if *tool == Tool::Pen {
-        let cursor = super::vector_edit::pen(painter, rect, tab, &pointer);
-        if tab.reset_tool_to_select {
-            *tool = Tool::Select;
-        }
-        return cursor;
+    if *tool == Tool::Pen || (*tool == Tool::Select && tab.vector_edit.is_some()) {
+        end_edit_drag(tab);
+        let cursor = if *tool == Tool::Pen {
+            super::vector_edit::pen(rect, tab, &pointer)
+        } else {
+            super::vector_edit::gestures(rect, tab, &pointer)
+        };
+        return GizmoFrame {
+            cursor,
+            consumed_click: true,
+            blocks_marquee: true,
+            blocks_text: true,
+            pointer: pointer.pos,
+            ..Default::default()
+        };
     }
     // 1. Creation tools (`Frame`, `Section`, `Rectangle`, `Ellipse`, `Line`, `Text`).
     if tool.is_creation() {
@@ -358,6 +310,7 @@ pub fn canvas_gizmos_input(
             consumed_click: true,
             blocks_marquee: true,
             blocks_text: true,
+            ..Default::default()
         };
     }
 
@@ -365,146 +318,112 @@ pub fn canvas_gizmos_input(
         end_edit_drag(tab);
     }
 
-    super::canvas_select::gestures(painter, rect, tab, &pointer, snapping)
+    if *tool != Tool::Select || tab.text_select.is_some() || tab.inner.is_some() {
+        end_edit_drag(tab);
+        return GizmoFrame::default();
+    }
+
+    canvas_select::gestures(
+        rect,
+        tab,
+        &pointer,
+        snapping,
+        f64::from(ui.ctx().options(|o| o.input_options.max_click_dist)),
+    )
 }
 
-/// Applies one pointer update to an active Move or Resize drag. Returns `false` when an edit
-/// operation fails and the caller must abort the drag.
-fn step_edit_drag(
-    tab: &mut Tab,
-    drag: &mut CanvasDrag,
-    cur_page: Pos2,
-    click_dist: f64,
-    cursor: &mut Option<CursorIcon>,
-) -> bool {
-    let start = match drag {
-        CanvasDrag::Move {
-            start_pointer_page, ..
-        }
-        | CanvasDrag::Resize {
-            start_pointer_page, ..
-        } => *start_pointer_page,
-        CanvasDrag::Create { .. } => return true,
-    };
-    let dx = f64::from(cur_page.x - start.x);
-    let dy = f64::from(cur_page.y - start.y);
-    let screen_dist = dx.hypot(dy) * f64::from(tab.view.zoom);
+/// Paints the creation preview rectangle and oriented 8-handle selection gizmo on top of outlines.
+pub fn canvas_gizmos_paint(
+    painter: &egui::Painter,
+    rect: Rect,
+    tab: &Tab,
+    tool: Tool,
+    frame: &GizmoFrame,
+) {
+    if tab.preview.is_some() {
+        return;
+    }
+    if let Some(CanvasDrag::Create {
+        start_page,
+        cur_page,
+        ..
+    }) = tab.edit_drag
+    {
+        let min_p = pos2(start_page.x.min(cur_page.x), start_page.y.min(cur_page.y));
+        let max_p = pos2(start_page.x.max(cur_page.x), start_page.y.max(cur_page.y));
+        let s0 = tab.view.to_screen(rect.min, min_p);
+        let s1 = tab.view.to_screen(rect.min, max_p);
+        painter.rect_stroke(
+            Rect::from_min_max(s0, s1),
+            0.0,
+            Stroke::new(1.5, theme::ACCENT),
+            StrokeKind::Outside,
+        );
+        return;
+    }
+    if tool == Tool::Pen {
+        super::vector_edit::paint_pen(painter, rect, tab, frame.pointer);
+        return;
+    }
+    if tool == Tool::Select && tab.vector_edit.is_some() {
+        super::vector_edit::paint(painter, rect, tab);
+        return;
+    }
+    if tool != Tool::Select || tab.text_select.is_some() || tab.inner.is_some() {
+        return;
+    }
+    canvas_select::paint(painter, tab, rect.min, frame);
+}
 
-    match drag {
-        CanvasDrag::Move {
-            target,
-            orig_origin_page,
-            orig_local,
-            moved,
-            last_applied,
-            drag_state_id,
-            ..
-        } => {
-            if !*moved && screen_dist <= click_dist {
-                return true;
-            }
-            tab.marquee.clear();
-            let sdx = dx.round();
-            let sdy = dy.round();
-            let prev = last_applied.unwrap_or((0.0, 0.0));
-            if (sdx - prev.0).abs() <= 1e-6 && (sdy - prev.1).abs() <= 1e-6 {
-                if *moved {
-                    *cursor = Some(CursorIcon::Grabbing);
-                }
-                return true;
-            }
-            let (x, y) =
-                moved_to_from_page(&tab.doc, *target, *orig_origin_page, *orig_local, sdx, sdy);
-            let key = format!("gui:move:{target}");
-            let ok = apply_tab_ops_ui(
-                tab,
-                &[EditOp::Move {
-                    target: *target,
-                    x,
-                    y,
-                    relative: false,
-                }],
-                Some("Move layer"),
-                Some(&key),
-            )
-            .is_some();
-            if ok {
-                *moved = true;
-                *last_applied = Some((sdx, sdy));
-                *drag_state_id = Some(tab.history.state_id());
-                *cursor = Some(CursorIcon::Grabbing);
-            }
-            ok
-        }
-        CanvasDrag::Resize {
-            target,
-            handle,
-            orig_abs,
-            orig_local,
-            orig_w,
-            orig_h,
-            mutated,
-            inside_node,
-            last_applied,
-            drag_state_id,
-            ..
-        } => {
-            *cursor = Some(handle.cursor_for(absolute_transform(&tab.doc, *target)));
-            let threshold = if *inside_node { click_dist } else { 2.0 };
-            if !*mutated && screen_dist <= threshold {
-                return true;
-            }
-            tab.marquee.clear();
-            let (sx, sy, nw, nh) =
-                resized_local_box(*orig_abs, *handle, (*orig_w, *orig_h), dx, dy);
-            let prev = last_applied.unwrap_or((0.0, 0.0, *orig_w, *orig_h));
-            let changed = (sx - prev.0).abs() > 1e-6
-                || (sy - prev.1).abs() > 1e-6
-                || (nw - prev.2).abs() > 1e-6
-                || (nh - prev.3).abs() > 1e-6;
-            if !changed {
-                return true;
-            }
-            let (nx, ny) = page_point_to_parent_local(
-                &tab.doc,
-                *target,
-                *orig_abs * Point::new(sx, sy),
-                *orig_local * Point::new(sx, sy),
-            );
-            let key = format!("gui:resize:{target}");
-            let ok = apply_tab_ops_ui(
-                tab,
-                &[
-                    EditOp::Move {
-                        target: *target,
-                        x: nx,
-                        y: ny,
-                        relative: false,
-                    },
-                    EditOp::Resize {
-                        target: *target,
-                        width: nw,
-                        height: nh,
-                    },
-                ],
-                Some("Resize layer"),
-                Some(&key),
-            )
-            .is_some();
-            if ok {
-                *mutated = true;
-                *last_applied = Some((sx, sy, nw, nh));
-                *drag_state_id = Some(tab.history.state_id());
-            }
-            ok
-        }
-        CanvasDrag::Create { .. } => true,
+fn parent_abs_transform(doc: &Document, target: Guid) -> Affine {
+    doc.node(target)
+        .and_then(|n| n.parent)
+        .map_or(Affine::IDENTITY, |parent| absolute_transform(doc, parent))
+}
+
+pub(super) fn page_point_to_parent_local(
+    doc: &Document,
+    target: Guid,
+    page_point: Point,
+    fallback: Point,
+) -> (f64, f64) {
+    let parent_abs = parent_abs_transform(doc, target);
+    if parent_abs.determinant().abs() < 1e-12 {
+        (fallback.x, fallback.y)
+    } else {
+        let local = parent_abs.inverse() * page_point;
+        (local.x, local.y)
     }
 }
 
+pub(super) fn vector_in_affine(abs: Affine, dx: f64, dy: f64) -> (f64, f64) {
+    if abs.determinant().abs() < 1e-12 {
+        return (dx, dy);
+    }
+    let inv = abs.inverse();
+    let v = inv * Point::new(dx, dy) - inv * Point::ZERO;
+    (v.x, v.y)
+}
+
 /// Where a Move drag by page vector `(dx, dy)` puts `target`'s parent-local translation,
-/// starting at `(orig_x, orig_y)`: the pointer delta goes through the parent's transform, so
-/// the layer follows the pointer under rotated or scaled ancestors.
+/// projecting the anchored page-space origin through the target's current parent transform so
+/// parent rebasing (booleans, Auto-Layout) never compounds across ticks.
+pub(super) fn moved_to_from_page(
+    doc: &Document,
+    target: Guid,
+    orig_origin_page: Point,
+    orig_local: (f64, f64),
+    dx: f64,
+    dy: f64,
+) -> (f64, f64) {
+    page_point_to_parent_local(
+        doc,
+        target,
+        Point::new(orig_origin_page.x + dx, orig_origin_page.y + dy),
+        Point::new(orig_local.0 + dx, orig_local.1 + dy),
+    )
+}
+
 pub(super) fn moved_to(
     doc: &Document,
     target: Guid,
@@ -513,46 +432,64 @@ pub(super) fn moved_to(
     dx: f64,
     dy: f64,
 ) -> (f64, f64) {
-    let parent = doc.node(target).and_then(|n| n.parent);
-    let (px, py) = page_vector_in(doc, parent, dx, dy);
-    (orig_x + px, orig_y + py)
+    let orig_origin_page = absolute_transform(doc, target) * Point::ZERO;
+    moved_to_from_page(doc, target, orig_origin_page, (orig_x, orig_y), dx, dy)
 }
 
-/// The translation and size after dragging `handle` by page vector `(dx, dy)`, from `orig`
-/// `(x, y, w, h)`. The delta is measured along the layer's own axes, and a left or top handle
-/// moves the translation along those axes so the opposite edge stays put; `aspect` keeps the
-/// width-to-height ratio.
-pub(super) fn resized_to(
+pub(super) fn resized_local_box(
+    orig_abs: Affine,
+    handle: Handle,
+    (orig_w, orig_h): (f64, f64),
+    dx: f64,
+    dy: f64,
+    snap_size: bool,
+) -> (f64, f64, f64, f64) {
+    let (lx, ly) = vector_in_affine(orig_abs, dx, dy);
+    let snap = |v: f64| if snap_size { v.round() } else { v };
+    let (mut nw, mut nh) = (orig_w, orig_h);
+    let (mut sx, mut sy) = (0.0, 0.0);
+    match handle {
+        Handle::E | Handle::NE | Handle::SE => nw = snap(orig_w + lx).max(1.0),
+        Handle::W | Handle::NW | Handle::SW => {
+            nw = snap(orig_w - lx).max(1.0);
+            sx = orig_w - nw;
+        }
+        _ => {}
+    }
+    match handle {
+        Handle::S | Handle::SE | Handle::SW => nh = snap(orig_h + ly).max(1.0),
+        Handle::N | Handle::NW | Handle::NE => {
+            nh = snap(orig_h - ly).max(1.0);
+            sy = orig_h - nh;
+        }
+        _ => {}
+    }
+    (sx, sy, nw, nh)
+}
+
+#[cfg(test)]
+fn resized_with(
     doc: &Document,
     target: Guid,
     handle: Handle,
     orig: (f64, f64, f64, f64),
     dx: f64,
     dy: f64,
-    aspect: bool,
+    snap_size: bool,
 ) -> (f64, f64, f64, f64) {
-    let (orig_x, orig_y, orig_w, orig_h) = orig;
-    let (lx, ly) = page_vector_in(doc, Some(target), dx, dy);
-    // The layer's box in its own axes, resized like a page box, then read back.
-    let b = super::canvas_select::box_resized(
-        figstudio_render::kurbo::Rect::new(0.0, 0.0, orig_w, orig_h),
-        handle,
-        lx,
-        ly,
-        aspect,
+    let (_, _, orig_w, orig_h) = orig;
+    let orig_abs = absolute_transform(doc, target);
+    let orig_local = doc
+        .node(target)
+        .map_or(Affine::IDENTITY, |n| geom::affine(n.data.get("transform")));
+    let (sx, sy, nw, nh) = resized_local_box(orig_abs, handle, (orig_w, orig_h), dx, dy, snap_size);
+    let (nx, ny) = page_point_to_parent_local(
+        doc,
+        target,
+        orig_abs * Point::new(sx, sy),
+        orig_local * Point::new(sx, sy),
     );
-    let (nw, nh) = (b.width(), b.height());
-    let (sx, sy) = (b.x0, b.y0);
-    // The shift along the layer's axes, in its parent's coordinates (the layer's own
-    // rotation and scale, without its translation).
-    let parent = doc.node(target).and_then(|n| n.parent);
-    let own = absolute_transform(doc, target);
-    let local = match parent.map(|p| absolute_transform(doc, p)) {
-        Some(p) if p.determinant().abs() > 1e-12 => p.inverse() * own,
-        _ => own,
-    };
-    let shift = local * Point::new(sx, sy) - local * Point::ZERO;
-    (orig_x + shift.x, orig_y + shift.y, nw, nh)
+    (nx, ny, nw, nh)
 }
 
 #[cfg(test)]

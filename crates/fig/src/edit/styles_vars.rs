@@ -110,10 +110,19 @@ pub fn import_image_bytes(txn: &mut Txn, bytes: Vec<u8>) -> Result<String, FigEr
     Ok(hash)
 }
 
+/// Figma stores the Crop image scale mode as `STRETCH`.
+pub(crate) fn image_scale_mode(mode: &str) -> &str {
+    if mode.eq_ignore_ascii_case("CROP") {
+        "STRETCH"
+    } else {
+        mode
+    }
+}
+
 /// Builds an `IMAGE` paint referencing a 40-character lowercase hex SHA-1 hash.
 pub fn image_paint(sha1_hex: &str, scale_mode: &str, opacity: f64) -> Result<Val, FigError> {
-    let mode = match scale_mode {
-        "STRETCH" | "FIT" | "FILL" | "TILE" | "CROP" => Val::Enum(intern(scale_mode)),
+    let mode = match image_scale_mode(scale_mode) {
+        mode @ ("STRETCH" | "FIT" | "FILL" | "TILE") => Val::Enum(intern(mode)),
         other => {
             return Err(FigError::malformed(format!(
                 "unsupported imageScaleMode {other:?}"
@@ -136,15 +145,7 @@ pub(crate) fn image_paint_with_scale_mode(
         ("visible", Val::Bool(true)),
         ("opacity", Val::Float(opacity.clamp(0.0, 1.0))),
         ("blendMode", Val::Enum(intern("NORMAL"))),
-        // Figma's "Crop" is stored as `STRETCH`.
-        (
-            "imageScaleMode",
-            Val::Enum(intern(if scale_mode.eq_ignore_ascii_case("CROP") {
-                "STRETCH"
-            } else {
-                scale_mode
-            })),
-        ),
+        ("imageScaleMode", scale_mode),
         (
             "image",
             Val::Obj(Obj::from([
@@ -596,6 +597,8 @@ mod tests {
         assert_eq!(h, "a9993e364706816aba3e25717850c26c9cd0d89d");
         let ip = image_paint(&h, "FILL", 1.0).expect("image paint");
         assert_eq!(ip.text("type"), Some("IMAGE"));
+        let crop = image_paint(&h, "CROP", 1.0).expect("crop paint");
+        assert_eq!(crop.text("imageScaleMode"), Some("STRETCH"));
         assert_eq!(
             ip.path(&["image", "hash"])
                 .unwrap()

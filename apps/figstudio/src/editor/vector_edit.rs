@@ -10,7 +10,7 @@ use figstudio_fig::edit::{EditOp, PaintSlot, VectorEdit as Edit};
 use figstudio_render::absolute_transform;
 use figstudio_render::kurbo::{Affine, Point};
 
-use super::apply_tab_ops;
+use super::apply_tab_ops_ui;
 use super::canvas_select::Pointer;
 use crate::tab::Tab;
 use crate::theme;
@@ -71,7 +71,7 @@ pub(crate) fn enter(tab: &mut Tab, node: Guid) {
 
 fn apply(tab: &mut Tab, node: Guid, edits: Vec<Edit>, key: bool) {
     let key = key.then(|| format!("vector:{node}"));
-    let _ = apply_tab_ops(
+    let _ = apply_tab_ops_ui(
         tab,
         &[EditOp::EditVectorNetwork {
             target: node,
@@ -107,27 +107,40 @@ fn handles(net: &VectorNetwork, vertex: u32) -> Vec<(u32, bool, (f32, f32))> {
     out
 }
 
-/// Vector edit mode on the canvas: paints the points and handles and runs their drags.
-pub(super) fn gestures(
-    painter: &egui::Painter,
-    rect: Rect,
-    tab: &mut Tab,
-    p: &Pointer,
-) -> Option<CursorIcon> {
-    let mut state = tab.vector_edit.clone()?;
-    if tab.selection != Some(state.node) {
-        tab.vector_edit = None;
-        return None;
-    }
-    let Some((net, tf)) = network(tab, state.node) else {
-        tab.vector_edit = None;
-        return None;
-    };
-    let origin = rect.min;
-    let screen = |x: f32, y: f32| {
+fn network_screen(tab: &Tab, rect: Rect, tf: Affine) -> impl Fn(f32, f32) -> Pos2 + use<> {
+    let view = tab.view;
+    move |x, y| {
         let q = tf * Point::new(f64::from(x), f64::from(y));
-        tab.view.to_screen(origin, pos2(q.x as f32, q.y as f32))
+        view.to_screen(rect.min, pos2(q.x as f32, q.y as f32))
+    }
+}
+
+fn visible_handles(
+    net: &VectorNetwork,
+    state: &VectorEditing,
+    screen: impl Fn(f32, f32) -> Pos2,
+) -> Vec<(u32, bool, (f32, f32))> {
+    // A straight point's handles sit on it: they are not shown, and the point stays draggable.
+    state
+        .selected
+        .and_then(|v| net.vertices.get(v as usize).map(|p| (v, *p)))
+        .map(|(v, p)| {
+            handles(net, v)
+                .into_iter()
+                .filter(|(_, _, (x, y))| screen(*x, *y).distance(screen(p.x, p.y)) > HIT)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub(super) fn paint(painter: &egui::Painter, rect: Rect, tab: &Tab) {
+    let Some(state) = tab.vector_edit.as_ref() else {
+        return;
     };
+    let Some((net, tf)) = network(tab, state.node) else {
+        return;
+    };
+    let screen = network_screen(tab, rect, tf);
     // The path, its points, and the selected point's handles.
     let stroke = Stroke::new(1.0, theme::ACCENT);
     for s in &net.segments {
@@ -150,17 +163,7 @@ pub(super) fn gestures(
             stroke,
         ));
     }
-    // A straight point's handles sit on it: they are not shown, and the point stays draggable.
-    let hs: Vec<_> = state
-        .selected
-        .and_then(|v| net.vertices.get(v as usize).map(|p| (v, *p)))
-        .map(|(v, p)| {
-            handles(&net, v)
-                .into_iter()
-                .filter(|(_, _, (x, y))| screen(*x, *y).distance(screen(p.x, p.y)) > HIT)
-                .collect()
-        })
-        .unwrap_or_default();
+    let hs = visible_handles(&net, state, &screen);
     if let Some(v) = state.selected.and_then(|v| net.vertices.get(v as usize)) {
         for (_, _, (x, y)) in &hs {
             painter.line_segment([screen(v.x, v.y), screen(*x, *y)], stroke);
@@ -173,7 +176,28 @@ pub(super) fn gestures(
         painter.rect_filled(r, 1.0, if on { theme::ACCENT } else { Color32::WHITE });
         painter.rect_stroke(r, 1.0, stroke, egui::StrokeKind::Inside);
     }
+}
 
+/// Vector edit mode on the canvas: paints the points and handles and runs their drags.
+pub(super) fn gestures(rect: Rect, tab: &mut Tab, p: &Pointer) -> Option<CursorIcon> {
+    let mut state = tab.vector_edit.clone()?;
+    if tab.selection != Some(state.node) {
+        tab.vector_edit = None;
+        return None;
+    }
+    let Some((net, tf)) = network(tab, state.node) else {
+        tab.vector_edit = None;
+        return None;
+    };
+    let origin = rect.min;
+    let screen = network_screen(tab, rect, tf);
+    let hs = visible_handles(&net, &state, &screen);
+    if state.drag.is_some() && (!p.down && !p.released || p.pos.is_none()) {
+        tab.history.seal_coalesce();
+        state.drag = None;
+        tab.vector_edit = Some(state);
+        return None;
+    }
     let pos = p.pos?;
     let inv = tf.inverse();
     let local = |pos: Pos2| {
@@ -183,13 +207,15 @@ pub(super) fn gestures(
     };
     // A drag under way.
     if let Some(drag) = state.drag {
-        if p.down {
+        if p.down || p.released {
             let (x, y) = local(pos);
             let edit = match drag {
                 Drag::Vertex(index) => Edit::MoveVertex { index, x, y },
                 Drag::Handle(segment, at_start) => {
-                    let s = net.segments[segment as usize];
-                    let v = net.vertices[if at_start { s.start } else { s.end } as usize];
+                    let s = net.segments.get(segment as usize)?;
+                    let v = net
+                        .vertices
+                        .get(if at_start { s.start } else { s.end } as usize)?;
                     let t = [x - v.x, y - v.y];
                     let (start, end) = if at_start {
                         (t, [s.tangent_end.0, s.tangent_end.1])
@@ -204,7 +230,9 @@ pub(super) fn gestures(
                 }
             };
             apply(tab, state.node, vec![edit], true);
-            return Some(CursorIcon::Grabbing);
+            if !p.released {
+                return Some(CursorIcon::Grabbing);
+            }
         }
         tab.history.seal_coalesce();
         state.drag = None;
@@ -325,12 +353,7 @@ pub(crate) fn keys(ctx: &egui::Context, tab: &mut Tab, tool_pen: bool) -> bool {
 }
 
 /// The Pen tool on the canvas. Returns the cursor.
-pub(super) fn pen(
-    painter: &egui::Painter,
-    rect: Rect,
-    tab: &mut Tab,
-    p: &Pointer,
-) -> Option<CursorIcon> {
+pub(super) fn pen(rect: Rect, tab: &mut Tab, p: &Pointer) -> Option<CursorIcon> {
     let origin = rect.min;
     let pos = p.pos.filter(|pos| rect.contains(*pos));
     let mut path = tab.pen.clone().unwrap_or_default();
@@ -349,7 +372,7 @@ pub(super) fn pen(
             }
             path.points.push((page, Vec2::ZERO));
             path.dragging = true;
-        } else if path.dragging && p.down {
+        } else if path.dragging && (p.down || p.released) {
             // Dragging pulls the new point's handles out (mirrored on both sides).
             if let Some(last) = path.points.last_mut()
                 && screen(last.0).distance(pos) > 2.0
@@ -357,10 +380,19 @@ pub(super) fn pen(
                 last.1 = page - last.0;
             }
         }
-        if !p.down {
-            path.dragging = false;
-        }
     }
+    if !p.down {
+        path.dragging = false;
+    }
+    tab.pen = (!path.points.is_empty()).then_some(path);
+    Some(CursorIcon::Crosshair)
+}
+
+pub(super) fn paint_pen(painter: &egui::Painter, rect: Rect, tab: &Tab, pos: Option<Pos2>) {
+    let Some(path) = &tab.pen else { return };
+    let screen = |q: Pos2| tab.view.to_screen(rect.min, q);
+    let near_first =
+        path.points.len() >= 2 && pos.is_some_and(|p| screen(path.points[0].0).distance(p) <= HIT);
     // The path so far, and a line to the pointer.
     let stroke = Stroke::new(1.5, theme::ACCENT);
     for w in path.points.windows(2) {
@@ -397,8 +429,6 @@ pub(super) fn pen(
         painter.rect_filled(r, 1.0, Color32::WHITE);
         painter.rect_stroke(r, 1.0, stroke, egui::StrokeKind::Inside);
     }
-    tab.pen = (!path.points.is_empty()).then_some(path);
-    Some(CursorIcon::Crosshair)
 }
 
 /// The network for page points with handles, relative to `origin`.
@@ -450,7 +480,7 @@ pub(crate) fn finish_pen(tab: &mut Tab, closed: bool) {
     );
     let page = tab.page;
     let key = format!("pen:{}", tab.doc.revision);
-    let Ok(ids) = apply_tab_ops(
+    let Some(ids) = apply_tab_ops_ui(
         tab,
         &[EditOp::CreateShape {
             id: None,
@@ -472,7 +502,7 @@ pub(crate) fn finish_pen(tab: &mut Tab, closed: bool) {
         return;
     };
     let Some(&id) = ids.first() else { return };
-    let _ = apply_tab_ops(
+    let _ = apply_tab_ops_ui(
         tab,
         &[
             EditOp::SetVectorNetwork {

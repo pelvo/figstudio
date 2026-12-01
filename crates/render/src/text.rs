@@ -671,6 +671,8 @@ mod system {
         advance: f64,
         spacing: f64,
         ch: char,
+        style_id: u32,
+        decoration: TextDecoration,
         /// The character's position in `characters`, in Unicode scalars (Figma's
         /// `firstCharacter`).
         ordinal: usize,
@@ -850,34 +852,68 @@ mod system {
             blank
         }
 
-        /// Lays out `textData.characters` with installed fonts. Returns outlines in node space,
-        /// or `None` when no usable font was found.
-        pub fn layout(&mut self, data: &Val) -> Option<Vec<BezPath>> {
-            if super::characters(data).trim().is_empty() {
-                return Some(Vec::new());
+        fn face_line_metrics(face: &Face<'_>, upem: f64) -> LineMetricsEm {
+            let strike = face.strikeout_metrics();
+            let ul = face.underline_metrics();
+            LineMetricsEm {
+                strike_pos: strike
+                    .filter(|m| m.position > 0)
+                    .map(|m| f64::from(m.position) / upem),
+                strike_thick: strike
+                    .filter(|m| m.thickness > 0)
+                    .map(|m| f64::from(m.thickness) / upem),
+                underline_pos: ul
+                    .filter(|m| m.position < 0)
+                    .map(|m| -f64::from(m.position) / upem),
+                underline_thick: ul
+                    .filter(|m| m.thickness > 0)
+                    .map(|m| f64::from(m.thickness) / upem),
             }
-            Some(
-                self.layout_placed(data)?
-                    .into_iter()
-                    .filter(|(path, _)| !path.elements().is_empty())
-                    .map(|(path, _)| path)
-                    .collect(),
-            )
+        }
+
+        fn font_name_line_metrics(
+            &mut self,
+            fn_val: &Val,
+            default_family: &str,
+            default_style: &str,
+        ) -> Option<LineMetricsEm> {
+            let fam = fn_val.text("family").unwrap_or(default_family);
+            let sty_name = fn_val.text("style").unwrap_or(default_style);
+            let sty = if sty_name.to_ascii_lowercase().contains("italic") {
+                Style::Italic
+            } else {
+                Style::Normal
+            };
+            let id = self.query(fam, weight_of(sty_name), sty)?;
+            let (data_bytes, index) = self.face_data(id)?;
+            let face = Face::parse(&data_bytes, index).ok()?;
+            let upem = f64::from(face.units_per_em());
+            Some(Self::face_line_metrics(&face, upem))
+        }
+
+        /// Lays out `textData.characters` with installed fonts. Returns styled glyph outlines and
+        /// decoration bars in node space, or `None` when no usable font was found.
+        pub(crate) fn layout(&mut self, data: &Val, tokens: &Tokens) -> Option<TextPaths> {
+            if super::characters(data).trim().is_empty() {
+                return Some(TextPaths::default());
+            }
+            self.layout_placed(data, tokens, None)
         }
 
         /// Where each laid-out character sits (spaces too), for carets and hit testing of
         /// text whose stored glyphs an edit dropped. `None` when no usable font was found.
         pub fn carets(&mut self, data: &Val) -> Option<Vec<Caret>> {
-            Some(
-                self.layout_placed(data)?
-                    .into_iter()
-                    .map(|(_, c)| c)
-                    .collect(),
-            )
+            let mut carets = Vec::new();
+            self.layout_placed(data, &Tokens::default(), Some(&mut carets))?;
+            Some(carets)
         }
 
-        /// Every placed character: its outline in node space and its caret.
-        fn layout_placed(&mut self, data: &Val) -> Option<Vec<(BezPath, Caret)>> {
+        fn layout_placed(
+            &mut self,
+            data: &Val,
+            tokens: &Tokens,
+            mut carets: Option<&mut Vec<Caret>>,
+        ) -> Option<TextPaths> {
             let text = super::characters(data);
             let font_size = f64::from(data.num("fontSize").unwrap_or(12.0)).max(1.0);
             let family = data
@@ -905,13 +941,15 @@ mod system {
                 .path(&["textData", "characterStyleIDs"])
                 .map(Val::items)
                 .unwrap_or_default();
-            let override_map = style_override_map(style_override_table(data));
-            let node_dec = decoration_from_scope(data, tokens).unwrap_or(TextDecoration::None);
-            let has_decorations = node_dec != TextDecoration::None
-                || override_map.values().any(|ov| {
-                    decoration_from_scope(ov, tokens).is_some_and(|d| d != TextDecoration::None)
-                });
-            let has_run_fills = override_map.values().copied().any(has_run_fill_override);
+            let override_map = style_override_map(data);
+            let has_decorations = carets.is_none()
+                && (decoration_from_scope(data, tokens).is_some_and(|d| d != TextDecoration::None)
+                    || override_map.values().any(|ov| {
+                        decoration_from_scope(ov, tokens).is_some_and(|d| d != TextDecoration::None)
+                    }));
+            let has_run_fills = override_map
+                .values()
+                .any(|ov| ov.get("fillPaints").is_some());
 
             let (data_bytes, index) = self.face_data(primary)?;
             let (ascent, descent, natural, primary_metrics) = {
@@ -957,6 +995,7 @@ mod system {
             let mut x = 0.0;
             let mut last_break: Option<usize> = None;
             let mut utf16_idx = 0usize;
+            let mut decoration_approximated = false;
             for (ordinal, ch) in text.chars().enumerate() {
                 let ch_u16 = ch.len_utf16();
                 let style_id = char_style_ids
@@ -1047,6 +1086,8 @@ mod system {
                     spacing: ch_spacing,
                     ch,
                     ordinal,
+                    style_id,
+                    decoration,
                 });
                 x += advance;
             }
@@ -1138,20 +1179,34 @@ mod system {
                     }
                 }
                 for placed in line {
+                    if let Some(carets) = carets.as_deref_mut() {
+                        carets.push(Caret {
+                            ordinal: placed.ordinal,
+                            x: dx + placed.x,
+                            baseline,
+                            font_size: placed.font_size,
+                            advance: placed.advance,
+                        });
+                        continue;
+                    }
+                    if placed.path.elements().is_empty() {
+                        continue;
+                    }
                     let scale = placed.font_size / placed.units_per_em;
                     let mut path = placed.path;
                     path.apply_affine(
                         Affine::translate((dx + placed.x, baseline))
                             * Affine::scale_non_uniform(scale, -scale),
                     );
-                    let caret = Caret {
-                        ordinal: placed.ordinal,
-                        x: dx + placed.x,
-                        baseline,
-                        font_size: placed.font_size,
-                        advance: placed.advance,
-                    };
-                    out.push((path, caret));
+                    out.glyphs.push(GeomPath {
+                        path,
+                        rule: Fill::NonZero,
+                        style: if has_decorations || has_run_fills {
+                            placed.style_id
+                        } else {
+                            0
+                        },
+                    });
                 }
             }
             Some(out)
@@ -1207,6 +1262,52 @@ mod tests {
         let (path, _, advance) = f.glyph_for(&ids, ' ').unwrap();
         assert!(path.elements().is_empty());
         assert!(advance > 0.0);
+    }
+
+    #[test]
+    fn styled_fallback_glyphs_and_carets_share_placement() {
+        use figstudio_fig::{Obj, Val, tokens::Tokens};
+        use vello_cpu::kurbo::Shape;
+
+        let mut fonts = SystemFonts::with_database(Database::new());
+        fonts.add_font_data(std::sync::Arc::new(HACK_REGULAR.to_vec()), 0);
+        let data = Val::Obj(Obj::from([(
+            "textData",
+            Val::Obj(Obj::from([
+                ("characters", Val::Str("A \nB".into())),
+                (
+                    "characterStyleIDs",
+                    Val::Arr(vec![Val::Int(0), Val::Int(0), Val::Int(0), Val::Int(1)]),
+                ),
+                (
+                    "styleOverrideTable",
+                    Val::Arr(vec![Val::Obj(Obj::from([
+                        ("styleID", Val::Int(1)),
+                        ("fontSize", Val::Float(20.0)),
+                        ("fillPaints", Val::Arr(Vec::new())),
+                        ("textDecoration", Val::Enum("UNDERLINE")),
+                    ]))]),
+                ),
+            ])),
+        )]));
+        let paths = fonts.layout(&data, &Tokens::default()).unwrap();
+        let carets = fonts.carets(&data).unwrap();
+        assert_eq!(paths.glyphs.len(), 2);
+        assert_eq!(paths.glyphs[1].style, 1);
+        assert_eq!(
+            carets.iter().map(|c| c.ordinal).collect::<Vec<_>>(),
+            [0, 1, 3]
+        );
+        assert!(carets[1].advance > 0.0);
+        assert!(carets[2].baseline > carets[1].baseline);
+        assert_eq!(carets[2].font_size, 20.0);
+        assert_eq!(paths.decorations.len(), 1);
+        let underline = &paths.decorations[0];
+        assert_eq!(underline.style, 1);
+        let bounds = underline.path.bounding_box();
+        assert_eq!(bounds.x0, carets[2].x);
+        assert_eq!(bounds.width(), carets[2].advance);
+        assert!(bounds.y0 > carets[2].baseline);
     }
 
     #[test]

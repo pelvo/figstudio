@@ -87,6 +87,7 @@ impl Fx {
             operation: op,
             targets,
             name: None,
+            ordered: false,
         }])
         .unwrap()[0]
     }
@@ -186,7 +187,8 @@ fn a_boolean_with_text_falls_back_to_drawing_its_operands() {
         f.run(vec![EditOp::BooleanCombine {
             operation: BooleanOp::Union,
             targets: vec![a],
-            name: None
+            name: None,
+            ordered: false,
         }])
         .is_err()
     );
@@ -336,4 +338,58 @@ fn moving_a_point_past_the_box_refits_it_without_moving_the_shape() {
     assert_eq!((size.num("x"), size.num("y")), (Some(150.0), Some(120.0)));
     // The shape grew by the triangle the corner pulled out: 50 × 100 / 2 + 20 × 100 / 2 + …
     assert!(f.area(r) > area);
+}
+
+#[test]
+fn boolean_combine_wire_takes_targets_or_the_legacy_pair() {
+    let parse = |v: serde_json::Value| serde_json::from_value::<EditOp>(v);
+    let pair = parse(serde_json::json!({
+        "op": "boolean_combine", "operation": "Subtract", "a": "1:1", "b": "1:2"
+    }))
+    .unwrap();
+    let EditOp::BooleanCombine {
+        targets, ordered, ..
+    } = &pair
+    else {
+        panic!("{pair:?}")
+    };
+    assert_eq!(targets, &[Guid(1, 1), Guid(1, 2)]);
+    assert!(*ordered, "a is the bottom operand whatever the z order");
+    let round = parse(serde_json::to_value(&pair).unwrap()).unwrap();
+    assert!(matches!(
+        round,
+        EditOp::BooleanCombine { ordered: true, .. }
+    ));
+    let plain = parse(serde_json::json!({
+        "op": "boolean_combine", "operation": "Union", "targets": ["1:1", "1:2"]
+    }))
+    .unwrap();
+    assert!(matches!(
+        plain,
+        EditOp::BooleanCombine { ordered: false, .. }
+    ));
+    assert!(!serde_json::to_string(&plain).unwrap().contains("ordered"));
+    for bad in [
+        serde_json::json!({ "op": "boolean_combine", "operation": "Union", "a": "1:1" }),
+        serde_json::json!({ "op": "boolean_combine", "operation": "Union",
+            "targets": ["1:1", "1:2"], "a": "1:3", "b": "1:4" }),
+        serde_json::json!({ "op": "boolean_combine", "targets": ["1:1", "1:2"] }),
+    ] {
+        assert!(parse(bad.clone()).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn a_legacy_pair_subtracts_b_from_a_even_when_a_is_on_top() {
+    let mut f = Fx::new();
+    let b = f.shape("RECTANGLE", 50.0, 50.0, 50.0, 50.0);
+    let a = f.shape("RECTANGLE", 0.0, 0.0, 100.0, 100.0);
+    let op: EditOp = serde_json::from_value(serde_json::json!({
+        "op": "boolean_combine", "operation": "Subtract",
+        "a": a.to_string(), "b": b.to_string()
+    }))
+    .unwrap();
+    let id = f.run(vec![op]).unwrap()[0];
+    assert_eq!(f.doc.children(id), &[a, b], "a is the bottom operand");
+    assert!(near(f.area(id), 7_500.0, 1e-4), "{}", f.area(id));
 }

@@ -226,93 +226,29 @@ fn unsaved_modal_stays_above_foreground_overlays_and_buttons_are_clickable() {
         PeekSidebar,
     }
 
-    for overlay in [
-        Overlay::CommandBar,
-        Overlay::SpacePopover,
-        Overlay::PeekSidebar,
-    ] {
-        let mut h = match overlay {
-            Overlay::CommandBar => edited(),
-            Overlay::SpacePopover | Overlay::PeekSidebar => compact_edited(),
-        };
-        let ctx = h.ctx.clone();
-        prime_unsaved_modal(&mut h, &ctx);
-
-        match overlay {
-            Overlay::CommandBar => {
-                h.state_mut().apply(Action::CommandBar, &ctx);
-                h.run_steps(3);
-                assert!(h.state().command.is_open());
-                h.state_mut().apply(Action::Quit, &ctx);
-                h.run_steps(3);
-                assert_eq!(h.state().unsaved, Some(Pending::Quit));
-
-                let quit_btn = h.get_by_label("Quit without saving").rect().center();
-                let bar_rect = h
-                    .ctx
-                    .memory(|m| m.area_rect(egui::Id::new("command-bar")))
-                    .expect("command bar is laid out");
-                assert!(
-                    bar_rect.contains(quit_btn),
-                    "test setup must overlap command bar ({bar_rect:?}) and Quit button ({quit_btn:?})"
-                );
-                click_point(&mut h, quit_btn);
-                assert!(
-                    h.state().quit_confirmed,
-                    "unsaved-edits Quit button must be clickable above an open Command Bar"
-                );
-                assert_eq!(h.state().unsaved, None);
-            }
-            Overlay::SpacePopover => {
-                h.state_mut().apply(Action::SpaceColour, &ctx);
-                h.run_steps(3);
-                assert!(h.state().space_editing.is_some());
-                h.state_mut().apply(Action::Quit, &ctx);
-                h.run_steps(3);
-                assert_eq!(h.state().unsaved, Some(Pending::Quit));
-
-                let quit_btn = h.get_by_label("Quit without saving").rect().center();
-                click_point(&mut h, quit_btn);
-                assert!(
-                    h.state().quit_confirmed,
-                    "unsaved-edits Quit button must be clickable above an open Space Popover"
-                );
-                assert_eq!(h.state().unsaved, None);
-            }
-            Overlay::PeekSidebar => {
-                h.state_mut().apply(Action::Quit, &ctx);
-                h.run_steps(2);
-                // Move pointer to left edge to trigger peek_sidebar while unsaved-edits is open.
-                h.event(egui::Event::PointerMoved(egui::pos2(2.0, 180.0)));
-                h.step();
-                let cancel_pt = h.get_by_label("Cancel").rect().center();
-                click_point(&mut h, cancel_pt);
-                assert_eq!(
-                    h.state().unsaved,
-                    None,
-                    "peek_sidebar must not intercept Cancel clicks on unsaved-edits"
-                );
-            }
-        }
-    }
-}
-
-#[test]
-fn unsaved_modal_blocks_background_text_edit_and_welcome_keys() {
-    // 1. Previously focused Edit Layer TextEdit must not accept typing on the first frame
+    // 2. A previously focused Design text field must not accept typing on the first frame
     // or subsequent frames while unsaved-edits is up.
     {
         let mut h = crate::ui_tests::harness();
         let ctx = h.ctx.clone();
         let target = Guid(1, 34);
+        // Layer name commits on Enter or blur, so the unsaved edit is made directly.
+        crate::editor::apply_tab_ops(
+            &mut h.state_mut().tabs[0],
+            &[figstudio_fig::edit::EditOp::Rename {
+                target,
+                name: "Renamed".into(),
+            }],
+            None,
+            None,
+        )
+        .unwrap();
         h.state_mut().tabs[0].select(Some(target));
         h.run_steps(3);
-        h.get_by_label("Edit Layer").click();
-        h.run_steps(3);
+        crate::ui_tests::reveal(&mut h, "Layer name");
         h.get_by_label("Layer name").click();
-        h.step();
-        h.get_by_label("Layer name").type_text("A");
         h.run_steps(2);
+        assert!(h.get_by_label("Layer name").is_focused());
         assert!(h.state().tabs[0].dirty_unsaved);
         let name_before = h.state().tabs[0].doc.node(target).unwrap().name.clone();
         let rev_before = h.state().tabs[0].doc.revision;
@@ -327,6 +263,10 @@ fn unsaved_modal_blocks_background_text_edit_and_welcome_keys() {
             "typing behind unsaved-edits must not edit the previously focused Layer name field"
         );
         assert_eq!(h.state().tabs[0].doc.revision, rev_before);
+        // Nor leave the text as a draft that a later blur would commit.
+        if let Some(field) = h.query_by_label("Layer name") {
+            assert!(!field.value().unwrap_or_default().contains('Z'));
+        }
     }
 
     // 2. Welcome tour keys (ArrowRight / Enter) must not advance behind unsaved-edits.

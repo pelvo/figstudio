@@ -48,6 +48,10 @@ mod copy_shortcuts;
 mod cousins;
 #[path = "ui_design_tests.rs"]
 mod design;
+#[path = "ui_document_lifecycle_tests.rs"]
+mod document_lifecycle;
+#[path = "ui_editor_tests.rs"]
+mod editor;
 #[path = "ui_inner_tests.rs"]
 mod inner;
 #[path = "ui_inner_fixture.rs"]
@@ -197,6 +201,26 @@ pub fn reveal(h: &mut Harness<'_, App>, label: &str) {
         }
         h.get_by_label(label).scroll_to_me();
         h.run_steps(2);
+    }
+}
+
+/// Frame-stepped primary click(s) from `at` to `at + delta` without a prior cooldown wait.
+pub fn primary_clicks(h: &mut Harness<'_, App>, at: Pos2, delta: egui::Vec2, count: usize) {
+    let end = at + delta;
+    for i in 0..count {
+        if i > 0 {
+            h.run_steps(3);
+        }
+        h.event(Event::PointerMoved(at));
+        h.step();
+        for (pos, pressed) in [(at, true), (end, false)] {
+            if !pressed && delta != egui::Vec2::ZERO {
+                h.event(Event::PointerMoved(pos));
+                h.step();
+            }
+            press(h, pos, PointerButton::Primary, pressed);
+            h.step();
+        }
     }
 }
 

@@ -10,10 +10,11 @@ use linesweeper::{BinaryOp, FillRule, binary_op};
 
 use crate::edit::geometry::{PathCmd, decode_path_commands, rebuild_shape_geometry};
 use crate::edit::groups::is_group;
+use crate::edit::schema_check::require_finite_f32;
 use crate::edit::space::{Xform, size};
 use crate::edit::vector_net::{
     BooleanOp, VectorNetwork, VectorRegion, VectorSegment, VectorVertex, decode_vector_network,
-    network_to_fill_paths,
+    network_to_fill_paths, validate_vector_network,
 };
 use crate::{Document, FigError, Guid, Node, Val};
 
@@ -64,11 +65,24 @@ fn op_error(e: linesweeper::Error) -> FigError {
     FigError::malformed(format!("boolean operation failed: {e}"))
 }
 
-/// Runs `op` on two non-zero outlines.
+/// Check that all path coordinates, including control points, fit the document's f32 encoding.
+pub(crate) fn check_path(path: &BezPath) -> Result<(), FigError> {
+    if !path.is_finite() {
+        return Err(FigError::malformed("path has a non-finite coordinate"));
+    }
+    let b = path.control_box();
+    for v in [b.x0, b.y0, b.x1, b.y1] {
+        require_finite_f32(v, "path coordinate")?;
+    }
+    Ok(())
+}
+
 fn binary(a: &BezPath, b: &BezPath, op: BinaryOp) -> Result<BezPath, FigError> {
     if a.elements().is_empty() && b.elements().is_empty() {
         return Ok(BezPath::new());
     }
+    check_path(a)?;
+    check_path(b)?;
     let contours = binary_op(a, b, FillRule::NonZero, op).map_err(op_error)?;
     let mut out = BezPath::new();
     for c in contours.contours() {
@@ -82,6 +96,7 @@ pub fn normalize(path: &BezPath, rule: FillRule) -> Result<BezPath, FigError> {
     if path.elements().is_empty() {
         return Ok(BezPath::new());
     }
+    check_path(path)?;
     let closed = close_open_subpaths(path);
     let contours = binary_op(&closed, &BezPath::new(), rule, BinaryOp::Union).map_err(op_error)?;
     let mut out = BezPath::new();
@@ -169,38 +184,67 @@ pub fn network(doc: &Document, data: &Val) -> Option<(VectorNetwork, Affine)> {
 }
 
 /// The stored or computed fill paths of a layer with their fill rules, in its own space.
-fn raw_fills(doc: &Document, node: &Node) -> Vec<(BezPath, FillRule)> {
+fn raw_fills(doc: &Document, node: &Node) -> Result<Vec<(BezPath, FillRule)>, FigError> {
     let data = &node.data;
-    let mut out = Vec::new();
-    for entry in data.get("fillGeometry").map(Val::items).unwrap_or_default() {
-        if let Some(cmds) = blob(doc, entry.get("commandsBlob")).and_then(decode_path_commands) {
-            let rule = if entry.text("windingRule") == Some("ODD") {
-                FillRule::EvenOdd
-            } else {
-                FillRule::NonZero
-            };
-            out.push((to_bez(&cmds), rule));
+    let rule = |odd| {
+        if odd {
+            FillRule::EvenOdd
+        } else {
+            FillRule::NonZero
+        }
+    };
+    let stored = data.get("fillGeometry");
+    let mut malformed = stored.is_some();
+    if let Some(Val::Arr(items)) = stored {
+        let paths: Option<Vec<_>> = items
+            .iter()
+            .map(|entry| {
+                let cmds = decode_path_commands(blob(doc, entry.get("commandsBlob"))?)?;
+                if cmds
+                    .first()
+                    .is_some_and(|c| !matches!(c, PathCmd::MoveTo(..)))
+                {
+                    return None;
+                }
+                Some((
+                    to_bez(&cmds),
+                    rule(entry.text("windingRule") == Some("ODD")),
+                ))
+            })
+            .collect();
+        malformed = paths.is_none();
+        if let Some(paths) = paths
+            && (paths.iter().any(|(p, _)| !p.elements().is_empty())
+                || node.kind == "BOOLEAN_OPERATION"
+                || (node.kind == "VECTOR"
+                    && data.path(&["vectorData", "vectorNetworkBlob"]).is_none()))
+        {
+            return Ok(paths);
         }
     }
-    if out.is_empty()
-        && node.kind == "VECTOR"
-        && let Some((net, scale)) = network(doc, data)
-    {
-        for (cmds, even_odd) in network_to_fill_paths(&net) {
-            let rule = if even_odd {
-                FillRule::EvenOdd
-            } else {
-                FillRule::NonZero
-            };
-            out.push((scale * to_bez(&cmds), rule));
-        }
+    if data.path(&["vectorData", "vectorNetworkBlob"]).is_some() {
+        let (net, scale) = network(doc, data).ok_or_else(|| {
+            FigError::malformed(format!("{} has an invalid vectorNetworkBlob", node.id))
+        })?;
+        validate_vector_network(&net)?;
+        return Ok(network_to_fill_paths(&net)
+            .into_iter()
+            .map(|(cmds, odd)| (scale * to_bez(&cmds), rule(odd)))
+            .collect());
     }
-    if out.is_empty()
-        && let Some(cmds) = rebuild_shape_geometry(&node.kind, data)
-    {
-        out.push((to_bez(&cmds), FillRule::NonZero));
+    if malformed {
+        return Err(FigError::malformed(format!(
+            "{} has malformed fillGeometry",
+            node.id
+        )));
     }
-    out
+    let cmds = rebuild_shape_geometry(&node.kind, data).ok_or_else(|| {
+        FigError::malformed(format!(
+            "boolean operand {} ({}) has no safely recomputable fill geometry",
+            node.id, node.kind
+        ))
+    })?;
+    Ok(vec![(to_bez(&cmds), FillRule::NonZero)])
 }
 
 /// The area a layer contributes to a boolean, in its own space: its fill shape; for a group,
@@ -235,22 +279,25 @@ fn fill_outline_at(
         }
         Ok(v)
     };
-    let out = if node.kind == "BOOLEAN_OPERATION" {
+    let out = if node.kind == "BOOLEAN_OPERATION" && node.data.get("fillGeometry").is_none() {
         let op = node
             .data
             .text("booleanOperation")
             .and_then(BooleanOp::from_figma_name)
-            .unwrap_or(BooleanOp::Union);
+            .ok_or_else(|| FigError::malformed("unsupported booleanOperation"))?;
         combine(op, &children_in_own_space(seen)?)?
     } else if is_group(node) {
         combine(BooleanOp::Union, &children_in_own_space(seen)?)?
-    } else if node.kind == "TEXT" {
+    } else if matches!(node.kind.as_str(), "FRAME" | "SECTION" | "SYMBOL")
+        && !doc.children(id).is_empty()
+    {
         return Err(FigError::malformed(format!(
-            "{id} is text: outlining text needs its fonts, which the engine does not load"
+            "boolean operand {id} ({}) has children and cannot be safely recomputed",
+            node.kind
         )));
     } else {
         let mut acc = BezPath::new();
-        for (p, rule) in raw_fills(doc, node) {
+        for (p, rule) in raw_fills(doc, node)? {
             let n = normalize(&p, rule)?;
             acc = binary(&acc, &n, BinaryOp::Union)?;
         }
@@ -295,7 +342,7 @@ fn stroke_centerline(doc: &Document, node: &Node) -> Result<BezPath, FigError> {
         p.line_to((w, 0.0));
         return Ok(p);
     }
-    let fills = raw_fills(doc, node);
+    let fills = raw_fills(doc, node)?;
     let mut p = BezPath::new();
     for (f, _) in fills {
         p.extend(f.iter());
@@ -356,6 +403,7 @@ pub fn stroke_outline(doc: &Document, id: Guid) -> Result<BezPath, FigError> {
     if dashes.iter().any(|d| *d > 0.0) {
         style = style.with_dashes(0.0, dashes);
     }
+    check_path(&line)?;
     let raw = kurbo::stroke(line.iter(), &style, &StrokeOpts::default(), TOLERANCE);
     let band = normalize(&raw, FillRule::NonZero)?;
     if !closed || align == "CENTER" {

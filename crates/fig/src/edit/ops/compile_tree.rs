@@ -258,11 +258,15 @@ pub(super) fn compile_single_op(
             pivot,
         } => {
             let node = ensure_exists(doc, *target)?;
-            txn.set_field(
-                *target,
-                "transform",
-                super::compile_arrange::rotated(&node.data, *degrees, *pivot),
-            );
+            let pivot = match pivot {
+                super::Pivot::TopLeft => (0.0, 0.0),
+                super::Pivot::Center => {
+                    let (w, h) = crate::edit::space::size(&node.data);
+                    (w * 0.5, h * 0.5)
+                }
+            };
+            let next_tf = rotate_transform(node.data.get("transform"), *degrees, pivot)?;
+            txn.set_field(*target, "transform", next_tf);
             layout_touched.push(*target);
         }
         EditOp::Reparent {

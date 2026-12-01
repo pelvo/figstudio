@@ -352,3 +352,29 @@ Engine first (E0–E3), then the controls (U1–U8). Stacked on PR #90 (`feat/ed
   filled on single runs).
 - Not verified: the input method's candidate window at the canvas caret. Japanese composition
   showed (marked text) in the Design panel's text field only.
+
+### 2026-12-01T000000Z editing-engine-rebase-on-pr90
+- What changed and how it was checked: the branch was rebased onto PR #90's head (`933e45d`).
+  The 20 commits were replayed as they were, followed by one commit that reconciles the code
+  where the two branches overlapped:
+  - Booleans: #91's exact curve booleans keep #90's input checks. A shape is refused if its
+    coordinates are not finite or don't fit in f32, or if it is a frame with children. A
+    boolean with a stroke or a corner radius still refuses to recompute. The old
+    `{operation, a, b}` request form is still accepted: `a` stays the bottom layer and only
+    its fill is copied. A new `ordered` field (only written when true) records this.
+  - Edits in a batch: groups now refit once, after every op in the batch has run. Refitting
+    between ops moved the group's origin, so later ops in the same batch landed in the wrong
+    place. Booleans still recompute after each op. Rotating about the centre keeps scale,
+    shear and mirroring. The `fit_groups` path was removed because it skipped #90's boolean
+    checks.
+  - Text: drawing and carets share one layout pass, keeping #90's per-run fills and
+    decorations.
+  - App: #90's hit testing, drag anchoring, focus guards and undo boundaries apply to #91's
+    canvas gestures and Design panel. The native ⌘V shortcut for HTML-only clipboards is
+    still deferred, as decided on #90.
+  #90's regression suites were updated for #91's new op fields and pass (98 tests in 11
+  suites). The full repository gate passed on Rust 1.99.0 after the group origin fix. All ten
+  public fixture renders were inspected alongside their stored thumbnails. The two large
+  community fixtures were rendered at quarter scale.
+- Not verified: the 20 replayed commits were not built or tested one by one; only the final
+  head was. No real-window pass was done after the rebase.

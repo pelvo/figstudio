@@ -220,88 +220,81 @@ pub fn show(
         crate::editor::end_edit_drag(tab);
         tab.marquee.cancel_drag();
         tab.hover = None;
-    }
-    let point = cursor_page.map(|p| Point::new(f64::from(p.x), f64::from(p.y)));
-    let deep = ui.input(|i| i.modifiers.command);
-    let mut inner_changed = false;
-    // The click a finishing press makes (it is released in a later frame) is not a pick.
-    let swallow = tab.ignore_click;
-    if !ui.input(|i| i.pointer.primary_down()) {
-        tab.ignore_click = false;
-    }
-    // Editing a vector's points: clicks belong to its points, not to picking layers.
-    if response.clicked() && !panning && tab.vector_edit.is_none() && !swallow {
-        match tool {
-            Tool::Select => {
-                // Shift-click adds the layer under the pointer to the selection, or removes it.
-                if ui.input(|i| i.modifiers.shift)
-                    && !response.double_clicked()
-                    && let Some(id) = tab.hover
-                {
-                    tab.toggle_selected(id);
-                } else {
-                    inner_changed = crate::canvas_pick::click(
-                        tab,
-                        &chain,
-                        point,
-                        deep,
-                        response.double_clicked(),
-                    );
-                }
-            }
-            Tool::Zoom => {
-                if let Some(p) = response.interact_pointer_pos() {
-                    let alt = ui.input(|i| i.modifiers.alt);
-                    let factor = if alt { 0.5 } else { 2.0 };
-                    // The point clicked (as drawn) stays under the pointer when it settles.
-                    let page = shown.to_page(origin, p);
-                    target.zoom =
-                        (target.zoom * factor).clamp(crate::tab::MIN_ZOOM, crate::tab::MAX_ZOOM);
-                    target.pan = (p - origin) - page.to_vec2() * target.zoom;
-                }
-            }
-            Tool::Hand
-            | Tool::Frame
-            | Tool::Section
-            | Tool::Rectangle
-            | Tool::Ellipse
-            | Tool::Line
-            | Tool::Text
-            | Tool::Pen => {}
+        (None, None, false, crate::editor::GizmoFrame::default())
+    } else {
+        let cursor_page = response.hover_pos().map(|p| tab.view.to_page(origin, p));
+        let needs_chain = (response.hovered() && !response.dragged())
+            || response.clicked()
+            || response.double_clicked()
+            || response.secondary_clicked();
+        let chain = cursor_page
+            .filter(|_| needs_chain)
+            .map_or_else(Vec::new, |p| {
+                hit_chain(tab, Point::new(f64::from(p.x), f64::from(p.y)))
+            });
+        if response.hovered() && !response.dragged() {
+            tab.hover = crate::pick::click(
+                &tab.doc,
+                &chain,
+                tab.selection,
+                ui.input(|i| i.modifiers.command),
+            );
+        } else if !response.hovered() {
+            tab.hover = None;
         }
-    }
-    // Right-click selects the node under the pointer, then opens its Copy menu. Over empty
-    // canvas nothing is selected, so no menu opens. Any tool, as the spec says.
-    // A right-click on a selected layer keeps the whole selection for the menu.
-    if response.secondary_clicked()
-        && !marquee::right_click(&response, tab, origin)
-        && !tab
-            .hover
-            .is_some_and(|h| tab.selected().contains(&h) && !tab.also.is_empty())
-    {
-        crate::canvas_pick::click(tab, &chain, point, deep, false);
-    }
-    let gizmo_active = tool.is_creation()
-        || tool == Tool::Pen
-        || tab.vector_edit.is_some()
-        || matches!(
-            tab.edit_drag,
-            Some(
-                crate::editor::CanvasDrag::Resize { .. }
-                    | crate::editor::CanvasDrag::Rotate { .. }
-                    | crate::editor::CanvasDrag::Move { moved: true, .. }
-            )
+        let point = cursor_page.map(|p| Point::new(f64::from(p.x), f64::from(p.y)));
+        let deep = ui.input(|i| i.modifiers.command);
+        let swallow = tab.ignore_click;
+        if !ui.input(|i| i.pointer.primary_down()) {
+            tab.ignore_click = false;
+        }
+        let gizmo = crate::editor::canvas_gizmos_input(
+            ui,
+            &response,
+            rect,
+            tab,
+            &mut active_tool,
+            panning,
+            snapping,
+        );
+        if active_tool != tool && active_tool == Tool::Select {
+            tab.reset_tool_to_select = true;
+        }
+        CanvasClick::keep_or_clear(
+            ui.ctx(),
+            &response,
+            tab.id,
+            !a11y_pressed && !direct && !panning && !gizmo.consumed_click && tool == Tool::Select,
         );
         let mut inner_changed = false;
         let mut double_clicked = false;
-        if response.clicked() && !panning && !gizmo.consumed_click {
+        if response.clicked() && !panning && !gizmo.consumed_click && !swallow {
             match tool {
                 Tool::Select => {
                     let (paired, click_pos) = CanvasClick::pair(ui.ctx(), &response, tab, deep);
                     double_clicked = paired;
-                    inner_changed =
-                        crate::canvas_pick::click(tab, &chain, point, deep, double_clicked);
-                    CanvasClick::record(ui.ctx(), tab, click_pos, double_clicked || deep);
+                    if ui.input(|i| i.modifiers.shift)
+                        && let Some(id) = tab.hover
+                    {
+                        tab.toggle_selected(id);
+                        double_clicked = false;
+                    } else if double_clicked
+                        && tab.also.is_empty()
+                        && let Some(id) = tab.selection
+                        && tab.hover == Some(id)
+                        && crate::editor::vector_editable(tab, id)
+                    {
+                        crate::editor::enter_vector_edit(tab, id);
+                    } else {
+                        inner_changed =
+                            crate::canvas_pick::click(tab, &chain, point, deep, double_clicked);
+                    }
+                    CanvasClick::record(
+                        ui.ctx(),
+                        tab,
+                        click_pos,
+                        double_clicked || deep || ui.input(|i| i.modifiers.shift),
+                    );
                 }
                 Tool::Zoom => {
                     if let Some(p) = response.interact_pointer_pos() {
@@ -320,14 +313,18 @@ pub fn show(
                 | Tool::Rectangle
                 | Tool::Ellipse
                 | Tool::Line
-                | Tool::Text => {}
+                | Tool::Text
+                | Tool::Pen => {}
             }
         }
         // Right-click selects the node under the pointer, then opens its Copy menu. Over empty
         // canvas nothing is selected, so no menu opens. Any tool, as the spec says.
         if response.secondary_clicked() {
             CanvasClick::clear(ui.ctx());
-            if !marquee::right_click(&response, tab, origin) {
+            if !marquee::right_click(&response, tab, origin)
+                && !(!tab.also.is_empty()
+                    && tab.hover.is_some_and(|id| tab.selected().contains(&id)))
+            {
                 crate::canvas_pick::click(tab, &chain, point, deep, false);
             }
         }
@@ -335,7 +332,7 @@ pub fn show(
             &response,
             tab,
             origin,
-            tool == Tool::Select && !panning && !gizmo.blocks_text,
+            tool == Tool::Select && !panning && !gizmo.blocks_text && tab.vector_edit.is_none(),
             double_clicked,
             !inner_changed,
         );
@@ -447,26 +444,7 @@ pub fn show(
         }
     }
     crate::canvas_text::overlay(&painter, tab, origin);
-    let mut active_tool = tool;
-    let gizmo_cursor = if inert {
-        if tab.edit_drag.take().is_some() {
-            tab.history.seal_coalesce();
-        }
-        None
-    } else {
-        crate::editor::canvas_gizmos_and_input(
-            ui,
-            &painter,
-            rect,
-            tab,
-            &mut active_tool,
-            panning,
-            snapping,
-        )
-    };
-    if active_tool != tool && active_tool == Tool::Select {
-        tab.reset_tool_to_select = true;
-    }
+    crate::editor::canvas_gizmos_paint(&painter, rect, tab, active_tool, &gizmo);
     marquee::paint(&painter, tab, origin);
     crate::editor::proto_noodles(&painter, tab, origin);
     crate::icons::focus_ring(ui, &response, rect, radius as u8);

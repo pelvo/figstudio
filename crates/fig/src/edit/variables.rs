@@ -582,7 +582,7 @@ fn field_values(node: &Node, field: BindField, value: &Value) -> Result<Obj, Fig
                 .unwrap_or_else(|| Val::Obj(Obj::new()))
                 .into_owned();
             if let Val::Obj(o) = &mut td {
-                crate::edit::text_runs::replace_characters(o, s);
+                crate::edit::text_runs::replace_characters(o, s)?;
             }
             set.insert("textData", td);
         }

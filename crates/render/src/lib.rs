@@ -663,9 +663,6 @@ impl Renderer {
         })
     }
 
-    /// Node-local to page transform and transient resolved data, including constraints and
-    /// uniform scale. Stale stored glyphs are removed, as they cannot locate the shown text.
-    /// Hidden or unresolvable paths return `None`; the writable document is never changed.
     /// Glyph records like `derivedTextData.glyphs` (`firstCharacter`, `position`, `fontSize`,
     /// `advance` per unit of font size), laid out with installed fonts: carets and hit tests
     /// for text whose stored glyphs an edit dropped. `None` without a usable font.
@@ -695,6 +692,9 @@ impl Renderer {
         ))
     }
 
+    /// Node-local to page transform and transient resolved data, including constraints and
+    /// uniform scale. Stale stored glyphs are removed, as they cannot locate the shown text.
+    /// Hidden or unresolvable paths return `None`; the writable document is never changed.
     pub fn path_layout(&mut self, doc: &Document, path: &InstancePath) -> Option<(Affine, Val)> {
         self.inspect_path(doc, path, |transform, data, stale| {
             let mut data = data.clone();

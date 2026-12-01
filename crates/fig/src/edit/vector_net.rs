@@ -506,4 +506,34 @@ mod tests {
             bytes
         );
     }
+
+    #[test]
+    fn boolean_union_subtract_intersect_produce_closed_loops() {
+        use crate::edit::geometry::rounded_rect_commands;
+        use crate::edit::outline::{combine, from_bez, to_bez};
+
+        let a = rounded_rect_commands(100.0, 100.0, [0.0; 4], 0.0);
+        let mut b = rounded_rect_commands(100.0, 100.0, [0.0; 4], 0.0);
+        for cmd in &mut b {
+            match cmd {
+                PathCmd::MoveTo(x, y) | PathCmd::LineTo(x, y) => {
+                    *x += 50.0;
+                    *y += 50.0;
+                }
+                _ => {}
+            }
+        }
+        for op in [
+            BooleanOp::Union,
+            BooleanOp::Subtract,
+            BooleanOp::Intersect,
+            BooleanOp::Exclude,
+        ] {
+            assert_eq!(BooleanOp::from_figma_name(op.figma_name()), Some(op));
+            let res =
+                from_bez(&combine(op, &[to_bez(&a), to_bez(&b)]).expect("combine closed paths"));
+            assert!(!res.is_empty(), "{op:?} produced empty output");
+            assert_eq!(res.last(), Some(&PathCmd::Close));
+        }
+    }
 }

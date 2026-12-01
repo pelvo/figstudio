@@ -352,7 +352,7 @@ fn decode(
 /// Every segment of a vector's network as one path (each segment its own subpath), for
 /// stroking a vector that stores no stroke geometry (an edited stroke style drops it).
 pub(crate) fn stroke_path(data: &Val, blobs: &[Vec<u8>]) -> Option<BezPath> {
-    let (net, scale) = decode(data, blobs)?;
+    let (net, scale) = decode(data, blobs, false)?;
     let mut path = BezPath::new();
     for s in &net.segments {
         let p = net.vertices.get(s.start)?.0;
