@@ -66,7 +66,7 @@ fn execute_tab_mutation(tab: &mut Tab, cmd: TabMutation) -> Result<Value, String
             if report.applied {
                 tab.sync_unsaved();
                 tab.motion_preview = None;
-                tab.reconcile_page();
+                tab.prune_selection();
             }
             let mut val = serde_json::to_value(report).map_err(|e| e.to_string())?;
             if let Some(obj) = val.as_object_mut() {
