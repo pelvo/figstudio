@@ -35,6 +35,10 @@ impl VectorEditing {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Drag {
     Vertex(u32),
+    Bend {
+        vertex: u32,
+        press: Pos2,
+    },
     /// A segment's handle at its start (`true`) or end.
     Handle(u32, bool),
 }
@@ -106,6 +110,50 @@ fn handles(net: &VectorNetwork, vertex: u32) -> Vec<(u32, bool, (f32, f32))> {
         }
     }
     out
+}
+
+fn start_bend(net: &VectorNetwork, vertex: u32, press: Pos2) -> Option<Drag> {
+    let v = net.vertices.get(vertex as usize)?;
+    let connected = handles(net, vertex);
+    let simple = match connected.as_slice() {
+        [_] => true,
+        [a, b] => a.0 != b.0,
+        _ => false,
+    };
+    (simple && connected.iter().all(|&(_, _, point)| point == (v.x, v.y)))
+        .then_some(Drag::Bend { vertex, press })
+}
+
+fn bend_edits(net: &VectorNetwork, vertex: u32, tangent: (f32, f32)) -> Vec<Edit> {
+    let connected = handles(net, vertex);
+    // The outgoing handle follows the pointer. For reverse-encoded segments, the two
+    // handles still point in opposite directions even if both are stored as starts or ends.
+    let forward = usize::from(matches!(
+        connected.as_slice(),
+        [(_, false, _), (_, true, _)]
+    ));
+    connected
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, (segment, at_start, _))| {
+            let edge = net.segments.get(segment as usize)?;
+            let tangent = if i == forward {
+                tangent
+            } else {
+                (-tangent.0, -tangent.1)
+            };
+            let (start, end) = if at_start {
+                (tangent, edge.tangent_end)
+            } else {
+                (edge.tangent_start, tangent)
+            };
+            (start != edge.tangent_start || end != edge.tangent_end).then_some(Edit::SetHandles {
+                segment,
+                start: [start.0, start.1],
+                end: [end.0, end.1],
+            })
+        })
+        .collect()
 }
 
 fn network_screen(tab: &Tab, rect: Rect, tf: Affine) -> impl Fn(f32, f32) -> Pos2 + use<> {
@@ -217,8 +265,17 @@ pub(super) fn gestures(rect: Rect, tab: &mut Tab, p: &Pointer) -> Option<CursorI
     if let Some(drag) = state.drag {
         if p.down || p.released {
             let (x, y) = local(pos);
-            let edit = match drag {
-                Drag::Vertex(index) => Edit::MoveVertex { index, x, y },
+            let edits = match drag {
+                Drag::Vertex(index) => vec![Edit::MoveVertex { index, x, y }],
+                Drag::Bend { vertex, press } => {
+                    let (px, py) = local(press);
+                    let tangent = if pos.distance(press) > 2.0 {
+                        (x - px, y - py)
+                    } else {
+                        (0.0, 0.0)
+                    };
+                    bend_edits(&net, vertex, tangent)
+                }
                 Drag::Handle(segment, at_start) => {
                     let s = net.segments.get(segment as usize)?;
                     let v = net
@@ -230,14 +287,16 @@ pub(super) fn gestures(rect: Rect, tab: &mut Tab, p: &Pointer) -> Option<CursorI
                     } else {
                         ([s.tangent_start.0, s.tangent_start.1], t)
                     };
-                    Edit::SetHandles {
+                    vec![Edit::SetHandles {
                         segment,
                         start,
                         end,
-                    }
+                    }]
                 }
             };
-            apply(tab, state.node, vec![edit], true);
+            if !edits.is_empty() {
+                apply(tab, state.node, edits, true);
+            }
             if !p.released {
                 return Some(CursorIcon::Grabbing);
             }
@@ -291,7 +350,11 @@ pub(super) fn gestures(rect: Rect, tab: &mut Tab, p: &Pointer) -> Option<CursorI
             state.drag = Some(d);
         } else if let Some(i) = on_vertex {
             state.selected = Some(i);
-            state.drag = Some(Drag::Vertex(i));
+            state.drag = if p.modifiers.alt {
+                start_bend(&net, i, pos)
+            } else {
+                Some(Drag::Vertex(i))
+            };
         } else {
             // Away from the path's box: leave edit mode, as Figma does.
             let b = figstudio_render::node_bounds(&tab.doc, state.node);
