@@ -461,28 +461,8 @@ fn same_lists(lists: &[Vec<Val>]) -> bool {
 /// layer's paint list. An error means the runs have different fills.
 fn range_paints(data: &Val, start: usize, end: usize) -> Result<Option<&Val>, ()> {
     let base = data.get("fillPaints");
-    let Some(text_data) = data.get("textData") else {
-        return Ok(base);
-    };
-    let ids = text_data
-        .get("characterStyleIDs")
-        .map_or(&[][..], Val::items);
-    let styles = text_data
-        .get("styleOverrideTable")
-        .map_or(&[][..], Val::items);
-    let mut seen = std::collections::HashSet::new();
-    let mut fills = ids[start.min(ids.len())..end.min(ids.len())]
-        .iter()
-        .map(|v| v.as_u32().unwrap_or(0))
-        .chain((end > ids.len()).then_some(0))
-        .filter(|id| seen.insert(*id))
-        .map(|id| {
-            styles
-                .iter()
-                .find(|entry| id != 0 && entry.get("styleID").and_then(Val::as_u32) == Some(id))
-                .and_then(|entry| entry.get("fillPaints"))
-                .or(base)
-        });
+    let mut fills = crate::text_edit::range_styles(data, start, end)
+        .map(|run| run.and_then(|entry| entry.get("fillPaints")).or(base));
     let first = fills.next().flatten();
     if fills.all(|fill| fill == first) {
         Ok(first)

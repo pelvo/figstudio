@@ -229,6 +229,78 @@ fn editing_fill_colour_with_text_selected_only_colours_that_range() {
 }
 
 #[test]
+fn typography_fields_show_the_selected_runs_and_report_mixed_values() {
+    use egui_kittest::kittest::NodeT;
+    use figstudio_fig::edit::{EditOp, text_runs::TextStyleRunPatch};
+
+    let (mut h, _) = edit_text();
+    let tab = &mut h.state_mut().tabs[0];
+    let base = tab.doc.node(TEXT).unwrap().data.num("fontSize").unwrap();
+    assert_ne!(base, 40.0);
+    crate::editor::apply_tab_ops(
+        tab,
+        &[EditOp::StyleTextRange {
+            target: TEXT,
+            utf16_start: 1,
+            utf16_end: 3,
+            style: TextStyleRunPatch {
+                font_family: Some("Inter".into()),
+                font_style: Some("Bold".into()),
+                font_size: Some(40.0),
+                line_height_px: Some(50.0),
+                letter_spacing_px: Some(f64::from(base) * 0.1),
+                ..Default::default()
+            },
+        }],
+        None,
+        None,
+    )
+    .unwrap();
+    tab.text_select = Some(crate::text_select::Selection {
+        node: TEXT,
+        anchor: 1,
+        head: 3,
+    });
+    h.run_steps(3);
+    reveal(&mut h, "Font size");
+    assert_eq!(
+        h.get_by_label("Font size").value().as_deref(),
+        Some("40"),
+        "the panel reads the selected run's font size"
+    );
+    assert_eq!(h.get_by_label("Line height").value().as_deref(), Some("50"));
+    assert_eq!(
+        h.get_by_label("Letter spacing").value().as_deref(),
+        Some("10")
+    );
+    for (id, expected) in [("design.font", "Inter"), ("design.font-style", "Bold")] {
+        let field = h
+            .root()
+            .children_recursive()
+            .find(|n| n.accesskit_node().data().author_id() == Some(id))
+            .expect("range font field");
+        assert_eq!(field.value().as_deref(), Some(expected));
+    }
+    h.state_mut().tabs[0].text_select.as_mut().unwrap().anchor = 0;
+    h.run_steps(3);
+    assert_eq!(
+        h.get_by_label("Font size").value().as_deref(),
+        Some(""),
+        "mixed runs do not display a single font size"
+    );
+    h.state_mut().tabs[0].text_select = None;
+    h.run_steps(3);
+    assert_eq!(
+        h.get_by_label("Font size")
+            .value()
+            .unwrap()
+            .parse::<f32>()
+            .unwrap(),
+        base
+    );
+}
+
+#[test]
 fn the_panel_styles_only_the_selected_range() {
     let (mut h, _) = edit_text();
     h.state_mut().tabs[0].text_select = Some(crate::text_select::Selection {
