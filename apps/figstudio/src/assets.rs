@@ -5,8 +5,8 @@
 use std::sync::Arc;
 
 use egui::{Color32, Id, Pos2, RichText, Sense, Ui, vec2};
-use figstudio_fig::edit::EditOp;
 use figstudio_fig::edit::variables::{VarType, VarValue};
+use figstudio_fig::edit::{EditOp, StyleKind as EditStyleKind};
 use figstudio_fig::tokens::{StyleKind, Tokens};
 use figstudio_fig::{Guid, Val};
 
@@ -200,6 +200,7 @@ pub fn assets(ui: &mut Ui, tab: &mut Tab, filter: &str) {
                     if !any {
                         ui.label(RichText::new("No styles").color(theme::of(ui).text_dim));
                     }
+                    create_styles(ui, tab);
                 });
             egui::CollapsingHeader::new(RichText::new("Variables").strong())
                 .default_open(true)
@@ -310,6 +311,52 @@ fn component_row(ui: &mut Ui, tab: &mut Tab, id: Guid, label: &str) {
         let at = tab.view.to_page(c.min, pos);
         drop_component(tab, id, at);
     }
+}
+
+fn create_styles(ui: &mut Ui, tab: &mut Tab) {
+    let selection = tab.selected();
+    let [source] = selection.as_slice() else {
+        return;
+    };
+    let source = *source;
+    let Some(node) = tab.doc.node(source) else {
+        return;
+    };
+    if matches!(node.kind.as_str(), "DOCUMENT" | "CANVAS") {
+        return;
+    }
+    let has = |field| {
+        node.data
+            .get(field)
+            .is_some_and(|value| !value.items().is_empty())
+    };
+    let available = [
+        ("Fill", EditStyleKind::Paint, has("fillPaints")),
+        ("Text", EditStyleKind::Text, node.kind == "TEXT"),
+        ("Effect", EditStyleKind::Effect, has("effects")),
+        ("Grid", EditStyleKind::Grid, has("layoutGrids")),
+    ];
+    let name = node.name.trim().to_owned();
+    ui.horizontal_wrapped(|ui| {
+        for (label, kind, _) in available.into_iter().filter(|(_, _, available)| *available) {
+            let action = format!("Create {} style from selection", label.to_ascii_lowercase());
+            if crate::editor::button(ui, &format!("+ {label} style"), &action).clicked() {
+                let result = apply_tab_ops(
+                    tab,
+                    &[EditOp::CreateStyle {
+                        kind,
+                        name: format!("{name} {label}").trim().to_owned(),
+                        from_node: Some(source),
+                        paints: None,
+                        effects: None,
+                    }],
+                    Some(&action),
+                    None,
+                );
+                crate::editor::record_tab_error(tab, result);
+            }
+        }
+    });
 }
 
 fn style_row(ui: &mut Ui, tab: &mut Tab, s: &StyleRow) {
