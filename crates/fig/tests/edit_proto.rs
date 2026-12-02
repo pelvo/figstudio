@@ -190,6 +190,66 @@ fn reactions_flow_starts_and_scrolling_are_written_and_checked() {
 }
 
 #[test]
+fn overlay_settings_preserve_manual_coordinates_and_reject_invalid_edits() {
+    let mut f = Fx::new();
+    let (source, frame) = (f.frame(0.0), f.frame(300.0));
+    let target = frame.to_string();
+    let source_id = source.to_string();
+    let coordinates = serde_json::json!({ "x": 12, "y": -8 });
+    f.json(
+        serde_json::json!({"op": "patch_raw", "target": target, "set": {
+            "overlayPositionType": "MANUAL", "overlayRelativePosition": coordinates
+        }}),
+    )
+    .unwrap();
+    f.json(
+        serde_json::json!({"op": "set_reactions", "target": source_id, "reactions": [
+            {"trigger": {"type": "on_click"}, "action": {"type": "overlay", "to": target}}
+        ]}),
+    )
+    .unwrap();
+    let index = f.data(source).get("prototypeInteractions").unwrap().items();
+    let mut interactions = serde_json::to_value(index).unwrap();
+    interactions[0]["actions"][0]["overlayRelativePosition"] = coordinates;
+    f.json(
+        serde_json::json!({"op": "patch_raw", "target": source_id, "set": {
+            "prototypeInteractions": interactions
+        }}),
+    )
+    .unwrap();
+    let before = f.data(source).get("prototypeInteractions").unwrap().clone();
+    f.json(serde_json::json!({"op": "set_overlay_settings", "target": target, "position": "bottom_right"}))
+        .unwrap();
+    f.json(serde_json::json!({"op": "set_overlay_settings", "target": target, "close_on_click_outside": true}))
+        .unwrap();
+    assert_eq!(
+        f.data(frame).text("overlayPositionType"),
+        Some("BOTTOM_RIGHT")
+    );
+    assert_eq!(
+        f.data(frame).text("overlayBackgroundInteraction"),
+        Some("CLOSE_ON_CLICK_OUTSIDE")
+    );
+    assert_eq!(
+        f.data(frame)
+            .get("overlayRelativePosition")
+            .unwrap()
+            .num("y"),
+        Some(-8.0)
+    );
+    assert_eq!(f.data(source).get("prototypeInteractions"), Some(&before));
+
+    let before = f.doc.to_bytes().unwrap();
+    for bad in [
+        serde_json::json!({"op": "set_overlay_settings", "target": target, "position": "middle_left", "close_on_click_outside": false}),
+        serde_json::json!({"op": "set_overlay_settings", "target": f.page.to_string(), "position": "center"}),
+    ] {
+        assert!(f.json(bad).is_err());
+    }
+    assert_eq!(f.doc.to_bytes().unwrap(), before);
+}
+
+#[test]
 fn stored_reactions_read_back_as_the_specs_that_wrote_them() {
     use figstudio_fig::edit::{Action, ReactionSpec, Trigger, reactions_of};
     let mut f = Fx::new();

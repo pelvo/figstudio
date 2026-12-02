@@ -252,6 +252,13 @@ pub(super) fn prototype(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
         Some("STICKY_SCROLLS") => "sticky",
         _ => "scrolls",
     };
+    let overlay_position = node
+        .data
+        .text("overlayPositionType")
+        .unwrap_or("CENTER")
+        .to_ascii_lowercase();
+    let close_on_click_outside =
+        node.data.text("overlayBackgroundInteraction") == Some("CLOSE_ON_CLICK_OUTSIDE");
     let add = reactions.is_some().then_some("Add interaction");
     if crate::panels::section_title(ui, "Prototype", add) {
         let to = destinations(tab, id, false)
@@ -320,6 +327,49 @@ pub(super) fn prototype(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
             });
         }
         if is_frame {
+            ui.horizontal(|ui| {
+                ui.label("Overlay placement");
+                let options: Vec<(String, String)> = [
+                    ("center", "Center"),
+                    ("top_left", "Top left"),
+                    ("top_center", "Top center"),
+                    ("top_right", "Top right"),
+                    ("bottom_left", "Bottom left"),
+                    ("bottom_center", "Bottom center"),
+                    ("bottom_right", "Bottom right"),
+                    ("manual", "Manual"),
+                ]
+                .iter()
+                .map(|(key, label)| (key.to_string(), label.to_string()))
+                .collect();
+                if let Some(position) =
+                    pick(ui, "Overlay position", Some(&overlay_position), &options)
+                {
+                    run_op(
+                        tab,
+                        EditOp::SetOverlaySettings {
+                            target: id,
+                            position: Some(position),
+                            close_on_click_outside: None,
+                        },
+                        "Overlay position",
+                    );
+                }
+            });
+            let mut close = close_on_click_outside;
+            let response = ui.checkbox(&mut close, "Close overlay when clicking outside");
+            crate::a11y::author(&response, "design.close-overlay-outside");
+            if response.changed() {
+                run_op(
+                    tab,
+                    EditOp::SetOverlaySettings {
+                        target: id,
+                        position: None,
+                        close_on_click_outside: Some(close),
+                    },
+                    "Overlay outside click",
+                );
+            }
             ui.horizontal(|ui| {
                 ui.label("Overflow");
                 let opts: Vec<(String, String)> = [

@@ -261,6 +261,46 @@ pub(super) fn compile_proto_op(
             }
             txn.modify(*target, set, Vec::new());
         }
+        EditOp::SetOverlaySettings {
+            target,
+            position,
+            close_on_click_outside,
+        } => {
+            let node = ensure_exists(doc, *target)?;
+            if !matches!(node.kind.as_str(), "FRAME" | "SYMBOL" | "INSTANCE")
+                || crate::edit::groups::is_group(node)
+            {
+                return Err(FigError::malformed("overlay settings require a frame"));
+            }
+            let mut set = Obj::new();
+            if let Some(position) = position {
+                let stored = match position.as_str() {
+                    "center" => "CENTER",
+                    "top_left" => "TOP_LEFT",
+                    "top_center" => "TOP_CENTER",
+                    "top_right" => "TOP_RIGHT",
+                    "bottom_left" => "BOTTOM_LEFT",
+                    "bottom_center" => "BOTTOM_CENTER",
+                    "bottom_right" => "BOTTOM_RIGHT",
+                    "manual" => "MANUAL",
+                    other => {
+                        return Err(FigError::malformed(format!(
+                            "unknown overlay position {other:?}"
+                        )));
+                    }
+                };
+                set.insert("overlayPositionType", Val::Enum(intern(stored)));
+            }
+            if let Some(close) = close_on_click_outside {
+                let value = if *close {
+                    "CLOSE_ON_CLICK_OUTSIDE"
+                } else {
+                    "NONE"
+                };
+                set.insert("overlayBackgroundInteraction", Val::Enum(intern(value)));
+            }
+            txn.modify(*target, set, Vec::new());
+        }
         _ => {
             return Err(FigError::malformed(
                 "not a mask, grid, export or prototype op",

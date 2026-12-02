@@ -145,6 +145,44 @@ fn easing_is_saved_for_an_animated_prototype_interaction() {
 }
 
 #[test]
+fn overlay_frame_position_and_outside_click_save_and_undo() {
+    let mut h = harness();
+    let (_, _, frame) = layout(&mut h);
+    select(&mut h, &[frame]);
+    assert!(
+        h.query_by_label("Overlay position").is_some(),
+        "frame exposes overlay position"
+    );
+    pick(&mut h, "Overlay position", "Top left");
+    click(&mut h, "Close overlay when clicking outside");
+    let tab = &mut h.state_mut().tabs[0];
+    let reopened = figstudio_fig::Document::from_bytes(&tab.doc.to_bytes().unwrap()).unwrap();
+    let data = &reopened.node(frame).unwrap().data;
+    assert_eq!(data.text("overlayPositionType"), Some("TOP_LEFT"));
+    assert_eq!(
+        data.text("overlayBackgroundInteraction"),
+        Some("CLOSE_ON_CLICK_OUTSIDE")
+    );
+    crate::editor::undo_tab(tab).unwrap();
+    assert_ne!(
+        tab.doc
+            .node(frame)
+            .unwrap()
+            .data
+            .text("overlayBackgroundInteraction"),
+        Some("CLOSE_ON_CLICK_OUTSIDE")
+    );
+    assert_eq!(
+        tab.doc
+            .node(frame)
+            .unwrap()
+            .data
+            .text("overlayPositionType"),
+        Some("TOP_LEFT")
+    );
+}
+
+#[test]
 fn a_frame_starts_a_flow_and_scrolls() {
     let mut h = harness();
     let (_, _, F) = layout(&mut h);

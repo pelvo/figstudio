@@ -775,6 +775,15 @@ pub enum EditOp {
         #[serde(default)]
         behavior: Option<String>,
     },
+    /// Sets overlay placement and outside-click behavior on a destination frame.
+    SetOverlaySettings {
+        #[serde(with = "guid_wire")]
+        target: Guid,
+        #[serde(default)]
+        position: Option<String>,
+        #[serde(default)]
+        close_on_click_outside: Option<bool>,
+    },
     /// Raw escape hatch: sets or unsets arbitrary Kiwi-validated `NodeChange` fields directly.
     PatchRaw {
         #[serde(with = "guid_wire")]
