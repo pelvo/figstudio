@@ -110,6 +110,49 @@ fn a_design_field_binds_and_unbinds_a_variable_in_one_undo_step() {
 }
 
 #[test]
+fn a_fill_style_can_be_created_from_the_selected_layer() {
+    let mut h = harness();
+    let (target, other, _) = layout(&mut h);
+    show_assets(&mut h);
+    assert!(
+        h.query_by_label("Create fill style from selection")
+            .is_none()
+    );
+    h.state_mut().tabs[0].select_all_of(&[target, other]);
+    h.run_steps(3);
+    assert!(
+        h.query_by_label("Create fill style from selection")
+            .is_none()
+    );
+    h.state_mut().tabs[0].select(Some(target));
+    h.run_steps(3);
+    let node = h.state().tabs[0].doc.node(target).unwrap();
+    let original = node.data.get("fillPaints").cloned();
+    assert!(
+        original
+            .as_ref()
+            .is_some_and(|paints| !paints.items().is_empty())
+    );
+    let name = format!("{} Fill", node.name);
+    click(&mut h, "Create fill style from selection");
+    assert!(h.query_by_label(&format!("Apply {name}")).is_some());
+    let tab = &mut h.state_mut().tabs[0];
+    let styles: Vec<_> = tab
+        .doc
+        .nodes
+        .iter()
+        .filter(|n| n.data.text("styleType") == Some("FILL"))
+        .collect();
+    assert_eq!(styles.len(), 1);
+    assert_eq!(styles[0].data.get("fillPaints"), original.as_ref());
+    let id = styles[0].id;
+    let reopened = figstudio_fig::Document::from_bytes(&tab.doc.to_bytes().unwrap()).unwrap();
+    assert!(reopened.node(id).is_some());
+    crate::editor::undo_tab(tab).unwrap();
+    assert!(tab.doc.node(id).is_none());
+}
+
+#[test]
 fn the_assets_tab_places_a_component_and_applies_a_style() {
     let mut h = harness();
     let style = ops(

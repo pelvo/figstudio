@@ -570,3 +570,11 @@ Engine first (E0–E3), then the controls (U1–U8). Stacked on PR #90 (`feat/ed
 - The full Rust 1.99.0 gate passed. In the macOS release app, Light displayed the alias,
   converting it produced the resolved value while Dark stayed unchanged, and one Command-Z
   restored the alias. Save/reopen was covered by the focused test.
+
+### 2026-12-02T062600Z editing-engine-create-styles
+- Assets offers Fill, Text, Effect and Grid style creation for one selected layer when it
+  has the relevant properties. Styles use the layer name and kind; creation is one undo step.
+- The fill control was absent on the baseline. Eight focused component tests and the full
+  Rust 1.99.0 gate passed. The regression checks the copied paints, save/reopen and undo.
+- In the macOS release app, creating a fill style added it to Assets and one Command-Z removed
+  it. Text, effect and grid creation were not separately checked in the native app.
