@@ -609,6 +609,7 @@ pub fn describe_edit_ops_markdown() -> &'static str {
         "- `set_export_settings`: `{ target, settings: [{ format: png|jpg|svg|pdf, scale? | width? | height?, suffix? }] }`\n",
         "- `set_reactions`: `{ target, reactions: [{ trigger: { type: on_click|on_hover|on_press|on_drag|mouse_enter|mouse_leave|mouse_down|mouse_up } | { type: after_timeout, ms }, action: { type: navigate|overlay|swap|scroll_to, to } | { type: back|close } | { type: url, url }, transition?: instant|dissolve|smart_animate|slide_from_left|push_from_right|..., duration? (s), easing?: linear|ease_in|ease_out|ease_in_and_out|... }] }`\n",
         "- `set_flow_start`: `{ frame (top-level), name: \"Flow\" | null }` / `set_scroll_behavior`: `{ target, overflow?: none|horizontal|vertical|both, behavior?: scrolls|fixed|sticky }`\n",
+        "- `set_overlay_settings`: `{ target (frame), position?: center|top_left|top_center|top_right|bottom_left|bottom_center|bottom_right|manual, close_on_click_outside?: bool }`\n",
         "- `patch_raw`: `{ target, set: {...}, unset: [...] }`\n"
     )
 }

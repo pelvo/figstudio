@@ -530,3 +530,14 @@ Engine first (E0–E3), then the controls (U1–U8). Stacked on PR #90 (`feat/ed
   full Rust 1.99.0 gate passed. The test checks saving, reopening and undo.
 - In the macOS release app, Ease in and out appeared after selection, and one Command-Z
   restored Default. The preview's playback of easing was not verified.
+
+### 2026-12-02T000339Z editing-engine-prototype-overlay-settings
+- A destination frame's Prototype section exposes overlay placement and outside-click
+  dismissal. Each control updates only its field and takes one undo step. The shared
+  `set_overlay_settings` operation preserves existing coordinates and incoming reactions.
+- The overlay position control was missing on the baseline. Four engine and eleven
+  prototype UI tests passed, covering invalid edits, coordinate preservation, save/reopen
+  and undo. The full Rust 1.99.0 gate passed.
+- In the macOS release app, the overlay destination showed Top left with dismissal checked.
+  One Command-Z cleared the checkbox and a second restored Center. Manual coordinate editing
+  and overlay playback were outside this check.

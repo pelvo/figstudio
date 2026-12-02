@@ -393,7 +393,8 @@ pub(super) fn compile_component_or_vector_op(
         | EditOp::SetExportSettings { .. }
         | EditOp::SetReactions { .. }
         | EditOp::SetFlowStart { .. }
-        | EditOp::SetScrollBehavior { .. } => {
+        | EditOp::SetScrollBehavior { .. }
+        | EditOp::SetOverlaySettings { .. } => {
             super::compile_proto::compile_proto_op(doc, txn, alloc, op, layout_touched)?;
         }
         EditOp::PatchRaw { target, set, unset } => {
