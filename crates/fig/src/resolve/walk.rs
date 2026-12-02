@@ -1,14 +1,10 @@
 //! Walks an instance's resolved children and looks up one child by its Figma-style id path.
-use std::borrow::Cow;
 use std::collections::HashSet;
-use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use super::types::Kind;
 pub use super::types::{InstancePath, ResolveError};
-use super::{
-    Definitions, NodeTree, Overrides, definitions, definitions_in, property_value, symbol_id,
-};
+use super::{Definitions, Overrides, definitions, property_value, symbol_id};
 use crate::{Document, Guid, Node, Val};
 
 /// One node inside an instance with every override applied.
@@ -75,7 +71,7 @@ pub fn walk_instance(
     let mut overrides = Overrides::new(definitions.clone());
     let mut stack = Vec::new();
     if max_level.is_none_or(|limit| limit >= 1) {
-        enter_in(doc, &mut overrides, &node.data, Vec::new(), 1, &mut stack)?;
+        enter(doc, &mut overrides, &node.data, Vec::new(), 1, &mut stack)?;
     }
     Ok(run(doc, overrides, instance, stack, max_level, max_nodes))
 }
@@ -106,158 +102,81 @@ pub fn walk_path(
 
 fn run(
     doc: &Document,
-    overrides: Overrides,
+    mut overrides: Overrides,
     instance: Guid,
-    stack: Vec<Step>,
+    mut stack: Vec<Step>,
     max_level: Option<usize>,
     max_nodes: usize,
 ) -> Walk {
     let mut walk = Walk::default();
-    let (truncated, skipped_instances) = run_in(
-        doc,
-        overrides,
-        stack,
-        max_level,
-        max_nodes,
-        |child, data, path, level, scale| {
-            let mut guids = vec![instance];
-            guids.extend(path);
-            walk.nodes.push(Resolved {
-                path: InstancePath(guids),
-                node: child.id,
-                data: data.into_owned(),
-                level,
-                scale,
-            });
-            ControlFlow::Continue(())
-        },
-    );
-    walk.truncated = truncated;
-    walk.skipped_instances = skipped_instances;
-    walk
-}
-
-fn run_in(
-    tree: &impl NodeTree,
-    mut overrides: Overrides,
-    mut stack: Vec<Step>,
-    max_level: Option<usize>,
-    max_nodes: usize,
-    mut on_visit: impl FnMut(&Node, Cow<'_, Val>, Vec<Guid>, usize, f64) -> ControlFlow<()>,
-) -> (bool, usize) {
-    let mut visited = 0usize;
-    let mut truncated = false;
-    let mut skipped_instances = 0usize;
     while let Some(step) = stack.pop() {
         #[cfg(test)]
         tests::PEAK.with(|peak| peak.set(peak.get().max(stack.len())));
         match step {
             Step::Leave => overrides.leave(),
             Step::Children(parent, base, level, index) => {
-                if let Some(child) = tree.children(parent).get(index) {
+                if let Some(child) = doc.children(parent).get(index) {
                     stack.push(Step::Children(parent, base.clone(), level, index + 1));
                     stack.push(Step::Visit(*child, base, level));
                 }
             }
             Step::Visit(id, base, level) => {
-                let Some(child) = tree.node(id) else {
+                let Some(child) = doc.node(id) else {
                     continue;
                 };
-                if visited >= max_nodes {
-                    truncated = true;
+                if walk.nodes.len() >= max_nodes {
+                    walk.truncated = true;
                     break;
                 }
-                visited += 1;
                 let mut path = base.clone();
                 path.push(child.override_key());
-                let data = overrides.resolve_in(tree, child, &path);
+                let data = overrides.resolve(doc, child, &path).into_owned();
                 let scale = overrides.scale();
                 let deeper = max_level.is_none_or(|limit| level < limit);
                 if deeper && child.kind == "INSTANCE" {
-                    let entered = enter_in(
-                        tree,
+                    let entered = enter(
+                        doc,
                         &mut overrides,
-                        data.as_ref(),
+                        &data,
                         path.clone(),
                         level + 1,
                         &mut stack,
                     );
-                    skipped_instances += usize::from(entered.is_err());
+                    walk.skipped_instances += usize::from(entered.is_err());
                 } else if deeper {
                     stack.push(Step::Children(id, base, level + 1, 0));
                 }
-                if on_visit(child, data, path, level, scale).is_break() {
-                    break;
-                }
+                let mut guids = vec![instance];
+                guids.extend(path);
+                walk.nodes.push(Resolved {
+                    path: InstancePath(guids),
+                    node: id,
+                    data,
+                    level,
+                    scale,
+                });
             }
         }
     }
-    (truncated, skipped_instances)
+    walk
 }
 
-/// Checks whether any surviving instance (walking through the exact same override, property, and
-/// swap traversal as [`walk_instance`]) or surviving `componentPropDefs` default still references
-/// a deleted node. Returns `(surviving_node_id, surviving_kind, deleted_symbol_id)`.
+/// Checks whether any surviving node stores a reference to a deleted component in its direct
+/// `symbolID` / `overriddenSymbolID`, nested `symbolOverrides` / `derivedSymbolData`,
+/// `componentPropAssignments`, or `componentPropDefs` defaults. Inspecting stored references
+/// directly covers both active swaps and stored assignments masked by an explicit swap without
+/// relying on a node-limited instance traversal.
 pub(crate) fn find_deleted_symbol_reference(
-    tree: &impl NodeTree,
+    nodes: &[Node],
     deleted_ids: &HashSet<Guid>,
     deleted_symbols: &HashSet<Guid>,
 ) -> Option<(Guid, String, Guid)> {
-    let direct_symbol_ref = |base: &Val, resolved: &Val| -> Option<Guid> {
-        if let Some(sym) = symbol_id(resolved)
-            && deleted_ids.contains(&sym)
-        {
-            return Some(sym);
-        }
-        if let Some(sym) = base
-            .path(&["symbolData", "symbolID"])
-            .and_then(Val::as_guid)
-            && deleted_ids.contains(&sym)
-        {
-            return Some(sym);
-        }
-        None
-    };
-
-    if !deleted_ids.is_empty() && tree.nodes().iter().any(|n| n.kind == "INSTANCE") {
-        let defs = Arc::new(definitions_in(tree));
-        for inst in tree.nodes() {
-            if inst.kind != "INSTANCE" {
-                continue;
-            }
-            if let Some(sym) = direct_symbol_ref(&inst.data, &inst.data) {
-                return Some((inst.id, inst.kind.clone(), sym));
-            }
-            let mut overrides = Overrides::new(defs.clone());
-            let mut stack = Vec::new();
-            if enter_in(tree, &mut overrides, &inst.data, Vec::new(), 1, &mut stack).is_err() {
-                continue;
-            }
-            let mut hit = None;
-            run_in(
-                tree,
-                overrides,
-                stack,
-                None,
-                MAX_RESOLVED_NODES,
-                |child, data, _path, _level, _scale| {
-                    if child.kind == "INSTANCE"
-                        && let Some(sym) = direct_symbol_ref(&child.data, data.as_ref())
-                    {
-                        hit = Some(sym);
-                        return ControlFlow::Break(());
-                    }
-                    ControlFlow::Continue(())
-                },
-            );
-            if let Some(sym) = hit {
-                return Some((inst.id, inst.kind.clone(), sym));
-            }
-        }
+    if deleted_ids.is_empty() && deleted_symbols.is_empty() {
+        return None;
     }
-
-    if !deleted_symbols.is_empty() {
-        for node in tree.nodes() {
+    let mut stack: Vec<&Val> = Vec::new();
+    for node in nodes {
+        if !deleted_symbols.is_empty() {
             for def in node
                 .data
                 .get("componentPropDefs")
@@ -271,34 +190,77 @@ pub(crate) fn find_deleted_symbol_reference(
                 }
             }
         }
+        if node.kind != "INSTANCE" {
+            continue;
+        }
+        stack.clear();
+        stack.push(&node.data);
+        while let Some(val) = stack.pop() {
+            if let Some(sym) = val.get("overriddenSymbolID").and_then(Val::as_guid)
+                && deleted_ids.contains(&sym)
+            {
+                return Some((node.id, node.kind.clone(), sym));
+            }
+            if let Some(sym) = val.path(&["symbolData", "symbolID"]).and_then(Val::as_guid)
+                && deleted_ids.contains(&sym)
+            {
+                return Some((node.id, node.kind.clone(), sym));
+            }
+            if !deleted_symbols.is_empty() {
+                for assign in val
+                    .get("componentPropAssignments")
+                    .map(Val::items)
+                    .unwrap_or_default()
+                {
+                    if let Some(sym) = property_value(assign, "value").and_then(|v| v.as_guid())
+                        && deleted_symbols.contains(&sym)
+                    {
+                        return Some((node.id, node.kind.clone(), sym));
+                    }
+                }
+            }
+            for ov in val
+                .path(&["symbolData", "symbolOverrides"])
+                .map(Val::items)
+                .unwrap_or_default()
+            {
+                stack.push(ov);
+            }
+            for ov in val
+                .get("derivedSymbolData")
+                .map(Val::items)
+                .unwrap_or_default()
+            {
+                stack.push(ov);
+            }
+        }
     }
-
     None
 }
 
 /// Enters the instance with resolved `data` at override path `base` and queues its children.
-fn enter_in(
-    tree: &impl NodeTree,
+fn enter(
+    doc: &Document,
     overrides: &mut Overrides,
     data: &Val,
     base: Vec<Guid>,
     level: usize,
     stack: &mut Vec<Step>,
 ) -> Result<(), ResolveError> {
-    let symbol = enter_symbol_in(tree, overrides, data, &base)?;
+    let symbol = enter_symbol(doc, overrides, data, &base)?;
     stack.push(Step::Leave);
     stack.push(Step::Children(symbol.id, base, level, 0));
     Ok(())
 }
 
-fn enter_symbol_in<'d>(
-    tree: &'d impl NodeTree,
+fn enter_symbol<'d>(
+    doc: &'d Document,
     overrides: &mut Overrides,
     data: &Val,
     base: &[Guid],
 ) -> Result<&'d Node, ResolveError> {
     let symbol = symbol_id(data)
-        .and_then(|id| tree.node(id))
+        .and_then(|id| doc.node(id))
         .ok_or_else(|| ResolveError::new(Kind::MissingComponent))?;
     if !overrides.can_enter(symbol.id) {
         return Err(ResolveError::new(Kind::TooDeep));
@@ -364,7 +326,7 @@ fn descend<'d>(
         if node.kind != "INSTANCE" {
             return Err(ResolveError::new(Kind::UnknownPath));
         }
-        let symbol = enter_symbol_in(doc, overrides, &data, &path.keys()[..index])?;
+        let symbol = enter_symbol(doc, overrides, &data, &path.keys()[..index])?;
         let trail =
             find_key(doc, symbol.id, *key).ok_or_else(|| ResolveError::new(Kind::UnknownPath))?;
         node = trail

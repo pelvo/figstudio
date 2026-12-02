@@ -18,36 +18,26 @@ mod types;
 mod walk;
 
 pub use properties::{Definitions, definitions};
-pub(crate) use properties::{definitions_in, property_value};
+pub(crate) use properties::{PropertyOrigin, bindings, property_value};
 pub use scale::{STROKE_LENGTHS, scale_inherited, uniform_scale};
 pub use swap::inherit_swapped;
-pub(crate) use swap::{SHAPE_GEOMETRY, SWAP_INHERITED, inherit_swapped_in, swap_inherited_patch};
+pub(crate) use swap::{SHAPE_GEOMETRY, SWAP_INHERITED, swap_inherited_patch};
 pub use walk::{
     InstancePath, MAX_RESOLVED_NODES, ResolveError, Resolved, Walk, resolve_instance, resolve_path,
     resolve_path_with, tree_path, tree_path_with, walk_instance, walk_path,
 };
 pub(crate) use walk::{find_deleted_symbol_reference, find_override_child};
 
-/// Read-only view of a node tree shared by [`Document`] and staged transaction validation so the
-/// resolver's traversal runs identically on both without cloning a `Document`.
-pub(crate) trait NodeTree {
-    fn nodes(&self) -> &[Node];
-    fn node(&self, id: Guid) -> Option<&Node>;
-    fn children(&self, id: Guid) -> &[Guid];
-}
-
-impl NodeTree for Document {
-    fn nodes(&self) -> &[Node] {
-        &self.nodes
-    }
-
-    fn node(&self, id: Guid) -> Option<&Node> {
-        Document::node(self, id)
-    }
-
-    fn children(&self, id: Guid) -> &[Guid] {
-        Document::children(self, id)
-    }
+/// Where the resolved [`symbol_id`] of an instance node came from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SymbolOrigin {
+    /// Supplied by an override patch in `symbolOverrides` (`derived = false`) or
+    /// `derivedSymbolData` (`derived = true`) at `owner_depth`.
+    Patch { owner_depth: usize, derived: bool },
+    /// Supplied by an `OVERRIDDEN_SYMBOL_ID` component property in the innermost scope.
+    Property(PropertyOrigin),
+    /// Supplied by the node's own `overriddenSymbolID` or `symbolData.symbolID`.
+    Base,
 }
 
 /// Instances nested deeper than this are not expanded. Guards against cycles and exponential
@@ -216,19 +206,65 @@ impl Overrides {
         self.properties.patch(data)
     }
 
+    /// Identifies which layer supplied the winning [`symbol_id`] of `node` at `path`, following
+    /// the exact merge precedence of [`Self::resolve`].
+    pub(crate) fn symbol_origin(&self, node: &Node, path: &[Guid]) -> Option<SymbolOrigin> {
+        let matches = self.matches(path);
+        if let Some(p) = matches
+            .iter()
+            .rev()
+            .find(|p| p.data.get("overriddenSymbolID").is_some())
+        {
+            if p.data
+                .get("overriddenSymbolID")
+                .and_then(Val::as_guid)
+                .is_some()
+            {
+                return Some(SymbolOrigin::Patch {
+                    owner_depth: p.owner_depth,
+                    derived: p.derived,
+                });
+            }
+        } else if let Some((val, origin)) = self
+            .properties
+            .field_origin(&node.data, "overriddenSymbolID")
+        {
+            if val.as_guid().is_some() {
+                return Some(SymbolOrigin::Property(origin));
+            }
+        } else if node
+            .data
+            .get("overriddenSymbolID")
+            .and_then(Val::as_guid)
+            .is_some()
+        {
+            return Some(SymbolOrigin::Base);
+        }
+
+        if let Some(p) = matches
+            .iter()
+            .rev()
+            .find(|p| p.data.path(&["symbolData", "symbolID"]).is_some())
+        {
+            return p
+                .data
+                .path(&["symbolData", "symbolID"])
+                .and_then(Val::as_guid)
+                .map(|_| SymbolOrigin::Patch {
+                    owner_depth: p.owner_depth,
+                    derived: p.derived,
+                });
+        }
+        node.data
+            .path(&["symbolData", "symbolID"])
+            .and_then(Val::as_guid)
+            .map(|_| SymbolOrigin::Base)
+    }
+
     /// The node's data after overrides, uniform scale ([`scale_inherited`]) and swaps,
     /// borrowed when nothing applies. This is the renderer's merge without its constraint and
     /// glyph-freshness corrections.
     pub fn resolve<'n>(&self, doc: &Document, node: &'n Node, path: &[Guid]) -> Cow<'n, Val> {
-        self.resolve_in(doc, node, path)
-    }
-
-    pub(crate) fn resolve_in<'n>(
-        &self,
-        tree: &impl NodeTree,
-        node: &'n Node,
-        path: &[Guid],
-    ) -> Cow<'n, Val> {
         let matches = self.matches(path);
         let property_patch = self.property_patch(&node.data);
         if matches.is_empty()
@@ -240,7 +276,7 @@ impl Overrides {
         }
         let mut data = merge(&node.data, &property_patch, &matches, |_, _| {});
         scale_inherited(&mut data, |field| self.outer_scale(&matches, field));
-        inherit_swapped_in(tree, &node.data, &mut data);
+        inherit_swapped(doc, &node.data, &mut data);
         Cow::Owned(data)
     }
 }

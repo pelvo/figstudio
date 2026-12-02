@@ -2,7 +2,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use super::NodeTree;
 use crate::{Document, Guid, Node, Obj, Val};
 
 /// Property definitions by id across the whole document; built once per document.
@@ -10,12 +9,8 @@ pub type Definitions = HashMap<Guid, Val>;
 
 /// Every `componentPropDefs` entry in `doc`, by id.
 pub fn definitions(doc: &Document) -> Definitions {
-    definitions_in(doc)
-}
-
-pub(crate) fn definitions_in(tree: &impl NodeTree) -> Definitions {
     let mut definitions = HashMap::new();
-    for node in tree.nodes() {
+    for node in &doc.nodes {
         for def in node
             .data
             .get("componentPropDefs")
@@ -30,10 +25,20 @@ pub(crate) fn definitions_in(tree: &impl NodeTree) -> Definitions {
     definitions
 }
 
+/// Where a component-property value in the innermost scope came from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PropertyOrigin {
+    /// Supplied by an explicit `componentPropAssignments` entry for `def_id`.
+    Assignment { def_id: Guid },
+    /// Supplied by a `componentPropDefs` default via `parentPropDefId` chain
+    /// `[def_id, ..., leaf_def_id]`.
+    Default { chain: Vec<Guid> },
+}
+
 #[derive(Debug)]
 pub(crate) struct Properties {
     definitions: Arc<Definitions>,
-    scopes: Vec<HashMap<Guid, Val>>,
+    scopes: Vec<HashMap<Guid, (Val, bool)>>,
 }
 
 impl Properties {
@@ -44,15 +49,23 @@ impl Properties {
         }
     }
 
-    fn default_value(&self, id: Guid, depth: usize) -> Option<Val> {
-        if depth >= 24 {
-            return None;
+    fn default_value_chain(&self, id: Guid) -> Option<(Val, Vec<Guid>)> {
+        let mut cur = id;
+        let mut chain = Vec::new();
+        while chain.len() < 24 {
+            let def = self.definitions.get(&cur)?;
+            chain.push(cur);
+            if let Some(parent) = def.get("parentPropDefId").and_then(Val::as_guid) {
+                cur = parent;
+                continue;
+            }
+            return property_value(def, "initialValue").map(|v| (v, chain));
         }
-        let def = self.definitions.get(&id)?;
-        if let Some(parent) = def.get("parentPropDefId").and_then(Val::as_guid) {
-            return self.default_value(parent, depth + 1);
-        }
-        property_value(def, "initialValue")
+        None
+    }
+
+    fn default_value(&self, id: Guid) -> Option<Val> {
+        self.default_value_chain(id).map(|(v, _)| v)
     }
 
     pub fn push(&mut self, symbol: &Node, data: &Val) {
@@ -64,9 +77,9 @@ impl Properties {
             .unwrap_or_default()
         {
             if let Some(id) = def.get("id").and_then(Val::as_guid)
-                && let Some(value) = self.default_value(id, 0)
+                && let Some(value) = self.default_value(id)
             {
-                scope.insert(id, value);
+                scope.insert(id, (value, false));
             }
         }
         for assignment in data
@@ -77,7 +90,7 @@ impl Properties {
             if let Some(id) = assignment.get("defID").and_then(Val::as_guid)
                 && let Some(value) = property_value(assignment, "value")
             {
-                scope.insert(id, value);
+                scope.insert(id, (value, true));
             }
         }
         self.scopes.push(scope);
@@ -93,18 +106,32 @@ impl Properties {
             return patch;
         };
         for (field, id) in bindings(data) {
-            if let Some(value) = scope.get(&id) {
+            if let Some((value, _)) = scope.get(&id) {
                 patch.set(field, value.clone());
             }
         }
         patch
+    }
+
+    pub fn field_origin(&self, data: &Val, target_field: &str) -> Option<(Val, PropertyOrigin)> {
+        let scope = self.scopes.last()?;
+        let id = bindings(data)
+            .into_iter()
+            .find_map(|(field, id)| (field == target_field).then_some(id))?;
+        let (value, from_assignment) = scope.get(&id)?;
+        if *from_assignment {
+            Some((value.clone(), PropertyOrigin::Assignment { def_id: id }))
+        } else {
+            let (default_val, chain) = self.default_value_chain(id)?;
+            Some((default_val, PropertyOrigin::Default { chain }))
+        }
     }
 }
 
 /// The property each node field is bound to. Figma keeps the binding in both the legacy
 /// `componentPropRefs` and `parameterConsumptionMap`; the legacy copy can be stale (a
 /// duplicated layer rebound to another property), so the map wins per field.
-fn bindings(data: &Val) -> Vec<(&'static str, Guid)> {
+pub(crate) fn bindings(data: &Val) -> Vec<(&'static str, Guid)> {
     let mut bindings: Vec<(&'static str, Guid)> = Vec::new();
     let mut bind = |field: Option<&str>, id: Option<Guid>| {
         let field = match field {

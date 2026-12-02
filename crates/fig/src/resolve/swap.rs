@@ -1,5 +1,4 @@
 //! Instance swaps: fields the instance only copied from its old component follow the new one.
-use super::NodeTree;
 use crate::{Document, Guid, Obj, Val};
 
 /// Fields an instance takes from its main component unless they are overridden.
@@ -105,10 +104,6 @@ pub(crate) fn swap_inherited_patch(
 /// instance itself or set by an override, are the user's overrides and stay. Stored geometry
 /// built for the old shape is dropped when the shape changed, so the base shape is drawn.
 pub fn inherit_swapped(doc: &Document, base: &Val, data: &mut Val) {
-    inherit_swapped_in(doc, base, data);
-}
-
-pub(crate) fn inherit_swapped_in(tree: &impl NodeTree, base: &Val, data: &mut Val) {
     let new = data.get("overriddenSymbolID").and_then(Val::as_guid);
     let old = base
         .path(&["symbolData", "symbolID"])
@@ -119,7 +114,7 @@ pub(crate) fn inherit_swapped_in(tree: &impl NodeTree, base: &Val, data: &mut Va
     if new == old {
         return;
     }
-    let (Some(new), Some(old)) = (tree.node(new), tree.node(old)) else {
+    let (Some(new), Some(old)) = (doc.node(new), doc.node(old)) else {
         return;
     };
     let mut shape_changed = false;
