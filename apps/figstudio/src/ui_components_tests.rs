@@ -153,6 +153,73 @@ fn a_fill_style_can_be_created_from_the_selected_layer() {
 }
 
 #[test]
+fn style_previews_show_stored_text_effect_and_grid_settings() {
+    use figstudio_fig::edit::{EffectSpec, GridSpec, StyleKind};
+
+    let mut h = harness();
+    let (_, _, frame) = layout(&mut h);
+    let page = h.state().tabs[0].page;
+    let text = ops(
+        &mut h,
+        &[EditOp::CreateText {
+            id: None,
+            parent: page,
+            x: 0.0,
+            y: 0.0,
+            characters: "Sample".into(),
+            font_family: "Inter".into(),
+            font_style: "Regular".into(),
+            font_size: 24.0,
+            fill_hex: "#000000".into(),
+        }],
+    )[0];
+    ops(
+        &mut h,
+        &[
+            EditOp::CreateStyle {
+                kind: StyleKind::Text,
+                name: "Heading".into(),
+                from_node: Some(text),
+                paints: None,
+                effects: None,
+            },
+            EditOp::CreateStyle {
+                kind: StyleKind::Effect,
+                name: "Soft focus".into(),
+                from_node: None,
+                paints: None,
+                effects: Some(vec![EffectSpec::LayerBlur {
+                    radius: 6.0,
+                    visible: None,
+                }]),
+            },
+            EditOp::SetLayoutGrids {
+                target: frame,
+                grids: vec![GridSpec::Grid {
+                    size: 8.0,
+                    hex: None,
+                    visible: None,
+                }],
+            },
+            EditOp::CreateStyle {
+                kind: StyleKind::Grid,
+                name: "Spacing grid".into(),
+                from_node: Some(frame),
+                paints: None,
+                effects: None,
+            },
+        ],
+    );
+    show_assets(&mut h);
+    assert!(
+        h.query_by_label("Inter Regular · 24").is_some(),
+        "text style preview shows its type and size"
+    );
+    assert!(h.query_by_label("Layer blur · 6 px").is_some());
+    assert!(h.query_by_label("Square grid · 8 px").is_some());
+}
+
+#[test]
 fn the_assets_tab_places_a_component_and_applies_a_style() {
     let mut h = harness();
     let style = ops(

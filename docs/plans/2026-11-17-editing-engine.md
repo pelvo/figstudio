@@ -578,3 +578,11 @@ Engine first (E0–E3), then the controls (U1–U8). Stacked on PR #90 (`feat/ed
   Rust 1.99.0 gate passed. The regression checks the copied paints, save/reopen and undo.
 - In the macOS release app, creating a fill style added it to Assets and one Command-Z removed
   it. Text, effect and grid creation were not separately checked in the native app.
+
+### 2026-12-02T064224Z editing-engine-style-previews
+- Assets shows stored text font and size, the first effect and radius, or grid pattern and
+  size/count below each style; additional entries are counted. Apply controls remain available.
+- The text preview was missing on the baseline. All nine focused component tests and the
+  full Rust 1.99.0 gate passed. The test covers text, blur and square-grid summaries.
+- The macOS release app displayed all three summaries in the Assets list. The preview describes
+  stored settings; it does not render a sample of the actual font, effect or grid.

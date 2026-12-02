@@ -7,7 +7,7 @@ use std::sync::Arc;
 use egui::{Color32, Id, Pos2, RichText, Sense, Ui, vec2};
 use figstudio_fig::edit::variables::{VarType, VarValue};
 use figstudio_fig::edit::{EditOp, StyleKind as EditStyleKind};
-use figstudio_fig::tokens::{StyleKind, Tokens};
+use figstudio_fig::tokens::{Style, StyleKind, Tokens};
 use figstudio_fig::{Guid, Val};
 
 use crate::editor::apply_tab_ops;
@@ -31,6 +31,7 @@ struct StyleRow {
     /// The slot it binds: `fill`, `text`, `effect` or `grid`.
     slot: &'static str,
     swatch: Option<Color32>,
+    preview: Option<String>,
 }
 
 #[derive(Clone)]
@@ -116,6 +117,7 @@ fn build(tab: &Tab, doc_id: u64, revision: u64) -> Index {
                 name: s.name.clone(),
                 slot,
                 swatch,
+                preview: style_preview(s),
             })
         })
         .collect();
@@ -165,6 +167,72 @@ fn build(tab: &Tab, doc_id: u64, revision: u64) -> Index {
         components: crate::editor::local_components(doc),
         styles,
         collections,
+    }
+}
+
+fn style_preview(style: &Style) -> Option<String> {
+    let summarize = |items: &[Val], describe: fn(&Val) -> String| {
+        let (first, rest) = items.split_first()?;
+        let label = describe(first);
+        Some(if rest.is_empty() {
+            label
+        } else {
+            format!("{label} +{}", rest.len())
+        })
+    };
+    match style.kind {
+        StyleKind::Text => {
+            let font = style.data.get("fontName");
+            let family = font
+                .and_then(|v| v.text("family"))
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Text");
+            let mut label = family.to_owned();
+            if let Some(face) = font.and_then(|v| v.text("style")).filter(|s| !s.is_empty()) {
+                label.push(' ');
+                label.push_str(face);
+            }
+            if let Some(size) = style
+                .data
+                .num("fontSize")
+                .filter(|v| v.is_finite() && *v > 0.0)
+            {
+                label.push_str(&format!(" · {size}"));
+            }
+            Some(label)
+        }
+        StyleKind::Effect => summarize(style.effects.as_ref()?.items(), |effect| {
+            let kind = match effect.text("type") {
+                Some("DROP_SHADOW") => "Drop shadow",
+                Some("INNER_SHADOW") => "Inner shadow",
+                Some("FOREGROUND_BLUR") => "Layer blur",
+                Some("BACKGROUND_BLUR") => "Background blur",
+                _ => "Effect",
+            };
+            effect
+                .num("radius")
+                .filter(|v| v.is_finite())
+                .map_or_else(|| kind.to_owned(), |radius| format!("{kind} · {radius} px"))
+        }),
+        StyleKind::Grid => summarize(style.grids.as_ref()?.items(), |grid| {
+            match (grid.text("pattern"), grid.text("axis")) {
+                (Some("GRID"), _) => grid
+                    .num("sectionSize")
+                    .filter(|v| v.is_finite())
+                    .map_or_else(
+                        || "Square grid".into(),
+                        |size| format!("Square grid · {size} px"),
+                    ),
+                (Some("STRIPES"), Some(axis @ ("X" | "Y"))) => {
+                    let kind = if axis == "X" { "Columns" } else { "Rows" };
+                    grid.num("numSections")
+                        .filter(|v| v.is_finite())
+                        .map_or_else(|| kind.into(), |count| format!("{kind} · {count}"))
+                }
+                _ => "Layout grid".into(),
+            }
+        }),
+        _ => None,
     }
 }
 
@@ -380,6 +448,13 @@ fn style_row(ui: &mut Ui, tab: &mut Tab, s: &StyleRow) {
             ui.add(egui::Label::new(&s.name).sense(Sense::click()).truncate())
         })
         .inner;
+    if let Some(preview) = &s.preview {
+        ui.horizontal(|ui| {
+            ui.add_space(20.0);
+            ui.add(egui::Label::new(RichText::new(preview).small().color(p.text_dim)).truncate())
+                .on_hover_text(preview);
+        });
+    }
     let what = if s.slot == "fill" {
         "Click: fill · Shift-click: stroke"
     } else {
