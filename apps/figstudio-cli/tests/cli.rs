@@ -625,3 +625,73 @@ fn clip_decode_preserves_existing_output_when_write_fails() {
         "failed clip decode must clean up staged temp files: {leftovers:?}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn clip_decode_creates_owner_only_output_and_preserves_existing_permissions() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = TempDir::new();
+    let doc = Document::open(FIXTURE).unwrap();
+    let page = doc.pages[0];
+    let node = doc.children(page)[0];
+
+    let html_path = dir.file("valid.html");
+    assert_success(cli(&[
+        "clip",
+        FIXTURE,
+        "--node",
+        &node.to_string(),
+        "-o",
+        html_path.to_str().unwrap(),
+    ]));
+
+    // 1. Under a permissive umask (022), newly decoded clipboard output must still be created
+    // with owner-only mode 0600 (proving the staging file itself is opened with mode 0600).
+    let fresh_fig = dir.file("fresh.fig");
+    let output = Command::new("sh")
+        .args([
+            "-c",
+            "umask 022; exec \"$@\"",
+            "--",
+            env!("CARGO_BIN_EXE_figstudio-cli"),
+            "clip",
+            html_path.to_str().unwrap(),
+            "-o",
+            fresh_fig.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_success(output);
+    let fresh_mode = fs::metadata(&fresh_fig).unwrap().permissions().mode() & 0o777;
+    assert_eq!(
+        fresh_mode, 0o600,
+        "staged clipboard decode must be created with owner-only mode 0600, got {:04o}",
+        fresh_mode
+    );
+
+    // 2. Overwriting an existing file preserves its permissions (0640 and 0600).
+    let group_fig = dir.file("group.fig");
+    fs::write(&group_fig, b"old").unwrap();
+    fs::set_permissions(&group_fig, fs::Permissions::from_mode(0o640)).unwrap();
+    assert_success(cli(&[
+        "clip",
+        html_path.to_str().unwrap(),
+        "-o",
+        group_fig.to_str().unwrap(),
+    ]));
+    let group_mode = fs::metadata(&group_fig).unwrap().permissions().mode() & 0o777;
+    assert_eq!(group_mode, 0o640);
+
+    let private_fig = dir.file("private.fig");
+    fs::write(&private_fig, b"old").unwrap();
+    fs::set_permissions(&private_fig, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_success(cli(&[
+        "clip",
+        html_path.to_str().unwrap(),
+        "-o",
+        private_fig.to_str().unwrap(),
+    ]));
+    let private_mode = fs::metadata(&private_fig).unwrap().permissions().mode() & 0o777;
+    assert_eq!(private_mode, 0o600);
+}

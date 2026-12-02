@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 
-use crate::clipboard::paste_kiwi_into_with;
+use crate::clipboard::duplicate_subtree_in_doc;
 use crate::edit::geometry::{
     CreateShapeParams, create_shape_node, matrix_2x3, resize_node_with_constraints,
     rotate_transform,
@@ -152,16 +152,10 @@ pub(super) fn compile_single_op(
         EditOp::DuplicateNode { target, dx, dy } => {
             require_finite_f32(*dx, "duplicate dx")?;
             require_finite_f32(*dy, "duplicate dy")?;
-            let Some(orig) = doc.node(*target) else {
-                return Err(FigError::malformed(format!("missing node {target}")));
-            };
-            let parent = orig
-                .parent
-                .ok_or_else(|| FigError::malformed("cannot duplicate root node"))?;
-            let kiwi = crate::clipboard::encode_subset_kiwi(doc, &[*target], 0, "dup")?;
-            let (paste_txn, roots) = paste_kiwi_into_with(doc, &kiwi, parent, (*dx, *dy), alloc)?;
-            created_ids.extend_from_slice(&roots);
-            merge_step_into_batch(txn, paste_txn);
+            let (dup_txn, new_root, parent) =
+                duplicate_subtree_in_doc(doc, *target, (*dx, *dy), alloc)?;
+            created_ids.push(new_root);
+            merge_step_into_batch(txn, dup_txn);
             layout_touched.push(parent);
         }
         EditOp::Rename { target, name } => {

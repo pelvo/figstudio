@@ -70,6 +70,9 @@ fn compute_auto_layout_inner(
     let mut touched_order = Vec::new();
     for root in &roots {
         let preorder = subtree_preorder(doc, *root);
+        for &id in &preorder {
+            validate_grid_support(doc, id)?;
+        }
         let wrapped_hug: Vec<(Guid, AxisMode)> = preorder
             .iter()
             .copied()
@@ -178,8 +181,9 @@ pub fn append_auto_layout_patches(
 /// Auto-Layout computes a size change on a `BOOLEAN_OPERATION` child whose derived geometry
 /// cannot yet be rescaled, encounters an unsupported `BASELINE` alignment (non-horizontal
 /// stack, a `TEXT` flow child without stored `derivedTextData.baselines`, or a baseline-aligned
-/// `TEXT` child whose size would change and clear `derivedTextData`), or fails to converge a
-/// nested `WRAP` fixed-point solve.
+/// `TEXT` child whose size would change and clear `derivedTextData`), encounters a `GRID`
+/// container with explicit tracks, sizing, anchors, spans, alignment, or reflow fields, or fails
+/// to converge a nested `WRAP` fixed-point solve.
 pub fn try_append_auto_layout_patches(
     doc: &Document,
     scope_root: Option<Guid>,
@@ -462,6 +466,78 @@ fn child_baseline_offset(doc: &Document, id: Guid, height: f64) -> f64 {
         .filter(|n| n.kind == "TEXT")
         .and_then(|n| text_baseline_offset(&n.data))
         .unwrap_or(height)
+}
+
+fn has_non_empty_entries(data: &Val, field: &str) -> bool {
+    data.path(&[field, "entries"])
+        .is_some_and(|e| !e.items().is_empty())
+}
+
+fn validate_grid_support(doc: &Document, id: Guid) -> Result<(), FigError> {
+    let Some(node) = doc.node(id) else {
+        return Ok(());
+    };
+    if matches!(node.kind.as_str(), "INSTANCE" | "BOOLEAN_OPERATION") {
+        return Ok(());
+    }
+    if stack_mode(&node.data) != Some(AxisMode::Grid) {
+        return Ok(());
+    }
+    for field in [
+        "gridColumns",
+        "gridRows",
+        "gridColumnsSizing",
+        "gridRowsSizing",
+    ] {
+        if has_non_empty_entries(&node.data, field) {
+            return Err(FigError::malformed(format!(
+                "cannot solve GRID Auto-Layout on container {id}: explicit {field} tracks or sizing are not supported"
+            )));
+        }
+    }
+    if node
+        .data
+        .text("gridAutoTracks")
+        .is_some_and(|v| v != "NONE")
+    {
+        return Err(FigError::malformed(format!(
+            "cannot solve GRID Auto-Layout on container {id}: explicit gridAutoTracks is not supported"
+        )));
+    }
+    if node.data.flag("gridReflowEnabled") == Some(true) {
+        return Err(FigError::malformed(format!(
+            "cannot solve GRID Auto-Layout on container {id}: gridReflowEnabled is not supported"
+        )));
+    }
+    for cid in flow_children(doc, id) {
+        let Some(cn) = doc.node(cid) else { continue };
+        let has_anchor =
+            cn.data.get("gridColumnAnchor").is_some() || cn.data.get("gridRowAnchor").is_some();
+        let has_span = cn
+            .data
+            .get("gridColumnSpan")
+            .and_then(Val::as_u32)
+            .is_some_and(|s| s != 1)
+            || cn
+                .data
+                .get("gridRowSpan")
+                .and_then(Val::as_u32)
+                .is_some_and(|s| s != 1);
+        let has_align = cn
+            .data
+            .text("gridChildHorizontalAlign")
+            .is_some_and(|a| a != "AUTO")
+            || cn
+                .data
+                .text("gridChildVerticalAlign")
+                .is_some_and(|a| a != "AUTO");
+        if has_anchor || has_span || has_align {
+            return Err(FigError::malformed(format!(
+                "cannot solve GRID Auto-Layout on container {id}: child {cid} uses explicit grid anchors, spans, or alignment"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn validate_baseline_support(

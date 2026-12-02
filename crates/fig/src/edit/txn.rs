@@ -393,7 +393,9 @@ impl Document {
         let mut staged_index = self.index.clone();
         let mut hierarchy_touched: HashSet<Guid> = HashSet::new();
         let mut parent_touched: HashSet<Guid> = HashSet::new();
+        let mut type_touched: HashSet<Guid> = HashSet::new();
         let mut deleted_ids: HashSet<Guid> = HashSet::new();
+        let mut deleted_symbols: HashSet<Guid> = HashSet::new();
         let mut dirty = Dirty::default();
         let mut inv_patches: Vec<(Guid, NodePatch)> = Vec::with_capacity(txn.patches.len());
 
@@ -463,7 +465,9 @@ impl Document {
                     if touched_keys.contains("parentIndex") {
                         parent_touched.insert(*id);
                         hierarchy_touched.insert(*id);
-                    } else if touched_keys.contains("type") {
+                    }
+                    if touched_keys.contains("type") {
+                        type_touched.insert(*id);
                         hierarchy_touched.insert(*id);
                     }
                     *node = rebuilt;
@@ -497,6 +501,9 @@ impl Document {
                     let idx = staged_index[id];
                     let removed = staged_nodes.remove(idx);
                     deleted_ids.insert(*id);
+                    if removed.kind == "SYMBOL" {
+                        deleted_symbols.insert(*id);
+                    }
                     rebuild_index(&staged_nodes, &mut staged_index);
                     inv_patches.push((
                         *id,
@@ -517,7 +524,9 @@ impl Document {
                 &staged_index,
                 &hierarchy_touched,
                 &parent_touched,
+                &type_touched,
                 &deleted_ids,
+                &deleted_symbols,
             )?;
         }
 
@@ -590,22 +599,119 @@ impl Document {
     }
 }
 
+fn cannot_draw_structural_children(kind: &str) -> bool {
+    matches!(kind, "TEXT" | "INSTANCE" | "CONNECTOR")
+}
+
+fn is_deleted_guid(id: Guid, index: &HashMap<Guid, usize>, deleted_ids: &HashSet<Guid>) -> bool {
+    deleted_ids.contains(&id) && !index.contains_key(&id)
+}
+
+fn prop_value_symbol_guid(entry: &Val, key: &str) -> Option<Guid> {
+    let value = entry
+        .path(&["varValue", "value"])
+        .or_else(|| entry.get(key))?;
+    value
+        .path(&["symbolIdValue", "guid"])
+        .and_then(Val::as_guid)
+        .or_else(|| value.get("guidValue").and_then(Val::as_guid))
+}
+
+fn deleted_symbol_reference(
+    node: &Node,
+    index: &HashMap<Guid, usize>,
+    deleted_ids: &HashSet<Guid>,
+    deleted_symbols: &HashSet<Guid>,
+) -> Option<Guid> {
+    if node.kind == "INSTANCE" {
+        if let Some(sym) = node.data.get("overriddenSymbolID").and_then(Val::as_guid)
+            && is_deleted_guid(sym, index, deleted_ids)
+        {
+            return Some(sym);
+        }
+        if let Some(sym) = node
+            .data
+            .path(&["symbolData", "symbolID"])
+            .and_then(Val::as_guid)
+            && is_deleted_guid(sym, index, deleted_ids)
+        {
+            return Some(sym);
+        }
+        for ov in node
+            .data
+            .path(&["symbolData", "symbolOverrides"])
+            .map(Val::items)
+            .unwrap_or_default()
+        {
+            for sym in [
+                ov.get("overriddenSymbolID").and_then(Val::as_guid),
+                ov.path(&["symbolData", "symbolID"]).and_then(Val::as_guid),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if is_deleted_guid(sym, index, deleted_ids) {
+                    return Some(sym);
+                }
+            }
+        }
+        if !deleted_symbols.is_empty() {
+            for assign in node
+                .data
+                .get("componentPropAssignments")
+                .map(Val::items)
+                .unwrap_or_default()
+            {
+                if let Some(sym) = prop_value_symbol_guid(assign, "value")
+                    && is_deleted_guid(sym, index, deleted_symbols)
+                {
+                    return Some(sym);
+                }
+            }
+        }
+    }
+    if !deleted_symbols.is_empty() {
+        for def in node
+            .data
+            .get("componentPropDefs")
+            .map(Val::items)
+            .unwrap_or_default()
+        {
+            if let Some(sym) = prop_value_symbol_guid(def, "initialValue")
+                && is_deleted_guid(sym, index, deleted_symbols)
+            {
+                return Some(sym);
+            }
+        }
+    }
+    None
+}
+
 fn check_page_hierarchy(
     nodes: &[Node],
     index: &HashMap<Guid, usize>,
     touched: &HashSet<Guid>,
     parent_touched: &HashSet<Guid>,
+    type_touched: &HashSet<Guid>,
     deleted_ids: &HashSet<Guid>,
+    deleted_symbols: &HashSet<Guid>,
 ) -> Result<(), FigError> {
     if !deleted_ids.is_empty() {
         for node in nodes {
             if let Some(pid) = node.parent
-                && deleted_ids.contains(&pid)
-                && !index.contains_key(&pid)
+                && is_deleted_guid(pid, index, deleted_ids)
             {
                 return Err(FigError::malformed(format!(
                     "node {}: parent {pid} was deleted without deleting or reparenting its children",
                     node.id
+                )));
+            }
+            if let Some(sym_id) =
+                deleted_symbol_reference(node, index, deleted_ids, deleted_symbols)
+            {
+                return Err(FigError::malformed(format!(
+                    "cannot delete component master {sym_id} while surviving {} {} references it",
+                    node.kind, node.id
                 )));
             }
         }
@@ -659,22 +765,16 @@ fn check_page_hierarchy(
                         "node {id}: {other} cannot be parented directly under DOCUMENT"
                     )));
                 }
-                if other == "TEXT"
+                if type_touched.contains(&id)
+                    && cannot_draw_structural_children(other)
                     && let Some(bad_child) = nodes.iter().find(|c| c.parent == Some(id))
                 {
                     return Err(FigError::malformed(format!(
-                        "node {id}: TEXT node cannot have child {}",
+                        "node {id}: {other} node cannot have child {}",
                         bad_child.id
                     )));
                 }
                 if parent_touched.contains(&id) {
-                    if let Some(pid) = node.parent
-                        && index.get(&pid).is_some_and(|&pi| nodes[pi].kind == "TEXT")
-                    {
-                        return Err(FigError::malformed(format!(
-                            "node {id}: cannot parent {other} under TEXT node {pid}"
-                        )));
-                    }
                     // Cycles have already been rejected. Check shared ancestors once per batch.
                     let mut ancestor = node;
                     while reachable.insert(ancestor.id) {
@@ -687,6 +787,12 @@ fn check_page_hierarchy(
                                 "node {id}: edited parent chain does not reach a page"
                             )));
                         };
+                        if cannot_draw_structural_children(&parent.kind) {
+                            return Err(FigError::malformed(format!(
+                                "node {id}: cannot parent {other} under {} node {}",
+                                parent.kind, parent.id
+                            )));
+                        }
                         if ancestor.kind == "CANVAS"
                             && parent.kind == "DOCUMENT"
                             && parent.parent.is_none()

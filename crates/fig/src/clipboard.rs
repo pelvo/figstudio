@@ -582,9 +582,154 @@ fn is_paste_container(kind: &str) -> bool {
     )
 }
 
-/// [`paste_kiwi_into`] drawing new guids from `alloc`, so a batch that pastes and then
-/// creates more nodes never hands out the same guid twice.
-pub(crate) fn paste_kiwi_into_with(
+/// Duplicates `target`'s subtree inside `doc` under its current parent, shifted by `offset`.
+///
+/// Unlike cross-document clipboard paste, references to nodes outside the duplicated subtree
+/// (local `SYMBOL` masters without an asset `key`, styles, variables, etc.) keep their existing
+/// GUIDs so the duplicate remains linked to the document's existing definitions.
+pub(crate) fn duplicate_subtree_in_doc(
+    doc: &Document,
+    target: Guid,
+    offset: (f64, f64),
+    alloc: &mut GuidAlloc,
+) -> Result<(Txn, Guid, Guid), FigError> {
+    let Some(orig) = doc.node(target) else {
+        return Err(FigError::malformed(format!("missing node {target}")));
+    };
+    let parent = orig
+        .parent
+        .ok_or_else(|| FigError::malformed("cannot duplicate root node"))?;
+    let Some(parent_node) = doc.node(parent) else {
+        return Err(FigError::malformed(format!(
+            "target parent {parent} does not exist"
+        )));
+    };
+    if !is_paste_container(&parent_node.kind) {
+        return Err(FigError::malformed(format!(
+            "cannot duplicate into {} node {parent}; expected CANVAS, FRAME, SECTION, GROUP, SYMBOL, or BOOLEAN_OPERATION",
+            parent_node.kind
+        )));
+    }
+
+    let mut copied_set = HashSet::new();
+    let mut sub = Vec::new();
+    collect_subtree_preorder(doc, target, &mut copied_set, &mut sub);
+
+    let mut copied_pairs = Vec::with_capacity(sub.len());
+    for &sid in &sub {
+        copied_pairs.push((sid, alloc.next_guid()));
+    }
+
+    // Only nodes inside a duplicated `SYMBOL` can be targeted by `guidPath` overrides for that
+    // duplicated master. Excluding nodes outside duplicated `SYMBOL`s prevents a copied scene
+    // node's GUID from shadowing an external master child's `overrideKey`.
+    let mut copied_symbol_descendants = HashSet::new();
+    for &sid in &sub {
+        if doc.node(sid).is_some_and(|n| n.kind == "SYMBOL") {
+            for &child in doc.children(sid) {
+                collect_subtree_set(doc, child, &mut copied_symbol_descendants);
+            }
+        }
+    }
+
+    let mut nodes = HashMap::with_capacity(copied_pairs.len());
+    let mut override_keys = HashMap::with_capacity(copied_symbol_descendants.len());
+    for &(s_id, new_id) in &copied_pairs {
+        nodes.insert(s_id, new_id);
+        if copied_symbol_descendants.contains(&s_id)
+            && let Some(k) = doc.node(s_id).and_then(explicit_override_key)
+        {
+            override_keys.insert(k, k);
+        }
+    }
+    for &(s_id, new_id) in &copied_pairs {
+        if !copied_symbol_descendants.contains(&s_id) {
+            continue;
+        }
+        if doc.node(s_id).and_then(explicit_override_key).is_none() {
+            override_keys.entry(s_id).or_insert(new_id);
+        }
+    }
+    for &(s_id, new_id) in &copied_pairs {
+        if !copied_symbol_descendants.contains(&s_id) {
+            continue;
+        }
+        let s_key = doc.node(s_id).map_or(s_id, Node::override_key);
+        if s_id != s_key {
+            override_keys.entry(s_id).or_insert(new_id);
+        }
+    }
+    let remap = GuidRemap {
+        nodes,
+        override_keys,
+    };
+
+    // If duplicating inside an existing `SYMBOL` (not itself part of the duplicated subtree),
+    // drop explicit `overrideKey` on the copied nodes outside any nested copied `SYMBOL` so
+    // the enclosing master never ends up with duplicate `overrideKey`s.
+    let inside_external_symbol = has_ancestor_kind(doc, parent, "SYMBOL");
+
+    let last_target_pos = doc
+        .children(parent)
+        .last()
+        .and_then(|id| doc.node(*id))
+        .map(|n| n.position.as_str());
+    let root_pos = fractional::between(last_target_pos, None);
+
+    let mut txn = Txn::new("Duplicate node");
+    let new_root = remap.nodes[&target];
+    for &old_id in &sub {
+        let Some(orig_node) = doc.node(old_id) else {
+            continue;
+        };
+        let new_id = remap.nodes[&old_id];
+        let mut data = orig_node.data.clone().into_owned();
+        remap_guids_in_val(&mut data, &remap);
+        data.set("guid", new_id.to_val());
+        if inside_external_symbol
+            && !copied_symbol_descendants.contains(&old_id)
+            && let Val::Obj(ref mut o) = data
+        {
+            o.remove("overrideKey");
+        }
+        if old_id == target {
+            data.set(
+                "parentIndex",
+                Val::Obj(Obj::from([
+                    ("guid", parent.to_val()),
+                    ("position", Val::Str(root_pos.clone())),
+                ])),
+            );
+            if offset.0 != 0.0 || offset.1 != 0.0 {
+                shift_transform(&mut data, offset.0, offset.1);
+            }
+        }
+        txn.create_node(new_id, data);
+    }
+
+    Ok((txn, new_root, parent))
+}
+
+fn has_ancestor_kind(doc: &Document, start: Guid, kind: &str) -> bool {
+    let mut cur = Some(start);
+    let mut seen = HashSet::new();
+    while let Some(id) = cur {
+        if !seen.insert(id) {
+            break;
+        }
+        let Some(node) = doc.node(id) else {
+            break;
+        };
+        if node.kind == kind {
+            return true;
+        }
+        cur = node.parent;
+    }
+    false
+}
+
+/// [`paste_kiwi_into`] drawing new guids from `alloc`.
+fn paste_kiwi_into_with(
     target_doc: &Document,
     kiwi_bytes: &[u8],
     target_parent: Guid,

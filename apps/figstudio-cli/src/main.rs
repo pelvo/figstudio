@@ -701,11 +701,14 @@ fn write_bytes_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
         let mut name = base.clone();
         name.push(format!(".{}.{n}.saving", std::process::id()));
         let tmp = path.with_file_name(name);
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
         {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        match opts.open(&tmp) {
             Ok(file) => {
                 created = Some((tmp, file));
                 break;
@@ -727,19 +730,25 @@ fn write_bytes_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
         };
     };
 
-    let written = file
+    let result = file
         .write_all(bytes)
         .and_then(|()| file.sync_all())
-        .map_err(|e| anyhow!("{}: {e}", tmp.display()));
+        .map_err(|e| anyhow!("{}: {e}", tmp.display()))
+        .and_then(|()| {
+            match std::fs::symlink_metadata(path) {
+                Ok(meta) if !meta.file_type().is_symlink() => {
+                    file.set_permissions(meta.permissions())
+                        .map_err(|e| anyhow!("{}: {e}", tmp.display()))?;
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(anyhow!("{}: {e}", path.display())),
+            }
+            Ok(())
+        });
     drop(file);
-    let result = written.and_then(|()| {
-        if let Ok(meta) = std::fs::symlink_metadata(path)
-            && !meta.file_type().is_symlink()
-        {
-            let _ = std::fs::set_permissions(&tmp, meta.permissions());
-        }
-        std::fs::rename(&tmp, path).map_err(|e| anyhow!("{}: {e}", path.display()))
-    });
+    let result = result
+        .and_then(|()| std::fs::rename(&tmp, path).map_err(|e| anyhow!("{}: {e}", path.display())));
     if result.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
