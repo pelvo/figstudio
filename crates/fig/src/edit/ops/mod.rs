@@ -706,7 +706,8 @@ pub enum EditOp {
         kind: VarType,
         value: VarValue,
     },
-    /// Sets a variable's value (or alias) for one mode; layers bound to it are updated.
+    /// Sets a variable's value or alias for one mode, or replaces an alias with its resolved
+    /// value. Layers bound to the variable are updated.
     SetVariableValue {
         #[serde(with = "guid_wire")]
         variable: Guid,

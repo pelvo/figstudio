@@ -55,6 +55,8 @@ pub enum VarValue {
     String(String),
     Bool(bool),
     Alias(#[serde(with = "crate::edit::guid_wire")] Guid),
+    /// Replace an existing alias in this mode with its resolved value.
+    UseResolved,
 }
 
 /// A layer field a variable can drive.
@@ -447,12 +449,22 @@ pub fn set_value(
             set.id
         )));
     }
-    let data = data_val(t, value, doc)?;
     let mut e = entries(v);
-    match e
+    let entry = e
         .iter_mut()
-        .find(|x| x.get("modeID").and_then(Val::as_guid) == Some(mode))
-    {
+        .find(|x| x.get("modeID").and_then(Val::as_guid) == Some(mode));
+    let data = if *value == VarValue::UseResolved {
+        entry
+            .as_deref()
+            .and_then(|entry| entry.get("variableData"))
+            .filter(|data| data.path(&["value", "alias"]).is_some())
+            .and_then(|data| Tokens::new(doc).resolve(data, Some(mode)))
+            .and_then(|value| literal(t, &value))
+            .ok_or_else(|| FigError::malformed("this mode has no resolved alias value"))?
+    } else {
+        data_val(t, value, doc)?
+    };
+    match entry {
         Some(x) => x.set("variableData", data),
         None => e.push(Val::Obj(Obj::from([
             ("modeID", mode.to_val()),

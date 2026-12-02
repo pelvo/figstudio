@@ -159,6 +159,21 @@ impl Tokens {
     /// Pass `None` for the mode to preserve renderer compatibility; sorted collection
     /// defaults are intentionally independent of this historical storage-order rule.
     pub fn resolve_at(&self, data: &Val, mode: Option<Guid>, depth: usize) -> Option<Value> {
+        self.resolve_inner(data, mode, depth, None)
+    }
+
+    /// Resolve a proposed alias without following a reference back to its source variable.
+    pub fn resolve_excluding(&self, data: &Val, mode: Guid, source: Guid) -> Option<Value> {
+        self.resolve_inner(data, Some(mode), 0, Some(source))
+    }
+
+    fn resolve_inner(
+        &self,
+        data: &Val,
+        mode: Option<Guid>,
+        depth: usize,
+        excluded: Option<Guid>,
+    ) -> Option<Value> {
         if depth >= MAX_ALIAS_DEPTH {
             return None;
         }
@@ -179,6 +194,9 @@ impl Tokens {
             return Some(Value::Bool(v));
         }
         let target = self.variable(value.get("alias")?)?;
+        if excluded == Some(target.id) {
+            return None;
+        }
         let entry = match mode {
             None => target.first_value.as_ref()?,
             Some(m) => {
@@ -196,7 +214,7 @@ impl Tokens {
                     .data
             }
         };
-        self.resolve_at(entry, mode, depth + 1)
+        self.resolve_inner(entry, mode, depth + 1, excluded)
     }
 }
 

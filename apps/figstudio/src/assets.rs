@@ -53,14 +53,21 @@ struct VariableRow {
 impl Index {
     pub(crate) fn binding_options(&self, kind: VarType) -> Vec<(Option<Guid>, String)> {
         let mut options = vec![(None, "Unbound".into())];
-        for collection in &self.collections {
-            for var in &collection.variables {
-                if var.kind == Some(kind) {
-                    options.push((Some(var.id), format!("{} / {}", collection.name, var.name)));
-                }
-            }
-        }
+        options.extend(
+            self.variables_of_kind(kind)
+                .map(|(id, label)| (Some(id), label)),
+        );
         options
+    }
+
+    fn variables_of_kind(&self, kind: VarType) -> impl Iterator<Item = (Guid, String)> + '_ {
+        self.collections.iter().flat_map(move |collection| {
+            collection
+                .variables
+                .iter()
+                .filter(move |var| var.kind == Some(kind))
+                .map(|var| (var.id, format!("{} / {}", collection.name, var.name)))
+        })
     }
 }
 
@@ -198,7 +205,7 @@ pub fn assets(ui: &mut Ui, tab: &mut Tab, filter: &str) {
                 .default_open(true)
                 .show(ui, |ui| {
                     for c in &index.collections {
-                        collection(ui, tab, c, &shown);
+                        collection(ui, tab, &index, c, &shown);
                     }
                     let r = ui.button("+ Collection");
                     crate::a11y::author(&r, "assets.add-collection");
@@ -368,7 +375,13 @@ fn hex_with_alpha(c: Color32) -> String {
 }
 
 /// One collection: its variables by mode, add a variable or a mode.
-fn collection(ui: &mut Ui, tab: &mut Tab, c: &CollectionRow, shown: &dyn Fn(&str) -> bool) {
+fn collection(
+    ui: &mut Ui,
+    tab: &mut Tab,
+    index: &Index,
+    c: &CollectionRow,
+    shown: &dyn Fn(&str) -> bool,
+) {
     egui::CollapsingHeader::new(&c.name)
         .id_salt(("assets-collection", c.id))
         .default_open(true)
@@ -405,7 +418,7 @@ fn collection(ui: &mut Ui, tab: &mut Tab, c: &CollectionRow, shown: &dyn Fn(&str
                             }
                             ui.end_row();
                             for v in c.variables.iter().filter(|v| shown(&v.name)) {
-                                variable_row(ui, tab, c, v);
+                                variable_row(ui, tab, index, c, v);
                                 ui.end_row();
                             }
                         });
@@ -463,7 +476,7 @@ fn collection(ui: &mut Ui, tab: &mut Tab, c: &CollectionRow, shown: &dyn Fn(&str
         });
 }
 
-fn variable_row(ui: &mut Ui, tab: &mut Tab, c: &CollectionRow, v: &VariableRow) {
+fn variable_row(ui: &mut Ui, tab: &mut Tab, index: &Index, c: &CollectionRow, v: &VariableRow) {
     if let Some(n) = crate::editor::text_field(ui, &format!("{} name", v.name), &v.name, 100.0) {
         let _ = apply_tab_ops(
             tab,
@@ -478,8 +491,8 @@ fn variable_row(ui: &mut Ui, tab: &mut Tab, c: &CollectionRow, v: &VariableRow) 
     for ((m, mode), value) in c.modes.iter().zip(&v.values) {
         let name = format!("{} in {mode}", v.name);
         let key = format!("var:{}:{m}", v.id);
-        let set = |tab: &mut Tab, value: VarValue| {
-            let _ = apply_tab_ops(
+        let set = |tab: &mut Tab, value: VarValue, coalesce: Option<&str>| {
+            let result = apply_tab_ops(
                 tab,
                 &[EditOp::SetVariableValue {
                     variable: v.id,
@@ -487,81 +500,22 @@ fn variable_row(ui: &mut Ui, tab: &mut Tab, c: &CollectionRow, v: &VariableRow) 
                     value,
                 }],
                 Some("Set variable"),
-                Some(&key),
+                coalesce,
             );
+            crate::editor::record_tab_error(tab, result);
         };
-        if let Some(alias) = value
-            .as_ref()
-            .and_then(|x| x.path(&["alias", "guid"]))
-            .and_then(Val::as_guid)
-        {
-            let target = tab
-                .doc
-                .node(alias)
-                .map_or("?".to_string(), |n| n.name.clone());
-            ui.label(format!("→ {target}"));
-            continue;
-        }
-        match v.kind {
-            Some(VarType::Color) => {
-                let [r, g, b, a] = crate::editor::rgba_of(
-                    value.as_ref().and_then(|x| x.get("colorValue")),
-                    value
-                        .as_ref()
-                        .and_then(|x| x.path(&["colorValue", "a"]))
-                        .and_then(Val::as_f32)
-                        .map_or(1.0, f64::from),
-                );
-                let mut col = Color32::from_rgba_unmultiplied(r, g, b, a);
-                let resp = egui::color_picker::color_edit_button_srgba(
-                    ui,
-                    &mut col,
-                    egui::color_picker::Alpha::OnlyBlend,
-                );
-                crate::a11y::name_field(&resp, &name);
-                crate::a11y::author(&resp, format!("assets.var.{}.{m}", v.id));
-                if resp.changed() {
-                    set(tab, VarValue::Color(hex_with_alpha(col)));
-                }
+        ui.horizontal(|ui| {
+            let alias = value.as_ref().and_then(|value| value.get("alias"));
+            if alias.is_none()
+                && let Some(value) =
+                    variable_literal_cell(ui, v.kind, (*m, v.id), &name, value.as_ref())
+            {
+                set(tab, value, Some(&key));
             }
-            Some(VarType::Number) => {
-                let cur = value
-                    .as_ref()
-                    .and_then(|x| x.get("floatValue"))
-                    .and_then(Val::as_f32)
-                    .map(f64::from);
-                if let Some(n) = crate::editor::num_field(ui, "#", &name, cur, 0.1, 48.0) {
-                    set(tab, VarValue::Number(n));
-                }
+            if let Some(value) = alias_menu(ui, tab, index, (v.id, *m), v.kind, &name, alias) {
+                set(tab, value, None);
             }
-            Some(VarType::String) => {
-                let cur = value
-                    .as_ref()
-                    .and_then(|x| x.get("textValue"))
-                    .and_then(Val::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                if let Some(t) = crate::editor::text_field(ui, &name, &cur, 80.0) {
-                    set(tab, VarValue::String(t));
-                }
-            }
-            Some(VarType::Bool) => {
-                let mut b = value
-                    .as_ref()
-                    .and_then(|x| x.get("boolValue"))
-                    .and_then(Val::as_bool)
-                    .unwrap_or(false);
-                let resp = ui.checkbox(&mut b, "");
-                crate::a11y::name_field(&resp, &name);
-                crate::a11y::author(&resp, format!("assets.var.{}.{m}", v.id));
-                if resp.changed() {
-                    set(tab, VarValue::Bool(b));
-                }
-            }
-            None => {
-                ui.label("—");
-            }
-        }
+        });
     }
     if crate::editor::button(ui, "−", &format!("Delete {}", v.name)).clicked() {
         let _ = apply_tab_ops(
@@ -570,6 +524,142 @@ fn variable_row(ui: &mut Ui, tab: &mut Tab, c: &CollectionRow, v: &VariableRow) 
             Some("Delete variable"),
             None,
         );
+    }
+}
+
+fn alias_menu(
+    ui: &mut Ui,
+    tab: &mut Tab,
+    index: &Index,
+    (source, mode): (Guid, Guid),
+    kind: Option<VarType>,
+    name: &str,
+    alias: Option<&Val>,
+) -> Option<VarValue> {
+    let current = alias
+        .and_then(|value| value.get("guid"))
+        .and_then(Val::as_guid);
+    let label = match alias {
+        Some(_) => format!(
+            "→ {}",
+            current
+                .and_then(|id| tab.doc.node(id))
+                .map_or("?", |node| &node.name)
+        ),
+        None => "↗".into(),
+    };
+    let Some(kind) = kind else {
+        if alias.is_some() {
+            ui.label(label);
+        }
+        return None;
+    };
+    let mut selected = None;
+    let menu = egui::ComboBox::from_id_salt(("variable-alias", source, mode))
+        .selected_text(label)
+        .width(44.0)
+        .height(240.0)
+        .show_ui(ui, |ui| {
+            if let Some(alias) = alias {
+                let resolved =
+                    Tokens::new(&tab.doc).resolve(&alias_data(alias.clone()), Some(mode));
+                if ui
+                    .add_enabled(resolved.is_some(), egui::Button::new("Use literal value"))
+                    .clicked()
+                {
+                    selected = Some(VarValue::UseResolved);
+                    ui.close();
+                    return;
+                }
+            }
+            let mut candidates = index
+                .variables_of_kind(kind)
+                .filter(|(id, _)| *id != source)
+                .peekable();
+            if candidates.peek().is_none() {
+                ui.label("No compatible variables");
+            }
+            for (id, label) in candidates {
+                if ui.selectable_label(current == Some(id), label).clicked() {
+                    if current != Some(id) {
+                        selected = Some(VarValue::Alias(id));
+                    }
+                    ui.close();
+                }
+            }
+        });
+    let accessible_name = format!("Alias for {name}");
+    crate::a11y::name_field(&menu.response, &accessible_name);
+    crate::a11y::author(&menu.response, format!("assets.alias.{source}.{mode}"));
+    menu.response.on_hover_text(accessible_name);
+    if let Some(VarValue::Alias(target)) = selected {
+        let reference =
+            figstudio_fig::Val::Obj(figstudio_fig::Obj::from([("guid", target.to_val())]));
+        if Tokens::new(&tab.doc)
+            .resolve_excluding(&alias_data(reference), mode, source)
+            .is_none()
+        {
+            tab.pending_edit_error =
+                Some("This alias would be circular or has no resolved value".into());
+            return None;
+        }
+    }
+    selected
+}
+
+fn alias_data(reference: Val) -> Val {
+    use figstudio_fig::Obj;
+    Val::Obj(Obj::from([(
+        "value",
+        Val::Obj(Obj::from([("alias", reference)])),
+    )]))
+}
+
+fn variable_literal_cell(
+    ui: &mut Ui,
+    kind: Option<VarType>,
+    (mode, id): (Guid, Guid),
+    name: &str,
+    value: Option<&Val>,
+) -> Option<VarValue> {
+    match kind {
+        Some(VarType::Color) => {
+            let [r, g, b, a] = crate::editor::rgba_of(
+                value.and_then(|x| x.get("colorValue")),
+                value
+                    .and_then(|x| x.path(&["colorValue", "a"]))
+                    .and_then(Val::as_f32)
+                    .map_or(1.0, f64::from),
+            );
+            let mut col = Color32::from_rgba_unmultiplied(r, g, b, a);
+            let resp = egui::color_picker::color_edit_button_srgba(
+                ui,
+                &mut col,
+                egui::color_picker::Alpha::OnlyBlend,
+            );
+            crate::a11y::name_field(&resp, name);
+            crate::a11y::author(&resp, format!("assets.var.{id}.{mode}"));
+            resp.changed().then(|| VarValue::Color(hex_with_alpha(col)))
+        }
+        Some(VarType::Number) => {
+            let current = value.and_then(|x| x.num("floatValue")).map(f64::from);
+            crate::editor::num_field(ui, "#", name, current, 0.1, 48.0).map(VarValue::Number)
+        }
+        Some(VarType::String) => {
+            let current = value.and_then(|x| x.text("textValue")).unwrap_or("");
+            crate::editor::text_field(ui, name, current, 80.0).map(VarValue::String)
+        }
+        Some(VarType::Bool) => {
+            let mut value = value.and_then(|x| x.flag("boolValue")).unwrap_or(false);
+            let resp = ui.checkbox(&mut value, "");
+            crate::a11y::name_field(&resp, name);
+            crate::a11y::author(&resp, format!("assets.var.{id}.{mode}"));
+            resp.changed().then_some(VarValue::Bool(value))
+        }
+        None => {
+            ui.label("—");
+            None
+        }
     }
 }
 

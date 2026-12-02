@@ -560,3 +560,13 @@ Engine first (E0–E3), then the controls (U1–U8). Stacked on PR #90 (`feat/ed
 - In the macOS release app, binding opacity changed 100% to 40%, unbinding kept 40%, and two
   Command-Z presses restored the binding and then the original 100%. The full Rust 1.99.0
   gate passed after rebuilding the missing build artifacts.
+
+### 2026-12-02T043338Z editing-engine-variable-mode-aliases
+- Each variable mode in Assets can point to a compatible variable from a local collection.
+  Choosing Use literal value stores the value resolved in that mode and keeps the other modes intact.
+- The baseline lacked the alias chooser. All seven focused component tests passed. The pointer
+  test opened the picker in a widened sidebar, saved and reopened the alias, rejected a circular
+  reference, converted the alias to a literal, and undid the conversion.
+- The full Rust 1.99.0 gate passed. In the macOS release app, Light displayed the alias,
+  converting it produced the resolved value while Dark stayed unchanged, and one Command-Z
+  restored the alias. Save/reopen was covered by the focused test.
