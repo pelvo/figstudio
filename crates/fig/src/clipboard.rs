@@ -5,6 +5,7 @@
 //! into an open [`Document`] as an undoable [`Txn`].
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -13,6 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::doc::Source;
 use crate::edit::{GuidAlloc, Txn, fractional};
+use crate::resolve::{Definitions, Overrides, definitions, find_override_child, symbol_id};
 use crate::{Codec, Document, FigError, Guid, Node, Obj, Val};
 
 /// Metadata carried in `<!--(figmeta)...(/figmeta)-->`.
@@ -633,36 +635,14 @@ pub(crate) fn duplicate_subtree_in_doc(
     }
 
     let mut nodes = HashMap::with_capacity(copied_pairs.len());
-    let mut override_keys = HashMap::with_capacity(copied_symbol_descendants.len());
     for &(s_id, new_id) in &copied_pairs {
         nodes.insert(s_id, new_id);
-        if copied_symbol_descendants.contains(&s_id)
-            && let Some(k) = doc.node(s_id).and_then(explicit_override_key)
-        {
-            override_keys.insert(k, k);
-        }
     }
-    for &(s_id, new_id) in &copied_pairs {
-        if !copied_symbol_descendants.contains(&s_id) {
-            continue;
-        }
-        if doc.node(s_id).and_then(explicit_override_key).is_none() {
-            override_keys.entry(s_id).or_insert(new_id);
-        }
-    }
-    for &(s_id, new_id) in &copied_pairs {
-        if !copied_symbol_descendants.contains(&s_id) {
-            continue;
-        }
-        let s_key = doc.node(s_id).map_or(s_id, Node::override_key);
-        if s_id != s_key {
-            override_keys.entry(s_id).or_insert(new_id);
-        }
-    }
-    let remap = GuidRemap {
-        nodes,
-        override_keys,
-    };
+    let prop_defs = alloc_copied_prop_defs(doc, sub.iter().copied(), alloc);
+    let defs = sub
+        .iter()
+        .any(|&id| doc.node(id).is_some_and(|n| n.kind == "INSTANCE"))
+        .then(|| Arc::new(definitions(doc)));
 
     // If duplicating inside an existing `SYMBOL` (not itself part of the duplicated subtree),
     // drop explicit `overrideKey` on the copied nodes outside any nested copied `SYMBOL` so
@@ -677,14 +657,31 @@ pub(crate) fn duplicate_subtree_in_doc(
     let root_pos = fractional::between(last_target_pos, None);
 
     let mut txn = Txn::new("Duplicate node");
-    let new_root = remap.nodes[&target];
+    let new_root = nodes[&target];
     for &old_id in &sub {
         let Some(orig_node) = doc.node(old_id) else {
             continue;
         };
-        let new_id = remap.nodes[&old_id];
+        let new_id = nodes[&old_id];
         let mut data = orig_node.data.clone().into_owned();
-        remap_guids_in_val(&mut data, &remap);
+        if orig_node.kind == "INSTANCE"
+            && let Some(defs) = defs.as_ref()
+        {
+            let root_master = symbol_id(&orig_node.data);
+            let root_dest_copied = root_master.is_some_and(|m| nodes.contains_key(&m));
+            remap_instance_val_scoped(
+                &mut data,
+                doc,
+                &orig_node.data,
+                root_master,
+                root_dest_copied,
+                &nodes,
+                &prop_defs,
+                defs,
+            );
+        } else {
+            remap_val_fields(&mut data, &nodes, &prop_defs, None, true, false);
+        }
         data.set("guid", new_id.to_val());
         if inside_external_symbol
             && !copied_symbol_descendants.contains(&old_id)
@@ -844,7 +841,7 @@ fn paste_kiwi_into_with(
         }
     }
 
-    let remap = build_guid_remap(&src_doc, target_doc, &reused_pairs, &copied_pairs);
+    let remap = build_guid_remap(&src_doc, target_doc, &reused_pairs, &copied_pairs, alloc);
 
     // Ensure target document has an internal canvas if we need to paste internal dependencies.
     let target_internal_canvas = if !internal_nodes_to_copy.is_empty() {
@@ -957,28 +954,58 @@ fn paste_kiwi_into_with(
     Ok((txn, pasted_roots))
 }
 
-/// Separate remap tables for the two distinct GUID domains in Figma nodes:
+/// Separate remap tables for the three distinct GUID domains in Figma nodes:
 /// - `nodes`: node-ID references (`symbolID`, `overriddenSymbolID`, `parentIndex`, styles, vars, …)
 /// - `override_keys`: override path keys inside `guidPath.guids` (`symbolOverrides` / `derivedSymbolData`)
+/// - `prop_defs`: component property definition IDs (`componentPropDefs`, bindings, assignments)
 #[derive(Debug, Default)]
 struct GuidRemap {
     nodes: HashMap<Guid, Guid>,
     override_keys: HashMap<Guid, Guid>,
+    prop_defs: HashMap<Guid, Guid>,
 }
 
 fn explicit_override_key(node: &Node) -> Option<Guid> {
     node.data.get("overrideKey").and_then(Val::as_guid)
 }
 
-/// Builds domain-separated node-reference and override-path-key maps from reused and freshly
-/// copied `(src_id, dst_id)` pairs. Explicit `overrideKey` entries are populated before unkeyed
-/// node IDs and `src_id` fallbacks so explicit override keys are never shadowed by coincidental
-/// node IDs elsewhere in the clipboard payload.
+/// Allocates fresh property-definition IDs for every `componentPropDefs` entry defined on
+/// `copied_node_ids` so duplicated or pasted masters never collide in the document-wide
+/// `componentPropDefs` index.
+fn alloc_copied_prop_defs(
+    src_doc: &Document,
+    copied_node_ids: impl IntoIterator<Item = Guid>,
+    alloc: &mut GuidAlloc,
+) -> HashMap<Guid, Guid> {
+    let mut prop_defs = HashMap::new();
+    for nid in copied_node_ids {
+        let Some(node) = src_doc.node(nid) else {
+            continue;
+        };
+        for def in node
+            .data
+            .get("componentPropDefs")
+            .map(Val::items)
+            .unwrap_or_default()
+        {
+            if let Some(old_id) = def.get("id").and_then(Val::as_guid) {
+                prop_defs.entry(old_id).or_insert_with(|| alloc.next_guid());
+            }
+        }
+    }
+    prop_defs
+}
+
+/// Builds domain-separated node-reference, override-path-key, and property-definition maps from
+/// reused and freshly copied `(src_id, dst_id)` pairs. Explicit `overrideKey` entries are
+/// populated before unkeyed node IDs and `src_id` fallbacks so explicit override keys are never
+/// shadowed by coincidental node IDs elsewhere in the clipboard payload.
 fn build_guid_remap(
     src_doc: &Document,
     target_doc: &Document,
     reused_pairs: &[(Guid, Guid)],
     copied_pairs: &[(Guid, Guid)],
+    alloc: &mut GuidAlloc,
 ) -> GuidRemap {
     let mut nodes = HashMap::with_capacity(reused_pairs.len() + copied_pairs.len());
     let mut override_keys = HashMap::with_capacity(reused_pairs.len() + copied_pairs.len());
@@ -1030,9 +1057,12 @@ fn build_guid_remap(
         }
     }
 
+    let prop_defs = alloc_copied_prop_defs(src_doc, copied_pairs.iter().map(|&(s, _)| s), alloc);
+
     GuidRemap {
         nodes,
         override_keys,
+        prop_defs,
     }
 }
 
@@ -1302,17 +1332,8 @@ fn offset_blobs_in_val(val: &mut Val, blob_base: usize) {
     }
 }
 
-fn remap_guids_in_val(val: &mut Val, remap: &GuidRemap) {
-    remap_val_in_domain(val, remap, false);
-}
-
-fn remap_val_in_domain(val: &mut Val, remap: &GuidRemap, in_guid_path: bool) {
+fn remap_single_guid(val: &mut Val, map: &HashMap<Guid, Guid>) {
     val.settle();
-    let map = if in_guid_path {
-        &remap.override_keys
-    } else {
-        &remap.nodes
-    };
     match val {
         Val::Guid(g) => {
             if let Some(&new_g) = map.get(g) {
@@ -1324,8 +1345,62 @@ fn remap_val_in_domain(val: &mut Val, remap: &GuidRemap, in_guid_path: bool) {
                 .get("sessionID")
                 .zip(o.get("localID"))
                 .and_then(|(s, l)| Some(Guid(s.as_u32()?, l.as_u32()?)))
+                && let Some(&new_g) = map.get(&g)
             {
-                if let Some(&new_g) = map.get(&g) {
+                *val = new_g.to_val();
+            }
+        }
+        _ => {}
+    }
+}
+
+fn remap_guids_in_val(val: &mut Val, remap: &GuidRemap) {
+    remap_val_fields(
+        val,
+        &remap.nodes,
+        &remap.prop_defs,
+        Some(&remap.override_keys),
+        true,
+        false,
+    );
+}
+
+/// Remaps GUIDs inside `val` across the node, property-definition, and optional flat
+/// override-key domains. When `override_keys` is `None` (used by scoped same-document
+/// duplication), `guidPath` / `symbolOverrides` / `derivedSymbolData` are left to the scoped
+/// master-aware remapper.
+fn remap_val_fields(
+    val: &mut Val,
+    nodes: &HashMap<Guid, Guid>,
+    prop_defs: &HashMap<Guid, Guid>,
+    override_keys: Option<&HashMap<Guid, Guid>>,
+    remap_prop_assignments: bool,
+    in_guid_path: bool,
+) {
+    val.settle();
+    match val {
+        Val::Guid(g) => {
+            let map = if in_guid_path {
+                override_keys
+            } else {
+                Some(nodes)
+            };
+            if let Some(&new_g) = map.and_then(|m| m.get(g)) {
+                *g = new_g;
+            }
+        }
+        Val::Obj(o) => {
+            if let Some(g) = o
+                .get("sessionID")
+                .zip(o.get("localID"))
+                .and_then(|(s, l)| Some(Guid(s.as_u32()?, l.as_u32()?)))
+            {
+                let map = if in_guid_path {
+                    override_keys
+                } else {
+                    Some(nodes)
+                };
+                if let Some(&new_g) = map.and_then(|m| m.get(&g)) {
                     *val = new_g.to_val();
                 }
                 return;
@@ -1335,18 +1410,435 @@ fn remap_val_in_domain(val: &mut Val, remap: &GuidRemap, in_guid_path: bool) {
                 if !in_guid_path && k == "overrideKey" {
                     continue;
                 }
-                if let Some(fv) = o.get_mut(k) {
-                    remap_val_in_domain(fv, remap, in_guid_path || k == "guidPath");
+                if !in_guid_path && override_keys.is_none() && k == "guidPath" {
+                    continue;
                 }
+                let Some(fv) = o.get_mut(k) else {
+                    continue;
+                };
+                if !in_guid_path {
+                    match k {
+                        "componentPropDefs" => {
+                            remap_prop_def_list(fv, nodes, prop_defs);
+                            continue;
+                        }
+                        "componentPropRefs" => {
+                            remap_prop_id_list(fv, "defID", nodes, prop_defs, true);
+                            continue;
+                        }
+                        "componentPropAssignments" => {
+                            remap_prop_id_list(
+                                fv,
+                                "defID",
+                                nodes,
+                                prop_defs,
+                                remap_prop_assignments,
+                            );
+                            continue;
+                        }
+                        "propRefValue" => {
+                            fv.settle();
+                            if let Val::Obj(po) = fv {
+                                if let Some(def_id) = po.get_mut("defId") {
+                                    remap_single_guid(def_id, prop_defs);
+                                }
+                                let pkeys: Vec<&'static str> = po.keys().collect();
+                                for pk in pkeys {
+                                    if pk != "defId"
+                                        && let Some(pfv) = po.get_mut(pk)
+                                    {
+                                        remap_val_fields(
+                                            pfv,
+                                            nodes,
+                                            prop_defs,
+                                            override_keys,
+                                            remap_prop_assignments,
+                                            false,
+                                        );
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        "propDefId" => {
+                            remap_single_guid(fv, prop_defs);
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+                remap_val_fields(
+                    fv,
+                    nodes,
+                    prop_defs,
+                    override_keys,
+                    remap_prop_assignments,
+                    in_guid_path || k == "guidPath",
+                );
             }
         }
         Val::Arr(items) => {
             for item in items {
-                remap_val_in_domain(item, remap, in_guid_path);
+                remap_val_fields(
+                    item,
+                    nodes,
+                    prop_defs,
+                    override_keys,
+                    remap_prop_assignments,
+                    in_guid_path,
+                );
             }
         }
         _ => {}
     }
+}
+
+fn remap_prop_def_list(
+    list: &mut Val,
+    nodes: &HashMap<Guid, Guid>,
+    prop_defs: &HashMap<Guid, Guid>,
+) {
+    list.settle();
+    let Val::Arr(items) = list else {
+        return;
+    };
+    for item in items {
+        item.settle();
+        let Val::Obj(o) = item else {
+            continue;
+        };
+        let keys: Vec<&'static str> = o.keys().collect();
+        for k in keys {
+            let Some(fv) = o.get_mut(k) else {
+                continue;
+            };
+            if k == "id" || k == "parentPropDefId" {
+                remap_single_guid(fv, prop_defs);
+            } else {
+                remap_val_fields(fv, nodes, prop_defs, None, true, false);
+            }
+        }
+    }
+}
+
+fn remap_prop_id_list(
+    list: &mut Val,
+    id_key: &str,
+    nodes: &HashMap<Guid, Guid>,
+    prop_defs: &HashMap<Guid, Guid>,
+    remap_id: bool,
+) {
+    list.settle();
+    let Val::Arr(items) = list else {
+        return;
+    };
+    for item in items {
+        item.settle();
+        let Val::Obj(o) = item else {
+            continue;
+        };
+        let keys: Vec<&'static str> = o.keys().collect();
+        for k in keys {
+            let Some(fv) = o.get_mut(k) else {
+                continue;
+            };
+            if k == id_key {
+                if remap_id {
+                    remap_single_guid(fv, prop_defs);
+                }
+            } else {
+                remap_val_fields(fv, nodes, prop_defs, None, remap_id, false);
+            }
+        }
+    }
+}
+
+/// Remaps a duplicated `INSTANCE`'s fields and override lists, scoping each `guidPath` segment
+/// and nested `componentPropAssignments` entry to the master it addresses so external masters
+/// keep their override keys and property definitions untouched.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal scoped remapper threading immutable duplication context"
+)]
+fn remap_instance_val_scoped(
+    data: &mut Val,
+    doc: &Document,
+    orig_owner_data: &Val,
+    owner_master: Option<Guid>,
+    owner_dest_copied: bool,
+    nodes: &HashMap<Guid, Guid>,
+    prop_defs: &HashMap<Guid, Guid>,
+    defs: &Arc<Definitions>,
+) {
+    data.settle();
+    let Val::Obj(o) = data else {
+        return;
+    };
+    let keys: Vec<&'static str> = o.keys().collect();
+    for k in keys {
+        if k == "overrideKey" || k == "guidPath" {
+            continue;
+        }
+        let Some(fv) = o.get_mut(k) else {
+            continue;
+        };
+        match k {
+            "symbolData" => {
+                fv.settle();
+                if let Val::Obj(sd) = fv {
+                    let sd_keys: Vec<&'static str> = sd.keys().collect();
+                    for sk in sd_keys {
+                        let Some(sfv) = sd.get_mut(sk) else {
+                            continue;
+                        };
+                        if sk == "symbolOverrides" {
+                            remap_override_list_scoped(
+                                sfv,
+                                doc,
+                                orig_owner_data,
+                                owner_master,
+                                owner_dest_copied,
+                                nodes,
+                                prop_defs,
+                                defs,
+                            );
+                        } else {
+                            remap_val_fields(sfv, nodes, prop_defs, None, owner_dest_copied, false);
+                        }
+                    }
+                }
+            }
+            "derivedSymbolData" => {
+                remap_override_list_scoped(
+                    fv,
+                    doc,
+                    orig_owner_data,
+                    owner_master,
+                    owner_dest_copied,
+                    nodes,
+                    prop_defs,
+                    defs,
+                );
+            }
+            "componentPropAssignments" => {
+                remap_prop_id_list(fv, "defID", nodes, prop_defs, owner_dest_copied);
+            }
+            "componentPropDefs" => {
+                remap_prop_def_list(fv, nodes, prop_defs);
+            }
+            "componentPropRefs" => {
+                remap_prop_id_list(fv, "defID", nodes, prop_defs, true);
+            }
+            "propDefId" => {
+                remap_single_guid(fv, prop_defs);
+            }
+            _ => {
+                remap_val_fields(fv, nodes, prop_defs, None, owner_dest_copied, false);
+            }
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal scoped override-list remapper threading duplication context"
+)]
+fn remap_override_list_scoped(
+    list: &mut Val,
+    doc: &Document,
+    orig_owner_data: &Val,
+    owner_master: Option<Guid>,
+    owner_dest_copied: bool,
+    nodes: &HashMap<Guid, Guid>,
+    prop_defs: &HashMap<Guid, Guid>,
+    defs: &Arc<Definitions>,
+) {
+    list.settle();
+    let Val::Arr(items) = list else {
+        return;
+    };
+    for entry in items {
+        entry.settle();
+        let orig_guids: Vec<Guid> = entry
+            .path(&["guidPath", "guids"])
+            .map(Val::items)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(Val::as_guid)
+            .collect();
+
+        let (remapped_guids, target_master, target_dest_copied, target_resolved) =
+            resolve_and_remap_guid_path(
+                doc,
+                orig_owner_data,
+                owner_master,
+                owner_dest_copied,
+                &orig_guids,
+                nodes,
+                defs,
+            );
+
+        if let Some(Val::Obj(gp)) = entry.get_mut("guidPath")
+            && let Some(Val::Arr(raw_guids)) = gp.get_mut("guids")
+        {
+            let mut idx = 0;
+            for raw in raw_guids.iter_mut() {
+                if let Some(old_g) = raw.as_guid() {
+                    if let Some(&new_g) = remapped_guids.get(idx)
+                        && new_g != old_g
+                    {
+                        match raw {
+                            Val::Guid(g) => *g = new_g,
+                            _ => *raw = new_g.to_val(),
+                        }
+                    }
+                    idx += 1;
+                }
+            }
+        }
+
+        let nested_owner_data = target_resolved.unwrap_or_else(|| entry.clone());
+        remap_instance_val_scoped(
+            entry,
+            doc,
+            &nested_owner_data,
+            target_master,
+            target_dest_copied,
+            nodes,
+            prop_defs,
+            defs,
+        );
+    }
+}
+
+/// Walks `guids` segment by segment from `(owner_master, owner_dest_copied)` using the resolver's
+/// `Overrides` scope stack. Each segment is remapped only when the master it addresses is itself
+/// copied into the duplicate; segments addressing external masters are preserved verbatim.
+fn resolve_and_remap_guid_path(
+    doc: &Document,
+    orig_owner_data: &Val,
+    owner_master: Option<Guid>,
+    owner_dest_copied: bool,
+    guids: &[Guid],
+    nodes: &HashMap<Guid, Guid>,
+    defs: &Arc<Definitions>,
+) -> (Vec<Guid>, Option<Guid>, bool, Option<Val>) {
+    let Some(m0) = owner_master else {
+        return (guids.to_vec(), None, false, None);
+    };
+    let Some(sym0) = doc.node(m0) else {
+        return (guids.to_vec(), None, false, None);
+    };
+
+    let mut overrides = Overrides::new(defs.clone());
+    overrides.enter(sym0, orig_owner_data, &[]);
+
+    // Per-frame metadata: `(frame_overrides_copied, frame_owner_data)` for deciding whether a
+    // swap value came from a node/override that is being copied (and thus remapped via `nodes`).
+    let mut frame_copied: Vec<bool> = vec![true];
+    let mut frame_data: Vec<Val> = vec![orig_owner_data.clone()];
+
+    let mut cur_master = Some(m0);
+    let mut cur_dest_copied = owner_dest_copied;
+    let mut prefix = Vec::with_capacity(guids.len());
+    let mut remapped = Vec::with_capacity(guids.len());
+    let mut final_master = None;
+    let mut final_dest_copied = false;
+    let mut final_resolved = None;
+
+    for (idx, &k) in guids.iter().enumerate() {
+        let target_node = cur_master.and_then(|m| find_override_child(doc, m, k));
+        let new_k = if cur_dest_copied && let Some(target) = target_node {
+            if let Some(ek) = explicit_override_key(target) {
+                if k == ek {
+                    ek
+                } else {
+                    nodes.get(&target.id).copied().unwrap_or(k)
+                }
+            } else {
+                nodes.get(&target.id).copied().unwrap_or(k)
+            }
+        } else {
+            k
+        };
+        remapped.push(new_k);
+        prefix.push(k);
+
+        let Some(target) = target_node else {
+            cur_master = None;
+            cur_dest_copied = false;
+            continue;
+        };
+        if target.kind != "INSTANCE" {
+            cur_master = None;
+            cur_dest_copied = false;
+            continue;
+        }
+
+        let matches = overrides.matches(&prefix);
+        let prop_patch = overrides.property_patch(&target.data);
+        let resolved = overrides.resolve(doc, target, &prefix).into_owned();
+        let next_master = symbol_id(&resolved);
+
+        let source_copied = if let Some(p) = matches
+            .iter()
+            .rev()
+            .find(|p| p.data.get("overriddenSymbolID").is_some())
+        {
+            frame_copied.get(p.owner_depth).copied().unwrap_or(false)
+        } else if let Some(prop_sym) = prop_patch.get("overriddenSymbolID").and_then(Val::as_guid) {
+            cur_dest_copied
+                || (frame_copied.last().copied().unwrap_or(false)
+                    && frame_data.last().is_some_and(|fd| {
+                        fd.get("componentPropAssignments")
+                            .map(Val::items)
+                            .unwrap_or_default()
+                            .iter()
+                            .any(|a| {
+                                crate::resolve::property_value(a, "value").and_then(|v| v.as_guid())
+                                    == Some(prop_sym)
+                            })
+                    }))
+        } else if target.data.get("overriddenSymbolID").is_some() {
+            cur_dest_copied
+        } else if let Some(p) = matches
+            .iter()
+            .rev()
+            .find(|p| p.data.path(&["symbolData", "symbolID"]).is_some())
+        {
+            frame_copied.get(p.owner_depth).copied().unwrap_or(false)
+        } else {
+            cur_dest_copied
+        };
+        let next_dest_copied =
+            source_copied && next_master.is_some_and(|nm| nodes.contains_key(&nm));
+
+        if idx + 1 < guids.len() {
+            if let Some(nm) = next_master
+                && let Some(nsym) = doc.node(nm)
+                && overrides.can_enter(nm)
+            {
+                let nested_frame_copied = cur_dest_copied
+                    || matches
+                        .iter()
+                        .any(|p| frame_copied.get(p.owner_depth).copied().unwrap_or(false));
+                overrides.enter(nsym, &resolved, &prefix);
+                frame_copied.push(nested_frame_copied);
+                frame_data.push(resolved);
+                cur_master = Some(nm);
+                cur_dest_copied = next_dest_copied;
+            } else {
+                cur_master = None;
+                cur_dest_copied = false;
+            }
+        } else {
+            final_master = next_master;
+            final_dest_copied = next_dest_copied;
+            final_resolved = Some(resolved);
+        }
+    }
+
+    (remapped, final_master, final_dest_copied, final_resolved)
 }
 
 fn shift_transform(data: &mut Val, dx: f64, dy: f64) {

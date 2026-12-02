@@ -2,6 +2,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use super::NodeTree;
 use crate::{Document, Guid, Node, Obj, Val};
 
 /// Property definitions by id across the whole document; built once per document.
@@ -9,8 +10,12 @@ pub type Definitions = HashMap<Guid, Val>;
 
 /// Every `componentPropDefs` entry in `doc`, by id.
 pub fn definitions(doc: &Document) -> Definitions {
+    definitions_in(doc)
+}
+
+pub(crate) fn definitions_in(tree: &impl NodeTree) -> Definitions {
     let mut definitions = HashMap::new();
-    for node in &doc.nodes {
+    for node in tree.nodes() {
         for def in node
             .data
             .get("componentPropDefs")
@@ -142,7 +147,7 @@ fn bindings(data: &Val) -> Vec<(&'static str, Guid)> {
     bindings
 }
 
-fn property_value(data: &Val, key: &str) -> Option<Val> {
+pub(crate) fn property_value(data: &Val, key: &str) -> Option<Val> {
     let value = data
         .path(&["varValue", "value"])
         .or_else(|| data.get(key))?;

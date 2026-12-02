@@ -607,84 +607,47 @@ fn is_deleted_guid(id: Guid, index: &HashMap<Guid, usize>, deleted_ids: &HashSet
     deleted_ids.contains(&id) && !index.contains_key(&id)
 }
 
-fn prop_value_symbol_guid(entry: &Val, key: &str) -> Option<Guid> {
-    let value = entry
-        .path(&["varValue", "value"])
-        .or_else(|| entry.get(key))?;
-    value
-        .path(&["symbolIdValue", "guid"])
-        .and_then(Val::as_guid)
-        .or_else(|| value.get("guidValue").and_then(Val::as_guid))
+struct StagedTree<'a> {
+    nodes: &'a [Node],
+    index: &'a HashMap<Guid, usize>,
+    children: HashMap<Guid, Vec<Guid>>,
 }
 
-fn deleted_symbol_reference(
-    node: &Node,
-    index: &HashMap<Guid, usize>,
-    deleted_ids: &HashSet<Guid>,
-    deleted_symbols: &HashSet<Guid>,
-) -> Option<Guid> {
-    if node.kind == "INSTANCE" {
-        if let Some(sym) = node.data.get("overriddenSymbolID").and_then(Val::as_guid)
-            && is_deleted_guid(sym, index, deleted_ids)
-        {
-            return Some(sym);
-        }
-        if let Some(sym) = node
-            .data
-            .path(&["symbolData", "symbolID"])
-            .and_then(Val::as_guid)
-            && is_deleted_guid(sym, index, deleted_ids)
-        {
-            return Some(sym);
-        }
-        for ov in node
-            .data
-            .path(&["symbolData", "symbolOverrides"])
-            .map(Val::items)
-            .unwrap_or_default()
-        {
-            for sym in [
-                ov.get("overriddenSymbolID").and_then(Val::as_guid),
-                ov.path(&["symbolData", "symbolID"]).and_then(Val::as_guid),
-            ]
-            .into_iter()
-            .flatten()
-            {
-                if is_deleted_guid(sym, index, deleted_ids) {
-                    return Some(sym);
-                }
+impl<'a> StagedTree<'a> {
+    fn new(nodes: &'a [Node], index: &'a HashMap<Guid, usize>) -> Self {
+        let mut children: HashMap<Guid, Vec<Guid>> = HashMap::new();
+        for node in nodes {
+            if let Some(parent) = node.parent {
+                children.entry(parent).or_default().push(node.id);
             }
         }
-        if !deleted_symbols.is_empty() {
-            for assign in node
-                .data
-                .get("componentPropAssignments")
-                .map(Val::items)
-                .unwrap_or_default()
-            {
-                if let Some(sym) = prop_value_symbol_guid(assign, "value")
-                    && is_deleted_guid(sym, index, deleted_symbols)
-                {
-                    return Some(sym);
-                }
-            }
+        for kids in children.values_mut() {
+            kids.sort_by(|a, b| {
+                let pa = index.get(a).map_or("", |&i| nodes[i].position.as_str());
+                let pb = index.get(b).map_or("", |&i| nodes[i].position.as_str());
+                pa.cmp(pb)
+            });
+        }
+        Self {
+            nodes,
+            index,
+            children,
         }
     }
-    if !deleted_symbols.is_empty() {
-        for def in node
-            .data
-            .get("componentPropDefs")
-            .map(Val::items)
-            .unwrap_or_default()
-        {
-            if let Some(sym) = prop_value_symbol_guid(def, "initialValue")
-                && is_deleted_guid(sym, index, deleted_symbols)
-            {
-                return Some(sym);
-            }
-        }
+}
+
+impl crate::resolve::NodeTree for StagedTree<'_> {
+    fn nodes(&self) -> &[Node] {
+        self.nodes
     }
-    None
+
+    fn node(&self, id: Guid) -> Option<&Node> {
+        self.index.get(&id).map(|&i| &self.nodes[i])
+    }
+
+    fn children(&self, id: Guid) -> &[Guid] {
+        self.children.get(&id).map_or(&[], Vec::as_slice)
+    }
 }
 
 fn check_page_hierarchy(
@@ -706,12 +669,24 @@ fn check_page_hierarchy(
                     node.id
                 )));
             }
-            if let Some(sym_id) =
-                deleted_symbol_reference(node, index, deleted_ids, deleted_symbols)
+        }
+        let gone_ids: HashSet<Guid> = deleted_ids
+            .iter()
+            .copied()
+            .filter(|id| !index.contains_key(id))
+            .collect();
+        let gone_symbols: HashSet<Guid> = deleted_symbols
+            .iter()
+            .copied()
+            .filter(|id| !index.contains_key(id))
+            .collect();
+        if !gone_ids.is_empty() {
+            let tree = StagedTree::new(nodes, index);
+            if let Some((node_id, kind, sym_id)) =
+                crate::resolve::find_deleted_symbol_reference(&tree, &gone_ids, &gone_symbols)
             {
                 return Err(FigError::malformed(format!(
-                    "cannot delete component master {sym_id} while surviving {} {} references it",
-                    node.kind, node.id
+                    "cannot delete component master {sym_id} while surviving {kind} {node_id} references it"
                 )));
             }
         }

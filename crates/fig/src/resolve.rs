@@ -18,13 +18,37 @@ mod types;
 mod walk;
 
 pub use properties::{Definitions, definitions};
+pub(crate) use properties::{definitions_in, property_value};
 pub use scale::{STROKE_LENGTHS, scale_inherited, uniform_scale};
 pub use swap::inherit_swapped;
-pub(crate) use swap::{SHAPE_GEOMETRY, SWAP_INHERITED, swap_inherited_patch};
+pub(crate) use swap::{SHAPE_GEOMETRY, SWAP_INHERITED, inherit_swapped_in, swap_inherited_patch};
 pub use walk::{
     InstancePath, MAX_RESOLVED_NODES, ResolveError, Resolved, Walk, resolve_instance, resolve_path,
     resolve_path_with, tree_path, tree_path_with, walk_instance, walk_path,
 };
+pub(crate) use walk::{find_deleted_symbol_reference, find_override_child};
+
+/// Read-only view of a node tree shared by [`Document`] and staged transaction validation so the
+/// resolver's traversal runs identically on both without cloning a `Document`.
+pub(crate) trait NodeTree {
+    fn nodes(&self) -> &[Node];
+    fn node(&self, id: Guid) -> Option<&Node>;
+    fn children(&self, id: Guid) -> &[Guid];
+}
+
+impl NodeTree for Document {
+    fn nodes(&self) -> &[Node] {
+        &self.nodes
+    }
+
+    fn node(&self, id: Guid) -> Option<&Node> {
+        Document::node(self, id)
+    }
+
+    fn children(&self, id: Guid) -> &[Guid] {
+        Document::children(self, id)
+    }
+}
 
 /// Instances nested deeper than this are not expanded. Guards against cycles and exponential
 /// fan-out in hostile files; real files nest a handful of levels. The renderer counts each
@@ -196,6 +220,15 @@ impl Overrides {
     /// borrowed when nothing applies. This is the renderer's merge without its constraint and
     /// glyph-freshness corrections.
     pub fn resolve<'n>(&self, doc: &Document, node: &'n Node, path: &[Guid]) -> Cow<'n, Val> {
+        self.resolve_in(doc, node, path)
+    }
+
+    pub(crate) fn resolve_in<'n>(
+        &self,
+        tree: &impl NodeTree,
+        node: &'n Node,
+        path: &[Guid],
+    ) -> Cow<'n, Val> {
         let matches = self.matches(path);
         let property_patch = self.property_patch(&node.data);
         if matches.is_empty()
@@ -207,7 +240,7 @@ impl Overrides {
         }
         let mut data = merge(&node.data, &property_patch, &matches, |_, _| {});
         scale_inherited(&mut data, |field| self.outer_scale(&matches, field));
-        inherit_swapped(doc, &node.data, &mut data);
+        inherit_swapped_in(tree, &node.data, &mut data);
         Cow::Owned(data)
     }
 }

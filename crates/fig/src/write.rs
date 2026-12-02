@@ -559,27 +559,31 @@ impl Document {
     /// so an existing file or symlink is never written through. It is removed on every failure;
     /// the destination is not touched until the rename.
     pub fn save(&self, path: impl AsRef<std::path::Path>) -> Result<(), FigError> {
-        let path = path.as_ref();
         let bytes = self.to_bytes()?;
-        let (tmp, mut file) = create_temp(path)?;
-        let written = std::io::Write::write_all(&mut file, &bytes)
-            .and_then(|()| file.sync_all())
-            .map_err(|e| FigError::io(tmp.display().to_string(), e));
-        // Closed before the rename (Windows cannot rename an open file). On wasm `File` has no
-        // `Drop`, which clippy flags there.
-        #[cfg_attr(
-            target_arch = "wasm32",
-            expect(clippy::drop_non_drop, reason = "wasm File has no Drop")
-        )]
-        drop(file);
-        let result = written.and_then(|()| {
-            std::fs::rename(&tmp, path).map_err(|e| FigError::io(path.display().to_string(), e))
-        });
-        if result.is_err() {
-            let _ = std::fs::remove_file(&tmp);
-        }
-        result
+        write_bytes_atomic(path.as_ref(), &bytes)
     }
+}
+
+/// Writes `bytes` to a same-directory owner-only temporary file, syncs it, restores any existing
+/// destination permissions, and atomically renames it into place. Removes the temporary file on
+/// every failure without touching `path`.
+pub fn write_bytes_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<(), FigError> {
+    let (tmp, mut file) = create_temp(path)?;
+    let written = std::io::Write::write_all(&mut file, bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(|e| FigError::io(tmp.display().to_string(), e));
+    // Closed before the rename (Windows cannot rename an open file). On wasm `File` has no
+    // `Drop`, which clippy flags there.
+    #[cfg_attr(
+        target_arch = "wasm32",
+        expect(clippy::drop_non_drop, reason = "wasm File has no Drop")
+    )]
+    drop(file);
+    let result = written.and_then(|()| commit_temp_file(&tmp, path, true));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
 }
 
 /// Streams every entry of a staged ZIP `.fig` file through a fixed buffer before publication so
@@ -654,10 +658,14 @@ fn commit_temp_file(
     if overwrite {
         // Keep the replaced file's permissions without following a raced symlink.
         // shortcut: xattrs/ACLs are not carried over.
-        if let Ok(meta) = std::fs::symlink_metadata(dst)
-            && !meta.file_type().is_symlink()
-        {
-            let _ = std::fs::set_permissions(tmp, meta.permissions());
+        match std::fs::symlink_metadata(dst) {
+            Ok(meta) if !meta.file_type().is_symlink() => {
+                std::fs::set_permissions(tmp, meta.permissions())
+                    .map_err(|e| FigError::io(tmp.display().to_string(), e))?;
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(FigError::io(dst.display().to_string(), e)),
         }
         return std::fs::rename(tmp, dst).map_err(|e| FigError::io(dst.display().to_string(), e));
     }
@@ -712,11 +720,14 @@ fn create_temp(path: &std::path::Path) -> Result<(std::path::PathBuf, std::fs::F
         let mut name = base.clone();
         name.push(format!(".{}.{n}.saving", std::process::id()));
         let tmp = path.with_file_name(name);
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
         {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        match opts.open(&tmp) {
             Ok(file) => return Ok((tmp, file)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last_err = Some(e),
             Err(e) => return Err(FigError::io(tmp.display().to_string(), e)),
@@ -839,6 +850,39 @@ mod tests {
             std::fs::read(&tmp).unwrap(),
             b"staged-fig-bytes",
             "staged temp file must remain intact for caller cleanup"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn overwrite_commit_propagates_permission_restore_error_before_rename() {
+        let dir = tempfile::tempdir().unwrap();
+        let dst = dir.path().join("existing.fig");
+        std::fs::write(&dst, b"original-payload").unwrap();
+
+        // A dangling symlink causes `set_permissions` to fail (ENOENT) while raw `rename` would
+        // succeed and clobber `dst`. Propagating the error before rename must keep `dst` intact.
+        let dangling_target = dir.path().join("nonexistent");
+        let tmp = dir.path().join("bad.saving");
+        std::os::unix::fs::symlink(&dangling_target, &tmp).unwrap();
+
+        let err = commit_temp_file(&tmp, &dst, true)
+            .expect_err("permission-restore failure must abort before renaming over dst");
+        assert!(
+            !err.to_string().is_empty(),
+            "expected non-empty io error when set_permissions fails"
+        );
+        assert_eq!(
+            std::fs::read(&dst).unwrap(),
+            b"original-payload",
+            "existing destination must stay intact when restoring permissions fails"
+        );
+        assert!(
+            std::fs::symlink_metadata(&dst)
+                .unwrap()
+                .file_type()
+                .is_file(),
+            "existing destination must not be replaced by the staged entry"
         );
     }
 }

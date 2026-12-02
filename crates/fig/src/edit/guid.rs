@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use crate::{Document, Guid};
+use crate::{Document, Guid, Val};
 
 /// Base session ID for newly allocated nodes (above normal Figma user session IDs).
 pub const EDIT_SESSION_BASE: u32 = 3_000_000_000;
@@ -29,6 +29,16 @@ impl GuidAlloc {
         };
         for n in &doc.nodes {
             alloc.reserve(n.id);
+            for def in n
+                .data
+                .get("componentPropDefs")
+                .map(Val::items)
+                .unwrap_or_default()
+            {
+                if let Some(id) = def.get("id").and_then(Val::as_guid) {
+                    alloc.reserve(id);
+                }
+            }
         }
         alloc
     }
