@@ -5,6 +5,7 @@ use figstudio_fig::edit::instances::ComponentPropVal;
 use figstudio_fig::edit::{ComponentPropKind, EditOp};
 
 use super::design::type_into;
+use super::multi_select::layout;
 use super::*;
 
 fn ops(h: &mut Harness<'_, App>, ops: &[EditOp]) -> Vec<Guid> {
@@ -22,6 +23,90 @@ fn click(h: &mut Harness<'_, App>, label: &str) {
 fn show_assets(h: &mut Harness<'_, App>) {
     h.get_by_label("Assets tab").click();
     h.run_steps(3);
+}
+
+#[test]
+fn a_design_field_binds_and_unbinds_a_variable_in_one_undo_step() {
+    use figstudio_fig::edit::variables::{VarType, VarValue};
+
+    let mut h = harness();
+    let (target, _, _) = layout(&mut h);
+    let collection = ops(
+        &mut h,
+        &[EditOp::CreateVariableCollection {
+            name: "Theme".into(),
+            modes: vec![],
+        }],
+    )[0];
+    let variable = ops(
+        &mut h,
+        &[EditOp::CreateVariable {
+            collection,
+            name: "Opacity token".into(),
+            kind: VarType::Number,
+            value: VarValue::Number(40.0),
+        }],
+    )[0];
+    h.state_mut().tabs[0].select(Some(target));
+    h.run_steps(3);
+    click(&mut h, "Variable for Opacity");
+    h.get_by_label("Theme / Opacity token").click();
+    h.run_steps(3);
+    let tab = &mut h.state_mut().tabs[0];
+    let reopened = figstudio_fig::Document::from_bytes(&tab.doc.to_bytes().unwrap()).unwrap();
+    let entries = reopened
+        .node(target)
+        .unwrap()
+        .data
+        .path(&["variableConsumptionMap", "entries"])
+        .unwrap();
+    assert_eq!(
+        entries.items()[0]
+            .path(&["variableData", "value", "alias", "guid"])
+            .and_then(figstudio_fig::Val::as_guid),
+        Some(variable)
+    );
+    assert!(
+        (tab.doc
+            .node(target)
+            .unwrap()
+            .data
+            .num("opacity")
+            .unwrap_or_default() as f64
+            - 0.4)
+            .abs()
+            < 1e-5
+    );
+    click(&mut h, "Variable for Opacity");
+    h.get_by_label("Unbound").click();
+    h.run_steps(3);
+    let tab = &mut h.state_mut().tabs[0];
+    let data = &tab.doc.node(target).unwrap().data;
+    assert!(
+        data.path(&["variableConsumptionMap", "entries"])
+            .unwrap()
+            .items()
+            .is_empty()
+    );
+    assert_eq!(data.num("opacity"), Some(0.4));
+    crate::editor::undo_tab(tab).unwrap();
+    assert_eq!(
+        tab.doc
+            .node(target)
+            .unwrap()
+            .data
+            .path(&["variableConsumptionMap", "entries"]),
+        Some(entries)
+    );
+    crate::editor::undo_tab(tab).unwrap();
+    assert!(
+        tab.doc
+            .node(target)
+            .unwrap()
+            .data
+            .get("variableConsumptionMap")
+            .is_none()
+    );
 }
 
 #[test]

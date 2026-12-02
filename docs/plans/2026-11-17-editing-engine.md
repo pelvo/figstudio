@@ -550,3 +550,13 @@ Engine first (E0–E3), then the controls (U1–U8). Stacked on PR #90 (`feat/ed
 - In the macOS release app, the overlay destination showed Top left with dismissal checked.
   One Command-Z cleared the checkbox and a second restored Center. Manual coordinate editing
   and overlay playback were outside this check.
+
+### 2026-12-02T024619Z editing-engine-layer-variable-binding
+- The Design panel binds compatible number, boolean, or text variables to supported fields on
+  a single selected layer. It uses the cached Assets catalog and shows the collection with
+  each variable name. Unbinding keeps the resolved value.
+- The opacity picker was missing on the baseline. All six focused component tests passed,
+  including save/reopen and separate undo steps for binding and unbinding.
+- In the macOS release app, binding opacity changed 100% to 40%, unbinding kept 40%, and two
+  Command-Z presses restored the binding and then the original 100%. The full Rust 1.99.0
+  gate passed after rebuilding the missing build artifacts.

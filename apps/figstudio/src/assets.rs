@@ -50,6 +50,20 @@ struct VariableRow {
     values: Vec<Option<Val>>,
 }
 
+impl Index {
+    pub(crate) fn binding_options(&self, kind: VarType) -> Vec<(Option<Guid>, String)> {
+        let mut options = vec![(None, "Unbound".into())];
+        for collection in &self.collections {
+            for var in &collection.variables {
+                if var.kind == Some(kind) {
+                    options.push((Some(var.id), format!("{} / {}", collection.name, var.name)));
+                }
+            }
+        }
+        options
+    }
+}
+
 /// The index for `tab`'s document, rebuilt when the document changes.
 pub(crate) fn index(ctx: &egui::Context, tab: &Tab) -> Arc<Index> {
     let key = Id::new(("assets-index", tab.id));
