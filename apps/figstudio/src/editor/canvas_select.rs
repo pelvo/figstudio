@@ -12,7 +12,7 @@ use figstudio_render::kurbo::{Affine, Point, Rect as KRect, Size, Vec2};
 
 use super::canvas_gizmos::{
     CanvasDrag, GizmoFrame, Handle, moved_to, moved_to_from_page, page_point_to_parent_local,
-    vector_in_affine,
+    parent_abs_transform, vector_in_affine,
 };
 use super::{apply_tab_ops_ui, local_xywh};
 use crate::tab::Tab;
@@ -978,11 +978,19 @@ fn resize_to_box(doc: &Document, layers: &[Start], new: KRect, round: bool) -> V
         b1.height() / b0.height().max(1e-9),
     );
     let quantize = |v: f64| if round { v.round() } else { v };
-    // shortcut: a rotated layer among several keeps its own shape and only scales its box's
-    // size along its axes; Figma would skew it. Upgrade with a matrix scale in the engine.
+    let page_scale = Affine::translate(b1.origin().to_vec2())
+        * Affine::scale_non_uniform(kx, ky)
+        * Affine::translate(-b0.origin().to_vec2());
     layers
         .iter()
         .flat_map(|s| {
+            let [_, yx, xy, _, _, _] = s.abs.as_coeffs();
+            if (kx - ky).abs() > 1e-9
+                && (yx.abs() > 1e-9 || xy.abs() > 1e-9)
+                && let Some(ops) = skewed_resize(doc, s, page_scale, quantize)
+            {
+                return ops;
+            }
             let to = Point::new(
                 b1.x0 + (s.bounds.x0 - b0.x0) * kx,
                 b1.y0 + (s.bounds.y0 - b0.y0) * ky,
@@ -1010,6 +1018,65 @@ fn resize_to_box(doc: &Document, layers: &[Start], new: KRect, round: bool) -> V
             ]
         })
         .collect()
+}
+
+fn skewed_resize(
+    doc: &Document,
+    start: &Start,
+    page_scale: Affine,
+    quantize: impl Fn(f64) -> f64,
+) -> Option<[EditOp; 2]> {
+    let parent = parent_abs_transform(doc, start.id);
+    if parent.determinant().abs() < 1e-12 {
+        return None;
+    }
+    let scaled = page_scale * start.abs;
+    let [a, b, c, d, _, _] = start.abs.as_coeffs();
+    let [sa, sb, sc, sd, _, _] = scaled.as_coeffs();
+    let (x, y) = (a.hypot(b), c.hypot(d));
+    let (sx, sy) = (sa.hypot(sb), sc.hypot(sd));
+    if [x, y, sx, sy]
+        .into_iter()
+        .any(|len| !len.is_finite() || len < 1e-12)
+    {
+        return None;
+    }
+    let width = quantize(start.w * (sx / x)).max(1.0);
+    let height = quantize(start.h * (sy / y)).max(1.0);
+    // Transfer edge growth into the size for constraints and vector geometry. Keep the
+    // remaining skew and exact page corners in the transform, even after size rounding.
+    let transform = parent.inverse()
+        * scaled
+        * Affine::scale_non_uniform(
+            if start.w > 0.0 {
+                start.w / width
+            } else {
+                x / sx
+            },
+            if start.h > 0.0 {
+                start.h / height
+            } else {
+                y / sy
+            },
+        );
+    let [m00, m10, m01, m11, m02, m12] = transform.as_coeffs();
+    Some([
+        EditOp::PatchRaw {
+            target: start.id,
+            set: serde_json::Map::from_iter([(
+                "transform".into(),
+                serde_json::json!({
+                    "m00": m00, "m01": m01, "m02": m02, "m10": m10, "m11": m11, "m12": m12,
+                }),
+            )]),
+            unset: Vec::new(),
+        },
+        EditOp::Resize {
+            target: start.id,
+            width,
+            height,
+        },
+    ])
 }
 
 /// Each layer turns by `delta` degrees about its own centre, and that centre turns about

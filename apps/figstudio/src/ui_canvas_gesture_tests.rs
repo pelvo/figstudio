@@ -149,6 +149,64 @@ fn alt_shift_resize_scales_the_selection_about_its_centre() {
 }
 
 #[test]
+fn a_side_handle_skews_a_rotated_layer_in_a_multi_selection() {
+    use figstudio_render::{
+        absolute_transform,
+        kurbo::{Point, Rect},
+    };
+
+    let mut h = harness();
+    let (A, B, _) = layout(&mut h);
+    let tab = &mut h.state_mut().tabs[0];
+    crate::editor::apply_tab_ops(
+        tab,
+        &[figstudio_fig::edit::EditOp::Rotate {
+            target: A,
+            degrees: 45.0,
+            pivot: figstudio_fig::edit::Pivot::TopLeft,
+        }],
+        None,
+        None,
+    )
+    .unwrap();
+    tab.select_all_of(&[A, B]);
+    h.state_mut().prefs.snapping = false;
+    h.run_steps(2);
+
+    let corners = |h: &Harness<'_, App>| {
+        let transform = absolute_transform(&h.state().tabs[0].doc, A);
+        let (w, h) = wh(h, A);
+        [
+            Point::ZERO,
+            Point::new(w, 0.0),
+            Point::new(w, h),
+            Point::new(0.0, h),
+        ]
+        .map(|point| transform * point)
+    };
+    let bounds =
+        |id| -> Rect { figstudio_render::node_bounds(&h.state().tabs[0].doc, id).unwrap() };
+    let original = bounds(A).union(bounds(B));
+    let before = corners(&h);
+    gesture(
+        &mut h,
+        (original.x1, original.center().y),
+        (original.x1 + original.width(), original.center().y),
+        Modifiers::NONE,
+    );
+    for (after, start) in corners(&h).into_iter().zip(before) {
+        let expected = Point::new(original.x0 + 2.0 * (start.x - original.x0), start.y);
+        assert!(
+            after.distance(expected) < 0.05,
+            "page-space resize maps all rotated corners: {after:?} != {expected:?}"
+        );
+    }
+    undo(&mut h);
+    assert_eq!(corners(&h), before);
+    assert_eq!(wh(&h, B), (60.0, 40.0));
+}
+
+#[test]
 fn dragging_just_outside_a_corner_rotates() {
     let mut h = harness();
     let (A, _, _) = layout(&mut h);
