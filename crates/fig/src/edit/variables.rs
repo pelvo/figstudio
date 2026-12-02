@@ -107,6 +107,17 @@ impl BindField {
         }
     }
 
+    /// The local variable driving this field on a layer, if one is stored.
+    pub fn bound_variable(self, data: &Val) -> Option<Guid> {
+        let entries = data.path(&["variableConsumptionMap", "entries"])?;
+        entries
+            .items()
+            .iter()
+            .find(|entry| entry.text("variableField") == Some(self.spec().0))?
+            .path(&["variableData", "value", "alias", "guid"])?
+            .as_guid()
+    }
+
     fn from_stored(s: &str) -> Option<BindField> {
         use BindField::*;
         [

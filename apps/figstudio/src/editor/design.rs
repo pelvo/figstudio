@@ -4,8 +4,10 @@
 
 use egui::Ui;
 use figstudio_fig::edit::text_runs::TextStyleRunPatch;
+use figstudio_fig::edit::variables::VarType;
 use figstudio_fig::edit::{
-    AlignEdge, Axis, EditOp, EffectPatch, EffectSpec, PaintPatch, PaintSlot, PaintSpec, Pivot,
+    AlignEdge, Axis, BindField, EditOp, EffectPatch, EffectSpec, PaintPatch, PaintSlot, PaintSpec,
+    Pivot,
 };
 use figstudio_fig::{Guid, Val};
 
@@ -49,6 +51,91 @@ fn targets(tab: &Tab) -> Vec<Guid> {
                 .is_some_and(|n| n.kind != "CANVAS" && n.kind != "DOCUMENT")
         })
         .collect()
+}
+
+fn variable_binding(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
+    let [target] = ids else { return };
+    let Some(node) = tab.doc.node(*target) else {
+        return;
+    };
+    let fields: Vec<(&str, BindField, VarType)> = [
+        ("Opacity", BindField::Opacity, VarType::Number),
+        ("Corner radius", BindField::CornerRadius, VarType::Number),
+        ("Stroke weight", BindField::StrokeWeight, VarType::Number),
+        ("Item spacing", BindField::ItemSpacing, VarType::Number),
+        ("Padding left", BindField::PaddingLeft, VarType::Number),
+        ("Padding top", BindField::PaddingTop, VarType::Number),
+        ("Padding right", BindField::PaddingRight, VarType::Number),
+        ("Padding bottom", BindField::PaddingBottom, VarType::Number),
+        ("Width", BindField::Width, VarType::Number),
+        ("Height", BindField::Height, VarType::Number),
+        ("Font size", BindField::FontSize, VarType::Number),
+        (
+            "Paragraph spacing",
+            BindField::ParagraphSpacing,
+            VarType::Number,
+        ),
+        ("Visibility", BindField::Visible, VarType::Bool),
+        ("Text", BindField::Characters, VarType::String),
+    ]
+    .into_iter()
+    .filter(|(_, field, _)| {
+        !matches!(
+            field,
+            BindField::FontSize | BindField::ParagraphSpacing | BindField::Characters
+        ) || node.kind == "TEXT"
+    })
+    .filter(|(_, field, _)| {
+        !matches!(
+            field,
+            BindField::ItemSpacing
+                | BindField::PaddingLeft
+                | BindField::PaddingTop
+                | BindField::PaddingRight
+                | BindField::PaddingBottom
+        ) || node.data.text("stackMode").is_some()
+    })
+    .collect();
+    if fields.is_empty() {
+        return;
+    }
+    let id = egui::Id::new(("design-variable-field", tab.id, target));
+    let selected = ui
+        .ctx()
+        .data(|data| data.get_temp::<usize>(id))
+        .unwrap_or(0)
+        .min(fields.len() - 1);
+    let (label, field, kind) = fields[selected];
+    let current = field.bound_variable(&node.data);
+    let options = crate::assets::index(ui.ctx(), tab).binding_options(kind);
+    crate::panels::section(ui, "Variable binding", |ui| {
+        let field_options: Vec<_> = fields
+            .iter()
+            .enumerate()
+            .map(|(index, (label, _, _))| (index, (*label).to_string()))
+            .collect();
+        if let Some(index) = super::design_component::pick(
+            ui,
+            "Variable binding field",
+            Some(&selected),
+            &field_options,
+        ) {
+            ui.ctx().data_mut(|data| data.insert_temp(id, index));
+        }
+        let name = format!("Variable for {label}");
+        if let Some(variable) = super::design_component::pick(ui, &name, Some(&current), &options) {
+            let _ = apply_tab_ops_ui(
+                tab,
+                &[EditOp::BindVariable {
+                    target: *target,
+                    field,
+                    variable,
+                }],
+                Some("Variable binding"),
+                None,
+            );
+        }
+    });
 }
 
 /// A number from each target's data.
@@ -127,6 +214,7 @@ pub fn design_sections(ui: &mut Ui, tab: &mut Tab) {
         position(ui, tab, &ids);
         layout(ui, tab, &ids);
         appearance(ui, tab, &ids);
+        variable_binding(ui, tab, &ids);
         super::design_proto::boolean_mask(ui, tab, &ids);
         super::design_more::kind_sections(ui, tab, &ids);
         if !text_range_fill(ui, tab, &ids) {
