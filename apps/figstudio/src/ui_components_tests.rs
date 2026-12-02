@@ -242,6 +242,115 @@ fn the_variables_table_adds_a_collection_a_variable_and_edits_a_value() {
     assert_eq!(v, Some(12.0));
 }
 
+#[test]
+fn a_variable_mode_can_use_an_alias_and_return_to_a_literal() {
+    use figstudio_fig::edit::variables::{VarType, VarValue};
+
+    let mut h = harness();
+    let ids = ops(
+        &mut h,
+        &[EditOp::CreateVariableCollection {
+            name: "Theme".into(),
+            modes: vec!["Light".into(), "Dark".into()],
+        }],
+    );
+    let [collection, _, dark] = ids[..] else {
+        panic!("the collection has two modes");
+    };
+    let number = |name: &str, value| EditOp::CreateVariable {
+        collection,
+        name: name.into(),
+        kind: VarType::Number,
+        value: VarValue::Number(value),
+    };
+    let ids = ops(
+        &mut h,
+        &[number("Base spacing", 8.0), number("Card spacing", 4.0)],
+    );
+    let (base, card) = (ids[0], ids[1]);
+    ops(
+        &mut h,
+        &[EditOp::SetVariableValue {
+            variable: base,
+            mode: dark,
+            value: VarValue::Number(16.0),
+        }],
+    );
+    show_assets(&mut h);
+    // The two-mode table scrolls horizontally in the default-width sidebar.
+    let edge = h.get_by_label("Resize sidebar").rect().center();
+    drag(&mut h, &mut Vec::new(), edge, edge + egui::vec2(250.0, 0.0));
+    h.run_steps(3);
+    let alias_button = h.get_by_label("Alias for Card spacing in Light").rect();
+    let sidebar_edge = h.get_by_label("Resize sidebar").rect().center().x;
+    assert!(
+        alias_button.center().x < sidebar_edge,
+        "alias button {alias_button:?} is clipped at sidebar edge {sidebar_edge}"
+    );
+    click(&mut h, "Alias for Card spacing in Light");
+    h.get_by_label("Theme / Base spacing").click();
+    h.run_steps(3);
+
+    let values = |doc: &figstudio_fig::Document| {
+        doc.node(card)
+            .unwrap()
+            .data
+            .path(&["variableDataValues", "entries"])
+            .unwrap()
+            .items()
+            .to_vec()
+    };
+    let reopened =
+        figstudio_fig::Document::from_bytes(&h.state().tabs[0].doc.to_bytes().unwrap()).unwrap();
+    let entries = values(&reopened);
+    assert_eq!(
+        entries[0]
+            .path(&["variableData", "value", "alias", "guid"])
+            .and_then(figstudio_fig::Val::as_guid),
+        Some(base)
+    );
+    assert_eq!(
+        entries[1]
+            .path(&["variableData", "value"])
+            .unwrap()
+            .num("floatValue"),
+        Some(4.0)
+    );
+
+    click(&mut h, "Alias for Base spacing in Light");
+    h.get_by_label("Theme / Card spacing").click();
+    h.run_steps(3);
+    assert_eq!(
+        h.state().tabs[0]
+            .doc
+            .node(base)
+            .unwrap()
+            .data
+            .path(&["variableDataValues", "entries"])
+            .unwrap()
+            .items()[0]
+            .path(&["variableData", "value"])
+            .unwrap()
+            .num("floatValue"),
+        Some(8.0),
+        "a circular alias leaves the literal unchanged",
+    );
+
+    click(&mut h, "Alias for Card spacing in Light");
+    h.get_by_label("Use literal value").click();
+    h.run_steps(3);
+    let tab = &mut h.state_mut().tabs[0];
+    assert_eq!(
+        values(&tab.doc)[0]
+            .path(&["variableData", "value"])
+            .unwrap()
+            .num("floatValue"),
+        Some(8.0)
+    );
+    crate::editor::undo_tab(tab).unwrap();
+    assert_eq!(values(&tab.doc), entries);
+}
+
 /// A variant set Size=Small/Large with a boolean `Icon`, and an instance of Small, selected.
 fn button_set(h: &mut Harness<'_, App>) -> (Guid, Guid, Guid) {
     let page = h.state().tabs[0].page;
