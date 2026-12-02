@@ -208,8 +208,17 @@ Engine first (E0–E3), then the controls (U1–U8). Stacked on PR #90 (`feat/ed
   frame on the app); twelve reverts each fail. Screenshot of a bundled build: the turned box
   and handles on a rotated layer. Gate: `FIGSTUDIO_TOOLCHAIN=1.99.0 scripts/check.sh` passed.
 - Not verified: drags in a real window (computer use does not deliver drags to the background
-  app; the UI tests drive them). Not done: resize does not snap; a rotated layer among several
-  scales along its own axes instead of skewing (shortcut comment); Alt-resize from the centre.
+  app; the UI tests drive them). Not done: resize does not snap; Alt-resize from the centre.
+
+### 2026-12-02T001100Z editing-engine-rotated-multiselect-resize
+- Non-uniform shared-box resize now applies the page-space affine transform to rotated layers,
+  and resizes their geometry in the same atomic batch. Single-layer and axis-aligned multi-layer
+  resize keep their existing behavior.
+- The baseline left a rotated corner unmoved. All 13 canvas gesture tests passed, including
+  all four rotated corners and one-step undo; the Rust 1.99.0 full gate passed. Ten public
+  fixtures and both large fixtures were rendered and inspected.
+- Not verified in the native app: modified clicks did not retain both selected layers, so the
+  multi-selection resize gesture was not exercised there.
 
 ### 2026-11-27T180000Z editing-engine-u5-layers
 - What changed and how it was checked: `layers_edit` and the rows in `panels.rs`: Cmd/Ctrl-click

@@ -375,7 +375,7 @@ pub fn canvas_gizmos_paint(
     canvas_select::paint(painter, tab, rect.min, frame);
 }
 
-fn parent_abs_transform(doc: &Document, target: Guid) -> Affine {
+pub(super) fn parent_abs_transform(doc: &Document, target: Guid) -> Affine {
     doc.node(target)
         .and_then(|n| n.parent)
         .map_or(Affine::IDENTITY, |parent| absolute_transform(doc, parent))
