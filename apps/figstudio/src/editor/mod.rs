@@ -40,6 +40,7 @@ pub fn apply_tab_ops(
     if report.applied {
         tab.sync_unsaved();
         tab.motion_preview = None;
+        tab.reconcile_page();
     }
     Ok(report.created_ids)
 }
@@ -74,12 +75,7 @@ pub fn undo_tab(tab: &mut Tab) -> Result<Option<String>, String> {
         end_edit_drag(tab);
         tab.sync_unsaved();
         tab.motion_preview = None;
-        if let Some(sel) = tab.selection
-            && tab.doc.node(sel).is_none()
-        {
-            tab.selection = None;
-            tab.inner = None;
-        }
+        tab.reconcile_page();
         Ok(Some(label))
     } else {
         Ok(None)
@@ -94,6 +90,7 @@ pub fn redo_tab(tab: &mut Tab) -> Result<Option<String>, String> {
         end_edit_drag(tab);
         tab.sync_unsaved();
         tab.motion_preview = None;
+        tab.reconcile_page();
         Ok(Some(label))
     } else {
         Ok(None)

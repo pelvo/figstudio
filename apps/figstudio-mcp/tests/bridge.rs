@@ -484,3 +484,59 @@ async fn unknown_selection_clears_selection_without_poisoning_other_tabs() {
     client.cancel().await.unwrap();
     bridge.finish().await;
 }
+
+#[tokio::test]
+async fn replacing_or_closing_bridge_tab_removes_completed_revision_files() {
+    let bridge = BridgeTest::start(2 * 1024 * 1024).await;
+    let client = ()
+        .serve(StreamableHttpClientTransport::from_uri(Arc::<str>::from(
+            format!("http://{}/mcp", bridge.addr),
+        )))
+        .await
+        .unwrap();
+    let mut socket = bridge.socket("test-pairing-secret").await;
+    assert_eq!(
+        receive(&mut socket).await,
+        ServerMessage::Welcome {
+            version: PROTOCOL_VERSION
+        }
+    );
+
+    // Revision 1 upload for tab 7.
+    upload(&mut socket).await;
+    let tabs1 = call(&client, "list_open_tabs", json!({}))
+        .await
+        .structured_content
+        .unwrap();
+    let rev1 = std::path::PathBuf::from(tabs1["tabs"][0]["path"].as_str().unwrap());
+    assert!(rev1.exists(), "rev1 file must exist while active");
+
+    // Revision 2 upload replaces tab 7 while the bridge session stays open.
+    upload(&mut socket).await;
+    let tabs2 = call(&client, "list_open_tabs", json!({}))
+        .await
+        .structured_content
+        .unwrap();
+    let rev2 = std::path::PathBuf::from(tabs2["tabs"][0]["path"].as_str().unwrap());
+    assert_ne!(rev1, rev2);
+    assert!(rev2.exists(), "rev2 file must exist while active");
+    assert!(
+        !rev1.exists() && !rev1.parent().unwrap().exists(),
+        "replaced revision file and serial directory must be released immediately"
+    );
+
+    // Closing tab 7 while the bridge session stays open releases rev2 too.
+    send(&mut socket, ClientMessage::Close { tab: 7 }).await;
+    send(&mut socket, ClientMessage::End { tab: 99 }).await;
+    assert!(matches!(
+        receive(&mut socket).await,
+        ServerMessage::Error { tab: Some(99), .. }
+    ));
+    assert!(
+        !rev2.exists() && !rev2.parent().unwrap().exists(),
+        "closed tab revision file and serial directory must be released immediately"
+    );
+
+    client.cancel().await.unwrap();
+    bridge.finish().await;
+}

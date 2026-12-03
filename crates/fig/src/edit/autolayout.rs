@@ -46,12 +46,13 @@ const MAX_WRAP_LAYOUT_PASSES: usize = 8;
 /// Computes Auto-Layout updates across `doc` (scoped to the highest stack ancestor of
 /// `scope_root` when `Some`, or across all pages when `None`).
 pub fn compute_auto_layout(doc: &Document, scope_root: Option<Guid>) -> Vec<LayoutUpdate> {
-    compute_auto_layout_inner(doc, scope_root, false).unwrap_or_default()
+    compute_auto_layout_inner(doc, scope_root, None, false).unwrap_or_default()
 }
 
 fn compute_auto_layout_inner(
     doc: &Document,
     scope_root: Option<Guid>,
+    touched: Option<&[Guid]>,
     strict_baseline: bool,
 ) -> Result<Vec<LayoutUpdate>, FigError> {
     let mut sizes: HashMap<Guid, (f64, f64)> = HashMap::new();
@@ -66,19 +67,37 @@ fn compute_auto_layout_inner(
         Some(start) => vec![highest_stack_ancestor(doc, start)],
         None => doc.pages.clone(),
     };
+    let require_all_grids = scope_root.is_none();
+    let mut required_grids: HashSet<Guid> = HashSet::new();
+    if !require_all_grids {
+        let seeds: &[Guid] = match touched {
+            Some(t) if !t.is_empty() => t,
+            _ => scope_root.as_slice(),
+        };
+        for &seed in seeds {
+            let mut cur = Some(seed);
+            while let Some(id) = cur {
+                if !required_grids.insert(id) {
+                    break;
+                }
+                cur = doc.node(id).and_then(|n| n.parent);
+            }
+        }
+    }
 
     let mut touched_order = Vec::new();
     for root in &roots {
-        let preorder = subtree_preorder(doc, *root);
-        for &id in &preorder {
-            validate_grid_support(doc, id)?;
-        }
+        let (preorder, opaque_grids) =
+            subtree_preorder_checking_grids(doc, *root, require_all_grids, &required_grids)?;
         let wrapped_hug: Vec<(Guid, AxisMode)> = preorder
             .iter()
             .copied()
+            .filter(|id| !opaque_grids.contains(id))
             .filter_map(|id| is_wrapped_counter_hug(doc, id).map(|m| (id, m)))
             .collect();
         let mut assigned_primary: HashMap<Guid, f64> = HashMap::new();
+        let mut measured_partitions: HashMap<Guid, Vec<usize>> = HashMap::new();
+        let mut layout_partitions: HashMap<Guid, Vec<usize>> = HashMap::new();
         let mut pass_touched = Vec::new();
         let max_passes = if wrapped_hug.is_empty() {
             1
@@ -96,8 +115,18 @@ fn compute_auto_layout_inner(
                     }
                 }
             }
+            measured_partitions.clear();
             for &id in preorder.iter().rev() {
-                measure_node(doc, id, &mut sizes, &assigned_primary);
+                if opaque_grids.contains(&id) {
+                    continue;
+                }
+                measure_node(
+                    doc,
+                    id,
+                    &mut sizes,
+                    &assigned_primary,
+                    &mut measured_partitions,
+                );
             }
             let measured_primary: Vec<(Guid, AxisMode, f64)> = wrapped_hug
                 .iter()
@@ -111,14 +140,27 @@ fn compute_auto_layout_inner(
                 })
                 .collect();
             pass_touched.clear();
+            layout_partitions.clear();
             for &id in &preorder {
-                layout_node(doc, id, &mut sizes, &mut positions, &mut pass_touched);
+                if opaque_grids.contains(&id) {
+                    pass_touched.push(id);
+                    continue;
+                }
+                layout_node(
+                    doc,
+                    id,
+                    &mut sizes,
+                    &mut positions,
+                    &mut pass_touched,
+                    &mut layout_partitions,
+                );
             }
             let mut changed = false;
             for (id, mode, meas_p) in measured_primary {
                 let (w, h) = sizes[&id];
                 let final_p = if mode == AxisMode::Horizontal { w } else { h };
-                if coord_changed(meas_p, final_p, 1e-3) {
+                let partition_changed = measured_partitions.get(&id) != layout_partitions.get(&id);
+                if coord_changed(meas_p, final_p, 1e-3) || partition_changed {
                     assigned_primary.insert(id, final_p);
                     changed = true;
                 }
@@ -134,9 +176,20 @@ fn compute_auto_layout_inner(
                 "auto-layout WRAP solve under {root} did not converge within {max_passes} passes"
             )));
         }
+        for &gid in &opaque_grids {
+            if let Some(node) = doc.node(gid) {
+                let (old_w, old_h) = read_size(&node.data);
+                let (new_w, new_h) = sizes[&gid];
+                if coord_changed(old_w, new_w, 1e-3) || coord_changed(old_h, new_h, 1e-3) {
+                    validate_grid_support(doc, gid)?;
+                }
+            }
+        }
         if strict_baseline {
             for &id in &preorder {
-                validate_baseline_support(doc, id, &sizes)?;
+                if !opaque_grids.contains(&id) {
+                    validate_baseline_support(doc, id, &sizes)?;
+                }
             }
         }
         touched_order.extend(pass_touched);
@@ -189,7 +242,16 @@ pub fn try_append_auto_layout_patches(
     scope_root: Option<Guid>,
     txn: &mut Txn,
 ) -> Result<usize, FigError> {
-    let updates = compute_auto_layout_inner(doc, scope_root, true)?;
+    try_append_auto_layout_patches_for_touched(doc, scope_root, None, txn)
+}
+
+pub(crate) fn try_append_auto_layout_patches_for_touched(
+    doc: &Document,
+    scope_root: Option<Guid>,
+    touched: Option<&[Guid]>,
+    txn: &mut Txn,
+) -> Result<usize, FigError> {
+    let updates = compute_auto_layout_inner(doc, scope_root, touched, true)?;
     for u in &updates {
         if u.pos_changed {
             require_finite_f32(u.x, "auto-layout x")?;
@@ -402,19 +464,35 @@ fn flow_children(doc: &Document, parent: Guid) -> Vec<Guid> {
         .collect()
 }
 
-/// Pre-order of `root`'s subtree, with an explicit stack: a deep imported tree must not
-/// overflow the call stack.
-fn subtree_preorder(doc: &Document, root: Guid) -> Vec<Guid> {
+/// Pre-order of `root`'s subtree with an explicit stack, rejecting explicit `GRID` containers
+/// that are directly touched (or required for a whole-document solve) and treating unrelated
+/// explicit `GRID` descendants as opaque boxes so their imported geometry is preserved unless
+/// their own size changes during layout.
+fn subtree_preorder_checking_grids(
+    doc: &Document,
+    root: Guid,
+    require_all_grids: bool,
+    required_grids: &HashSet<Guid>,
+) -> Result<(Vec<Guid>, HashSet<Guid>), FigError> {
     let mut order = Vec::new();
+    let mut opaque_grids = HashSet::new();
     let mut seen = HashSet::new();
     let mut stack = vec![root];
     while let Some(id) = stack.pop() {
-        if seen.insert(id) {
-            order.push(id);
-            stack.extend(doc.children(id).iter().rev());
+        if !seen.insert(id) {
+            continue;
         }
+        order.push(id);
+        if let Err(err) = validate_grid_support(doc, id) {
+            if require_all_grids || required_grids.contains(&id) {
+                return Err(err);
+            }
+            opaque_grids.insert(id);
+            continue;
+        }
+        stack.extend(doc.children(id).iter().rev());
     }
-    order
+    Ok((order, opaque_grids))
 }
 
 fn is_wrapped_counter_hug(doc: &Document, id: Guid) -> Option<AxisMode> {
@@ -595,6 +673,7 @@ fn measure_node(
     id: Guid,
     sizes: &mut HashMap<Guid, (f64, f64)>,
     assigned_primary: &HashMap<Guid, f64>,
+    measured_partitions: &mut HashMap<Guid, Vec<usize>>,
 ) {
     let Some(node) = doc.node(id) else { return };
     // An INSTANCE's children live under its SYMBOL master rather than `doc.children(id)`,
@@ -666,6 +745,9 @@ fn measure_node(
             let avail_p = (eff_p - pad_p).max(0.0);
 
             let lines = split_wrap_lines(&kids, sizes, horiz, gap, is_wrap, avail_p);
+            if is_wrap && hug_c {
+                measured_partitions.insert(id, lines.iter().map(Vec::len).collect());
+            }
             let mut total_c = 0.0_f64;
             for (li, line) in lines.iter().enumerate() {
                 if li > 0 {
@@ -726,6 +808,7 @@ fn layout_node(
     sizes: &mut HashMap<Guid, (f64, f64)>,
     positions: &mut HashMap<Guid, (f64, f64)>,
     touched: &mut Vec<Guid>,
+    layout_partitions: &mut HashMap<Guid, Vec<usize>>,
 ) {
     let Some(node) = doc.node(id) else { return };
     touched.push(id);
@@ -758,6 +841,9 @@ fn layout_node(
                 };
 
                 let lines = split_wrap_lines(&kids, sizes, horiz, gap, wrap, inner_p);
+                if wrap && counter_is_hug(&node.data, mode) {
+                    layout_partitions.insert(id, lines.iter().map(Vec::len).collect());
+                }
                 let justify = node
                     .data
                     .text("stackPrimaryAlignItems")

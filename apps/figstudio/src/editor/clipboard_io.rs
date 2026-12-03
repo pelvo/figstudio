@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use figstudio_fig::clipboard::encode_clipboard_html;
+use figstudio_fig::clipboard::{encode_clipboard_html, has_clipboard_envelope};
 use figstudio_fig::edit::{EditOp, execute_paste_html};
 
 use crate::tab::Tab;
@@ -40,7 +40,7 @@ pub fn paste_from_clipboard_or_text(
     event_paste: Option<&str>,
 ) -> Result<String, String> {
     if let Some(raw) = event_paste
-        && raw.contains("(figma)")
+        && has_clipboard_envelope(raw)
     {
         return paste_figma_markup(tab, raw);
     }
@@ -165,12 +165,12 @@ fn read_system_html_clipboard() -> Result<String, String> {
     use clipboard_rs::{Clipboard, ClipboardContext};
     let cb = ClipboardContext::new().map_err(|e| format!("Clipboard unavailable: {e}"))?;
     if let Ok(h) = cb.get_html()
-        && h.contains("(figma)")
+        && has_clipboard_envelope(&h)
     {
         return Ok(h);
     }
     if let Ok(t) = cb.get_text()
-        && t.contains("(figma)")
+        && has_clipboard_envelope(&t)
     {
         return Ok(t);
     }

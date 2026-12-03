@@ -256,7 +256,12 @@ pub fn set_component_prop_assignment(
             "textValue",
             Val::Obj(Obj::from([("characters", Val::Str(s))])),
         )]),
-        ComponentPropVal::InstanceSwap(sym) => Obj::from([("guidValue", sym.to_val())]),
+        ComponentPropVal::InstanceSwap(sym) => {
+            if doc.node(sym).is_none_or(|n| n.kind != "SYMBOL") {
+                return Err(FigError::malformed(format!("node {sym} is not SYMBOL")));
+            }
+            Obj::from([("guidValue", sym.to_val())])
+        }
     };
 
     list.push(Val::Obj(Obj::from([

@@ -4,7 +4,7 @@ use std::cmp::Reverse;
 use std::collections::HashSet;
 
 use crate::clipboard::{decode_clipboard_html, paste_kiwi_into};
-use crate::edit::autolayout::try_append_auto_layout_patches;
+use crate::edit::autolayout::try_append_auto_layout_patches_for_touched;
 use crate::edit::geometry::{
     SHAPE_GEOMETRY_INPUTS, TEXT_LAYOUT_INPUTS, patch_touches_any, sync_derived_caches_in_txn,
 };
@@ -363,7 +363,12 @@ fn run_autolayout_pass(
         let mut next_pending = Vec::new();
         for root in topmost_autolayout_ancestors(staged, &pending) {
             let mut al_txn = Txn::new("autolayout");
-            al_adjustments += try_append_auto_layout_patches(staged, Some(root), &mut al_txn)?;
+            al_adjustments += try_append_auto_layout_patches_for_touched(
+                staged,
+                Some(root),
+                Some(&pending),
+                &mut al_txn,
+            )?;
             if !al_txn.is_empty() {
                 apply_step_and_repair_booleans(staged, batch_txn, al_txn, &mut next_pending)?;
             }

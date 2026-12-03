@@ -22,11 +22,11 @@ pub(crate) use properties::{PropertyOrigin, bindings, property_value};
 pub use scale::{STROKE_LENGTHS, scale_inherited, uniform_scale};
 pub use swap::inherit_swapped;
 pub(crate) use swap::{SHAPE_GEOMETRY, SWAP_INHERITED, swap_inherited_patch};
+pub(crate) use walk::{DeletedRefKind, find_deleted_symbol_reference, find_override_child};
 pub use walk::{
     InstancePath, MAX_RESOLVED_NODES, ResolveError, Resolved, Walk, resolve_instance, resolve_path,
     resolve_path_with, tree_path, tree_path_with, walk_instance, walk_path,
 };
-pub(crate) use walk::{find_deleted_symbol_reference, find_override_child};
 
 /// Where the resolved [`symbol_id`] of an instance node came from.
 #[derive(Clone, Debug, PartialEq, Eq)]

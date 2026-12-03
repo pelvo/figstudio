@@ -161,32 +161,51 @@ fn run(
     walk
 }
 
+/// Kind of deleted component resource still referenced by a surviving node.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DeletedRefKind {
+    Symbol(Guid),
+    PropDef(Guid),
+}
+
 /// Checks whether any surviving node stores a reference to a deleted component in its direct
 /// `symbolID` / `overriddenSymbolID`, nested `symbolOverrides` / `derivedSymbolData`,
-/// `componentPropAssignments`, or `componentPropDefs` defaults. Inspecting stored references
-/// directly covers both active swaps and stored assignments masked by an explicit swap without
-/// relying on a node-limited instance traversal.
+/// `componentPropAssignments`, or `componentPropDefs` (`initialValue` or `parentPropDefId`).
+/// Inspecting stored references directly covers active swaps, masked swap assignments, and
+/// inherited property defaults without relying on a node-limited instance traversal.
 pub(crate) fn find_deleted_symbol_reference(
     nodes: &[Node],
     deleted_ids: &HashSet<Guid>,
     deleted_symbols: &HashSet<Guid>,
-) -> Option<(Guid, String, Guid)> {
-    if deleted_ids.is_empty() && deleted_symbols.is_empty() {
+    deleted_prop_defs: &HashSet<Guid>,
+) -> Option<(Guid, String, DeletedRefKind)> {
+    if deleted_ids.is_empty() && deleted_symbols.is_empty() && deleted_prop_defs.is_empty() {
         return None;
     }
     let mut stack: Vec<&Val> = Vec::new();
     for node in nodes {
-        if !deleted_symbols.is_empty() {
+        if !deleted_symbols.is_empty() || !deleted_prop_defs.is_empty() {
             for def in node
                 .data
                 .get("componentPropDefs")
                 .map(Val::items)
                 .unwrap_or_default()
             {
-                if let Some(sym) = property_value(def, "initialValue").and_then(|v| v.as_guid())
+                if !deleted_prop_defs.is_empty()
+                    && let Some(parent_def) = def.get("parentPropDefId").and_then(Val::as_guid)
+                    && deleted_prop_defs.contains(&parent_def)
+                {
+                    return Some((
+                        node.id,
+                        node.kind.clone(),
+                        DeletedRefKind::PropDef(parent_def),
+                    ));
+                }
+                if !deleted_symbols.is_empty()
+                    && let Some(sym) = property_value(def, "initialValue").and_then(|v| v.as_guid())
                     && deleted_symbols.contains(&sym)
                 {
-                    return Some((node.id, node.kind.clone(), sym));
+                    return Some((node.id, node.kind.clone(), DeletedRefKind::Symbol(sym)));
                 }
             }
         }
@@ -199,12 +218,12 @@ pub(crate) fn find_deleted_symbol_reference(
             if let Some(sym) = val.get("overriddenSymbolID").and_then(Val::as_guid)
                 && deleted_ids.contains(&sym)
             {
-                return Some((node.id, node.kind.clone(), sym));
+                return Some((node.id, node.kind.clone(), DeletedRefKind::Symbol(sym)));
             }
             if let Some(sym) = val.path(&["symbolData", "symbolID"]).and_then(Val::as_guid)
                 && deleted_ids.contains(&sym)
             {
-                return Some((node.id, node.kind.clone(), sym));
+                return Some((node.id, node.kind.clone(), DeletedRefKind::Symbol(sym)));
             }
             if !deleted_symbols.is_empty() {
                 for assign in val
@@ -215,7 +234,7 @@ pub(crate) fn find_deleted_symbol_reference(
                     if let Some(sym) = property_value(assign, "value").and_then(|v| v.as_guid())
                         && deleted_symbols.contains(&sym)
                     {
-                        return Some((node.id, node.kind.clone(), sym));
+                        return Some((node.id, node.kind.clone(), DeletedRefKind::Symbol(sym)));
                     }
                 }
             }

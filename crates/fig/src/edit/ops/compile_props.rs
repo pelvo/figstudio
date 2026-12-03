@@ -106,16 +106,27 @@ pub(super) fn compile_prop_op(
                 "stackMode",
                 intern_node_enum(&schema, "stackMode", mode, &at)?,
             );
+            let is_grid = mode == "GRID";
             if let Some(sp) = spacing {
+                let val = Val::Float(require_finite_f32(*sp, "set_auto_layout spacing")?);
                 set.insert(
-                    "stackSpacing",
-                    Val::Float(require_finite_f32(*sp, "set_auto_layout spacing")?),
+                    if is_grid {
+                        "gridColumnGap"
+                    } else {
+                        "stackSpacing"
+                    },
+                    val,
                 );
             }
             if let Some(csp) = counter_spacing {
+                let val = Val::Float(require_finite_f32(*csp, "set_auto_layout counter_spacing")?);
                 set.insert(
-                    "stackCounterSpacing",
-                    Val::Float(require_finite_f32(*csp, "set_auto_layout counter_spacing")?),
+                    if is_grid {
+                        "gridRowGap"
+                    } else {
+                        "stackCounterSpacing"
+                    },
+                    val,
                 );
             }
             if let Some([top, right, bottom, left]) = padding {

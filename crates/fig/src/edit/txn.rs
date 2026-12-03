@@ -396,6 +396,7 @@ impl Document {
         let mut type_touched: HashSet<Guid> = HashSet::new();
         let mut deleted_ids: HashSet<Guid> = HashSet::new();
         let mut deleted_symbols: HashSet<Guid> = HashSet::new();
+        let mut deleted_prop_defs: HashSet<Guid> = HashSet::new();
         let mut dirty = Dirty::default();
         let mut inv_patches: Vec<(Guid, NodePatch)> = Vec::with_capacity(txn.patches.len());
 
@@ -407,9 +408,64 @@ impl Document {
             }
         }
 
-        for (id, patch) in &txn.patches {
+        let mut patch_i = 0usize;
+        let mut index_dirty = false;
+        while patch_i < txn.patches.len() {
+            if matches!(txn.patches[patch_i].1, NodePatch::Delete) {
+                if index_dirty {
+                    rebuild_index(&staged_nodes, &mut staged_index);
+                    index_dirty = false;
+                }
+                let run_start = patch_i;
+                while patch_i < txn.patches.len()
+                    && matches!(txn.patches[patch_i].1, NodePatch::Delete)
+                {
+                    patch_i += 1;
+                }
+                let mut to_remove: Vec<usize> = txn.patches[run_start..patch_i]
+                    .iter()
+                    .map(|(id, _)| staged_index[id])
+                    .collect();
+                to_remove.sort_unstable();
+                let mut remove_iter = to_remove.iter().copied().peekable();
+                let mut kept = Vec::with_capacity(staged_nodes.len() - to_remove.len());
+                let mut removed_nodes: Vec<(usize, Node)> = Vec::with_capacity(to_remove.len());
+                for (idx, node) in staged_nodes.into_iter().enumerate() {
+                    if remove_iter.peek().is_some_and(|&r_idx| r_idx == idx) {
+                        remove_iter.next();
+                        deleted_ids.insert(node.id);
+                        if node.kind == "SYMBOL" {
+                            deleted_symbols.insert(node.id);
+                        }
+                        record_prop_defs(&node.data, &mut deleted_prop_defs);
+                        removed_nodes.push((idx, node));
+                    } else {
+                        kept.push(node);
+                    }
+                }
+                staged_nodes = kept;
+                rebuild_index(&staged_nodes, &mut staged_index);
+                // Push in descending original index so `inv_patches.reverse()` restores in
+                // ascending original index order, putting every node back at its exact prior slot.
+                for (orig_idx, removed) in removed_nodes.into_iter().rev() {
+                    inv_patches.push((
+                        removed.id,
+                        NodePatch::Create {
+                            at_index: Some(orig_idx),
+                            data: removed.data,
+                        },
+                    ));
+                }
+                continue;
+            }
+            let (id, patch) = &txn.patches[patch_i];
+            patch_i += 1;
             match patch {
                 NodePatch::Modify { set, unset } => {
+                    if index_dirty {
+                        rebuild_index(&staged_nodes, &mut staged_index);
+                        index_dirty = false;
+                    }
                     let idx = staged_index[id];
                     let node = &mut staged_nodes[idx];
                     let old_kind = node.kind.clone();
@@ -488,32 +544,22 @@ impl Document {
                     match at_index {
                         Some(pos) if *pos <= staged_nodes.len() => {
                             staged_nodes.insert(*pos, node);
-                            rebuild_index(&staged_nodes, &mut staged_index);
+                            index_dirty = true;
                         }
                         _ => {
-                            staged_index.insert(*id, staged_nodes.len());
+                            if !index_dirty {
+                                staged_index.insert(*id, staged_nodes.len());
+                            }
                             staged_nodes.push(node);
                         }
                     }
                     inv_patches.push((*id, NodePatch::Delete));
                 }
-                NodePatch::Delete => {
-                    let idx = staged_index[id];
-                    let removed = staged_nodes.remove(idx);
-                    deleted_ids.insert(*id);
-                    if removed.kind == "SYMBOL" {
-                        deleted_symbols.insert(*id);
-                    }
-                    rebuild_index(&staged_nodes, &mut staged_index);
-                    inv_patches.push((
-                        *id,
-                        NodePatch::Create {
-                            at_index: Some(idx),
-                            data: removed.data,
-                        },
-                    ));
-                }
+                NodePatch::Delete => unreachable!("handled in contiguous Delete batch"),
             }
+        }
+        if index_dirty {
+            rebuild_index(&staged_nodes, &mut staged_index);
         }
 
         // Verify cycle-freedom and hierarchy integrity before committing staged state.
@@ -527,6 +573,7 @@ impl Document {
                 &type_touched,
                 &deleted_ids,
                 &deleted_symbols,
+                &deleted_prop_defs,
             )?;
         }
 
@@ -607,6 +654,22 @@ fn is_deleted_guid(id: Guid, index: &HashMap<Guid, usize>, deleted_ids: &HashSet
     deleted_ids.contains(&id) && !index.contains_key(&id)
 }
 
+fn record_prop_defs(data: &Val, out: &mut HashSet<Guid>) {
+    for def in data
+        .get("componentPropDefs")
+        .map(Val::items)
+        .unwrap_or_default()
+    {
+        if let Some(id) = def.get("id").and_then(Val::as_guid) {
+            out.insert(id);
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal hierarchy validator threading staged transaction deltas"
+)]
 fn check_page_hierarchy(
     nodes: &[Node],
     index: &HashMap<Guid, usize>,
@@ -615,6 +678,7 @@ fn check_page_hierarchy(
     type_touched: &HashSet<Guid>,
     deleted_ids: &HashSet<Guid>,
     deleted_symbols: &HashSet<Guid>,
+    deleted_prop_defs: &HashSet<Guid>,
 ) -> Result<(), FigError> {
     if !deleted_ids.is_empty() {
         for node in nodes {
@@ -637,13 +701,39 @@ fn check_page_hierarchy(
             .copied()
             .filter(|id| !index.contains_key(id))
             .collect();
-        if !gone_ids.is_empty()
-            && let Some((node_id, kind, sym_id)) =
-                crate::resolve::find_deleted_symbol_reference(nodes, &gone_ids, &gone_symbols)
+        let gone_prop_defs: HashSet<Guid> = if deleted_prop_defs.is_empty() {
+            HashSet::new()
+        } else {
+            let mut surviving_defs = HashSet::new();
+            for node in nodes {
+                record_prop_defs(&node.data, &mut surviving_defs);
+            }
+            deleted_prop_defs
+                .iter()
+                .copied()
+                .filter(|id| !surviving_defs.contains(id))
+                .collect()
+        };
+        if (!gone_ids.is_empty() || !gone_prop_defs.is_empty())
+            && let Some((node_id, kind, ref_kind)) = crate::resolve::find_deleted_symbol_reference(
+                nodes,
+                &gone_ids,
+                &gone_symbols,
+                &gone_prop_defs,
+            )
         {
-            return Err(FigError::malformed(format!(
-                "cannot delete component master {sym_id} while surviving {kind} {node_id} references it"
-            )));
+            return match ref_kind {
+                crate::resolve::DeletedRefKind::Symbol(sym_id) => {
+                    Err(FigError::malformed(format!(
+                        "cannot delete component master {sym_id} while surviving {kind} {node_id} references it"
+                    )))
+                }
+                crate::resolve::DeletedRefKind::PropDef(def_id) => {
+                    Err(FigError::malformed(format!(
+                        "cannot delete component property definition {def_id} while surviving {kind} {node_id} inherits from it"
+                    )))
+                }
+            };
         }
     }
     if touched.is_empty() {

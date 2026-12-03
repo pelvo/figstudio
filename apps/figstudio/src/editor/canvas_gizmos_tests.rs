@@ -520,3 +520,91 @@ fn multi_tick_boolean_operand_step_drag_under_45deg_rotated_parent_tracks_page_s
     ));
     assert_eq!(tab.doc.revision, rev_after_resize);
 }
+
+#[test]
+fn mcp_delete_active_page_reconciles_tab_page_across_apply_undo_redo() {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let path = crate::ui_tests::fixture("structure.fig");
+    let doc = Arc::new(Document::open(&path).unwrap());
+    let first_page = doc.pages[0];
+    let mut tabs = vec![Tab::new(1, path, doc, None, Duration::ZERO)];
+
+    // Create a second page via MCP and make it active.
+    crate::editor::handle_wasm_mutation(
+        &mut tabs,
+        1,
+        "apply_edits",
+        &serde_json::json!({
+            "ops": [{ "op": "create_page", "name": "Temp Page" }],
+        }),
+    )
+    .unwrap();
+    let second_page = *tabs[0].doc.pages.last().unwrap();
+    assert_ne!(second_page, first_page);
+    tabs[0].set_page(second_page);
+    tabs[0].fit_pending = false;
+
+    // 1. Undo creating `second_page` must fall back to `first_page`.
+    crate::editor::handle_wasm_mutation(&mut tabs, 1, "undo", &serde_json::json!({})).unwrap();
+    assert_eq!(
+        tabs[0].page, first_page,
+        "undo removing active page must reselect fallback page"
+    );
+    assert!(tabs[0].fit_pending);
+
+    // 2. Redo creating `second_page`, switch to it, and delete it via MCP apply_edits.
+    crate::editor::handle_wasm_mutation(&mut tabs, 1, "redo", &serde_json::json!({})).unwrap();
+    tabs[0].set_page(second_page);
+    tabs[0].fit_pending = false;
+    crate::editor::handle_wasm_mutation(
+        &mut tabs,
+        1,
+        "apply_edits",
+        &serde_json::json!({
+            "ops": [{ "op": "delete_node", "target": second_page.to_string() }],
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        tabs[0].page, first_page,
+        "apply_edits deleting active page must reselect fallback page"
+    );
+    assert!(tabs[0].fit_pending);
+
+    // 3. Undo deleting `second_page`, switch back to it, and redo deleting it.
+    crate::editor::handle_wasm_mutation(&mut tabs, 1, "undo", &serde_json::json!({})).unwrap();
+    tabs[0].set_page(second_page);
+    tabs[0].fit_pending = false;
+    crate::editor::handle_wasm_mutation(&mut tabs, 1, "redo", &serde_json::json!({})).unwrap();
+    assert_eq!(
+        tabs[0].page, first_page,
+        "redo deleting active page must reselect fallback page"
+    );
+    assert!(tabs[0].fit_pending);
+}
+
+#[test]
+fn paste_plain_text_containing_figma_marker_creates_text_layer() {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let path = crate::ui_tests::fixture("structure.fig");
+    let doc = Arc::new(Document::open(&path).unwrap());
+    let mut tab = Tab::new(1, path, doc, None, Duration::ZERO);
+
+    let msg =
+        crate::editor::paste_from_clipboard_or_text(&mut tab, Some("Review notes (figma) v2"))
+            .expect("plain text containing (figma) must paste as a text layer");
+    assert!(msg.contains("text"));
+    let created = tab.selection.expect("new text layer selected");
+    let node = tab.doc.node(created).unwrap();
+    assert_eq!(node.kind, "TEXT");
+    assert_eq!(
+        node.data
+            .path(&["textData", "characters"])
+            .and_then(figstudio_fig::Val::as_str),
+        Some("Review notes (figma) v2")
+    );
+}

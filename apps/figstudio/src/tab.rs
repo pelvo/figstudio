@@ -381,6 +381,33 @@ impl Tab {
         }
     }
 
+    /// Reselects the [`Tab::new`] fallback page when `self.page` no longer exists in `self.doc`,
+    /// and clears a deleted selection so the layer panel never stays stuck on a deleted page.
+    pub fn reconcile_page(&mut self) {
+        let valid = self.doc.pages.contains(&self.page)
+            || self.doc.internal_pages.contains(&self.page)
+            || (self.doc.pages.is_empty()
+                && self.doc.internal_pages.is_empty()
+                && self.doc.root == Some(self.page));
+        if !valid {
+            let fallback = self
+                .doc
+                .pages
+                .first()
+                .copied()
+                .or_else(|| self.doc.internal_pages.first().copied())
+                .or(self.doc.root)
+                .unwrap_or(figstudio_fig::Guid(0, 0));
+            self.set_page(fallback);
+        }
+        if let Some(sel) = self.selection
+            && self.doc.node(sel).is_none()
+        {
+            self.selection = None;
+            self.inner = None;
+        }
+    }
+
     /// What the canvas draws: the Preview screen, else the page.
     pub fn root(&self) -> Guid {
         self.preview

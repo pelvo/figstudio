@@ -149,7 +149,10 @@ async fn session(mut socket: WebSocket, bridge: Arc<Bridge>) {
                     pending.insert(next_id, Pending { reply, started: Instant::now() });
                 }
             }
-            _ = tick.tick() => { pending.retain(|_, request| !request.reply.is_closed() && request.started.elapsed() < REVEAL_TIMEOUT); }
+            _ = tick.tick() => {
+                pending.retain(|_, request| !request.reply.is_closed() && request.started.elapsed() < REVEAL_TIMEOUT);
+                session.reap_retired().await;
+            }
             frame = socket.recv() => {
                 // The upload a failure is about, so the browser drops that tab by id.
                 let mut failed_tab = None;
@@ -173,6 +176,7 @@ async fn session(mut socket: WebSocket, bridge: Arc<Bridge>) {
                 if let Err(message) = result
                     && send(&mut socket, ServerMessage::Error { message, tab: failed_tab }).await.is_err() { break; }
                 bridge.publish(session.snapshot.clone());
+                session.reap_retired().await;
             }
         }
     }

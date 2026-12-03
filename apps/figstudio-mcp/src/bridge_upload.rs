@@ -1,7 +1,10 @@
 use crate::live::{Snapshot, TabInfo};
 use figstudio_fig::Document;
 use figstudio_mcp_core::bridge::{TabState, parse_guid};
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::{Arc, Weak},
+};
 use tokio::io::AsyncWriteExt;
 
 struct Upload {
@@ -17,6 +20,7 @@ pub(crate) struct Session {
     dir: tempfile::TempDir,
     upload: Option<Upload>,
     serial: u64,
+    retired: Vec<(Weak<Document>, PathBuf)>,
 }
 impl Session {
     pub fn new() -> Result<Self, String> {
@@ -25,6 +29,7 @@ impl Session {
             dir: tempfile::tempdir().map_err(|_| "cannot create upload directory")?,
             upload: None,
             serial: 0,
+            retired: Vec::new(),
         })
     }
     pub async fn open(
@@ -92,7 +97,7 @@ impl Session {
         };
         if upload.tab != tab || upload.received != upload.expected {
             drop(upload.file);
-            let _ = tokio::fs::remove_file(upload.path).await;
+            self.remove_revision_dir(&upload.path).await;
             return Err("incomplete upload".into());
         }
         upload
@@ -106,7 +111,7 @@ impl Session {
         let doc = match result {
             Ok(Ok(doc)) => Arc::new(doc),
             _ => {
-                let _ = tokio::fs::remove_file(upload.path).await;
+                self.remove_revision_dir(&upload.path).await;
                 return Err("invalid fig file".into());
             }
         };
@@ -115,7 +120,7 @@ impl Session {
             .first()
             .copied()
             .unwrap_or(figstudio_fig::Guid(0, 0));
-        self.snapshot.tabs.retain(|old| old.id != tab);
+        self.retire_tab(tab);
         self.snapshot.tabs.push(TabInfo {
             id: tab,
             path: upload.path,
@@ -168,15 +173,52 @@ impl Session {
         if self.upload.as_ref().is_some_and(|upload| upload.tab == tab) {
             self.discard().await;
         }
-        self.snapshot.tabs.retain(|old| old.id != tab);
+        self.retire_tab(tab);
         if self.snapshot.active == Some(tab) {
             self.snapshot.active = None;
+        }
+    }
+    /// Removes completed revision directories whose [`Document`] is no longer referenced by any
+    /// published snapshot or in-flight MCP tool call.
+    pub async fn reap_retired(&mut self) {
+        let mut ready = Vec::new();
+        let mut kept = Vec::with_capacity(self.retired.len());
+        for (doc, path) in self.retired.drain(..) {
+            if doc.strong_count() == 0 {
+                ready.push(path);
+            } else {
+                kept.push((doc, path));
+            }
+        }
+        self.retired = kept;
+        for path in ready {
+            self.remove_revision_dir(&path).await;
+        }
+    }
+    fn retire_tab(&mut self, tab: u64) {
+        let mut kept = Vec::with_capacity(self.snapshot.tabs.len());
+        for old in self.snapshot.tabs.drain(..) {
+            if old.id == tab {
+                self.retired.push((Arc::downgrade(&old.doc), old.path));
+            } else {
+                kept.push(old);
+            }
+        }
+        self.snapshot.tabs = kept;
+    }
+    async fn remove_revision_dir(&self, path: &Path) {
+        if let Some(parent) = path.parent()
+            && parent.parent() == Some(self.dir.path())
+        {
+            let _ = tokio::fs::remove_dir_all(parent).await;
+        } else {
+            let _ = tokio::fs::remove_file(path).await;
         }
     }
     async fn discard(&mut self) {
         if let Some(upload) = self.upload.take() {
             drop(upload.file);
-            let _ = tokio::fs::remove_file(upload.path).await;
+            self.remove_revision_dir(&upload.path).await;
         }
     }
 }
