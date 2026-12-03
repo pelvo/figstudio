@@ -53,6 +53,31 @@ fn typing_edits_the_text_and_backspace_never_deletes_the_layer() {
 }
 
 #[test]
+fn canvas_ime_commit_updates_text_and_undoes_as_one_edit() {
+    let (mut h, mut c) = edit_text();
+    key(&mut h, &mut c, Key::End, Modifiers::NONE);
+    let ime = h.output().platform_output.ime.expect("canvas IME output");
+    let canvas = h.state().tabs[0].canvas_rect.unwrap();
+    assert!(canvas.contains(ime.cursor_rect.center()));
+    let before = h.state().tabs[0].history.undo_len();
+    let original = characters(&h);
+    // Synthetic Japanese composition and commit, delivered as egui IME events.
+    h.event(Event::Ime(egui::ImeEvent::Preedit {
+        text: "にほん".into(),
+        active_range_chars: Some(0..3),
+    }));
+    h.run_steps(2);
+    assert_eq!(characters(&h), original);
+    assert_eq!(h.state().tabs[0].history.undo_len(), before);
+    h.event(Event::Ime(egui::ImeEvent::Commit("日本".into())));
+    h.run_steps(2);
+    assert_eq!(characters(&h), format!("{original}日本"));
+    assert_eq!(h.state().tabs[0].history.undo_len(), before + 1);
+    key(&mut h, &mut c, Key::Z, Modifiers::COMMAND);
+    assert_eq!(characters(&h), original);
+}
+
+#[test]
 fn word_arrows_move_and_extend_the_caret_without_editing_text() {
     use egui::os::OperatingSystem;
 
