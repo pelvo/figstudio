@@ -18,12 +18,27 @@ mod types;
 mod walk;
 
 pub use properties::{Definitions, definitions};
+pub(crate) use properties::{PropertyOrigin, bindings, property_value};
 pub use scale::{STROKE_LENGTHS, scale_inherited, uniform_scale};
 pub use swap::inherit_swapped;
+pub(crate) use swap::{SHAPE_GEOMETRY, SWAP_INHERITED, swap_inherited_patch};
+pub(crate) use walk::{DeletedRefKind, find_deleted_symbol_reference, find_override_child};
 pub use walk::{
     InstancePath, MAX_RESOLVED_NODES, ResolveError, Resolved, Walk, resolve_instance, resolve_path,
     resolve_path_with, tree_path, tree_path_with, walk_instance, walk_path,
 };
+
+/// Where the resolved [`symbol_id`] of an instance node came from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SymbolOrigin {
+    /// Supplied by an override patch in `symbolOverrides` (`derived = false`) or
+    /// `derivedSymbolData` (`derived = true`) at `owner_depth`.
+    Patch { owner_depth: usize, derived: bool },
+    /// Supplied by an `OVERRIDDEN_SYMBOL_ID` component property in the innermost scope.
+    Property(PropertyOrigin),
+    /// Supplied by the node's own `overriddenSymbolID` or `symbolData.symbolID`.
+    Base,
+}
 
 /// Instances nested deeper than this are not expanded. Guards against cycles and exponential
 /// fan-out in hostile files; real files nest a handful of levels. The renderer counts each
@@ -191,13 +206,72 @@ impl Overrides {
         self.properties.patch(data)
     }
 
+    /// Identifies which layer supplied the winning [`symbol_id`] of `node` at `path`, following
+    /// the exact merge precedence of [`Self::resolve`].
+    pub(crate) fn symbol_origin(&self, node: &Node, path: &[Guid]) -> Option<SymbolOrigin> {
+        let matches = self.matches(path);
+        if let Some(p) = matches
+            .iter()
+            .rev()
+            .find(|p| p.data.get("overriddenSymbolID").is_some())
+        {
+            if p.data
+                .get("overriddenSymbolID")
+                .and_then(Val::as_guid)
+                .is_some()
+            {
+                return Some(SymbolOrigin::Patch {
+                    owner_depth: p.owner_depth,
+                    derived: p.derived,
+                });
+            }
+        } else if let Some((val, origin)) = self
+            .properties
+            .field_origin(&node.data, "overriddenSymbolID")
+        {
+            if val.as_guid().is_some() {
+                return Some(SymbolOrigin::Property(origin));
+            }
+        } else if node
+            .data
+            .get("overriddenSymbolID")
+            .and_then(Val::as_guid)
+            .is_some()
+        {
+            return Some(SymbolOrigin::Base);
+        }
+
+        if let Some(p) = matches
+            .iter()
+            .rev()
+            .find(|p| p.data.path(&["symbolData", "symbolID"]).is_some())
+        {
+            return p
+                .data
+                .path(&["symbolData", "symbolID"])
+                .and_then(Val::as_guid)
+                .map(|_| SymbolOrigin::Patch {
+                    owner_depth: p.owner_depth,
+                    derived: p.derived,
+                });
+        }
+        node.data
+            .path(&["symbolData", "symbolID"])
+            .and_then(Val::as_guid)
+            .map(|_| SymbolOrigin::Base)
+    }
+
     /// The node's data after overrides, uniform scale ([`scale_inherited`]) and swaps,
     /// borrowed when nothing applies. This is the renderer's merge without its constraint and
     /// glyph-freshness corrections.
     pub fn resolve<'n>(&self, doc: &Document, node: &'n Node, path: &[Guid]) -> Cow<'n, Val> {
         let matches = self.matches(path);
         let property_patch = self.property_patch(&node.data);
-        if matches.is_empty() && property_patch == Val::Obj(Obj::new()) && self.scale() == 1.0 {
+        if matches.is_empty()
+            && property_patch == Val::Obj(Obj::new())
+            && self.scale() == 1.0
+            && !swap::has_swap(&node.data, &node.data)
+        {
             return Cow::Borrowed(&node.data);
         }
         let mut data = merge(&node.data, &property_patch, &matches, |_, _| {});
@@ -228,6 +302,24 @@ pub fn merge(
             {
                 o.remove(style);
             }
+        }
+        const TEXT_DECORATION_FIELDS: [&str; 5] = [
+            "textDecoration",
+            "textDecorationThickness",
+            "textUnderlineOffset",
+            "textDecorationStyle",
+            "textDecorationSkipInk",
+        ];
+        if !p.derived
+            && p.data.get("styleIdForText").is_none()
+            && p.data.get("inheritTextStyleID").is_none()
+            && TEXT_DECORATION_FIELDS
+                .iter()
+                .any(|k| p.data.get(k).is_some())
+            && let Val::Obj(o) = &mut data
+        {
+            o.remove("styleIdForText");
+            o.remove("inheritTextStyleID");
         }
     }
     data

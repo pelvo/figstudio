@@ -138,6 +138,7 @@ async fn session(mut socket: WebSocket, bridge: Arc<Bridge>) {
                     let (tab, node, reply) = match command {
                         Ok(Command::Reveal { tab, node, reply }) => (tab, node, reply),
                         Ok(Command::OpenLink { reply, .. }) => { let _ = reply.send(Err(anyhow::anyhow!(NO_LOCAL_COPIES))); continue; }
+                        Ok(Command::Mutate { reply, .. }) => { let _ = reply.send(Err(anyhow::anyhow!("browser bridge does not yet relay live mutations; use the desktop app or standalone figstudio-mcp"))); continue; }
                         Err(_) => break,
                     };
                     next_id += 1;
@@ -148,7 +149,10 @@ async fn session(mut socket: WebSocket, bridge: Arc<Bridge>) {
                     pending.insert(next_id, Pending { reply, started: Instant::now() });
                 }
             }
-            _ = tick.tick() => { pending.retain(|_, request| !request.reply.is_closed() && request.started.elapsed() < REVEAL_TIMEOUT); }
+            _ = tick.tick() => {
+                pending.retain(|_, request| !request.reply.is_closed() && request.started.elapsed() < REVEAL_TIMEOUT);
+                session.reap_retired().await;
+            }
             frame = socket.recv() => {
                 // The upload a failure is about, so the browser drops that tab by id.
                 let mut failed_tab = None;
@@ -172,6 +176,7 @@ async fn session(mut socket: WebSocket, bridge: Arc<Bridge>) {
                 if let Err(message) = result
                     && send(&mut socket, ServerMessage::Error { message, tab: failed_tab }).await.is_err() { break; }
                 bridge.publish(session.snapshot.clone());
+                session.reap_retired().await;
             }
         }
     }
@@ -192,6 +197,9 @@ async fn session(mut socket: WebSocket, bridge: Arc<Bridge>) {
                 let _ = reply.send(Err(anyhow::anyhow!("browser disconnected")));
             }
             Command::OpenLink { reply, .. } => {
+                let _ = reply.send(Err(anyhow::anyhow!("browser disconnected")));
+            }
+            Command::Mutate { reply, .. } => {
                 let _ = reply.send(Err(anyhow::anyhow!("browser disconnected")));
             }
         }
