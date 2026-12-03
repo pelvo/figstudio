@@ -73,6 +73,7 @@ fn boolean_combine_off_origin_rotated_operands_renders_and_hits_at_actual_bounds
         &[EditOp::Rotate {
             target: a,
             degrees: 90.0,
+            pivot: Default::default(),
         }],
         None,
         None,
@@ -148,9 +149,9 @@ fn boolean_combine_off_origin_rotated_operands_renders_and_hits_at_actual_bounds
         &mut history,
         &[EditOp::BooleanCombine {
             operation: BooleanOp::Union,
-            a,
-            b,
+            targets: vec![a, b],
             name: Some("Cross".into()),
+            ordered: true,
         }],
         None,
         None,
@@ -816,9 +817,9 @@ fn boolean_combine_holes_curves_rotated_parent_and_collinear_seams_render_accura
         &mut history,
         &[EditOp::BooleanCombine {
             operation: BooleanOp::Subtract,
-            a: outer,
-            b: inner,
+            targets: vec![outer, inner],
             name: None,
+            ordered: true,
         }],
         None,
         None,
@@ -832,9 +833,9 @@ fn boolean_combine_holes_curves_rotated_parent_and_collinear_seams_render_accura
         &mut history,
         &[EditOp::BooleanCombine {
             operation: BooleanOp::Union,
-            a: hollow,
-            b: tab,
+            targets: vec![hollow, tab],
             name: None,
+            ordered: true,
         }],
         None,
         None,
@@ -848,9 +849,9 @@ fn boolean_combine_holes_curves_rotated_parent_and_collinear_seams_render_accura
         &mut history,
         &[EditOp::BooleanCombine {
             operation: BooleanOp::Subtract,
-            a: with_tab,
-            b: notch,
+            targets: vec![with_tab, notch],
             name: None,
+            ordered: true,
         }],
         None,
         None,
@@ -949,9 +950,9 @@ fn boolean_combine_holes_curves_rotated_parent_and_collinear_seams_render_accura
         &mut hist_d,
         &[EditOp::BooleanCombine {
             operation: BooleanOp::Union,
-            a: donut,
-            b: dtab,
+            targets: vec![donut, dtab],
             name: None,
+            ordered: true,
         }],
         None,
         None,
@@ -1023,6 +1024,7 @@ fn boolean_combine_holes_curves_rotated_parent_and_collinear_seams_render_accura
             EditOp::Rotate {
                 target: frame,
                 degrees: 30.0,
+                pivot: Default::default(),
             },
         ],
         None,
@@ -1075,6 +1077,7 @@ fn boolean_combine_holes_curves_rotated_parent_and_collinear_seams_render_accura
         &[EditOp::Rotate {
             target: star,
             degrees: 35.0,
+            pivot: Default::default(),
         }],
         None,
         None,
@@ -1086,9 +1089,9 @@ fn boolean_combine_holes_curves_rotated_parent_and_collinear_seams_render_accura
         &mut hist_c,
         &[EditOp::BooleanCombine {
             operation: BooleanOp::Union,
-            a: ell,
-            b: star,
+            targets: vec![ell, star],
             name: Some("CurvedUnion".into()),
+            ordered: true,
         }],
         None,
         None,
@@ -1182,9 +1185,9 @@ fn boolean_combine_holes_curves_rotated_parent_and_collinear_seams_render_accura
             &mut hist_s,
             &[EditOp::BooleanCombine {
                 operation: op,
-                a: srep.created_ids[0],
-                b: srep.created_ids[1],
+                targets: vec![srep.created_ids[0], srep.created_ids[1]],
                 name: None,
+                ordered: true,
             }],
             None,
             None,
@@ -1268,9 +1271,9 @@ fn boolean_combine_holes_curves_rotated_parent_and_collinear_seams_render_accura
         &mut hist_x,
         &[EditOp::BooleanCombine {
             operation: BooleanOp::Exclude,
-            a: xrep.created_ids[0],
-            b: xrep.created_ids[1],
+            targets: vec![xrep.created_ids[0], xrep.created_ids[1]],
             name: None,
+            ordered: true,
         }],
         None,
         None,
@@ -1514,9 +1517,9 @@ fn boolean_combine_holes_curves_rotated_parent_and_collinear_seams_render_accura
         &mut vhist,
         &[EditOp::BooleanCombine {
             operation: BooleanOp::Union,
-            a: vec_id,
-            b: vtab,
+            targets: vec![vec_id, vtab],
             name: None,
+            ordered: true,
         }],
         None,
         None,
@@ -1800,9 +1803,9 @@ fn boolean_operand_edits_update_rendered_pixels_bounds_and_nested_ancestry() {
         &mut hist,
         &[EditOp::BooleanCombine {
             operation: BooleanOp::Subtract,
-            a: ids[0],
-            b: ids[1],
+            targets: vec![ids[0], ids[1]],
             name: None,
+            ordered: true,
         }],
     )[0];
     let f0 = render_page(&doc);
@@ -1862,9 +1865,9 @@ fn boolean_operand_edits_update_rendered_pixels_bounds_and_nested_ancestry() {
         &mut hist,
         &[EditOp::BooleanCombine {
             operation: BooleanOp::Union,
-            a: sub,
-            b: sib,
+            targets: vec![sub, sib],
             name: None,
+            ordered: true,
         }],
     )[0];
     exec(

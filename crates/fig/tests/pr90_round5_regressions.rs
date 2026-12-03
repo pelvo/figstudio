@@ -189,6 +189,7 @@ fn raw_hierarchy_edits_preserve_canvas_kind_and_parent_reachability() {
             target: frame,
             new_parent: orphan_id,
             index: None,
+            keep_position: false,
         }],
     );
     assert_eq!(doc.page_of(child), Some(page1));

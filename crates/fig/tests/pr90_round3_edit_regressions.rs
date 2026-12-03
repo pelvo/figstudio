@@ -106,10 +106,12 @@ fn non_finite_f32_edits_fail_atomically_while_preexisting_nan_survives_delete_un
             opacity: Some(f64::INFINITY),
             blend_mode: None,
             clip_content: None,
+            proportions_locked: None,
         },
         EditOp::Rotate {
             target: rect,
             degrees: f64::NAN,
+            pivot: Default::default(),
         },
         patch_inf_bits,
         patch_overflow,
@@ -302,6 +304,7 @@ fn rotate_preserves_scale_reflection_and_shear_and_rejects_degenerate_x_basis() 
             &[EditOp::Rotate {
                 target: rect,
                 degrees: target_deg,
+                pivot: Default::default(),
             }],
             None,
             None,
@@ -334,6 +337,7 @@ fn rotate_preserves_scale_reflection_and_shear_and_rejects_degenerate_x_basis() 
         &[EditOp::Rotate {
             target: rect,
             degrees: 45.0,
+            pivot: Default::default(),
         }],
     );
 }
@@ -410,6 +414,7 @@ fn boolean_combine_matches_recompute_on_hidden_operands_and_rejects_nonempty_fra
             opacity: None,
             blend_mode: None,
             clip_content: None,
+            proportions_locked: None,
         }],
         None,
         None,
@@ -421,9 +426,9 @@ fn boolean_combine_matches_recompute_on_hidden_operands_and_rejects_nonempty_fra
         &mut history,
         &[EditOp::BooleanCombine {
             operation: BooleanOp::Union,
-            a: vis_a,
-            b: hid_b,
+            targets: vec![vis_a, hid_b],
             name: None,
+            ordered: true,
         }],
         None,
         None,
@@ -478,6 +483,7 @@ fn boolean_combine_matches_recompute_on_hidden_operands_and_rejects_nonempty_fra
             opacity: None,
             blend_mode: None,
             clip_content: None,
+            proportions_locked: None,
         }],
         None,
         None,
@@ -489,9 +495,9 @@ fn boolean_combine_matches_recompute_on_hidden_operands_and_rejects_nonempty_fra
         &mut history,
         &[EditOp::BooleanCombine {
             operation: BooleanOp::Subtract,
-            a: hid_a,
-            b: vis_b,
+            targets: vec![hid_a, vis_b],
             name: None,
+            ordered: true,
         }],
         None,
         None,
@@ -548,9 +554,9 @@ fn boolean_combine_matches_recompute_on_hidden_operands_and_rejects_nonempty_fra
         &mut history,
         &[EditOp::BooleanCombine {
             operation: BooleanOp::Union,
-            a: frame,
-            b: sibling,
+            targets: vec![frame, sibling],
             name: None,
+            ordered: true,
         }],
     );
     assert_eq!(doc.node(frame).unwrap().parent, Some(page));
@@ -655,6 +661,7 @@ fn text_edits_inside_visible_boolean_fail_closed_and_outside_drop_stale_fill_geo
                 font_size: None,
                 align_horizontal: None,
                 auto_resize: Some(auto_resize.into()),
+                extra: Default::default(),
             }],
             None,
             None,
@@ -674,9 +681,9 @@ fn text_edits_inside_visible_boolean_fail_closed_and_outside_drop_stale_fill_geo
             &mut history,
             &[EditOp::BooleanCombine {
                 operation: BooleanOp::Union,
-                a: txt,
-                b: rect,
+                targets: vec![txt, rect],
                 name: None,
+                ordered: true,
             }],
             None,
             None,
@@ -720,6 +727,7 @@ fn text_edits_inside_visible_boolean_fail_closed_and_outside_drop_stale_fill_geo
                 font_size: Some(48.0),
                 align_horizontal: None,
                 auto_resize: Some("WIDTH_AND_HEIGHT".into()),
+                extra: Default::default(),
             },
             raw_text_data,
         ] {
@@ -758,6 +766,7 @@ fn text_edits_inside_visible_boolean_fail_closed_and_outside_drop_stale_fill_geo
                     opacity: None,
                     blend_mode: None,
                     clip_content: None,
+                    proportions_locked: None,
                 },
                 EditOp::SetText {
                     target: txt,
@@ -805,9 +814,9 @@ fn parent_resize_and_autolayout_reject_boolean_size_changes_atomically() {
         &mut history,
         &[EditOp::BooleanCombine {
             operation: BooleanOp::Union,
-            a,
-            b,
+            targets: vec![a, b],
             name: None,
+            ordered: true,
         }],
         None,
         None,
@@ -913,9 +922,9 @@ fn parent_resize_and_autolayout_reject_boolean_size_changes_atomically() {
         &mut history,
         &[EditOp::BooleanCombine {
             operation: BooleanOp::Union,
-            a: ba,
-            b: bb,
+            targets: vec![ba, bb],
             name: None,
+            ordered: true,
         }],
         None,
         None,
@@ -1140,6 +1149,7 @@ fn set_typography_resizes_auto_sized_text_in_hug_stack_and_keeps_none_fixed() {
             font_size: Some(24.0),
             align_horizontal: None,
             auto_resize: None,
+            extra: Default::default(),
         }],
         None,
         None,
@@ -1182,6 +1192,7 @@ fn set_typography_resizes_auto_sized_text_in_hug_stack_and_keeps_none_fixed() {
                 font_size: None,
                 align_horizontal: None,
                 auto_resize: Some("NONE".into()),
+                extra: Default::default(),
             },
             EditOp::Resize {
                 target: txt,
@@ -1204,6 +1215,7 @@ fn set_typography_resizes_auto_sized_text_in_hug_stack_and_keeps_none_fixed() {
             font_size: Some(36.0),
             align_horizontal: None,
             auto_resize: None,
+            extra: Default::default(),
         }],
         None,
         None,
@@ -1223,6 +1235,7 @@ fn set_typography_resizes_auto_sized_text_in_hug_stack_and_keeps_none_fixed() {
             font_size: None,
             align_horizontal: None,
             auto_resize: Some("WIDTH_AND_HEIGHT".into()),
+            extra: Default::default(),
         }],
         None,
         None,

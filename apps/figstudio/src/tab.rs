@@ -64,6 +64,9 @@ pub struct Tab {
     /// Fit this node into view on the next canvas frame (`reveal_node` from an agent).
     pub fit_node: Option<Guid>,
     pub selection: Option<Guid>,
+    /// Further selected layers (Shift-click, box select), besides `selection`, the primary one
+    /// the panels show. `select` clears them. Use [`Tab::selected`] for the whole selection.
+    pub also: Vec<Guid>,
     /// Inner canvas target; panels and MCP retain the outermost instance selection.
     pub inner: Option<figstudio_fig::resolve::InstancePath>,
     pub text_select: Option<crate::text_select::Selection>,
@@ -83,6 +86,8 @@ pub struct Tab {
     pub shown: View,
     /// A Copy menu item picked this frame; `main.rs` puts it on the clipboard.
     pub pending_copy: Option<crate::copy::Item>,
+    /// An edit command picked in a right-click menu, run by the App this frame.
+    pub pending_action: Option<crate::menu::Action>,
     /// A timeline whose Play button was pressed this frame; `main.rs` opens its preview.
     pub pending_motion: Option<Guid>,
     /// Properties → Motion → Export asked for this timeline root in this format.
@@ -106,6 +111,10 @@ pub struct Tab {
     pub find_search: u64,
     /// Prototype Preview, while it runs: the canvas shows its screen alone.
     pub preview: Option<Preview>,
+    /// Outside Preview: the tile document number of the last picture whose tiles were all on
+    /// screen. It stays under an edited document's tiles until those arrive, so an edit (a
+    /// drag edits every frame) never blanks the canvas.
+    pub complete_doc: Option<u64>,
     /// Per-tab Undo/Redo stack for non-destructive editing.
     pub history: figstudio_fig::edit::History,
     /// [`figstudio_fig::edit::History::state_id`] at open time. Save Copy does not move it: the
@@ -115,6 +124,13 @@ pub struct Tab {
     pub dirty_unsaved: bool,
     /// Active interactive Move / Resize / Create drag on the canvas.
     pub edit_drag: Option<crate::editor::CanvasDrag>,
+    /// Editing a vector's points (double-click a vector, or Enter).
+    pub vector_edit: Option<crate::editor::VectorEditing>,
+    /// The Pen tool's path so far.
+    pub pen: Option<crate::editor::PenPath>,
+    /// A press finished a gesture (closing a pen path): the click its release makes is not a
+    /// pick, or it would select the layer under the pointer instead of the new one.
+    pub ignore_click: bool,
     /// Set by creation tools once a new layer is placed so the toolbar returns to Select.
     pub reset_tool_to_select: bool,
     /// The inspector field focused or control dragged last frame; a change seals the
@@ -257,6 +273,7 @@ impl Tab {
             fit_pending: true,
             fit_node: None,
             selection: None,
+            also: Vec::new(),
             inner: None,
             text_select: None,
             hover: None,
@@ -273,6 +290,7 @@ impl Tab {
                 pan: egui::Vec2::ZERO,
             },
             pending_copy: None,
+            pending_action: None,
             pending_motion: None,
             pending_motion_export: None,
             motion_preview: None,
@@ -285,10 +303,14 @@ impl Tab {
             find_fade: 0.0,
             find_search: 0,
             preview: None,
+            complete_doc: None,
             history: figstudio_fig::edit::History::new(200),
             saved_revision,
             dirty_unsaved: false,
             edit_drag: None,
+            vector_edit: None,
+            pen: None,
+            ignore_click: false,
             reset_tool_to_select: false,
             edit_session: None,
             pending_edit_error: None,

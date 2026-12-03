@@ -1,18 +1,23 @@
-//! Read-only text gestures use renderer-resolved layout, including instance overrides.
+//! Text gestures (click, double-click, drag to select) and the selection and caret overlay,
+//! on renderer-resolved layout including instance overrides. Typing is `text_edit`.
 use crate::{tab::Tab, text_select, theme};
 use egui::{Pos2, Stroke};
 use figstudio_render::{
     geom,
-    kurbo::{Point, Rect},
+    kurbo::{Affine, Point, Rect},
 };
 
-fn at(tab: &Tab, origin: Pos2, pos: Pos2) -> Option<usize> {
-    let (_, tf, data) = tab.text_layout()?;
+fn local_point(tab: &Tab, tf: Affine, origin: Pos2, pos: Pos2) -> Option<Point> {
     if !tf.determinant().is_finite() || tf.determinant().abs() < f64::EPSILON {
         return None;
     }
     let p = tab.view.to_page(origin, pos);
-    let local = tf.inverse() * Point::new(f64::from(p.x), f64::from(p.y));
+    Some(tf.inverse() * Point::new(f64::from(p.x), f64::from(p.y)))
+}
+
+fn at(tab: &Tab, origin: Pos2, pos: Pos2) -> Option<usize> {
+    let (_, tf, data) = tab.text_layout()?;
+    let local = local_point(tab, tf, origin, pos)?;
     text_select::char_at(&data, local.x, local.y).map(|(i, _)| i)
 }
 
@@ -41,21 +46,28 @@ pub fn input(
     }
     if double_clicked
         && enter_text
-        && let Some((id, _, data)) = tab.text_layout()
+        && let Some((id, tf, data)) = tab.text_layout()
     {
-        let index = response
+        let local = response
             .interact_pointer_pos()
-            .and_then(|p| at(tab, origin, p))
-            .unwrap_or(0);
-        let head = if text_select::range_rects(&data, 0, 0).is_none() {
-            text_select::characters(&data).len()
+            .and_then(|p| local_point(tab, tf, origin, p));
+        let index = local
+            .and_then(|p| text_select::char_at(&data, p.x, p.y))
+            .map_or(0, |(i, _)| i);
+        let (anchor, head) = if text_select::range_rects(&data, 0, 0).is_none() {
+            (index, text_select::characters(&data).len())
+        } else if crate::text_edit::editing(tab).is_some()
+            && let Some(word) = local.and_then(|p| text_select::word_at(&data, p))
+        {
+            tab.history.seal_coalesce();
+            word
         } else {
-            index
+            (index, index)
         };
         tab.marquee.clear();
         tab.text_select = Some(text_select::Selection {
             node: id,
-            anchor: index,
+            anchor,
             head,
         });
     }
@@ -92,6 +104,29 @@ pub fn overlay(painter: &egui::Painter, tab: &Tab, origin: Pos2) {
     let Some((_, tf, data)) = tab.text_layout() else {
         return;
     };
+    // Editing: the caret, and where an input method shows its candidates.
+    if crate::text_edit::editing(tab).is_some()
+        && let Some((x, top, bottom)) = text_select::caret(&data, selection.head)
+    {
+        let to_screen = |x: f64, y: f64| {
+            let p = tf * Point::new(x, y);
+            tab.view
+                .to_screen(origin, Pos2::new(p.x as f32, p.y as f32))
+        };
+        let (a, b) = (to_screen(x, top), to_screen(x, bottom));
+        if selection.anchor == selection.head {
+            painter.line_segment([a, b], Stroke::new(1.5, theme::ACCENT));
+        }
+        let cursor = egui::Rect::from_two_pos(a, b).expand2(egui::vec2(1.0, 0.0));
+        painter.ctx().output_mut(|o| {
+            o.ime = Some(egui::output::IMEOutput {
+                purpose: egui::IMEPurpose::Normal,
+                rect: painter.clip_rect(),
+                cursor_rect: cursor,
+                should_interrupt_composition: false,
+            });
+        });
+    }
     let (w, h) = geom::size(&data);
     let rects = text_select::range_rects(&data, selection.anchor, selection.head)
         .unwrap_or_else(|| vec![Rect::new(0.0, 0.0, w, h)]);

@@ -77,6 +77,7 @@ fn set_chars(doc: &mut Document, history: &mut History, instance: Guid, path: &[
             visible: None,
             fill_hex: None,
             opacity: None,
+            fields: None,
         }],
     );
 }
@@ -210,6 +211,7 @@ fn duplicate_node_reuses_keyed_master_with_rotated_fractional_and_reordered_fiel
             EditOp::Rotate {
                 target: rotated,
                 degrees: 45.0,
+                pivot: Default::default(),
             },
             EditOp::CreateComponent { frame: master },
         ],

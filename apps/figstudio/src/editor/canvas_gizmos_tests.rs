@@ -46,6 +46,7 @@ fn rotated_parent() -> (Document, History, Guid) {
         EditOp::Rotate {
             target: frame,
             degrees: 90.0,
+            pivot: Default::default(),
         },
     );
     let rect = run(
@@ -100,7 +101,15 @@ fn resize_under_a_rotated_parent_uses_the_layer_axes_and_keeps_the_opposite_edge
         let axis =
             page_point(&doc, rect, Point::new(1.0, 0.0)) - page_point(&doc, rect, Point::ZERO);
         let sign = if handle == Handle::E { 10.0 } else { -10.0 };
-        let (x, y, w, h) = resized_to(&doc, rect, handle, orig, axis.x * sign, axis.y * sign);
+        let (x, y, w, h) = resized_with(
+            &doc,
+            rect,
+            handle,
+            orig,
+            axis.x * sign,
+            axis.y * sign,
+            false,
+        );
         assert!(
             (w - 50.0).abs() < 1e-6 && (h - 20.0).abs() < 1e-6,
             "{handle:?}: {w}x{h}"
@@ -311,14 +320,16 @@ fn non_drag_tab_edits_end_drag_and_cancel_checks_history_ownership() {
 
     // 1. Direct history-ownership guard: if another mutation advances history without clearing
     // edit_drag, cancel_edit_drag must not undo that unrelated transaction.
-    let mut drag = CanvasDrag::start_move(&tab.doc, node_a, pos2(0.0, 0.0)).unwrap();
-    let mut cursor = None;
-    assert!(step_edit_drag(
+    let mut drag = canvas_select::new_move(&tab.doc, &[node_a], pos2(0.0, 0.0), None).unwrap();
+    let mut frame = GizmoFrame::default();
+    assert!(canvas_select::drag_tick(
         &mut tab,
         &mut drag,
         pos2(20.0, 0.0),
+        egui::Modifiers::NONE,
+        false,
         6.0,
-        &mut cursor
+        &mut frame
     ));
     tab.edit_drag = Some(drag);
     crate::editor::apply_tab_ops(
@@ -337,9 +348,17 @@ fn non_drag_tab_edits_end_drag_and_cancel_checks_history_ownership() {
 
     // 2. Non-drag UI helpers (duplicate, delete, paste, undo, redo) end an active drag on commit.
     let arm_move_drag = |tab: &mut Tab, target: Guid| {
-        let mut d = CanvasDrag::start_move(&tab.doc, target, pos2(0.0, 0.0)).unwrap();
-        let mut c = None;
-        assert!(step_edit_drag(tab, &mut d, pos2(12.0, 0.0), 6.0, &mut c));
+        let mut d = canvas_select::new_move(&tab.doc, &[target], pos2(0.0, 0.0), None).unwrap();
+        let mut frame = GizmoFrame::default();
+        assert!(canvas_select::drag_tick(
+            tab,
+            &mut d,
+            pos2(12.0, 0.0),
+            egui::Modifiers::NONE,
+            false,
+            6.0,
+            &mut frame
+        ));
         tab.edit_drag = Some(d);
     };
 
@@ -373,7 +392,7 @@ fn non_drag_tab_edits_end_drag_and_cancel_checks_history_ownership() {
     arm_move_drag(&mut tab, node_a);
     // Re-seed redo stack by undoing once before testing redo_tab ends an active drag.
     assert!(crate::editor::undo_tab(&mut tab).unwrap().is_some());
-    tab.edit_drag = CanvasDrag::start_move(&tab.doc, node_a, pos2(0.0, 0.0));
+    tab.edit_drag = canvas_select::new_move(&tab.doc, &[node_a], pos2(0.0, 0.0), None);
     assert!(crate::editor::redo_tab(&mut tab).unwrap().is_some());
     assert!(tab.edit_drag.is_none(), "redo_tab ends active drag");
 }
@@ -406,6 +425,7 @@ fn multi_tick_boolean_operand_step_drag_under_45deg_rotated_parent_tracks_page_s
         &[EditOp::Rotate {
             target: frame,
             degrees: 45.0,
+            pivot: Default::default(),
         }],
     );
     let rect_a = execute_edit_ops(
@@ -435,45 +455,51 @@ fn multi_tick_boolean_operand_step_drag_under_45deg_rotated_parent_tracks_page_s
         &mut history,
         &[EditOp::BooleanCombine {
             operation: BooleanOp::Union,
-            a: rect_a,
-            b: rect_b,
+            targets: vec![rect_a, rect_b],
             name: None,
+            ordered: false,
         }],
     );
 
     let mut tab = Tab::new(1, path, Arc::new(doc), None, Duration::ZERO);
     let start_origin = page_point(&tab.doc, rect_a, Point::ZERO);
-    let mut move_drag = CanvasDrag::start_move(&tab.doc, rect_a, pos2(0.0, 0.0)).unwrap();
-    let mut cursor = None;
-    assert!(step_edit_drag(
+    let mut move_drag = canvas_select::new_move(&tab.doc, &[rect_a], pos2(0.0, 0.0), None).unwrap();
+    let mut frame = GizmoFrame::default();
+    assert!(canvas_select::drag_tick(
         &mut tab,
         &mut move_drag,
         pos2(-10.0, 0.0),
+        egui::Modifiers::NONE,
+        false,
         6.0,
-        &mut cursor
+        &mut frame
     ));
     assert_near(
         page_point(&tab.doc, rect_a, Point::ZERO),
         start_origin + figstudio_render::kurbo::Vec2::new(-10.0, 0.0),
     );
-    assert!(step_edit_drag(
+    assert!(canvas_select::drag_tick(
         &mut tab,
         &mut move_drag,
         pos2(-20.0, 0.0),
+        egui::Modifiers::NONE,
+        false,
         6.0,
-        &mut cursor
+        &mut frame
     ));
     assert_near(
         page_point(&tab.doc, rect_a, Point::ZERO),
         start_origin + figstudio_render::kurbo::Vec2::new(-20.0, 0.0),
     );
     let rev_after_move = tab.doc.revision;
-    assert!(step_edit_drag(
+    assert!(canvas_select::drag_tick(
         &mut tab,
         &mut move_drag,
         pos2(-20.04, 0.03),
+        egui::Modifiers::NONE,
+        false,
         6.0,
-        &mut cursor
+        &mut frame
     ));
     assert_eq!(tab.doc.revision, rev_after_move);
     tab.edit_drag = Some(move_drag);
@@ -484,21 +510,31 @@ fn multi_tick_boolean_operand_step_drag_under_45deg_rotated_parent_tracks_page_s
         - page_point(&tab.doc, rect_a, Point::new(1.0, 0.0));
     let west_before = page_point(&tab.doc, rect_a, Point::new(0.0, 20.0));
     let east_before = page_point(&tab.doc, rect_a, Point::new(40.0, 20.0));
-    let mut resize_drag =
-        CanvasDrag::start_resize(&tab.doc, rect_a, Handle::W, pos2(0.0, 0.0), false).unwrap();
-    assert!(step_edit_drag(
+    let mut resize_drag = CanvasDrag::Resize {
+        layers: canvas_select::starts(&tab.doc, &[rect_a]),
+        handle: Handle::W,
+        start_pointer_page: Pos2::ZERO,
+        inside: false,
+        state: None,
+        last_box: None,
+    };
+    assert!(canvas_select::drag_tick(
         &mut tab,
         &mut resize_drag,
         pos2((west_axis.x * 10.0) as f32, (west_axis.y * 10.0) as f32),
+        egui::Modifiers::NONE,
+        false,
         6.0,
-        &mut cursor
+        &mut frame
     ));
-    assert!(step_edit_drag(
+    assert!(canvas_select::drag_tick(
         &mut tab,
         &mut resize_drag,
         pos2((west_axis.x * 20.0) as f32, (west_axis.y * 20.0) as f32),
+        egui::Modifiers::NONE,
+        false,
         6.0,
-        &mut cursor
+        &mut frame
     ));
     let (w2, _) = geom::size(&tab.doc.node(rect_a).unwrap().data);
     assert!((w2 - 60.0).abs() < 1e-6, "expected width 60, got {w2}");
@@ -511,12 +547,14 @@ fn multi_tick_boolean_operand_step_drag_under_45deg_rotated_parent_tracks_page_s
         east_before,
     );
     let rev_after_resize = tab.doc.revision;
-    assert!(step_edit_drag(
+    assert!(canvas_select::drag_tick(
         &mut tab,
         &mut resize_drag,
         pos2((west_axis.x * 20.0) as f32, (west_axis.y * 20.0) as f32),
+        egui::Modifiers::NONE,
+        false,
         6.0,
-        &mut cursor
+        &mut frame
     ));
     assert_eq!(tab.doc.revision, rev_after_resize);
 }

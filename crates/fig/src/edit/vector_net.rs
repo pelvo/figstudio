@@ -1,6 +1,7 @@
-//! Lossless `vectorNetworkBlob` codec and 2D polygon / flattened-Bezier Boolean operations
-//! (`UNION`, `SUBTRACT`, `INTERSECT`, `EXCLUDE`).
+//! Lossless `vectorNetworkBlob` codec and the boolean operation kinds (computed in
+//! [`crate::edit::outline`]).
 
+use kurbo::{CubicBez, Line, PathSeg, Point, Vec2};
 use serde::{Deserialize, Serialize};
 
 use crate::FigError;
@@ -38,6 +39,25 @@ pub struct VectorNetwork {
     pub vertices: Vec<VectorVertex>,
     pub segments: Vec<VectorSegment>,
     pub regions: Vec<VectorRegion>,
+}
+
+impl VectorNetwork {
+    /// A segment's path in network coordinates, including its two relative tangents.
+    pub fn segment_path(&self, index: usize) -> Option<PathSeg> {
+        let edge = self.segments.get(index)?;
+        let start = self.vertices.get(edge.start as usize)?;
+        let end = self.vertices.get(edge.end as usize)?;
+        let p = Point::new(f64::from(start.x), f64::from(start.y));
+        let q = Point::new(f64::from(end.x), f64::from(end.y));
+        let tangent = |(x, y): (f32, f32)| Vec2::new(f64::from(x), f64::from(y));
+        let a = tangent(edge.tangent_start);
+        let b = tangent(edge.tangent_end);
+        Some(if a == Vec2::ZERO && b == Vec2::ZERO {
+            PathSeg::Line(Line::new(p, q))
+        } else {
+            PathSeg::Cubic(CubicBez::new(p, p + a, q + b, q))
+        })
+    }
 }
 
 /// Decodes a `vectorNetworkBlob` byte slice into a [`VectorNetwork`].
@@ -447,488 +467,15 @@ impl BooleanOp {
             Self::Union => "UNION",
             Self::Subtract => "SUBTRACT",
             Self::Intersect => "INTERSECT",
+            // The file format's name (Figma's panel says Exclude).
             Self::Exclude => "XOR",
         }
     }
 }
 
-type Pt = (f64, f64);
-
-/// One closed path operand and its winding rule (`even_odd: true` = `ODD`, `false` = `NONZERO`).
-#[derive(Clone, Debug, PartialEq)]
-pub struct BooleanPath {
-    pub cmds: Vec<PathCmd>,
-    pub even_odd: bool,
-}
-
-struct FlattenedPart {
-    rings: Vec<Vec<Pt>>,
-    even_odd: bool,
-}
-
-/// Computes a 2D boolean combination (`UNION`, `SUBTRACT`, `INTERSECT`, `EXCLUDE`) of two
-/// closed `NONZERO`-wound path command streams, returning `NONZERO`-wound boundary loops
-/// (outer contours positive signed area, holes negative signed area).
-pub fn boolean_combine(op: BooleanOp, path_a: &[PathCmd], path_b: &[PathCmd]) -> Vec<PathCmd> {
-    boolean_combine_paths(
-        op,
-        &[BooleanPath {
-            cmds: path_a.to_vec(),
-            even_odd: false,
-        }],
-        &[BooleanPath {
-            cmds: path_b.to_vec(),
-            even_odd: false,
-        }],
-    )
-}
-
-/// Computes a 2D boolean combination of two multi-path, winding-rule-aware shapes, returning
-/// canonical `NONZERO`-wound boundary loops (preserving holes, multi-contour inputs, and
-/// `ODD`/`NONZERO` winding semantics).
-pub fn boolean_combine_paths(
-    op: BooleanOp,
-    paths_a: &[BooleanPath],
-    paths_b: &[BooleanPath],
-) -> Vec<PathCmd> {
-    let flatten_shape = |paths: &[BooleanPath]| -> Vec<FlattenedPart> {
-        paths
-            .iter()
-            .filter_map(|p| {
-                let rings = flatten_to_rings(&p.cmds, 16);
-                (!rings.is_empty()).then_some(FlattenedPart {
-                    rings,
-                    even_odd: p.even_odd,
-                })
-            })
-            .collect()
-    };
-
-    let shape_a = flatten_shape(paths_a);
-    let shape_b = flatten_shape(paths_b);
-
-    let pass_through = |paths: &[BooleanPath], parts: &[FlattenedPart]| -> Vec<PathCmd> {
-        if paths.len() == 1 && !paths[0].even_odd {
-            paths[0].cmds.clone()
-        } else {
-            stitch_loops(&canonical_boundary_edges(parts))
-        }
-    };
-
-    if shape_a.is_empty() {
-        return match op {
-            BooleanOp::Union | BooleanOp::Exclude => pass_through(paths_b, &shape_b),
-            BooleanOp::Subtract | BooleanOp::Intersect => Vec::new(),
-        };
-    }
-    if shape_b.is_empty() {
-        return match op {
-            BooleanOp::Union | BooleanOp::Subtract | BooleanOp::Exclude => {
-                pass_through(paths_a, &shape_a)
-            }
-            BooleanOp::Intersect => Vec::new(),
-        };
-    }
-
-    let edges_a = canonical_boundary_edges(&shape_a);
-    let edges_b = canonical_boundary_edges(&shape_b);
-
-    let sub_a = split_against(&edges_a, &edges_b);
-    let sub_b = split_against(&edges_b, &edges_a);
-
-    let mut kept: Vec<(Pt, Pt)> = Vec::new();
-    for (p0, p1) in sub_a {
-        classify_subsegment(op, true, p0, p1, &shape_b, &mut kept);
-    }
-    for (p0, p1) in sub_b {
-        classify_subsegment(op, false, p0, p1, &shape_a, &mut kept);
-    }
-
-    stitch_loops(&kept)
-}
-
-/// Decides whether canonical boundary subsegment `(p0, p1)` (interior on left `+n`, exterior on
-/// right `-n`; from `A` when `from_a`, else `B`) belongs on the boolean result boundary,
-/// breaking collinear boundary overlaps using both sides of the edge normal.
-fn classify_subsegment(
-    op: BooleanOp,
-    from_a: bool,
-    p0: Pt,
-    p1: Pt,
-    other_shape: &[FlattenedPart],
-    kept: &mut Vec<(Pt, Pt)>,
-) {
-    let (dx, dy) = (p1.0 - p0.0, p1.1 - p0.1);
-    let len = dx.hypot(dy);
-    if len < 1e-7 {
-        return;
-    }
-    let mid = ((p0.0 + p1.0) * 0.5, (p0.1 + p1.1) * 0.5);
-    let eps = (len * 0.01).clamp(1e-9, 1e-4);
-    let (nx, ny) = (-dy / len * eps, dx / len * eps);
-    let in_left = point_in_shape((mid.0 + nx, mid.1 + ny), other_shape);
-    let in_right = point_in_shape((mid.0 - nx, mid.1 - ny), other_shape);
-    match (in_left, in_right) {
-        // Strictly inside `other`.
-        (true, true) => match op {
-            BooleanOp::Intersect => kept.push((p0, p1)),
-            BooleanOp::Subtract if !from_a => kept.push((p1, p0)),
-            BooleanOp::Exclude => kept.push((p1, p0)),
-            _ => {}
-        },
-        // Strictly outside `other`.
-        (false, false) => match op {
-            BooleanOp::Union | BooleanOp::Exclude => kept.push((p0, p1)),
-            BooleanOp::Subtract if from_a => kept.push((p0, p1)),
-            _ => {}
-        },
-        // Co-oriented shared boundary: keep once (from A) for Union and Intersect.
-        (true, false) => {
-            if from_a && matches!(op, BooleanOp::Union | BooleanOp::Intersect) {
-                kept.push((p0, p1));
-            }
-        }
-        // Anti-oriented touching seam: keep once (from A) for Subtract only.
-        (false, true) => {
-            if from_a && op == BooleanOp::Subtract {
-                kept.push((p0, p1));
-            }
-        }
-    }
-}
-
-fn flatten_to_rings(cmds: &[PathCmd], steps: usize) -> Vec<Vec<Pt>> {
-    let mut rings = Vec::new();
-    let mut cur: Vec<Pt> = Vec::new();
-    let mut last = (0.0, 0.0);
-    for &cmd in cmds {
-        match cmd {
-            PathCmd::MoveTo(x, y) => {
-                if cur.len() >= 3 {
-                    rings.push(std::mem::take(&mut cur));
-                } else {
-                    cur.clear();
-                }
-                last = (f64::from(x), f64::from(y));
-                cur.push(last);
-            }
-            PathCmd::LineTo(x, y) => {
-                last = (f64::from(x), f64::from(y));
-                cur.push(last);
-            }
-            PathCmd::QuadTo(cx, cy, x, y) => {
-                let p0 = last;
-                let c = (f64::from(cx), f64::from(cy));
-                let p2 = (f64::from(x), f64::from(y));
-                for i in 1..=steps {
-                    let t = i as f64 / steps as f64;
-                    let mt = 1.0 - t;
-                    cur.push((
-                        mt * mt * p0.0 + 2.0 * mt * t * c.0 + t * t * p2.0,
-                        mt * mt * p0.1 + 2.0 * mt * t * c.1 + t * t * p2.1,
-                    ));
-                }
-                last = p2;
-            }
-            PathCmd::CubicTo(c1x, c1y, c2x, c2y, x, y) => {
-                let p0 = last;
-                let c1 = (f64::from(c1x), f64::from(c1y));
-                let c2 = (f64::from(c2x), f64::from(c2y));
-                let p3 = (f64::from(x), f64::from(y));
-                for i in 1..=steps {
-                    let t = i as f64 / steps as f64;
-                    let mt = 1.0 - t;
-                    cur.push((
-                        mt.powi(3) * p0.0
-                            + 3.0 * mt * mt * t * c1.0
-                            + 3.0 * mt * t * t * c2.0
-                            + t.powi(3) * p3.0,
-                        mt.powi(3) * p0.1
-                            + 3.0 * mt * mt * t * c1.1
-                            + 3.0 * mt * t * t * c2.1
-                            + t.powi(3) * p3.1,
-                    ));
-                }
-                last = p3;
-            }
-            PathCmd::Close => {
-                if cur.len() >= 3 {
-                    rings.push(std::mem::take(&mut cur));
-                } else {
-                    cur.clear();
-                }
-            }
-        }
-    }
-    if cur.len() >= 3 {
-        rings.push(cur);
-    }
-    rings
-}
-
-fn seg_bbox_overlaps(a0: Pt, a1: Pt, b0: Pt, b1: Pt) -> bool {
-    const PAD: f64 = 1e-6;
-    let a_min_x = a0.0.min(a1.0) - PAD;
-    let a_max_x = a0.0.max(a1.0) + PAD;
-    let b_min_x = b0.0.min(b1.0);
-    let b_max_x = b0.0.max(b1.0);
-    if a_max_x < b_min_x || b_max_x < a_min_x {
-        return false;
-    }
-    let a_min_y = a0.1.min(a1.1) - PAD;
-    let a_max_y = a0.1.max(a1.1) + PAD;
-    let b_min_y = b0.1.min(b1.1);
-    let b_max_y = b0.1.max(b1.1);
-    !(a_max_y < b_min_y || b_max_y < a_min_y)
-}
-
-/// Extracts canonical boundary edges of `parts` where every edge has the filled interior on its
-/// left (`+n = (-dy, dx)`) and the exterior on its right (`-n`). Outer contours end up with
-/// positive signed area, holes with negative signed area, and internal/duplicate edges are dropped.
-fn canonical_boundary_edges(parts: &[FlattenedPart]) -> Vec<(Pt, Pt)> {
-    let mut raw: Vec<(Pt, Pt)> = Vec::new();
-    for part in parts {
-        for ring in &part.rings {
-            for i in 0..ring.len() {
-                let p0 = ring[i];
-                let p1 = ring[(i + 1) % ring.len()];
-                if (p1.0 - p0.0).hypot(p1.1 - p0.1) > 1e-7 {
-                    raw.push((p0, p1));
-                }
-            }
-        }
-    }
-
-    let sub = split_self(&raw);
-    let mut out: Vec<(Pt, Pt)> = Vec::new();
-    for (p0, p1) in sub {
-        let (dx, dy) = (p1.0 - p0.0, p1.1 - p0.1);
-        let len = dx.hypot(dy);
-        if len < 1e-7 {
-            continue;
-        }
-        let mid = ((p0.0 + p1.0) * 0.5, (p0.1 + p1.1) * 0.5);
-        let eps = (len * 0.01).clamp(1e-9, 1e-4);
-        let (nx, ny) = (-dy / len * eps, dx / len * eps);
-        let in_left = point_in_shape((mid.0 + nx, mid.1 + ny), parts);
-        let in_right = point_in_shape((mid.0 - nx, mid.1 - ny), parts);
-        let oriented = match (in_left, in_right) {
-            (true, false) => (p0, p1),
-            (false, true) => (p1, p0),
-            _ => continue,
-        };
-        let duplicate = out.iter().any(|&(e0, e1)| {
-            (e0.0 - oriented.0.0).hypot(e0.1 - oriented.0.1) < 1e-5
-                && (e1.0 - oriented.1.0).hypot(e1.1 - oriented.1.1) < 1e-5
-        });
-        if !duplicate {
-            out.push(oriented);
-        }
-    }
-    out
-}
-
-fn split_self(edges: &[(Pt, Pt)]) -> Vec<(Pt, Pt)> {
-    let mut out = Vec::with_capacity(edges.len());
-    for (i, &(a0, a1)) in edges.iter().enumerate() {
-        let mut ts = vec![0.0_f64, 1.0_f64];
-        for (j, &(b0, b1)) in edges.iter().enumerate() {
-            if i == j || !seg_bbox_overlaps(a0, a1, b0, b1) {
-                continue;
-            }
-            if let Some(t) = seg_intersect_t(a0, a1, b0, b1) {
-                if t > 1e-7 && t < 1.0 - 1e-7 {
-                    ts.push(t);
-                }
-            } else {
-                push_collinear_split_ts(a0, a1, b0, b1, &mut ts);
-            }
-        }
-        ts.sort_by(|x, y| x.total_cmp(y));
-        ts.dedup_by(|x, y| (*x - *y).abs() < 1e-7);
-        for pair in ts.windows(2) {
-            let (t0, t1) = (pair[0], pair[1]);
-            let p0 = (a0.0 + (a1.0 - a0.0) * t0, a0.1 + (a1.1 - a0.1) * t0);
-            let p1 = (a0.0 + (a1.0 - a0.0) * t1, a0.1 + (a1.1 - a0.1) * t1);
-            out.push((p0, p1));
-        }
-    }
-    out
-}
-
-fn split_against(subject: &[(Pt, Pt)], clip: &[(Pt, Pt)]) -> Vec<(Pt, Pt)> {
-    let mut out = Vec::new();
-    for &(a0, a1) in subject {
-        let mut ts = vec![0.0_f64, 1.0_f64];
-        for &(b0, b1) in clip {
-            if !seg_bbox_overlaps(a0, a1, b0, b1) {
-                continue;
-            }
-            if let Some(t) = seg_intersect_t(a0, a1, b0, b1) {
-                if t > 1e-7 && t < 1.0 - 1e-7 {
-                    ts.push(t);
-                }
-            } else {
-                push_collinear_split_ts(a0, a1, b0, b1, &mut ts);
-            }
-        }
-        ts.sort_by(|x, y| x.total_cmp(y));
-        ts.dedup_by(|x, y| (*x - *y).abs() < 1e-7);
-        for pair in ts.windows(2) {
-            let (t0, t1) = (pair[0], pair[1]);
-            let p0 = (a0.0 + (a1.0 - a0.0) * t0, a0.1 + (a1.1 - a0.1) * t0);
-            let p1 = (a0.0 + (a1.0 - a0.0) * t1, a0.1 + (a1.1 - a0.1) * t1);
-            out.push((p0, p1));
-        }
-    }
-    out
-}
-
-fn push_collinear_split_ts(a0: Pt, a1: Pt, b0: Pt, b1: Pt, ts: &mut Vec<f64>) {
-    let (rx, ry) = (a1.0 - a0.0, a1.1 - a0.1);
-    let len2 = rx * rx + ry * ry;
-    if len2 <= 1e-14 {
-        return;
-    }
-    let len = len2.sqrt();
-    for pt in [b0, b1] {
-        let (px, py) = (pt.0 - a0.0, pt.1 - a0.1);
-        if (px * ry - py * rx).abs() / len < 1e-7 {
-            let t = (px * rx + py * ry) / len2;
-            if t > 1e-7 && t < 1.0 - 1e-7 {
-                ts.push(t);
-            }
-        }
-    }
-}
-
-fn seg_intersect_t(a0: Pt, a1: Pt, b0: Pt, b1: Pt) -> Option<f64> {
-    let r = (a1.0 - a0.0, a1.1 - a0.1);
-    let s = (b1.0 - b0.0, b1.1 - b0.1);
-    let denom = r.0 * s.1 - r.1 * s.0;
-    if denom.abs() < 1e-10 {
-        return None;
-    }
-    let qp = (b0.0 - a0.0, b0.1 - a0.1);
-    let t = (qp.0 * s.1 - qp.1 * s.0) / denom;
-    let u = (qp.0 * r.1 - qp.1 * r.0) / denom;
-    if (-1e-7..=1.0 + 1e-7).contains(&t) && (-1e-7..=1.0 + 1e-7).contains(&u) {
-        Some(t.clamp(0.0, 1.0))
-    } else {
-        None
-    }
-}
-
-fn cross_2d(a: Pt, b: Pt, p: Pt) -> f64 {
-    (b.0 - a.0) * (p.1 - a.1) - (p.0 - a.0) * (b.1 - a.1)
-}
-
-fn point_in_part(p: Pt, part: &FlattenedPart) -> bool {
-    if part.even_odd {
-        let mut inside = false;
-        for ring in &part.rings {
-            let n = ring.len();
-            for i in 0..n {
-                let (x0, y0) = ring[i];
-                let (x1, y1) = ring[(i + 1) % n];
-                if ((y0 > p.1) != (y1 > p.1)) && (p.0 < (x1 - x0) * (p.1 - y0) / (y1 - y0) + x0) {
-                    inside = !inside;
-                }
-            }
-        }
-        inside
-    } else {
-        let mut wn = 0i32;
-        for ring in &part.rings {
-            let n = ring.len();
-            for i in 0..n {
-                let a = ring[i];
-                let b = ring[(i + 1) % n];
-                if a.1 <= p.1 {
-                    if b.1 > p.1 && cross_2d(a, b, p) > 0.0 {
-                        wn += 1;
-                    }
-                } else if b.1 <= p.1 && cross_2d(a, b, p) < 0.0 {
-                    wn -= 1;
-                }
-            }
-        }
-        wn != 0
-    }
-}
-
-fn point_in_shape(p: Pt, parts: &[FlattenedPart]) -> bool {
-    parts.iter().any(|part| point_in_part(p, part))
-}
-
-fn stitch_loops(segments: &[(Pt, Pt)]) -> Vec<PathCmd> {
-    let mut used = vec![false; segments.len()];
-    let mut cmds = Vec::new();
-    for start_idx in 0..segments.len() {
-        if used[start_idx] {
-            continue;
-        }
-        used[start_idx] = true;
-        let (first_pt, mut cur_pt) = segments[start_idx];
-        let mut prev_pt = first_pt;
-        let mut ring = vec![first_pt, cur_pt];
-        loop {
-            if (cur_pt.0 - first_pt.0).hypot(cur_pt.1 - first_pt.1) < 1e-3 && ring.len() >= 4 {
-                break;
-            }
-            let in_dir = (cur_pt.0 - prev_pt.0, cur_pt.1 - prev_pt.1);
-            let mut best: Option<(usize, f64, f64)> = None;
-            for (j, &(s0, s1)) in segments.iter().enumerate() {
-                if used[j] {
-                    continue;
-                }
-                let d = (s0.0 - cur_pt.0).hypot(s0.1 - cur_pt.1);
-                if d >= 1e-2 {
-                    continue;
-                }
-                let out_dir = (s1.0 - s0.0, s1.1 - s0.1);
-                let cross = in_dir.0 * out_dir.1 - in_dir.1 * out_dir.0;
-                let dot = in_dir.0 * out_dir.0 + in_dir.1 * out_dir.1;
-                let turn = cross.atan2(dot);
-                let better = match best {
-                    None => true,
-                    Some((_, bd, bturn)) => {
-                        if d < 1e-5 && bd < 1e-5 {
-                            // At a shared pinch vertex, turn toward the left interior to keep
-                            // contours simple instead of forming figure-eights.
-                            turn > bturn
-                        } else {
-                            d < bd
-                        }
-                    }
-                };
-                if better {
-                    best = Some((j, d, turn));
-                }
-            }
-            let Some((next_j, _, _)) = best else {
-                break;
-            };
-            used[next_j] = true;
-            prev_pt = cur_pt;
-            cur_pt = segments[next_j].1;
-            ring.push(cur_pt);
-        }
-        if ring.len() >= 3 {
-            cmds.push(PathCmd::MoveTo(ring[0].0 as f32, ring[0].1 as f32));
-            for &(x, y) in &ring[1..ring.len() - 1] {
-                cmds.push(PathCmd::LineTo(x as f32, y as f32));
-            }
-            cmds.push(PathCmd::Close);
-        }
-    }
-    cmds
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::edit::geometry::rounded_rect_commands;
 
     #[test]
     fn vector_network_roundtrips_byte_for_byte() {
@@ -990,6 +537,9 @@ mod tests {
 
     #[test]
     fn boolean_union_subtract_intersect_produce_closed_loops() {
+        use crate::edit::geometry::rounded_rect_commands;
+        use crate::edit::outline::{combine, from_bez, to_bez};
+
         let a = rounded_rect_commands(100.0, 100.0, [0.0; 4], 0.0);
         let mut b = rounded_rect_commands(100.0, 100.0, [0.0; 4], 0.0);
         for cmd in &mut b {
@@ -1008,7 +558,8 @@ mod tests {
             BooleanOp::Exclude,
         ] {
             assert_eq!(BooleanOp::from_figma_name(op.figma_name()), Some(op));
-            let res = boolean_combine(op, &a, &b);
+            let res =
+                from_bez(&combine(op, &[to_bez(&a), to_bez(&b)]).expect("combine closed paths"));
             assert!(!res.is_empty(), "{op:?} produced empty output");
             assert_eq!(res.last(), Some(&PathCmd::Close));
         }

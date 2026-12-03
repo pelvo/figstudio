@@ -45,6 +45,8 @@ pub enum Tool {
     Ellipse,
     Line,
     Text,
+    /// Click points (drag for curves) to draw a path.
+    Pen,
     Hand,
     Zoom,
 }
@@ -126,6 +128,8 @@ pub struct Options {
     pub frame_labels: bool,
     /// A plain scroll wheel zooms, and pans with ⌘ / Ctrl (Settings → Canvas).
     pub scroll_zooms: bool,
+    /// Moved layers snap to their siblings and frame (Settings → Canvas).
+    pub snapping: bool,
     /// How Preview sizes its screen.
     pub scaling: crate::preview::Scaling,
 }
@@ -146,6 +150,7 @@ pub fn show(
         radius,
         frame_labels,
         scroll_zooms,
+        snapping,
         scaling,
     } = options;
     if tab.preview.is_some() {
@@ -208,9 +213,21 @@ pub fn show(
     tab.view = shown;
     tab.shown = shown;
 
+    let prototype = if !inert
+        && !panning
+        && tool == Tool::Select
+        && tab.edit_drag.is_none()
+        && !tab.marquee.is_dragging()
+    {
+        crate::editor::proto_connection_input(ui, tab, rect)
+    } else {
+        None
+    };
     // Input: gizmos, selection, zoom tool, text selection, marquee and context menus.
     let mut active_tool = tool;
-    let (cursor_page, point, deep, gizmo) = if inert {
+    let (cursor_page, point, deep, gizmo) = if inert
+        || prototype.is_some_and(|handle| handle.captures_pointer)
+    {
         CanvasClick::clear(ui.ctx());
         crate::editor::end_edit_drag(tab);
         tab.marquee.cancel_drag();
@@ -239,8 +256,19 @@ pub fn show(
         }
         let point = cursor_page.map(|p| Point::new(f64::from(p.x), f64::from(p.y)));
         let deep = ui.input(|i| i.modifiers.command);
-        let gizmo =
-            crate::editor::canvas_gizmos_input(ui, &response, rect, tab, &mut active_tool, panning);
+        let swallow = tab.ignore_click;
+        if !ui.input(|i| i.pointer.primary_down()) {
+            tab.ignore_click = false;
+        }
+        let gizmo = crate::editor::canvas_gizmos_input(
+            ui,
+            &response,
+            rect,
+            tab,
+            &mut active_tool,
+            panning,
+            snapping,
+        );
         if active_tool != tool && active_tool == Tool::Select {
             tab.reset_tool_to_select = true;
         }
@@ -252,14 +280,33 @@ pub fn show(
         );
         let mut inner_changed = false;
         let mut double_clicked = false;
-        if response.clicked() && !panning && !gizmo.consumed_click {
+        if response.clicked() && !panning && !gizmo.consumed_click && !swallow {
             match tool {
                 Tool::Select => {
                     let (paired, click_pos) = CanvasClick::pair(ui.ctx(), &response, tab, deep);
                     double_clicked = paired;
-                    inner_changed =
-                        crate::canvas_pick::click(tab, &chain, point, deep, double_clicked);
-                    CanvasClick::record(ui.ctx(), tab, click_pos, double_clicked || deep);
+                    if ui.input(|i| i.modifiers.shift)
+                        && let Some(id) = tab.hover
+                    {
+                        tab.toggle_selected(id);
+                        double_clicked = false;
+                    } else if double_clicked
+                        && tab.also.is_empty()
+                        && let Some(id) = tab.selection
+                        && tab.hover == Some(id)
+                        && crate::editor::vector_editable(tab, id)
+                    {
+                        crate::editor::enter_vector_edit(tab, id);
+                    } else {
+                        inner_changed =
+                            crate::canvas_pick::click(tab, &chain, point, deep, double_clicked);
+                    }
+                    CanvasClick::record(
+                        ui.ctx(),
+                        tab,
+                        click_pos,
+                        double_clicked || deep || ui.input(|i| i.modifiers.shift),
+                    );
                 }
                 Tool::Zoom => {
                     if let Some(p) = response.interact_pointer_pos() {
@@ -278,14 +325,18 @@ pub fn show(
                 | Tool::Rectangle
                 | Tool::Ellipse
                 | Tool::Line
-                | Tool::Text => {}
+                | Tool::Text
+                | Tool::Pen => {}
             }
         }
         // Right-click selects the node under the pointer, then opens its Copy menu. Over empty
         // canvas nothing is selected, so no menu opens. Any tool, as the spec says.
         if response.secondary_clicked() {
             CanvasClick::clear(ui.ctx());
-            if !marquee::right_click(&response, tab, origin) {
+            if !marquee::right_click(&response, tab, origin)
+                && !(!tab.also.is_empty()
+                    && tab.hover.is_some_and(|id| tab.selected().contains(&id)))
+            {
                 crate::canvas_pick::click(tab, &chain, point, deep, false);
             }
         }
@@ -293,7 +344,7 @@ pub fn show(
             &response,
             tab,
             origin,
-            tool == Tool::Select && !panning && !gizmo.blocks_text,
+            tool == Tool::Select && !panning && !gizmo.blocks_text && tab.vector_edit.is_none(),
             double_clicked,
             !inner_changed,
         );
@@ -359,7 +410,7 @@ pub fn show(
             Stroke::new(1.0, theme::ACCENT.gamma_multiply(0.8)),
         );
     } else if inner_hover.is_none()
-        && let Some(h) = tab.hover.filter(|h| Some(*h) != tab.selection)
+        && let Some(h) = tab.hover.filter(|h| !tab.selected().contains(h))
     {
         let a = crate::anim::arrive(&ctx, egui::Id::new("hover-outline"), (tab.id, h), 0.12);
         outline(
@@ -383,10 +434,34 @@ pub fn show(
         } else {
             outline(&painter, tab, origin, sel, stroke);
         }
+        // The other selected layers, and the box around them all.
+        for &id in &tab.also {
+            outline(&painter, tab, origin, id, stroke);
+        }
+        if !tab.also.is_empty()
+            && let Some(b) = tab
+                .selected()
+                .into_iter()
+                .filter_map(|id| figstudio_render::node_bounds(&tab.doc, id))
+                .reduce(|a, b| a.union(b))
+        {
+            let to_screen =
+                |x: f64, y: f64| tab.view.to_screen(origin, egui::pos2(x as f32, y as f32));
+            painter.rect_stroke(
+                egui::Rect::from_two_pos(to_screen(b.x0, b.y0), to_screen(b.x1, b.y1)),
+                0.0,
+                Stroke::new(1.0, theme::ACCENT.gamma_multiply(0.6 * a)),
+                egui::StrokeKind::Outside,
+            );
+        }
     }
     crate::canvas_text::overlay(&painter, tab, origin);
-    crate::editor::canvas_gizmos_paint(&painter, rect, tab, active_tool);
+    crate::editor::canvas_gizmos_paint(&painter, rect, tab, active_tool, &gizmo);
     marquee::paint(&painter, tab, origin);
+    crate::editor::proto_noodles(&painter, tab, origin);
+    if let Some(handle) = prototype {
+        handle.paint(&painter);
+    }
     crate::icons::focus_ring(ui, &response, rect, radius as u8);
     crate::canvas_a11y::layers(ui, &response, tab, origin);
     crate::shader_code::markers(ui, &painter, tab, |id| corners(tab, origin, id));
@@ -405,7 +480,8 @@ pub fn show(
             | Tool::Rectangle
             | Tool::Ellipse
             | Tool::Line
-            | Tool::Text => egui::CursorIcon::Crosshair,
+            | Tool::Text
+            | Tool::Pen => egui::CursorIcon::Crosshair,
             Tool::Select
                 if tab.text_select.is_some()
                     && tab.selection == tab.hover
