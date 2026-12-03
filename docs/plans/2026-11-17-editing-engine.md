@@ -586,3 +586,19 @@ Engine first (E0–E3), then the controls (U1–U8). Stacked on PR #90 (`feat/ed
   full Rust 1.99.0 gate passed. The test covers text, blur and square-grid summaries.
 - The macOS release app displayed all three summaries in the Assets list. The preview describes
   stored settings; it does not render a sample of the actual font, effect or grid.
+
+### 2026-12-02T071705Z editing-engine-figma-and-ime-verification
+- Generated an edited copy of a public fixture with the fig decoder/writer at `b71cd67`.
+  It contains a new text layer, a layout grid, and local text, effect and grid styles.
+  Verified the file hash and a byte-identical figstudio CLI reopen and resave. Figma Desktop
+  displayed its import location picker, but Select stayed disabled with Drafts focused. The
+  same step blocked an unedited public fixture. Import and reopening in Figma remain unverified.
+- With the Japanese input source active in the macOS release app, automated keys produced
+  Latin text in the canvas editor. The Design panel text field showed Japanese composition
+  and accepted the converted text with the same input source. No canvas candidate window was
+  observed. The test run restored the original keyboard input source.
+- All eight focused text-editing tests passed. The harness checks that the caret is inside
+  the canvas, preedit leaves the document and undo history intact, and the Japanese commit
+  inserts the converted text in one undo step. The Rust 1.99.0 gate passed in slices: lint,
+  accessibility and release; workspace, GPU and MCP tests; then npm, browser-font and wasm.
+  A first npm run timed out in launcher signal tests; all 12 npm tests passed on rerun.
