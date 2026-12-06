@@ -364,6 +364,14 @@ fn decoration_rect(
     ))
 }
 
+/// Whether a `textData.styleOverrideTable` entry overrides run fill paints (directly or via an
+/// attached fill style reference).
+fn has_run_fill_override(entry: &Val) -> bool {
+    entry.get("fillPaints").is_some()
+        || entry.get("styleIdForFill").is_some()
+        || entry.get("inheritFillStyleID").is_some()
+}
+
 /// Stored glyph outlines (`derivedTextData.glyphs`) and authoritative stored decorations
 /// (`derivedTextData.decorations`) in node space. Does not synthesize heuristic bars when
 /// usable stored decorations are absent; instead flags `decoration_approximated` if any active
@@ -383,11 +391,12 @@ pub(crate) fn stored(data: &Val, blobs: &[Vec<u8>], tokens: &Tokens) -> TextPath
         .path(&["derivedTextData", "decorations"])
         .map(Val::items)
         .unwrap_or_default();
-    // Map per-glyph run style IDs whenever any text style override replaces fillPaints; plain
-    // text without run fill overrides keeps zero per-glyph overhead.
+    // Map per-glyph run style IDs whenever any text style override replaces fill paints
+    // (directly or via a fill style reference); plain text without run fill overrides keeps
+    // zero per-glyph overhead.
     let needs_glyph_styles = data
         .path(&["textData", "styleOverrideTable"])
-        .is_some_and(|t| t.items().iter().any(|e| e.get("fillPaints").is_some()));
+        .is_some_and(|t| t.items().iter().any(has_run_fill_override));
     let char_ids = if needs_glyph_styles {
         data.path(&["textData", "characterStyleIDs"])
             .map(Val::items)
@@ -558,7 +567,8 @@ mod system {
 
     use super::{
         DecorationSpan, LineMetricsEm, TextDecoration, TextPaths, decoration_from_scope,
-        decoration_rect, decoration_style_approximated, effective_decoration, style_override_map,
+        decoration_rect, decoration_style_approximated, effective_decoration,
+        has_run_fill_override, style_override_map,
     };
     use crate::geom::GeomPath;
 
@@ -892,9 +902,7 @@ mod system {
                 || override_map.values().any(|ov| {
                     decoration_from_scope(ov, tokens).is_some_and(|d| d != TextDecoration::None)
                 });
-            let has_run_fills = override_map
-                .values()
-                .any(|ov| ov.get("fillPaints").is_some());
+            let has_run_fills = override_map.values().copied().any(has_run_fill_override);
 
             let (data_bytes, index) = self.face_data(primary)?;
             let (ascent, descent, natural, primary_metrics) = {
@@ -1212,5 +1220,136 @@ mod tests {
         let (_, upem, advance) = f.glyph_for(&ids, ' ').unwrap();
         assert_eq!(upem, 2048.0, "Hack's space, not the bitmap face's");
         assert!(advance < 1.0, "{advance} em");
+    }
+}
+
+#[cfg(test)]
+mod run_fill_style_tests {
+    use std::sync::Arc;
+
+    use figstudio_fig::{Guid, Obj, Val, tokens::Tokens};
+
+    use super::{SystemFonts, stored};
+
+    fn obj(fields: &[(&str, Val)]) -> Val {
+        Val::Obj(fields.iter().fold(Obj::new(), |mut o, (k, v)| {
+            o.insert(k, v.clone());
+            o
+        }))
+    }
+
+    fn square_blob() -> Vec<u8> {
+        let mut cmds = Vec::new();
+        for (cmd, x, y) in [
+            (1u8, 0.0f32, 0.0f32),
+            (2, 0.8, 0.0),
+            (2, 0.8, 0.8),
+            (2, 0.0, 0.8),
+        ] {
+            cmds.push(cmd);
+            cmds.extend(x.to_le_bytes());
+            cmds.extend(y.to_le_bytes());
+        }
+        cmds.push(0);
+        cmds
+    }
+
+    fn text_with_fill_style_runs() -> Val {
+        obj(&[
+            (
+                "size",
+                obj(&[("x", Val::Float(100.0)), ("y", Val::Float(40.0))]),
+            ),
+            ("fontSize", Val::Float(20.0)),
+            (
+                "fontName",
+                obj(&[
+                    ("family", Val::Str("Hack".into())),
+                    ("style", Val::Str("Regular".into())),
+                ]),
+            ),
+            (
+                "textData",
+                obj(&[
+                    ("characters", Val::Str("ABC".into())),
+                    (
+                        "characterStyleIDs",
+                        Val::Arr(vec![Val::Int(0), Val::Int(1), Val::Int(2)]),
+                    ),
+                    (
+                        "styleOverrideTable",
+                        Val::Arr(vec![
+                            obj(&[
+                                ("styleID", Val::Int(1)),
+                                ("styleIdForFill", obj(&[("guid", Guid(99, 50).to_val())])),
+                            ]),
+                            obj(&[
+                                ("styleID", Val::Int(2)),
+                                ("inheritFillStyleID", Guid(99, 51).to_val()),
+                            ]),
+                        ]),
+                    ),
+                ]),
+            ),
+            (
+                "derivedTextData",
+                obj(&[(
+                    "glyphs",
+                    Val::Arr(vec![
+                        obj(&[
+                            ("commandsBlob", Val::Int(0)),
+                            ("fontSize", Val::Float(20.0)),
+                            (
+                                "position",
+                                obj(&[("x", Val::Float(0.0)), ("y", Val::Float(20.0))]),
+                            ),
+                            ("firstCharacter", Val::Int(0)),
+                        ]),
+                        obj(&[
+                            ("commandsBlob", Val::Int(0)),
+                            ("fontSize", Val::Float(20.0)),
+                            (
+                                "position",
+                                obj(&[("x", Val::Float(24.0)), ("y", Val::Float(20.0))]),
+                            ),
+                            ("firstCharacter", Val::Int(1)),
+                        ]),
+                        obj(&[
+                            ("commandsBlob", Val::Int(0)),
+                            ("fontSize", Val::Float(20.0)),
+                            (
+                                "position",
+                                obj(&[("x", Val::Float(48.0)), ("y", Val::Float(20.0))]),
+                            ),
+                            ("firstCharacter", Val::Int(2)),
+                        ]),
+                    ]),
+                )]),
+            ),
+        ])
+    }
+
+    #[test]
+    fn stored_and_fallback_text_assign_glyph_styles_for_fill_style_refs() {
+        let data = text_with_fill_style_runs();
+        let tokens = Tokens::default();
+
+        let stored_paths = stored(&data, &[square_blob()], &tokens);
+        let stored_styles: Vec<u32> = stored_paths.glyphs.iter().map(|g| g.style).collect();
+        assert_eq!(
+            stored_styles,
+            vec![0, 1, 2],
+            "stored glyphs must keep run style IDs for styleIdForFill and inheritFillStyleID"
+        );
+
+        let mut fonts = SystemFonts::default();
+        fonts.add_font_data(Arc::new(epaint_default_fonts::HACK_REGULAR.to_vec()), 0);
+        let fallback_paths = fonts.layout(&data, &tokens).expect("Hack outlines ABC");
+        let fallback_styles: Vec<u32> = fallback_paths.glyphs.iter().map(|g| g.style).collect();
+        assert_eq!(
+            fallback_styles,
+            vec![0, 1, 2],
+            "fallback glyphs must keep run style IDs for styleIdForFill and inheritFillStyleID"
+        );
     }
 }

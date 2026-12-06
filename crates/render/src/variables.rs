@@ -1,25 +1,48 @@
 //! Resolve paint styles and paint-variable aliases from an index built once per document.
 use figstudio_fig::{
-    Document, Val,
+    Document, Guid, Val,
     tokens::{Tokens, Value},
 };
 use std::borrow::Cow;
+use std::collections::HashMap;
 
 #[derive(Default)]
 pub(crate) struct Variables {
     tokens: Tokens,
     /// Some value in the document mentions a style reference or a paint variable; when none
-    /// does, [`Variables::paints`] has nothing to resolve or count and returns at once.
+    /// does, [`Variables::paints_with_modes`] has nothing to resolve or count and returns at once.
     used: bool,
 }
 
-/// Fields whose presence anywhere (nodes or instance overrides) needs [`Variables::paints`].
-const PAINT_REFERENCES: [&str; 4] = [
+/// Fields whose presence anywhere (nodes or instance overrides) needs [`Variables::paints_with_modes`].
+const PAINT_REFERENCES: [&str; 7] = [
     "colorVar",
     "styleOverrideTable",
     "styleIdForFill",
     "styleIdForStrokeFill",
+    "inheritFillStyleID",
+    "inheritFillStyleIDForStroke",
+    "inheritStrokeStyleID",
 ];
+
+/// Style reference keys (modern first, legacy fallbacks after) and the paint list each replaces.
+const STYLED_PAINT_SLOTS: [(&[&str], &str); 2] = [
+    (&["styleIdForFill", "inheritFillStyleID"], "fillPaints"),
+    (
+        &[
+            "styleIdForStrokeFill",
+            "inheritFillStyleIDForStroke",
+            "inheritStrokeStyleID",
+        ],
+        "strokePaints",
+    ),
+];
+
+/// Paint lists on a node or style-override entry that can hold bound `colorVar` aliases.
+const PAINT_LIST_KEYS: [&str; 3] = ["fillPaints", "strokePaints", "textDecorationFillPaints"];
+
+/// Containers whose `styleOverrideTable` entries carry per-region or per-run paint overrides.
+const OVERRIDE_TABLE_CONTAINERS: [&str; 2] = ["vectorData", "textData"];
 
 /// True when `value` or anything nested in it has one of [`PAINT_REFERENCES`]. Fields still
 /// encoded are looked into only with `open_lazy` (it decodes them).
@@ -38,13 +61,13 @@ fn mentions_paint_reference(value: &Val, open_lazy: bool) -> bool {
                 }
             }
             Val::Arr(items) => stack.extend(items),
+            Val::Shared(inner) => stack.push(inner),
+            Val::Lazy(_) if open_lazy => stack.push(v.view()),
             _ => {}
         }
     }
     false
 }
-
-pub(crate) use figstudio_fig::resolve::STYLED_PAINTS;
 
 impl Variables {
     pub fn new(doc: &Document) -> Self {
@@ -70,7 +93,7 @@ impl Variables {
     pub fn color_in_modes(
         &self,
         data: &Val,
-        active_modes: &std::collections::HashMap<figstudio_fig::Guid, figstudio_fig::Guid>,
+        active_modes: &HashMap<Guid, Guid>,
         depth: usize,
     ) -> Option<Val> {
         let mode = if active_modes.is_empty() {
@@ -92,69 +115,59 @@ impl Variables {
         self.tokens.style(reference)?.paints.as_ref()
     }
 
-    pub fn paints_with_modes<'a>(
-        &self,
-        data: &'a Val,
-        active_modes: &std::collections::HashMap<figstudio_fig::Guid, figstudio_fig::Guid>,
-    ) -> (Cow<'a, Val>, usize) {
-        if !self.used {
-            return (Cow::Borrowed(data), 0);
+    /// Whether `scope` has an attached paint style that differs from its cached paints or any
+    /// paint with a bound `colorVar` alias.
+    fn scope_needs_resolution(&self, scope: &Val) -> bool {
+        let has_style_update = STYLED_PAINT_SLOTS.iter().any(|&(style_keys, paint_key)| {
+            style_keys
+                .iter()
+                .find_map(|k| scope.get(k))
+                .and_then(|reference| self.style(reference))
+                .is_some_and(|paints| scope.get(paint_key) != Some(paints))
+        });
+        if has_style_update {
+            return true;
         }
-        // An attached style is the source of truth; the node's own paints are a cache that
-        // can be stale after the style changed.
-        let styled: Vec<(&str, &Val)> = STYLED_PAINTS
-            .iter()
-            .filter_map(|(style, key)| Some((*key, self.style(data.get(style)?)?)))
-            .filter(|(key, paints)| data.get(key) != Some(*paints))
-            .collect();
-        if styled.is_empty() {
-            return self.variable_paints(data, active_modes);
-        }
-        let mut data = data.clone();
-        for (key, paints) in styled {
-            data.set(key, paints.clone());
-        }
-        let (resolved, unresolved) = self.variable_paints(&data, active_modes);
-        (Cow::Owned(resolved.into_owned()), unresolved)
-    }
-
-    fn variable_paints<'a>(
-        &self,
-        data: &'a Val,
-        active_modes: &std::collections::HashMap<figstudio_fig::Guid, figstudio_fig::Guid>,
-    ) -> (Cow<'a, Val>, usize) {
-        let has_variables = ["fillPaints", "strokePaints"].iter().any(|key| {
-            data.get(key)
+        PAINT_LIST_KEYS.iter().any(|key| {
+            scope
+                .get(key)
                 .map(Val::items)
                 .unwrap_or_default()
                 .iter()
                 .any(|p| p.get("colorVar").is_some())
-        });
-        let has_styles = data
-            .path(&["vectorData", "styleOverrideTable"])
-            .is_some_and(|v| !v.items().is_empty());
-        if !has_variables && !has_styles {
-            return (Cow::Borrowed(data), 0);
-        }
-        let mut data = data.clone();
-        // Resolve vector style paints too, because those replace the node's paints.
-        let mut style_unresolved = 0;
-        if let Some(Val::Arr(styles)) = data
-            .get_mut("vectorData")
-            .and_then(|v| v.get_mut("styleOverrideTable"))
-        {
-            for style in styles {
-                let (resolved, count) = self.paints_with_modes(style, active_modes);
-                *style = resolved.into_owned();
-                style_unresolved += count;
-            }
-        }
-        let mut unresolved = 0;
-        for key in ["fillPaints", "strokePaints"] {
-            let Some(paints) = data.get_mut(key) else {
+        })
+    }
+
+    /// Resolves attached paint styles and bound `colorVar` aliases on a single node or
+    /// `styleOverrideTable` entry, returning the number of unresolved `colorVar` aliases.
+    fn resolve_scope(&self, scope: &mut Val, active_modes: &HashMap<Guid, Guid>) -> usize {
+        // An attached style is the source of truth; the stored paints are a cache that can be
+        // stale after the style changed (or absent on a text style-override run).
+        for &(style_keys, paint_key) in &STYLED_PAINT_SLOTS {
+            let Some(paints) = style_keys
+                .iter()
+                .find_map(|k| scope.get(k))
+                .and_then(|reference| self.style(reference))
+            else {
                 continue;
             };
-            let Val::Arr(paints) = paints else {
+            if scope.get(paint_key) != Some(paints) {
+                scope.set(paint_key, paints.clone());
+            }
+        }
+
+        let mut unresolved = 0;
+        for key in PAINT_LIST_KEYS {
+            let has_var = scope
+                .get(key)
+                .map(Val::items)
+                .unwrap_or_default()
+                .iter()
+                .any(|p| p.get("colorVar").is_some());
+            if !has_var {
+                continue;
+            }
+            let Some(Val::Arr(paints)) = scope.get_mut(key) else {
                 continue;
             };
             for paint in paints {
@@ -173,7 +186,52 @@ impl Variables {
                 }
             }
         }
-        (Cow::Owned(data), unresolved + style_unresolved)
+        unresolved
+    }
+
+    pub fn paints_with_modes<'a>(
+        &self,
+        data: &'a Val,
+        active_modes: &HashMap<Guid, Guid>,
+    ) -> (Cow<'a, Val>, usize) {
+        if !self.used {
+            return (Cow::Borrowed(data), 0);
+        }
+        let top_needs = self.scope_needs_resolution(data);
+        let table_needs = OVERRIDE_TABLE_CONTAINERS.map(|container| {
+            data.path(&[container, "styleOverrideTable"])
+                .map(Val::items)
+                .unwrap_or_default()
+                .iter()
+                .any(|entry| self.scope_needs_resolution(entry))
+        });
+        if !top_needs && !table_needs.into_iter().any(|needed| needed) {
+            return (Cow::Borrowed(data), 0);
+        }
+        let mut data = data.clone();
+        let mut unresolved = if top_needs {
+            self.resolve_scope(&mut data, active_modes)
+        } else {
+            0
+        };
+        // Resolve vector and text style-override entries too, because those replace node paints.
+        // Non-recursive: styleOverrideTable entries cannot carry nested override tables.
+        for (container, needed) in OVERRIDE_TABLE_CONTAINERS.into_iter().zip(table_needs) {
+            if !needed {
+                continue;
+            }
+            if let Some(Val::Arr(styles)) = data
+                .get_mut(container)
+                .and_then(|v| v.get_mut("styleOverrideTable"))
+            {
+                for style in styles {
+                    if self.scope_needs_resolution(style) {
+                        unresolved += self.resolve_scope(style, active_modes);
+                    }
+                }
+            }
+        }
+        (Cow::Owned(data), unresolved)
     }
 }
 
