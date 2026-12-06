@@ -698,6 +698,12 @@ fn measure_node(
         AxisMode::Vertical => (hug_c, hug_p),
     };
     if kids.is_empty() {
+        if matches!(mode, AxisMode::Horizontal | AxisMode::Vertical)
+            && node.data.text("stackWrap") == Some("WRAP")
+            && hug_c
+        {
+            measured_partitions.insert(id, Vec::new());
+        }
         let nw = if hug_w { pad.left + pad.right } else { cur_w };
         let nh = if hug_h { pad.top + pad.bottom } else { cur_h };
         sizes.insert(id, clamp_min_max(&node.data, nw, nh));
@@ -829,16 +835,18 @@ fn layout_node(
                 let gap = f64::from(node.data.num("stackSpacing").unwrap_or(0.0));
                 let wrap = node.data.text("stackWrap") == Some("WRAP");
                 let c_gap = f64::from(node.data.num("stackCounterSpacing").unwrap_or(gap as f32));
-                let inner_p = if horiz {
-                    (cont_w - pad.left - pad.right).max(0.0)
+                let pad_p = if horiz {
+                    pad.left + pad.right
                 } else {
-                    (cont_h - pad.top - pad.bottom).max(0.0)
+                    pad.top + pad.bottom
                 };
-                let inner_c = if horiz {
-                    (cont_h - pad.top - pad.bottom).max(0.0)
+                let pad_c = if horiz {
+                    pad.top + pad.bottom
                 } else {
-                    (cont_w - pad.left - pad.right).max(0.0)
+                    pad.left + pad.right
                 };
+                let inner_p = (if horiz { cont_w } else { cont_h } - pad_p).max(0.0);
+                let inner_c = (if horiz { cont_h } else { cont_w } - pad_c).max(0.0);
 
                 let lines = split_wrap_lines(&kids, sizes, horiz, gap, wrap, inner_p);
                 if wrap && counter_is_hug(&node.data, mode) {
@@ -1074,7 +1082,10 @@ fn split_wrap_lines(
     wrap: bool,
     avail_p: f64,
 ) -> Vec<Vec<Guid>> {
-    if !wrap || kids.is_empty() {
+    if kids.is_empty() {
+        return Vec::new();
+    }
+    if !wrap {
         return vec![kids.to_vec()];
     }
     let avail_p = avail_p.max(0.0);

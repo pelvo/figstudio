@@ -96,10 +96,26 @@ pub fn editable(doc: &Document, target: &str) -> Output {
     };
 
     let auto_layout = data.text("stackMode").filter(|m| *m != "NONE").map(|mode| {
+        let is_grid = mode == "GRID";
+        let spacing = data
+            .num(if is_grid {
+                "gridColumnGap"
+            } else {
+                "stackSpacing"
+            })
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0);
+        let counter_spacing = data
+            .num(if is_grid {
+                "gridRowGap"
+            } else {
+                "stackCounterSpacing"
+            })
+            .filter(|v| v.is_finite());
         json!({
             "mode": mode,
-            "spacing": data.num("stackSpacing").unwrap_or(0.0),
-            "counterSpacing": data.num("stackCounterSpacing"),
+            "spacing": spacing,
+            "counterSpacing": counter_spacing,
             "horizontalPadding": data.num("stackHorizontalPadding").or_else(|| data.num("stackPadding")).unwrap_or(0.0),
             "verticalPadding": data.num("stackVerticalPadding").or_else(|| data.num("stackPadding")).unwrap_or(0.0),
             "paddingRight": data.num("stackPaddingRight"),
@@ -245,4 +261,131 @@ fn summarize_paints(list: Option<&Val>) -> Vec<Value> {
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use figstudio_fig::edit::{EditOp, History, Txn, execute_edit_ops};
+    use figstudio_fig::{Document, Val};
+
+    use super::editable;
+
+    #[test]
+    fn editable_reads_grid_column_and_row_gaps_for_grid_mode() {
+        let mut doc = Document::open(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/stacks_wrap.fig"),
+        )
+        .unwrap();
+        let page = doc.pages[0];
+        let mut history = History::new(16);
+
+        let grid = execute_edit_ops(
+            &mut doc,
+            &mut history,
+            &[EditOp::CreateShape {
+                id: None,
+                kind: "FRAME".into(),
+                parent: page,
+                name: Some("Grid".into()),
+                x: 0.0,
+                y: 0.0,
+                width: 200.0,
+                height: 200.0,
+                corner_radius: 0.0,
+                fill_hex: None,
+                count: None,
+                star_inner_scale: None,
+            }],
+            None,
+            None,
+            false,
+        )
+        .unwrap()
+        .0
+        .created_ids[0];
+
+        // Seed stale stackSpacing/stackCounterSpacing before switching to GRID so we prove
+        // GRID mode reads `gridColumnGap`/`gridRowGap` rather than stack fields.
+        let mut stale = Txn::new("seed stale stack gaps");
+        stale.set_field(grid, "stackSpacing", Val::Float(5.0));
+        stale.set_field(grid, "stackCounterSpacing", Val::Float(7.0));
+        doc.apply_txn(&stale).unwrap();
+
+        // 1. GRID with explicit gridColumnGap / gridRowGap via SetAutoLayout.
+        execute_edit_ops(
+            &mut doc,
+            &mut history,
+            &[EditOp::SetAutoLayout {
+                target: grid,
+                mode: "GRID".into(),
+                spacing: Some(24.0),
+                counter_spacing: Some(16.0),
+                padding: Some([10.0, 10.0, 10.0, 10.0]),
+                primary_sizing: Some("FIXED".into()),
+                counter_sizing: Some("FIXED".into()),
+                primary_align: None,
+                counter_align: None,
+                wrap: None,
+            }],
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+
+        let out = editable(&doc, &grid.to_string());
+        let al = out
+            .structured
+            .as_ref()
+            .and_then(|d| d.get("autoLayout"))
+            .expect("autoLayout section");
+        assert_eq!(al["mode"], "GRID");
+        assert_eq!(al["spacing"].as_f64(), Some(24.0));
+        assert_eq!(al["counterSpacing"].as_f64(), Some(16.0));
+
+        // 2. GRID with unset gridColumnGap / gridRowGap falls back cleanly to 0.0 / null.
+        let mut unset_gaps = Txn::new("unset grid gaps");
+        unset_gaps.modify(
+            grid,
+            Default::default(),
+            vec!["gridColumnGap".into(), "gridRowGap".into()],
+        );
+        doc.apply_txn(&unset_gaps).unwrap();
+
+        let out_unset = editable(&doc, &grid.to_string());
+        let al_unset = &out_unset.structured.as_ref().unwrap()["autoLayout"];
+        assert_eq!(al_unset["mode"], "GRID");
+        assert_eq!(al_unset["spacing"].as_f64(), Some(0.0));
+        assert!(al_unset["counterSpacing"].is_null());
+
+        // 3. HORIZONTAL mode still reads stackSpacing / stackCounterSpacing.
+        execute_edit_ops(
+            &mut doc,
+            &mut history,
+            &[EditOp::SetAutoLayout {
+                target: grid,
+                mode: "HORIZONTAL".into(),
+                spacing: Some(11.0),
+                counter_spacing: Some(13.0),
+                padding: None,
+                primary_sizing: None,
+                counter_sizing: None,
+                primary_align: None,
+                counter_align: None,
+                wrap: Some(true),
+            }],
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+
+        let out_h = editable(&doc, &grid.to_string());
+        let al_h = &out_h.structured.as_ref().unwrap()["autoLayout"];
+        assert_eq!(al_h["mode"], "HORIZONTAL");
+        assert_eq!(al_h["spacing"].as_f64(), Some(11.0));
+        assert_eq!(al_h["counterSpacing"].as_f64(), Some(13.0));
+    }
 }

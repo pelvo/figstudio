@@ -547,3 +547,140 @@ fn switching_tabs_isolates_in_progress_drag_value_and_name_edits() {
         "Tab 2's X coordinate must remain 250, got {tab2_x}"
     );
 }
+
+#[test]
+fn autolayout_grid_inspector_reads_and_edits_column_and_row_gaps() {
+    use egui_kittest::kittest::Queryable;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/stacks_wrap.fig");
+    let doc = Arc::new(Document::open(&path).unwrap());
+    let mut tab = Tab::new(1, path, doc, None, Duration::ZERO);
+    let page = tab.page;
+
+    let frame = apply_tab_ops(
+        &mut tab,
+        &[EditOp::CreateShape {
+            id: None,
+            kind: "FRAME".into(),
+            parent: page,
+            name: None,
+            x: 10.0,
+            y: 10.0,
+            width: 240.0,
+            height: 160.0,
+            corner_radius: 0.0,
+            fill_hex: None,
+            count: None,
+            star_inner_scale: None,
+        }],
+        None,
+        None,
+    )
+    .unwrap()[0];
+    apply_tab_ops(
+        &mut tab,
+        &[EditOp::SetAutoLayout {
+            target: frame,
+            mode: "GRID".into(),
+            spacing: Some(24.0),
+            counter_spacing: Some(16.0),
+            padding: Some([12.0, 12.0, 12.0, 12.0]),
+            primary_sizing: Some("FIXED".into()),
+            counter_sizing: Some("FIXED".into()),
+            primary_align: None,
+            counter_align: None,
+            wrap: None,
+        }],
+        None,
+        None,
+    )
+    .unwrap();
+    tab.history = figstudio_fig::edit::History::new(20);
+    tab.select(Some(frame));
+
+    let mut h = Harness::new_ui_state(properties_edit_controls, tab);
+    h.run();
+    h.get_by_label("Edit Layer").click();
+    h.run_steps(3);
+
+    // Dragging Auto-layout gap right by +10 must increment gridColumnGap from 24 (NOT clobber
+    // it from the default 8!) while preserving gridRowGap and leaving stackSpacing unset.
+    drag_widget(&mut h, "Auto-layout gap", 10.0);
+    let data = &h.state().doc.node(frame).unwrap().data;
+    let col_gap_after = data.num("gridColumnGap").expect("gridColumnGap set");
+    assert!(
+        col_gap_after > 24.0,
+        "dragging GRID gap right must increase gridColumnGap from 24.0, got {col_gap_after}"
+    );
+    assert_eq!(data.num("gridRowGap"), Some(16.0));
+    assert_eq!(data.num("stackSpacing"), None);
+    assert_eq!(h.state().history.undo_len(), 1);
+
+    // Dragging Auto-layout row gap right by +10 must increment gridRowGap from 16 as a separate
+    // undo step while preserving gridColumnGap.
+    drag_widget(&mut h, "Auto-layout row gap", 10.0);
+    let data = &h.state().doc.node(frame).unwrap().data;
+    let row_gap_after = data.num("gridRowGap").expect("gridRowGap set");
+    assert!(
+        row_gap_after > 16.0,
+        "dragging GRID row gap right must increase gridRowGap from 16.0, got {row_gap_after}"
+    );
+    assert_eq!(data.num("gridColumnGap"), Some(col_gap_after));
+    assert_eq!(data.num("stackSpacing"), None);
+    assert_eq!(h.state().history.undo_len(), 2);
+
+    // A GRID frame with unset gridColumnGap / gridRowGap starts from 0 (not 8).
+    let unset_frame = apply_tab_ops(
+        h.state_mut(),
+        &[EditOp::CreateShape {
+            id: None,
+            kind: "FRAME".into(),
+            parent: page,
+            name: None,
+            x: 300.0,
+            y: 10.0,
+            width: 200.0,
+            height: 120.0,
+            corner_radius: 0.0,
+            fill_hex: None,
+            count: None,
+            star_inner_scale: None,
+        }],
+        None,
+        None,
+    )
+    .unwrap()[0];
+    apply_tab_ops(
+        h.state_mut(),
+        &[EditOp::SetAutoLayout {
+            target: unset_frame,
+            mode: "GRID".into(),
+            spacing: None,
+            counter_spacing: None,
+            padding: Some([12.0, 12.0, 12.0, 12.0]),
+            primary_sizing: Some("FIXED".into()),
+            counter_sizing: Some("FIXED".into()),
+            primary_align: None,
+            counter_align: None,
+            wrap: None,
+        }],
+        None,
+        None,
+    )
+    .unwrap();
+    h.state_mut().select(Some(unset_frame));
+    h.run_steps(3);
+    drag_widget(&mut h, "Auto-layout gap", 10.0);
+    let unset_col_gap = h
+        .state()
+        .doc
+        .node(unset_frame)
+        .unwrap()
+        .data
+        .num("gridColumnGap")
+        .expect("gridColumnGap written after drag");
+    assert!(
+        unset_col_gap > 0.0 && unset_col_gap <= 12.0,
+        "unset GRID gap must start from 0.0 rather than 8.0 (+10 drag -> ~10, not ~18), got {unset_col_gap}"
+    );
+}

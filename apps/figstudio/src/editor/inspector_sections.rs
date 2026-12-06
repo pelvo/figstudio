@@ -21,7 +21,30 @@ pub(super) fn autolayout_text_and_component_controls(
             .text("stackMode")
             .unwrap_or("NONE")
             .to_string();
-        let orig_gap = node_snapshot.data.num("stackSpacing").map(f64::from);
+        let is_grid = cur_mode == "GRID";
+        let orig_stack_gap = node_snapshot
+            .data
+            .num("stackSpacing")
+            .map(f64::from)
+            .filter(|v| v.is_finite());
+        let orig_gap = if is_grid {
+            node_snapshot
+                .data
+                .num("gridColumnGap")
+                .map(f64::from)
+                .filter(|v| v.is_finite())
+        } else {
+            orig_stack_gap
+        };
+        let orig_row_gap = if is_grid {
+            node_snapshot
+                .data
+                .num("gridRowGap")
+                .map(f64::from)
+                .filter(|v| v.is_finite())
+        } else {
+            None
+        };
         let orig_left = node_snapshot
             .data
             .num("stackHorizontalPadding")
@@ -37,7 +60,8 @@ pub(super) fn autolayout_text_and_component_controls(
             || orig_right.is_some()
             || orig_bottom.is_some();
 
-        let mut gap = orig_gap.unwrap_or(8.0);
+        let mut gap = orig_gap.unwrap_or(if cur_mode == "NONE" { 8.0 } else { 0.0 });
+        let mut row_gap = orig_row_gap.unwrap_or(0.0);
         let mut ph = orig_left.unwrap_or(12.0);
         let mut pv = orig_top.unwrap_or(12.0);
         ui.horizontal(|ui| {
@@ -56,7 +80,8 @@ pub(super) fn autolayout_text_and_component_controls(
                         &[EditOp::SetAutoLayout {
                             target: sel,
                             mode: mode.into(),
-                            spacing: (enabling && orig_gap.is_none()).then_some(gap),
+                            spacing: (enabling && orig_stack_gap.is_none())
+                                .then_some(orig_gap.unwrap_or(8.0)),
                             counter_spacing: None,
                             padding: (enabling && !has_any_padding).then_some([pv, ph, pv, ph]),
                             primary_sizing: (enabling
@@ -77,23 +102,47 @@ pub(super) fn autolayout_text_and_component_controls(
         });
         if cur_mode != "NONE" {
             let mut gap_changed = false;
+            let mut row_gap_changed = false;
             let mut padx_changed = false;
             let mut pady_changed = false;
-            ui.horizontal(|ui| {
-                let rg = ui.add(DragValue::new(&mut gap).prefix("Gap ").speed(1.0));
-                crate::a11y::name_field(&rg, "Auto-layout gap");
-                crate::a11y::author(&rg, "editor.al-gap");
-                gap_changed |= rg.changed();
-                let rpx = ui.add(DragValue::new(&mut ph).prefix("PadX ").speed(1.0));
-                crate::a11y::name_field(&rpx, "Auto-layout horizontal padding");
-                crate::a11y::author(&rpx, "editor.al-padx");
-                padx_changed |= rpx.changed();
-                let rpy = ui.add(DragValue::new(&mut pv).prefix("PadY ").speed(1.0));
-                crate::a11y::name_field(&rpy, "Auto-layout vertical padding");
-                crate::a11y::author(&rpy, "editor.al-pady");
-                pady_changed |= rpy.changed();
-            });
-            if gap_changed || padx_changed || pady_changed {
+            if is_grid {
+                ui.horizontal(|ui| {
+                    let rg = ui.add(DragValue::new(&mut gap).prefix("ColGap ").speed(1.0));
+                    crate::a11y::name_field(&rg, "Auto-layout gap");
+                    crate::a11y::author(&rg, "editor.al-gap");
+                    gap_changed |= rg.changed();
+                    let rrg = ui.add(DragValue::new(&mut row_gap).prefix("RowGap ").speed(1.0));
+                    crate::a11y::name_field(&rrg, "Auto-layout row gap");
+                    crate::a11y::author(&rrg, "editor.al-row-gap");
+                    row_gap_changed |= rrg.changed();
+                });
+                ui.horizontal(|ui| {
+                    let rpx = ui.add(DragValue::new(&mut ph).prefix("PadX ").speed(1.0));
+                    crate::a11y::name_field(&rpx, "Auto-layout horizontal padding");
+                    crate::a11y::author(&rpx, "editor.al-padx");
+                    padx_changed |= rpx.changed();
+                    let rpy = ui.add(DragValue::new(&mut pv).prefix("PadY ").speed(1.0));
+                    crate::a11y::name_field(&rpy, "Auto-layout vertical padding");
+                    crate::a11y::author(&rpy, "editor.al-pady");
+                    pady_changed |= rpy.changed();
+                });
+            } else {
+                ui.horizontal(|ui| {
+                    let rg = ui.add(DragValue::new(&mut gap).prefix("Gap ").speed(1.0));
+                    crate::a11y::name_field(&rg, "Auto-layout gap");
+                    crate::a11y::author(&rg, "editor.al-gap");
+                    gap_changed |= rg.changed();
+                    let rpx = ui.add(DragValue::new(&mut ph).prefix("PadX ").speed(1.0));
+                    crate::a11y::name_field(&rpx, "Auto-layout horizontal padding");
+                    crate::a11y::author(&rpx, "editor.al-padx");
+                    padx_changed |= rpx.changed();
+                    let rpy = ui.add(DragValue::new(&mut pv).prefix("PadY ").speed(1.0));
+                    crate::a11y::name_field(&rpy, "Auto-layout vertical padding");
+                    crate::a11y::author(&rpy, "editor.al-pady");
+                    pady_changed |= rpy.changed();
+                });
+            }
+            if gap_changed || row_gap_changed || padx_changed || pady_changed {
                 let padding = (padx_changed || pady_changed).then(|| {
                     let cur_left = orig_left.unwrap_or(12.0);
                     let cur_top = orig_top.unwrap_or(12.0);
@@ -111,10 +160,11 @@ pub(super) fn autolayout_text_and_component_controls(
                     };
                     [top, right, bottom, left]
                 });
-                let key = match (gap_changed, padx_changed, pady_changed) {
-                    (true, false, false) => format!("gui:inspector:al-gap:{sel}"),
-                    (false, true, false) => format!("gui:inspector:al-padx:{sel}"),
-                    (false, false, true) => format!("gui:inspector:al-pady:{sel}"),
+                let key = match (gap_changed, row_gap_changed, padx_changed, pady_changed) {
+                    (true, false, false, false) => format!("gui:inspector:al-gap:{sel}"),
+                    (false, true, false, false) => format!("gui:inspector:al-row-gap:{sel}"),
+                    (false, false, true, false) => format!("gui:inspector:al-padx:{sel}"),
+                    (false, false, false, true) => format!("gui:inspector:al-pady:{sel}"),
                     _ => format!("gui:inspector:al:{sel}"),
                 };
                 let _ = apply_tab_ops_ui(
@@ -123,7 +173,7 @@ pub(super) fn autolayout_text_and_component_controls(
                         target: sel,
                         mode: cur_mode,
                         spacing: gap_changed.then_some(gap),
-                        counter_spacing: None,
+                        counter_spacing: row_gap_changed.then_some(row_gap),
                         padding,
                         primary_sizing: None,
                         counter_sizing: None,

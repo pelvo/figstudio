@@ -226,8 +226,11 @@ pub(super) fn compile_single_op(
             tf.set("m02", Val::Float(nx));
             tf.set("m12", Val::Float(ny));
             txn.set_field(*target, "transform", tf);
-            // An Auto-Layout parent places its flow children, so it is re-solved.
-            layout_touched.push(*target);
+            // An Auto-Layout parent places its flow children; moving a container does not change
+            // its own size or internal layout.
+            if let Some(p) = node.parent {
+                layout_touched.push(p);
+            }
         }
         EditOp::Resize {
             target,
@@ -249,7 +252,9 @@ pub(super) fn compile_single_op(
             let node = ensure_exists(doc, *target)?;
             let next_tf = rotate_transform(node.data.get("transform"), *degrees)?;
             txn.set_field(*target, "transform", next_tf);
-            layout_touched.push(*target);
+            if let Some(p) = node.parent {
+                layout_touched.push(p);
+            }
         }
         EditOp::Reparent {
             target,
