@@ -123,6 +123,9 @@ async fn session(mut socket: WebSocket, bridge: Arc<Bridge>) {
     .await
     .is_err()
     {
+        if let Some(retired) = session.finish().await {
+            tokio::spawn(retired.reap());
+        }
         return;
     }
     let mut pending: HashMap<u64, Pending> = HashMap::new();
@@ -204,7 +207,7 @@ async fn session(mut socket: WebSocket, bridge: Arc<Bridge>) {
             }
         }
     }
-    if let Some(retired) = session.into_retired() {
+    if let Some(retired) = session.finish().await {
         tokio::spawn(retired.reap());
     }
 }

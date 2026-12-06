@@ -89,7 +89,7 @@ async fn upload_selection_reveal_and_disconnect_over_http() {
         if tabs["tabs"].as_array().unwrap().is_empty() {
             break;
         }
-        tokio::task::yield_now().await;
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
     assert!(
         call(&client, "list_open_tabs", json!({}))
@@ -100,6 +100,14 @@ async fn upload_selection_reveal_and_disconnect_over_http() {
             .unwrap()
             .is_empty()
     );
+    // `bridge.publish(Snapshot::default())` runs just before `session.finish().await` offloads
+    // `drop(dir)` to `spawn_blocking`, so allow that blocking removal to settle before checking.
+    for _ in 0..100 {
+        if !file.exists() && !session_dir.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
     assert!(!file.exists());
     assert!(!session_dir.exists());
     client.cancel().await.unwrap();
@@ -662,6 +670,27 @@ async fn open_with_255_byte_name_and_aborted_uploads_leave_no_orphaned_revision_
     ));
     assert_eq!(dir_count(), 1);
 
+    // Mismatched-tab End rejects as incomplete and removes its revision dir.
+    send(
+        &mut socket,
+        ClientMessage::Open {
+            tab: 10,
+            name: "wrong-tab.fig".into(),
+            size: 2,
+        },
+    )
+    .await;
+    socket
+        .send(Message::Binary(vec![1, 2].into()))
+        .await
+        .unwrap();
+    send(&mut socket, ClientMessage::End { tab: 12 }).await;
+    assert!(matches!(
+        receive(&mut socket).await,
+        ServerMessage::Error { tab: Some(12), .. }
+    ));
+    assert_eq!(dir_count(), 1);
+
     // Failed .fig decode at End removes its revision dir.
     send(
         &mut socket,
@@ -682,6 +711,45 @@ async fn open_with_255_byte_name_and_aborted_uploads_leave_no_orphaned_revision_
         ServerMessage::Error { tab: Some(11), .. }
     ));
     assert_eq!(dir_count(), 1);
+
+    // Idle reconnect while a partial upload is in progress flushes/discards the upload and
+    // removes the old session TempDir before Welcome is sent to the replacement socket.
+    send(
+        &mut socket,
+        ClientMessage::Open {
+            tab: 13,
+            name: "in-flight.fig".into(),
+            size: 1024,
+        },
+    )
+    .await;
+    socket
+        .send(Message::Binary(vec![0xAB; 64].into()))
+        .await
+        .unwrap();
+    for _ in 0..100 {
+        if dir_count() == 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        dir_count(),
+        2,
+        "partial upload revision dir must exist before reconnect"
+    );
+    let mut replacement = bridge.socket("test-pairing-secret").await;
+    assert_eq!(
+        receive(&mut replacement).await,
+        ServerMessage::Welcome {
+            version: PROTOCOL_VERSION
+        }
+    );
+    assert!(
+        !session_dir.exists(),
+        "idle reconnect must remove old session TempDir before Welcome"
+    );
+    replacement.close(None).await.unwrap();
 
     client.cancel().await.unwrap();
     bridge.finish().await;
