@@ -1,6 +1,6 @@
 //! Text: stored glyph outlines and decoration rectangles first, installed fonts as a fallback.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use figstudio_fig::{Val, tokens::Tokens};
 use vello_cpu::kurbo::{Affine, Rect, Shape};
@@ -89,8 +89,10 @@ fn style_override_map(data: &Val) -> HashMap<u32, &Val> {
         .unwrap_or_default();
     let mut map = HashMap::with_capacity(table.len());
     for entry in table {
-        if let Some(sid) = entry.get("styleID").and_then(Val::as_u32) {
-            map.insert(sid, entry);
+        if let Some(sid) = entry.get("styleID").and_then(Val::as_u32)
+            && sid != 0
+        {
+            map.entry(sid).or_insert(entry);
         }
     }
     map
@@ -106,41 +108,115 @@ fn style_override_entry(data: &Val, style_id: u32) -> Option<&Val> {
         .find(|e| e.get("styleID").and_then(Val::as_u32) == Some(style_id))
 }
 
-/// Whether `data` (at node level, attached local `TEXT` style, or any referenced character run)
-/// requests a non-`NONE` text decoration.
-pub(crate) fn wants_decoration(data: &Val, tokens: &Tokens) -> bool {
+#[derive(Debug, Default)]
+struct RequestedDecorations {
+    /// Active style IDs on visible characters whose effective decoration is non-`NONE`.
+    styles: HashSet<u32>,
+    /// True when any active visible style carries an unsupported `textDecoration` variant.
+    has_unsupported: bool,
+}
+
+fn record_requested_style(
+    out: &mut RequestedDecorations,
+    data: &Val,
+    style_id: u32,
+    ov: Option<&Val>,
+    tokens: &Tokens,
+) {
+    let style_key = if ov.is_some() { style_id } else { 0 };
+    match effective_decoration(data, ov, tokens) {
+        TextDecoration::None => {}
+        TextDecoration::Underline | TextDecoration::Strikethrough => {
+            out.styles.insert(style_key);
+        }
+        TextDecoration::Unsupported => {
+            out.styles.insert(style_key);
+            out.has_unsupported = true;
+        }
+    }
+}
+
+/// Maps each Unicode scalar ordinal in `text` to whether it can carry a decoration bar
+/// (excluding hard line breaks and trailing whitespace on each line).
+fn decoratable_scalars(text: &str) -> Vec<bool> {
+    let mut flags = Vec::with_capacity(text.chars().count());
+    let mut lines = text.split(['\n', '\r', '\u{2028}', '\u{2029}']).peekable();
+    while let Some(line) = lines.next() {
+        let trimmed = line.trim_end_matches(char::is_whitespace);
+        flags.extend(trimmed.chars().map(|_| true));
+        flags.extend(line[trimmed.len()..].chars().map(|_| false));
+        if lines.peek().is_some() {
+            flags.push(false);
+        }
+    }
+    flags
+}
+
+/// Active decorated style IDs on visible characters of `data`, plus whether any active visible
+/// style carries an unknown `textDecoration` variant.
+fn requested_decorations(
+    data: &Val,
+    visible: &[Val],
+    is_truncated: bool,
+    tokens: &Tokens,
+) -> RequestedDecorations {
+    let mut out = RequestedDecorations::default();
+    let text = characters(data);
+    if !text.is_empty() && text.trim().is_empty() {
+        return out;
+    }
     let node_dec = decoration_from_scope(data, tokens).unwrap_or(TextDecoration::None);
     let table = data
         .path(&["textData", "styleOverrideTable"])
         .map(Val::items)
         .unwrap_or_default();
-    if table.is_empty() {
-        return node_dec != TextDecoration::None;
-    }
     let char_ids = data
         .path(&["textData", "characterStyleIDs"])
         .map(Val::items)
         .unwrap_or_default();
-    if char_ids.is_empty() {
-        return node_dec != TextDecoration::None;
+    if table.is_empty() || char_ids.is_empty() || text.is_empty() {
+        record_requested_style(&mut out, data, 0, None, tokens);
+        return out;
+    }
+    let any_table_dec = table.iter().any(|entry| {
+        decoration_from_scope(entry, tokens).is_some_and(|d| d != TextDecoration::None)
+    });
+    if node_dec == TextDecoration::None && !any_table_dec {
+        return out;
     }
     let overrides = style_override_map(data);
-    let text = characters(data);
-    if text.is_empty() {
-        return node_dec != TextDecoration::None;
+    if is_truncated {
+        let scalar_to_utf16 = scalar_to_utf16_map(text);
+        let decoratable = decoratable_scalars(text);
+        let mut prev_style = 0u32;
+        for glyph in visible {
+            let sid = glyph_style_id(glyph, char_ids, scalar_to_utf16.as_deref(), prev_style);
+            prev_style = sid;
+            if let Some(fc) = glyph.get("firstCharacter").and_then(Val::as_u32)
+                && decoratable.get(fc as usize).copied() == Some(false)
+            {
+                continue;
+            }
+            let ov = (sid != 0).then(|| overrides.get(&sid).copied()).flatten();
+            record_requested_style(&mut out, data, sid, ov, tokens);
+        }
+        return out;
     }
     let mut utf16_idx = 0usize;
-    for ch in text.chars() {
-        let style_id = char_ids.get(utf16_idx).and_then(Val::as_u32).unwrap_or(0);
-        utf16_idx += ch.len_utf16();
-        let ov = (style_id != 0)
-            .then(|| overrides.get(&style_id).copied())
-            .flatten();
-        if effective_decoration(data, ov, tokens) != TextDecoration::None {
-            return true;
+    for line in text.split(['\n', '\r', '\u{2028}', '\u{2029}']) {
+        let trimmed = line.trim_end_matches(char::is_whitespace);
+        for ch in trimmed.chars() {
+            let style_id = char_ids.get(utf16_idx).and_then(Val::as_u32).unwrap_or(0);
+            utf16_idx += ch.len_utf16();
+            let ov = (style_id != 0)
+                .then(|| overrides.get(&style_id).copied())
+                .flatten();
+            record_requested_style(&mut out, data, style_id, ov, tokens);
         }
+        let trailing_ws = &line[trimmed.len()..];
+        utf16_idx += trailing_ws.chars().map(char::len_utf16).sum::<usize>() + 1;
     }
-    false
+    out
 }
 
 /// Maps Unicode scalar ordinals (`glyph.firstCharacter`) to UTF-16 code-unit indices
@@ -290,13 +366,19 @@ fn decoration_rect(
 
 /// Stored glyph outlines (`derivedTextData.glyphs`) and authoritative stored decorations
 /// (`derivedTextData.decorations`) in node space. Does not synthesize heuristic bars when
-/// usable stored decorations are absent; instead flags `decoration_approximated` if a non-`NONE`
-/// decoration was requested without usable stored rectangles.
+/// usable stored decorations are absent; instead flags `decoration_approximated` if any active
+/// requested decoration style lacks usable stored rectangles, carries an unsupported
+/// `textDecoration` or `textDecorationStyle`, or has an empty/unusable stored group.
 pub(crate) fn stored(data: &Val, blobs: &[Vec<u8>], tokens: &Tokens) -> TextPaths {
-    let glyphs = visible_glyphs(data);
+    let all_glyphs = data
+        .path(&["derivedTextData", "glyphs"])
+        .map(Val::items)
+        .unwrap_or_default();
+    let glyphs = visible_glyph_slice(all_glyphs, data);
     if glyphs.is_empty() {
         return TextPaths::default();
     }
+    let is_truncated = glyphs.len() < all_glyphs.len();
     let stored_decs = data
         .path(&["derivedTextData", "decorations"])
         .map(Val::items)
@@ -362,25 +444,24 @@ pub(crate) fn stored(data: &Val, blobs: &[Vec<u8>], tokens: &Tokens) -> TextPath
         return out;
     }
 
-    let mut unusable_rect = false;
+    let mut drawn_styles = HashSet::new();
+    let mut bad_styles = HashSet::new();
     if !stored_decs.is_empty() {
         for dec in stored_decs {
             let style = dec.get("styleID").and_then(Val::as_u32).unwrap_or(0);
             let ov = style_override_entry(data, style);
+            let style_key = if ov.is_some() { style } else { 0 };
             let rects = dec.get("rects").map(Val::items).unwrap_or_default();
             if rects.is_empty() {
-                out.decoration_approximated |=
-                    effective_decoration(data, ov, tokens) != TextDecoration::None;
+                bad_styles.insert(style_key);
                 continue;
             }
-            if decoration_style_approximated(data, ov, tokens) {
-                out.decoration_approximated = true;
-            }
+            let mut group_drew = false;
             for r in rects {
                 let (Some(x), Some(y), Some(w), Some(h)) =
                     (r.num("x"), r.num("y"), r.num("w"), r.num("h"))
                 else {
-                    unusable_rect = true;
+                    bad_styles.insert(style_key);
                     continue;
                 };
                 let (x, y, w, h) = (f64::from(x), f64::from(y), f64::from(w), f64::from(h));
@@ -396,18 +477,43 @@ pub(crate) fn stored(data: &Val, blobs: &[Vec<u8>], tokens: &Tokens) -> TextPath
                         rule: Fill::NonZero,
                         style,
                     });
+                    group_drew = true;
                 } else {
-                    unusable_rect = true;
+                    bad_styles.insert(style_key);
+                }
+            }
+            if group_drew {
+                drawn_styles.insert(style_key);
+                if effective_decoration(data, ov, tokens) == TextDecoration::Unsupported
+                    || decoration_style_approximated(data, ov, tokens)
+                {
+                    out.decoration_approximated = true;
                 }
             }
         }
     }
-    if (unusable_rect && !out.decorations.is_empty())
-        || ((out.decorations.is_empty() || unusable_rect) && wants_decoration(data, tokens))
+    let requested = requested_decorations(data, glyphs, is_truncated, tokens);
+    if requested.has_unsupported
+        || requested
+            .styles
+            .iter()
+            .any(|style| !drawn_styles.contains(style))
+        || bad_styles
+            .iter()
+            .any(|style| drawn_styles.contains(style) || requested.styles.contains(style))
     {
         out.decoration_approximated = true;
     }
     out
+}
+
+fn visible_glyph_slice<'a>(glyphs: &'a [Val], data: &Val) -> &'a [Val] {
+    // The visible run ends just past the stored ellipsis, including emoji markers.
+    let visible = data
+        .path(&["derivedTextData", "truncationStartIndex"])
+        .and_then(Val::as_u32)
+        .map_or(glyphs.len(), |i| glyphs.len().min(i as usize));
+    &glyphs[..visible]
 }
 
 pub(crate) fn visible_glyphs(data: &Val) -> &[Val] {
@@ -415,12 +521,7 @@ pub(crate) fn visible_glyphs(data: &Val) -> &[Val] {
         .path(&["derivedTextData", "glyphs"])
         .map(Val::items)
         .unwrap_or_default();
-    // The visible run ends just past the stored ellipsis, including emoji markers.
-    let visible = data
-        .path(&["derivedTextData", "truncationStartIndex"])
-        .and_then(Val::as_u32)
-        .map_or(glyphs.len(), |i| glyphs.len().min(i as usize));
-    &glyphs[..visible]
+    visible_glyph_slice(glyphs, data)
 }
 
 pub(crate) fn is_emoji(glyph: &Val) -> bool {
