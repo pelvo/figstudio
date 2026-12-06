@@ -25,6 +25,7 @@ use figstudio_fig::clipboard::{
     FigMeta, decode_clipboard_html, encode_clipboard_html, encode_subset_kiwi,
     has_clipboard_envelope, paste_kiwi_into,
 };
+use figstudio_fig::edit::instances::ComponentPropVal;
 use figstudio_fig::edit::{EditOp, History, Txn, execute_edit_ops, execute_paste_html};
 use figstudio_fig::resolve::{InstancePath, resolve_instance, resolve_path};
 use figstudio_fig::tokens::{Tokens, Value};
@@ -2445,4 +2446,1539 @@ fn item8_has_clipboard_envelope_decodes_slash_entity_and_rejects_plain_text_mark
             "plain text quoting markers must stay on plain-text path: {plain:?}"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// Final re-review polish regressions (Findings 2, 3, 4)
+// ---------------------------------------------------------------------------
+
+fn color_var_paint_list(var_id: Guid) -> Val {
+    Val::Arr(vec![Val::Obj(Obj::from([
+        ("type", Val::Enum(intern("SOLID"))),
+        ("visible", Val::Bool(true)),
+        ("color", solid_color_val(0.5, 0.5, 0.5)),
+        (
+            "colorVar",
+            Val::Obj(Obj::from([
+                ("dataType", Val::Enum(intern("ALIAS"))),
+                ("resolvedDataType", Val::Enum(intern("COLOR"))),
+                (
+                    "value",
+                    Val::Obj(Obj::from([(
+                        "alias",
+                        Val::Obj(Obj::from([("guid", var_id.to_val())])),
+                    )])),
+                ),
+            ])),
+        ),
+    ]))])
+}
+
+fn make_color_var_collection(page_id: Guid, col_id: Guid, mode_id: Guid, key: &str) -> Val {
+    node_val(
+        col_id,
+        "VARIABLE_SET",
+        "Palette",
+        Some((page_id, "!")),
+        &[
+            ("key", Val::Str(key.into())),
+            (
+                "variableSetModes",
+                Val::Arr(vec![Val::Obj(Obj::from([
+                    ("id", mode_id.to_val()),
+                    ("name", Val::Str("Default".into())),
+                    ("sortPosition", Val::Str("!".into())),
+                ]))]),
+            ),
+        ],
+    )
+}
+
+fn make_color_var_node(
+    parent: (Guid, &str),
+    var_id: Guid,
+    col_id: Guid,
+    mode_id: Guid,
+    key: Option<&str>,
+    name: &str,
+    rgb: (f64, f64, f64),
+) -> Val {
+    let mut fields: Vec<(&str, Val)> = vec![
+        (
+            "variableSetID",
+            Val::Obj(Obj::from([("guid", col_id.to_val())])),
+        ),
+        ("variableResolvedType", Val::Enum(intern("COLOR"))),
+        (
+            "variableDataValues",
+            Val::Obj(Obj::from([(
+                "entries",
+                Val::Arr(vec![Val::Obj(Obj::from([
+                    ("modeID", mode_id.to_val()),
+                    (
+                        "variableData",
+                        Val::Obj(Obj::from([
+                            ("dataType", Val::Enum(intern("COLOR"))),
+                            ("resolvedDataType", Val::Enum(intern("COLOR"))),
+                            (
+                                "value",
+                                Val::Obj(Obj::from([(
+                                    "colorValue",
+                                    solid_color_val(rgb.0, rgb.1, rgb.2),
+                                )])),
+                            ),
+                        ])),
+                    ),
+                ]))]),
+            )])),
+        ),
+    ];
+    if let Some(k) = key {
+        fields.push(("key", Val::Str(k.into())));
+    }
+    node_val(var_id, "VARIABLE", name, Some(parent), &fields)
+}
+
+fn text_prop_def(def_id: Guid, name: &str, default_text: &str) -> Val {
+    Val::Obj(Obj::from([
+        ("id", def_id.to_val()),
+        ("name", Val::Str(name.into())),
+        ("type", Val::Enum(intern("TEXT"))),
+        (
+            "initialValue",
+            Val::Obj(Obj::from([("textValue", text_data(default_text))])),
+        ),
+    ]))
+}
+
+fn bool_prop_def(def_id: Guid, name: &str, default_visible: bool) -> Val {
+    Val::Obj(Obj::from([
+        ("id", def_id.to_val()),
+        ("name", Val::Str(name.into())),
+        ("type", Val::Enum(intern("BOOL"))),
+        (
+            "initialValue",
+            Val::Obj(Obj::from([("boolValue", Val::Bool(default_visible))])),
+        ),
+    ]))
+}
+
+fn prop_ref_entry(def_id: Guid, field: &str) -> Val {
+    Val::Obj(Obj::from([
+        ("defID", def_id.to_val()),
+        ("componentPropNodeField", Val::Enum(intern(field))),
+    ]))
+}
+
+fn text_prop_assign(def_id: Guid, chars: &str) -> Val {
+    Val::Obj(Obj::from([
+        ("defID", def_id.to_val()),
+        (
+            "value",
+            Val::Obj(Obj::from([("textValue", text_data(chars))])),
+        ),
+    ]))
+}
+
+fn bool_prop_assign(def_id: Guid, b: bool) -> Val {
+    Val::Obj(Obj::from([
+        ("defID", def_id.to_val()),
+        ("value", Val::Obj(Obj::from([("boolValue", Val::Bool(b))]))),
+    ]))
+}
+
+fn swap_prop_assign(def_id: Guid, sym: Guid) -> Val {
+    Val::Obj(Obj::from([
+        ("defID", def_id.to_val()),
+        ("value", Val::Obj(Obj::from([("guidValue", sym.to_val())]))),
+    ]))
+}
+
+#[test]
+fn rereview_finding2_text_decoration_and_vector_style_override_tables_prevent_wrong_reuse() {
+    let doc_id = Guid(0, 0);
+    let page_id = Guid(0, 1);
+    let mode_id = Guid(92, 1);
+
+    // ---- (a) Direct master TEXT child with `textDecorationFillPaints[0].colorVar` ----
+    {
+        let (s_col, s_red, s_sym, s_txt, s_inst) = (
+            Guid(1, 1),
+            Guid(1, 2),
+            Guid(1, 10),
+            Guid(1, 11),
+            Guid(1, 20),
+        );
+        let mut src = Document::open(fixture("stacks_wrap.fig")).unwrap();
+        let src_nodes: Vec<Node> = [
+            node_val(doc_id, "DOCUMENT", "Document", None, &[]),
+            node_val(page_id, "CANVAS", "Page 1", Some((doc_id, "!")), &[]),
+            make_color_var_collection(page_id, s_col, mode_id, "f2-td-col"),
+            make_color_var_node(
+                (page_id, "\""),
+                s_red,
+                s_col,
+                mode_id,
+                Some("f2-td-red"),
+                "AccentRed",
+                (1.0, 0.0, 0.0),
+            ),
+            node_val(
+                s_sym,
+                "SYMBOL",
+                "Link",
+                Some((page_id, "#")),
+                &[("key", Val::Str("f2-td-sym".into()))],
+            ),
+            node_val(
+                s_txt,
+                "TEXT",
+                "Label",
+                Some((s_sym, "!")),
+                &[
+                    ("textData", text_data("Read more")),
+                    ("textDecorationFillPaints", color_var_paint_list(s_red)),
+                ],
+            ),
+            node_val(
+                s_inst,
+                "INSTANCE",
+                "UseLink",
+                Some((page_id, "$")),
+                &[(
+                    "symbolData",
+                    Val::Obj(Obj::from([("symbolID", s_sym.to_val())])),
+                )],
+            ),
+        ]
+        .into_iter()
+        .map(|v| Node::from_data(v).unwrap())
+        .collect();
+        src.set_nodes(src_nodes).unwrap();
+
+        let kiwi = encode_subset_kiwi(&src, &[s_inst], 1, "f2-td").unwrap();
+
+        // Destination has only incompatible masters (wrong colorVar & unbound): must import fresh.
+        let (d_col, d_red, d_blue) = (Guid(5, 1), Guid(5, 2), Guid(5, 3));
+        let (d_sym_wrong, d_txt_wrong) = (Guid(5, 10), Guid(5, 11));
+        let (d_sym_unbound, d_txt_unbound) = (Guid(5, 20), Guid(5, 21));
+        let (d_sym_right, d_txt_right) = (Guid(5, 30), Guid(5, 31));
+
+        let build_dst = |include_right: bool| {
+            let mut nodes = vec![
+                node_val(doc_id, "DOCUMENT", "Document", None, &[]),
+                node_val(page_id, "CANVAS", "Page 1", Some((doc_id, "!")), &[]),
+                make_color_var_collection(page_id, d_col, mode_id, "f2-td-col"),
+                make_color_var_node(
+                    (page_id, "\""),
+                    d_red,
+                    d_col,
+                    mode_id,
+                    Some("f2-td-red"),
+                    "AccentRed",
+                    (1.0, 0.0, 0.0),
+                ),
+                make_color_var_node(
+                    (page_id, "#"),
+                    d_blue,
+                    d_col,
+                    mode_id,
+                    Some("f2-td-blue"),
+                    "AccentBlue",
+                    (0.0, 0.0, 1.0),
+                ),
+                node_val(
+                    d_sym_wrong,
+                    "SYMBOL",
+                    "Link",
+                    Some((page_id, "$")),
+                    &[("key", Val::Str("f2-td-sym".into()))],
+                ),
+                node_val(
+                    d_txt_wrong,
+                    "TEXT",
+                    "Label",
+                    Some((d_sym_wrong, "!")),
+                    &[
+                        ("textData", text_data("Read more")),
+                        ("textDecorationFillPaints", color_var_paint_list(d_blue)),
+                    ],
+                ),
+                node_val(
+                    d_sym_unbound,
+                    "SYMBOL",
+                    "Link",
+                    Some((page_id, "%")),
+                    &[("key", Val::Str("f2-td-sym".into()))],
+                ),
+                node_val(
+                    d_txt_unbound,
+                    "TEXT",
+                    "Label",
+                    Some((d_sym_unbound, "!")),
+                    &[("textData", text_data("Read more"))],
+                ),
+            ];
+            if include_right {
+                nodes.push(node_val(
+                    d_sym_right,
+                    "SYMBOL",
+                    "Link",
+                    Some((page_id, "&")),
+                    &[("key", Val::Str("f2-td-sym".into()))],
+                ));
+                nodes.push(node_val(
+                    d_txt_right,
+                    "TEXT",
+                    "Label",
+                    Some((d_sym_right, "!")),
+                    &[
+                        ("textData", text_data("Read more")),
+                        ("textDecorationFillPaints", color_var_paint_list(d_red)),
+                    ],
+                ));
+            }
+            let mut dst = Document::open(fixture("stacks_wrap.fig")).unwrap();
+            dst.set_nodes(
+                nodes
+                    .into_iter()
+                    .map(|v| Node::from_data(v).unwrap())
+                    .collect(),
+            )
+            .unwrap();
+            dst
+        };
+
+        let mut dst_bad_only = build_dst(false);
+        let (txn, pasted) = paste_kiwi_into(&dst_bad_only, &kiwi, page_id, (0.0, 0.0)).unwrap();
+        History::new(4).execute(&mut dst_bad_only, txn).unwrap();
+        let pasted_sym = symbol_of(&dst_bad_only, pasted[0]);
+        assert_ne!(
+            pasted_sym, d_sym_wrong,
+            "master with mismatched textDecorationFillPaints colorVar must not be reused"
+        );
+        assert_ne!(
+            pasted_sym, d_sym_unbound,
+            "master missing textDecorationFillPaints colorVar must not be reused"
+        );
+        let pasted_txt = dst_bad_only.children(pasted_sym)[0];
+        let color_var = dst_bad_only
+            .node(pasted_txt)
+            .unwrap()
+            .data
+            .get("textDecorationFillPaints")
+            .unwrap()
+            .items()[0]
+            .get("colorVar")
+            .unwrap();
+        let Value::Color(c) = Tokens::new(&dst_bad_only)
+            .resolve(color_var, Some(mode_id))
+            .unwrap()
+        else {
+            panic!("expected COLOR token");
+        };
+        assert_eq!(c.num("r"), Some(1.0));
+        assert_eq!(c.num("b"), Some(0.0));
+
+        // Positive control: matching candidate is selected over earlier wrong candidates.
+        let mut dst_with_right = build_dst(true);
+        let (txn, pasted) = paste_kiwi_into(&dst_with_right, &kiwi, page_id, (0.0, 0.0)).unwrap();
+        History::new(4).execute(&mut dst_with_right, txn).unwrap();
+        assert_eq!(
+            symbol_of(&dst_with_right, pasted[0]),
+            d_sym_right,
+            "matching textDecorationFillPaints candidate must be reused"
+        );
+    }
+
+    // ---- (b) Direct master VECTOR child with `vectorData.styleOverrideTable` ----
+    {
+        let (s_col, s_red, s_style_red, s_sym, s_vec, s_inst) = (
+            Guid(1, 1),
+            Guid(1, 2),
+            Guid(1, 3),
+            Guid(1, 10),
+            Guid(1, 11),
+            Guid(1, 20),
+        );
+        let make_vec_data = |var_id: Guid, style_id: Guid| {
+            Val::Obj(Obj::from([(
+                "styleOverrideTable",
+                Val::Arr(vec![Val::Obj(Obj::from([
+                    ("styleID", Val::Int(1)),
+                    ("fillPaints", color_var_paint_list(var_id)),
+                    (
+                        "styleIdForFill",
+                        Val::Obj(Obj::from([("guid", style_id.to_val())])),
+                    ),
+                ]))]),
+            )]))
+        };
+        let mut src = Document::open(fixture("stacks_wrap.fig")).unwrap();
+        let src_nodes: Vec<Node> = [
+            node_val(doc_id, "DOCUMENT", "Document", None, &[]),
+            node_val(page_id, "CANVAS", "Page 1", Some((doc_id, "!")), &[]),
+            make_color_var_collection(page_id, s_col, mode_id, "f2-vd-col"),
+            make_color_var_node(
+                (page_id, "\""),
+                s_red,
+                s_col,
+                mode_id,
+                Some("f2-vd-red"),
+                "VecRed",
+                (1.0, 0.0, 0.0),
+            ),
+            node_val(
+                s_style_red,
+                "RECTANGLE",
+                "StyleRed",
+                Some((page_id, "#")),
+                &[
+                    ("key", Val::Str("f2-vd-style-red".into())),
+                    ("styleType", Val::Enum(intern("FILL"))),
+                ],
+            ),
+            node_val(
+                s_sym,
+                "SYMBOL",
+                "Badge",
+                Some((page_id, "$")),
+                &[("key", Val::Str("f2-vd-sym".into()))],
+            ),
+            node_val(
+                s_vec,
+                "VECTOR",
+                "Glyph",
+                Some((s_sym, "!")),
+                &[("vectorData", make_vec_data(s_red, s_style_red))],
+            ),
+            node_val(
+                s_inst,
+                "INSTANCE",
+                "UseBadge",
+                Some((page_id, "%")),
+                &[(
+                    "symbolData",
+                    Val::Obj(Obj::from([("symbolID", s_sym.to_val())])),
+                )],
+            ),
+        ]
+        .into_iter()
+        .map(|v| Node::from_data(v).unwrap())
+        .collect();
+        src.set_nodes(src_nodes).unwrap();
+
+        let kiwi = encode_subset_kiwi(&src, &[s_inst], 1, "f2-vd").unwrap();
+
+        let (d_col, d_red, d_blue, d_style_red, d_style_blue) =
+            (Guid(5, 1), Guid(5, 2), Guid(5, 3), Guid(5, 4), Guid(5, 5));
+        let (d_sym_bad_var, d_vec_bad_var) = (Guid(5, 10), Guid(5, 11));
+        let (d_sym_bad_style, d_vec_bad_style) = (Guid(5, 20), Guid(5, 21));
+        let (d_sym_right, d_vec_right) = (Guid(5, 30), Guid(5, 31));
+
+        let build_dst = |include_right: bool| {
+            let mut nodes = vec![
+                node_val(doc_id, "DOCUMENT", "Document", None, &[]),
+                node_val(page_id, "CANVAS", "Page 1", Some((doc_id, "!")), &[]),
+                make_color_var_collection(page_id, d_col, mode_id, "f2-vd-col"),
+                make_color_var_node(
+                    (page_id, "\""),
+                    d_red,
+                    d_col,
+                    mode_id,
+                    Some("f2-vd-red"),
+                    "VecRed",
+                    (1.0, 0.0, 0.0),
+                ),
+                make_color_var_node(
+                    (page_id, "#"),
+                    d_blue,
+                    d_col,
+                    mode_id,
+                    Some("f2-vd-blue"),
+                    "VecBlue",
+                    (0.0, 0.0, 1.0),
+                ),
+                node_val(
+                    d_style_red,
+                    "RECTANGLE",
+                    "StyleRed",
+                    Some((page_id, "$")),
+                    &[
+                        ("key", Val::Str("f2-vd-style-red".into())),
+                        ("styleType", Val::Enum(intern("FILL"))),
+                    ],
+                ),
+                node_val(
+                    d_style_blue,
+                    "RECTANGLE",
+                    "StyleBlue",
+                    Some((page_id, "%")),
+                    &[
+                        ("key", Val::Str("f2-vd-style-blue".into())),
+                        ("styleType", Val::Enum(intern("FILL"))),
+                    ],
+                ),
+                node_val(
+                    d_sym_bad_var,
+                    "SYMBOL",
+                    "Badge",
+                    Some((page_id, "&")),
+                    &[("key", Val::Str("f2-vd-sym".into()))],
+                ),
+                node_val(
+                    d_vec_bad_var,
+                    "VECTOR",
+                    "Glyph",
+                    Some((d_sym_bad_var, "!")),
+                    &[("vectorData", make_vec_data(d_blue, d_style_red))],
+                ),
+                node_val(
+                    d_sym_bad_style,
+                    "SYMBOL",
+                    "Badge",
+                    Some((page_id, "'")),
+                    &[("key", Val::Str("f2-vd-sym".into()))],
+                ),
+                node_val(
+                    d_vec_bad_style,
+                    "VECTOR",
+                    "Glyph",
+                    Some((d_sym_bad_style, "!")),
+                    &[("vectorData", make_vec_data(d_red, d_style_blue))],
+                ),
+            ];
+            if include_right {
+                nodes.push(node_val(
+                    d_sym_right,
+                    "SYMBOL",
+                    "Badge",
+                    Some((page_id, "(")),
+                    &[("key", Val::Str("f2-vd-sym".into()))],
+                ));
+                nodes.push(node_val(
+                    d_vec_right,
+                    "VECTOR",
+                    "Glyph",
+                    Some((d_sym_right, "!")),
+                    &[("vectorData", make_vec_data(d_red, d_style_red))],
+                ));
+            }
+            let mut dst = Document::open(fixture("stacks_wrap.fig")).unwrap();
+            dst.set_nodes(
+                nodes
+                    .into_iter()
+                    .map(|v| Node::from_data(v).unwrap())
+                    .collect(),
+            )
+            .unwrap();
+            dst
+        };
+
+        let mut dst_bad = build_dst(false);
+        let (txn, pasted) = paste_kiwi_into(&dst_bad, &kiwi, page_id, (0.0, 0.0)).unwrap();
+        History::new(4).execute(&mut dst_bad, txn).unwrap();
+        let pasted_sym = symbol_of(&dst_bad, pasted[0]);
+        assert_ne!(
+            pasted_sym, d_sym_bad_var,
+            "vectorData.styleOverrideTable colorVar mismatch must reject reuse"
+        );
+        assert_ne!(
+            pasted_sym, d_sym_bad_style,
+            "vectorData.styleOverrideTable styleIdForFill mismatch must reject reuse"
+        );
+
+        let mut dst_right = build_dst(true);
+        let (txn, pasted) = paste_kiwi_into(&dst_right, &kiwi, page_id, (0.0, 0.0)).unwrap();
+        History::new(4).execute(&mut dst_right, txn).unwrap();
+        assert_eq!(
+            symbol_of(&dst_right, pasted[0]),
+            d_sym_right,
+            "matching vectorData.styleOverrideTable candidate must be reused"
+        );
+    }
+
+    // ---- (c) Nested `symbolOverrides` binding unreused local variable via `textDecorationFillPaints` or `vectorData.styleOverrideTable` ----
+    for use_vector_table in [false, true] {
+        let (s_col, s_local_red, s_mid, s_leaf, s_outer, s_mid_inst, s_inst) = (
+            Guid(1, 1),
+            Guid(1, 2),
+            Guid(1, 10),
+            Guid(1, 11),
+            Guid(1, 20),
+            Guid(1, 21),
+            Guid(1, 30),
+        );
+        let leaf_key = Guid(77, 10);
+        let leaf_kind = if use_vector_table { "VECTOR" } else { "TEXT" };
+        let ov_entry = if use_vector_table {
+            Val::Obj(Obj::from([
+                ("guidPath", guid_path(&[leaf_key])),
+                (
+                    "vectorData",
+                    Val::Obj(Obj::from([(
+                        "styleOverrideTable",
+                        Val::Arr(vec![Val::Obj(Obj::from([
+                            ("styleID", Val::Int(1)),
+                            ("fillPaints", color_var_paint_list(s_local_red)),
+                        ]))]),
+                    )])),
+                ),
+            ]))
+        } else {
+            Val::Obj(Obj::from([
+                ("guidPath", guid_path(&[leaf_key])),
+                (
+                    "textDecorationFillPaints",
+                    color_var_paint_list(s_local_red),
+                ),
+            ]))
+        };
+        let mut src = Document::open(fixture("stacks_wrap.fig")).unwrap();
+        let src_nodes: Vec<Node> = [
+            node_val(doc_id, "DOCUMENT", "Document", None, &[]),
+            node_val(page_id, "CANVAS", "Page 1", Some((doc_id, "!")), &[]),
+            make_color_var_collection(page_id, s_col, mode_id, "f2-ov-col"),
+            make_color_var_node(
+                (page_id, "\""),
+                s_local_red,
+                s_col,
+                mode_id,
+                None, // unkeyed -> always imported fresh!
+                "LocalRed",
+                (1.0, 0.0, 0.0),
+            ),
+            node_val(
+                s_mid,
+                "SYMBOL",
+                "Mid",
+                Some((page_id, "#")),
+                &[("key", Val::Str("f2-ov-mid".into()))],
+            ),
+            node_val(
+                s_leaf,
+                leaf_kind,
+                "Leaf",
+                Some((s_mid, "!")),
+                &[("overrideKey", leaf_key.to_val())],
+            ),
+            node_val(
+                s_outer,
+                "SYMBOL",
+                "Outer",
+                Some((page_id, "$")),
+                &[("key", Val::Str("f2-ov-outer".into()))],
+            ),
+            node_val(
+                s_mid_inst,
+                "INSTANCE",
+                "MidSlot",
+                Some((s_outer, "!")),
+                &[(
+                    "symbolData",
+                    Val::Obj(Obj::from([
+                        ("symbolID", s_mid.to_val()),
+                        ("symbolOverrides", Val::Arr(vec![ov_entry])),
+                    ])),
+                )],
+            ),
+            node_val(
+                s_inst,
+                "INSTANCE",
+                "UseOuter",
+                Some((page_id, "%")),
+                &[(
+                    "symbolData",
+                    Val::Obj(Obj::from([("symbolID", s_outer.to_val())])),
+                )],
+            ),
+        ]
+        .into_iter()
+        .map(|v| Node::from_data(v).unwrap())
+        .collect();
+        src.set_nodes(src_nodes).unwrap();
+
+        let kiwi = encode_subset_kiwi(&src, &[s_inst], 1, "f2-ov").unwrap();
+
+        let (d_col, d_mid, d_leaf, d_outer, d_mid_inst) = (
+            Guid(5, 1),
+            Guid(5, 10),
+            Guid(5, 11),
+            Guid(5, 20),
+            Guid(5, 21),
+        );
+        let mut dst = Document::open(fixture("stacks_wrap.fig")).unwrap();
+        let dst_nodes: Vec<Node> = [
+            node_val(doc_id, "DOCUMENT", "Document", None, &[]),
+            node_val(page_id, "CANVAS", "Page 1", Some((doc_id, "!")), &[]),
+            make_color_var_collection(page_id, d_col, mode_id, "f2-ov-col"),
+            node_val(
+                d_mid,
+                "SYMBOL",
+                "Mid",
+                Some((page_id, "\"")),
+                &[("key", Val::Str("f2-ov-mid".into()))],
+            ),
+            node_val(
+                d_leaf,
+                leaf_kind,
+                "Leaf",
+                Some((d_mid, "!")),
+                &[("overrideKey", leaf_key.to_val())],
+            ),
+            node_val(
+                d_outer,
+                "SYMBOL",
+                "Outer",
+                Some((page_id, "#")),
+                &[("key", Val::Str("f2-ov-outer".into()))],
+            ),
+            node_val(
+                d_mid_inst,
+                "INSTANCE",
+                "MidSlot",
+                Some((d_outer, "!")),
+                &[(
+                    "symbolData",
+                    Val::Obj(Obj::from([("symbolID", d_mid.to_val())])),
+                )],
+            ),
+        ]
+        .into_iter()
+        .map(|v| Node::from_data(v).unwrap())
+        .collect();
+        dst.set_nodes(dst_nodes).unwrap();
+
+        let (txn, pasted) = paste_kiwi_into(&dst, &kiwi, page_id, (0.0, 0.0)).unwrap();
+        History::new(4).execute(&mut dst, txn).unwrap();
+        let pasted_outer = symbol_of(&dst, pasted[0]);
+        assert_ne!(
+            pasted_outer, d_outer,
+            "use_vector_table={use_vector_table}: nested symbolOverrides with unreused colorVar must demote outer master"
+        );
+        let pasted_mid_inst = dst.children(pasted_outer)[0];
+        let ovs = dst
+            .node(pasted_mid_inst)
+            .unwrap()
+            .data
+            .path(&["symbolData", "symbolOverrides"])
+            .unwrap()
+            .items();
+        assert_eq!(ovs.len(), 1);
+        let color_var = if use_vector_table {
+            ovs[0]
+                .path(&["vectorData", "styleOverrideTable"])
+                .unwrap()
+                .items()[0]
+                .get("fillPaints")
+                .unwrap()
+                .items()[0]
+                .get("colorVar")
+                .unwrap()
+        } else {
+            ovs[0].get("textDecorationFillPaints").unwrap().items()[0]
+                .get("colorVar")
+                .unwrap()
+        };
+        let Value::Color(c) = Tokens::new(&dst).resolve(color_var, Some(mode_id)).unwrap() else {
+            panic!("expected resolved COLOR value");
+        };
+        assert_eq!(c.num("r"), Some(1.0));
+        assert_eq!(c.num("b"), Some(0.0));
+    }
+}
+
+#[test]
+fn rereview_finding3_non_swap_component_prop_assignments_checked_for_reuse() {
+    let doc_id = Guid(0, 0);
+    let page_id = Guid(0, 1);
+
+    // ---- (a) Direct nested INSTANCE with TEXT/BOOL assignments ----
+    {
+        let (s_inner, s_t1, s_t2, s_outer, s_inner_inst, s_inst) = (
+            Guid(1, 1),
+            Guid(1, 2),
+            Guid(1, 3),
+            Guid(1, 10),
+            Guid(1, 11),
+            Guid(1, 20),
+        );
+        let (p1_s, p2_s, p3_s) = (Guid(10, 1), Guid(10, 2), Guid(10, 3));
+
+        let mut src = Document::open(fixture("structure.fig")).unwrap();
+        let src_nodes: Vec<Node> = [
+            node_val(doc_id, "DOCUMENT", "Document", None, &[]),
+            node_val(page_id, "CANVAS", "Page 1", Some((doc_id, "!")), &[]),
+            node_val(
+                s_inner,
+                "SYMBOL",
+                "Inner",
+                Some((page_id, "!")),
+                &[
+                    ("key", Val::Str("f3-inner".into())),
+                    (
+                        "componentPropDefs",
+                        Val::Arr(vec![
+                            text_prop_def(p1_s, "Title", "BaseTitle"),
+                            text_prop_def(p2_s, "Sub", "BaseSub"),
+                            bool_prop_def(p3_s, "ShowSub", true),
+                        ]),
+                    ),
+                ],
+            ),
+            node_val(
+                s_t1,
+                "TEXT",
+                "TitleLayer",
+                Some((s_inner, "!")),
+                &[
+                    ("textData", text_data("BaseTitle")),
+                    (
+                        "componentPropRefs",
+                        Val::Arr(vec![prop_ref_entry(p1_s, "TEXT_DATA")]),
+                    ),
+                ],
+            ),
+            node_val(
+                s_t2,
+                "TEXT",
+                "SubLayer",
+                Some((s_inner, "\"")),
+                &[
+                    ("textData", text_data("BaseSub")),
+                    (
+                        "componentPropRefs",
+                        Val::Arr(vec![
+                            prop_ref_entry(p2_s, "TEXT_DATA"),
+                            prop_ref_entry(p3_s, "VISIBLE"),
+                        ]),
+                    ),
+                ],
+            ),
+            node_val(
+                s_outer,
+                "SYMBOL",
+                "Outer",
+                Some((page_id, "\"")),
+                &[("key", Val::Str("f3-outer".into()))],
+            ),
+            node_val(
+                s_inner_inst,
+                "INSTANCE",
+                "Slot",
+                Some((s_outer, "!")),
+                &[
+                    (
+                        "symbolData",
+                        Val::Obj(Obj::from([("symbolID", s_inner.to_val())])),
+                    ),
+                    (
+                        "componentPropAssignments",
+                        Val::Arr(vec![
+                            text_prop_assign(p1_s, "CustomTitle"),
+                            bool_prop_assign(p3_s, false),
+                        ]),
+                    ),
+                ],
+            ),
+            node_val(
+                s_inst,
+                "INSTANCE",
+                "UseOuter",
+                Some((page_id, "#")),
+                &[(
+                    "symbolData",
+                    Val::Obj(Obj::from([("symbolID", s_outer.to_val())])),
+                )],
+            ),
+        ]
+        .into_iter()
+        .map(|v| Node::from_data(v).unwrap())
+        .collect();
+        src.set_nodes(src_nodes).unwrap();
+
+        let kiwi = encode_subset_kiwi(&src, &[s_inst], 1, "f3-direct").unwrap();
+
+        let (d_inner, d_t1, d_t2, d_extra_sym) = (Guid(5, 1), Guid(5, 2), Guid(5, 3), Guid(5, 4));
+        let (p1_d, p2_d, p3_d) = (Guid(50, 1), Guid(50, 2), Guid(50, 3));
+        let (d_outer_wrong_id, d_slot_wrong_id) = (Guid(5, 10), Guid(5, 11));
+        let (d_outer_empty, d_slot_empty) = (Guid(5, 20), Guid(5, 21));
+        let (d_outer_swap_kind, d_slot_swap_kind) = (Guid(5, 30), Guid(5, 31));
+        let (d_outer_right, d_slot_right) = (Guid(5, 40), Guid(5, 41));
+
+        let build_dst = |include_right: bool| {
+            let mut nodes = vec![
+                node_val(doc_id, "DOCUMENT", "Document", None, &[]),
+                node_val(page_id, "CANVAS", "Page 1", Some((doc_id, "!")), &[]),
+                node_val(
+                    d_inner,
+                    "SYMBOL",
+                    "Inner",
+                    Some((page_id, "!")),
+                    &[
+                        ("key", Val::Str("f3-inner".into())),
+                        (
+                            "componentPropDefs",
+                            Val::Arr(vec![
+                                text_prop_def(p1_d, "Title", "BaseTitle"),
+                                text_prop_def(p2_d, "Sub", "BaseSub"),
+                                bool_prop_def(p3_d, "ShowSub", true),
+                            ]),
+                        ),
+                    ],
+                ),
+                node_val(
+                    d_t1,
+                    "TEXT",
+                    "TitleLayer",
+                    Some((d_inner, "!")),
+                    &[
+                        ("textData", text_data("BaseTitle")),
+                        (
+                            "componentPropRefs",
+                            Val::Arr(vec![prop_ref_entry(p1_d, "TEXT_DATA")]),
+                        ),
+                    ],
+                ),
+                node_val(
+                    d_t2,
+                    "TEXT",
+                    "SubLayer",
+                    Some((d_inner, "\"")),
+                    &[
+                        ("textData", text_data("BaseSub")),
+                        (
+                            "componentPropRefs",
+                            Val::Arr(vec![
+                                prop_ref_entry(p2_d, "TEXT_DATA"),
+                                prop_ref_entry(p3_d, "VISIBLE"),
+                            ]),
+                        ),
+                    ],
+                ),
+                node_val(d_extra_sym, "SYMBOL", "Extra", Some((page_id, "\"")), &[]),
+                // Candidate 1: wrong prop defID (`p2_d` instead of `p1_d`).
+                node_val(
+                    d_outer_wrong_id,
+                    "SYMBOL",
+                    "Outer",
+                    Some((page_id, "#")),
+                    &[("key", Val::Str("f3-outer".into()))],
+                ),
+                node_val(
+                    d_slot_wrong_id,
+                    "INSTANCE",
+                    "Slot",
+                    Some((d_outer_wrong_id, "!")),
+                    &[
+                        (
+                            "symbolData",
+                            Val::Obj(Obj::from([("symbolID", d_inner.to_val())])),
+                        ),
+                        (
+                            "componentPropAssignments",
+                            Val::Arr(vec![
+                                text_prop_assign(p2_d, "CustomTitle"),
+                                bool_prop_assign(p3_d, false),
+                            ]),
+                        ),
+                    ],
+                ),
+                // Candidate 2: no componentPropAssignments at all.
+                node_val(
+                    d_outer_empty,
+                    "SYMBOL",
+                    "Outer",
+                    Some((page_id, "$")),
+                    &[("key", Val::Str("f3-outer".into()))],
+                ),
+                node_val(
+                    d_slot_empty,
+                    "INSTANCE",
+                    "Slot",
+                    Some((d_outer_empty, "!")),
+                    &[(
+                        "symbolData",
+                        Val::Obj(Obj::from([("symbolID", d_inner.to_val())])),
+                    )],
+                ),
+                // Candidate 3: swap value vs non-swap value on `p1_d`.
+                node_val(
+                    d_outer_swap_kind,
+                    "SYMBOL",
+                    "Outer",
+                    Some((page_id, "%")),
+                    &[("key", Val::Str("f3-outer".into()))],
+                ),
+                node_val(
+                    d_slot_swap_kind,
+                    "INSTANCE",
+                    "Slot",
+                    Some((d_outer_swap_kind, "!")),
+                    &[
+                        (
+                            "symbolData",
+                            Val::Obj(Obj::from([("symbolID", d_inner.to_val())])),
+                        ),
+                        (
+                            "componentPropAssignments",
+                            Val::Arr(vec![
+                                swap_prop_assign(p1_d, d_extra_sym),
+                                bool_prop_assign(p3_d, false),
+                            ]),
+                        ),
+                    ],
+                ),
+            ];
+            if include_right {
+                nodes.push(node_val(
+                    d_outer_right,
+                    "SYMBOL",
+                    "Outer",
+                    Some((page_id, "&")),
+                    &[("key", Val::Str("f3-outer".into()))],
+                ));
+                nodes.push(node_val(
+                    d_slot_right,
+                    "INSTANCE",
+                    "Slot",
+                    Some((d_outer_right, "!")),
+                    &[
+                        (
+                            "symbolData",
+                            Val::Obj(Obj::from([("symbolID", d_inner.to_val())])),
+                        ),
+                        (
+                            "componentPropAssignments",
+                            Val::Arr(vec![
+                                text_prop_assign(p1_d, "CustomTitle"),
+                                bool_prop_assign(p3_d, false),
+                            ]),
+                        ),
+                    ],
+                ));
+            }
+            let mut dst = Document::open(fixture("structure.fig")).unwrap();
+            dst.set_nodes(
+                nodes
+                    .into_iter()
+                    .map(|v| Node::from_data(v).unwrap())
+                    .collect(),
+            )
+            .unwrap();
+            dst
+        };
+
+        let mut dst_bad = build_dst(false);
+        let (txn, pasted) = paste_kiwi_into(&dst_bad, &kiwi, page_id, (0.0, 0.0)).unwrap();
+        History::new(4).execute(&mut dst_bad, txn).unwrap();
+        let pasted_outer = symbol_of(&dst_bad, pasted[0]);
+        assert_ne!(
+            pasted_outer, d_outer_wrong_id,
+            "master assigning wrong non-swap defID must not be reused"
+        );
+        assert_ne!(
+            pasted_outer, d_outer_empty,
+            "master missing non-swap assignments must not be reused"
+        );
+        assert_ne!(
+            pasted_outer, d_outer_swap_kind,
+            "master with swap-vs-non-swap assignment mismatch must not be reused"
+        );
+        assert_eq!(
+            resolved_texts(&dst_bad, pasted[0]),
+            vec!["CustomTitle", "BaseSub"]
+        );
+
+        let mut dst_right = build_dst(true);
+        let (txn, pasted) = paste_kiwi_into(&dst_right, &kiwi, page_id, (0.0, 0.0)).unwrap();
+        History::new(4).execute(&mut dst_right, txn).unwrap();
+        assert_eq!(
+            symbol_of(&dst_right, pasted[0]),
+            d_outer_right,
+            "master with matching mapped non-swap defIDs must be reused"
+        );
+    }
+
+    // ---- (b) Nested `symbolOverrides` carrying non-swap TEXT `componentPropAssignments` ----
+    {
+        let (s_leaf, s_leaf_t1, s_leaf_t2, s_mid, s_leaf_slot, s_outer, s_mid_slot, s_inst) = (
+            Guid(1, 1),
+            Guid(1, 2),
+            Guid(1, 3),
+            Guid(1, 10),
+            Guid(1, 11),
+            Guid(1, 20),
+            Guid(1, 21),
+            Guid(1, 30),
+        );
+        let leaf_slot_key = Guid(88, 1);
+        let (p1_s, p2_s) = (Guid(11, 1), Guid(11, 2));
+
+        let mut src = Document::open(fixture("structure.fig")).unwrap();
+        let src_nodes: Vec<Node> = [
+            node_val(doc_id, "DOCUMENT", "Document", None, &[]),
+            node_val(page_id, "CANVAS", "Page 1", Some((doc_id, "!")), &[]),
+            node_val(
+                s_leaf,
+                "SYMBOL",
+                "Leaf",
+                Some((page_id, "!")),
+                &[
+                    ("key", Val::Str("f3-ov-leaf".into())),
+                    (
+                        "componentPropDefs",
+                        Val::Arr(vec![
+                            text_prop_def(p1_s, "Badge", "DefaultBadge"),
+                            text_prop_def(p2_s, "Hint", "DefaultHint"),
+                        ]),
+                    ),
+                ],
+            ),
+            node_val(
+                s_leaf_t1,
+                "TEXT",
+                "BadgeText",
+                Some((s_leaf, "!")),
+                &[
+                    ("textData", text_data("DefaultBadge")),
+                    (
+                        "componentPropRefs",
+                        Val::Arr(vec![prop_ref_entry(p1_s, "TEXT_DATA")]),
+                    ),
+                ],
+            ),
+            node_val(
+                s_leaf_t2,
+                "TEXT",
+                "HintText",
+                Some((s_leaf, "\"")),
+                &[
+                    ("textData", text_data("DefaultHint")),
+                    (
+                        "componentPropRefs",
+                        Val::Arr(vec![prop_ref_entry(p2_s, "TEXT_DATA")]),
+                    ),
+                ],
+            ),
+            node_val(
+                s_mid,
+                "SYMBOL",
+                "Mid",
+                Some((page_id, "\"")),
+                &[("key", Val::Str("f3-ov-mid".into()))],
+            ),
+            node_val(
+                s_leaf_slot,
+                "INSTANCE",
+                "LeafSlot",
+                Some((s_mid, "!")),
+                &[
+                    ("overrideKey", leaf_slot_key.to_val()),
+                    (
+                        "symbolData",
+                        Val::Obj(Obj::from([("symbolID", s_leaf.to_val())])),
+                    ),
+                ],
+            ),
+            node_val(
+                s_outer,
+                "SYMBOL",
+                "Outer",
+                Some((page_id, "#")),
+                &[("key", Val::Str("f3-ov-outer".into()))],
+            ),
+            node_val(
+                s_mid_slot,
+                "INSTANCE",
+                "MidSlot",
+                Some((s_outer, "!")),
+                &[(
+                    "symbolData",
+                    Val::Obj(Obj::from([
+                        ("symbolID", s_mid.to_val()),
+                        (
+                            "symbolOverrides",
+                            Val::Arr(vec![Val::Obj(Obj::from([
+                                ("guidPath", guid_path(&[leaf_slot_key])),
+                                (
+                                    "componentPropAssignments",
+                                    Val::Arr(vec![text_prop_assign(p1_s, "Urgent")]),
+                                ),
+                            ]))]),
+                        ),
+                    ])),
+                )],
+            ),
+            node_val(
+                s_inst,
+                "INSTANCE",
+                "UseOuter",
+                Some((page_id, "$")),
+                &[(
+                    "symbolData",
+                    Val::Obj(Obj::from([("symbolID", s_outer.to_val())])),
+                )],
+            ),
+        ]
+        .into_iter()
+        .map(|v| Node::from_data(v).unwrap())
+        .collect();
+        src.set_nodes(src_nodes).unwrap();
+
+        let kiwi = encode_subset_kiwi(&src, &[s_inst], 1, "f3-ov").unwrap();
+
+        let (d_leaf, d_leaf_t1, d_leaf_t2, d_mid, d_leaf_slot) =
+            (Guid(5, 1), Guid(5, 2), Guid(5, 3), Guid(5, 10), Guid(5, 11));
+        let (p1_d, p2_d) = (Guid(51, 1), Guid(51, 2));
+        let (d_outer_empty, d_mid_slot_empty) = (Guid(5, 20), Guid(5, 21));
+        let (d_outer_wrong, d_mid_slot_wrong) = (Guid(5, 30), Guid(5, 31));
+        let (d_outer_right, d_mid_slot_right) = (Guid(5, 40), Guid(5, 41));
+
+        let build_dst = |include_right: bool| {
+            let mut nodes = vec![
+                node_val(doc_id, "DOCUMENT", "Document", None, &[]),
+                node_val(page_id, "CANVAS", "Page 1", Some((doc_id, "!")), &[]),
+                node_val(
+                    d_leaf,
+                    "SYMBOL",
+                    "Leaf",
+                    Some((page_id, "!")),
+                    &[
+                        ("key", Val::Str("f3-ov-leaf".into())),
+                        (
+                            "componentPropDefs",
+                            Val::Arr(vec![
+                                text_prop_def(p1_d, "Badge", "DefaultBadge"),
+                                text_prop_def(p2_d, "Hint", "DefaultHint"),
+                            ]),
+                        ),
+                    ],
+                ),
+                node_val(
+                    d_leaf_t1,
+                    "TEXT",
+                    "BadgeText",
+                    Some((d_leaf, "!")),
+                    &[
+                        ("textData", text_data("DefaultBadge")),
+                        (
+                            "componentPropRefs",
+                            Val::Arr(vec![prop_ref_entry(p1_d, "TEXT_DATA")]),
+                        ),
+                    ],
+                ),
+                node_val(
+                    d_leaf_t2,
+                    "TEXT",
+                    "HintText",
+                    Some((d_leaf, "\"")),
+                    &[
+                        ("textData", text_data("DefaultHint")),
+                        (
+                            "componentPropRefs",
+                            Val::Arr(vec![prop_ref_entry(p2_d, "TEXT_DATA")]),
+                        ),
+                    ],
+                ),
+                node_val(
+                    d_mid,
+                    "SYMBOL",
+                    "Mid",
+                    Some((page_id, "\"")),
+                    &[("key", Val::Str("f3-ov-mid".into()))],
+                ),
+                node_val(
+                    d_leaf_slot,
+                    "INSTANCE",
+                    "LeafSlot",
+                    Some((d_mid, "!")),
+                    &[
+                        ("overrideKey", leaf_slot_key.to_val()),
+                        (
+                            "symbolData",
+                            Val::Obj(Obj::from([("symbolID", d_leaf.to_val())])),
+                        ),
+                    ],
+                ),
+                // Candidate 1: missing symbolOverrides assignment.
+                node_val(
+                    d_outer_empty,
+                    "SYMBOL",
+                    "Outer",
+                    Some((page_id, "#")),
+                    &[("key", Val::Str("f3-ov-outer".into()))],
+                ),
+                node_val(
+                    d_mid_slot_empty,
+                    "INSTANCE",
+                    "MidSlot",
+                    Some((d_outer_empty, "!")),
+                    &[(
+                        "symbolData",
+                        Val::Obj(Obj::from([("symbolID", d_mid.to_val())])),
+                    )],
+                ),
+                // Candidate 2: symbolOverrides assigns wrong defID (`p2_d`).
+                node_val(
+                    d_outer_wrong,
+                    "SYMBOL",
+                    "Outer",
+                    Some((page_id, "$")),
+                    &[("key", Val::Str("f3-ov-outer".into()))],
+                ),
+                node_val(
+                    d_mid_slot_wrong,
+                    "INSTANCE",
+                    "MidSlot",
+                    Some((d_outer_wrong, "!")),
+                    &[(
+                        "symbolData",
+                        Val::Obj(Obj::from([
+                            ("symbolID", d_mid.to_val()),
+                            (
+                                "symbolOverrides",
+                                Val::Arr(vec![Val::Obj(Obj::from([
+                                    ("guidPath", guid_path(&[leaf_slot_key])),
+                                    (
+                                        "componentPropAssignments",
+                                        Val::Arr(vec![text_prop_assign(p2_d, "Urgent")]),
+                                    ),
+                                ]))]),
+                            ),
+                        ])),
+                    )],
+                ),
+            ];
+            if include_right {
+                nodes.push(node_val(
+                    d_outer_right,
+                    "SYMBOL",
+                    "Outer",
+                    Some((page_id, "%")),
+                    &[("key", Val::Str("f3-ov-outer".into()))],
+                ));
+                nodes.push(node_val(
+                    d_mid_slot_right,
+                    "INSTANCE",
+                    "MidSlot",
+                    Some((d_outer_right, "!")),
+                    &[(
+                        "symbolData",
+                        Val::Obj(Obj::from([
+                            ("symbolID", d_mid.to_val()),
+                            (
+                                "symbolOverrides",
+                                Val::Arr(vec![Val::Obj(Obj::from([
+                                    ("guidPath", guid_path(&[leaf_slot_key])),
+                                    (
+                                        "componentPropAssignments",
+                                        Val::Arr(vec![text_prop_assign(p1_d, "Urgent")]),
+                                    ),
+                                ]))]),
+                            ),
+                        ])),
+                    )],
+                ));
+            }
+            let mut dst = Document::open(fixture("structure.fig")).unwrap();
+            dst.set_nodes(
+                nodes
+                    .into_iter()
+                    .map(|v| Node::from_data(v).unwrap())
+                    .collect(),
+            )
+            .unwrap();
+            dst
+        };
+
+        let mut dst_bad = build_dst(false);
+        let (txn, pasted) = paste_kiwi_into(&dst_bad, &kiwi, page_id, (0.0, 0.0)).unwrap();
+        History::new(4).execute(&mut dst_bad, txn).unwrap();
+        let pasted_outer = symbol_of(&dst_bad, pasted[0]);
+        assert_ne!(
+            pasted_outer, d_outer_empty,
+            "nested symbolOverrides TEXT assignment must not reuse master without that override"
+        );
+        assert_ne!(
+            pasted_outer, d_outer_wrong,
+            "nested symbolOverrides TEXT assignment must not reuse master assigning wrong defID"
+        );
+        assert_eq!(
+            resolved_texts(&dst_bad, pasted[0]),
+            vec!["Urgent", "DefaultHint"]
+        );
+
+        let mut dst_right = build_dst(true);
+        let (txn, pasted) = paste_kiwi_into(&dst_right, &kiwi, page_id, (0.0, 0.0)).unwrap();
+        History::new(4).execute(&mut dst_right, txn).unwrap();
+        assert_eq!(
+            symbol_of(&dst_right, pasted[0]),
+            d_outer_right,
+            "matching nested symbolOverrides TEXT assignment must be reused"
+        );
+    }
+}
+
+#[test]
+fn rereview_finding4_materialized_prop_defs_backfill_type_name_and_strip_dangling_parent() {
+    let (mut src_doc, src_page, mut src_hist) = open_doc("structure.fig");
+    let state_group = create_shape(
+        &mut src_doc,
+        &mut src_hist,
+        "FRAME",
+        src_page,
+        [0.0, 0.0, 120.0, 80.0],
+    );
+    let variant = create_shape(
+        &mut src_doc,
+        &mut src_hist,
+        "FRAME",
+        state_group,
+        [0.0, 0.0, 100.0, 60.0],
+    );
+    let title_layer = create_text(&mut src_doc, &mut src_hist, variant, "FallbackTitle");
+    let subtitle_layer = create_text(&mut src_doc, &mut src_hist, variant, "FallbackSub");
+    run_ops(
+        &mut src_doc,
+        &mut src_hist,
+        &[EditOp::CreateComponent { frame: variant }],
+    );
+
+    let parent_title = Guid(994, 1);
+    let child_title = Guid(994, 2);
+    let parent_sub = Guid(994, 3);
+    let child_sub = Guid(994, 4);
+
+    let mut wire = Txn::new("wire state group prop defs inherited without type/name");
+    wire.set_field(state_group, "isStateGroup", Val::Bool(true));
+    wire.set_field(
+        state_group,
+        "componentPropDefs",
+        Val::Arr(vec![
+            text_prop_def(parent_title, "Title#994:1", "DefaultTitle"),
+            // Valueless ancestor def: no initialValue and no varValue.
+            Val::Obj(Obj::from([
+                ("id", parent_sub.to_val()),
+                ("name", Val::Str("Subtitle#994:3".into())),
+                ("type", Val::Enum(intern("TEXT"))),
+            ])),
+        ]),
+    );
+    wire.set_field(
+        variant,
+        "componentPropDefs",
+        Val::Arr(vec![
+            // Child defs omit `type` and `name`, inheriting them from `state_group`.
+            Val::Obj(Obj::from([
+                ("id", child_title.to_val()),
+                ("parentPropDefId", parent_title.to_val()),
+            ])),
+            Val::Obj(Obj::from([
+                ("id", child_sub.to_val()),
+                ("parentPropDefId", parent_sub.to_val()),
+            ])),
+        ]),
+    );
+    wire.set_field(
+        title_layer,
+        "componentPropRefs",
+        Val::Arr(vec![prop_ref_entry(child_title, "TEXT_DATA")]),
+    );
+    wire.set_field(
+        subtitle_layer,
+        "componentPropRefs",
+        Val::Arr(vec![prop_ref_entry(child_sub, "TEXT_DATA")]),
+    );
+    src_doc.apply_txn(&wire).unwrap();
+
+    // Copy ONLY the variant `SYMBOL` (its parent `STATE_GROUP` encloses the selected root, so
+    // `encode_subset` cannot export `state_group` and must materialize both prop defs).
+    let html = encode_clipboard_html(&src_doc, &[variant], 1, None, None).unwrap();
+    let (mut dst_doc, dst_page, mut dst_hist) = open_doc("structure.fig");
+    let (pasted, _) =
+        execute_paste_html(&mut dst_doc, &mut dst_hist, &html, dst_page, (0.0, 0.0)).unwrap();
+    let pasted_variant = pasted[0];
+
+    let defs = dst_doc
+        .node(pasted_variant)
+        .unwrap()
+        .data
+        .get("componentPropDefs")
+        .unwrap()
+        .items();
+    assert_eq!(defs.len(), 2);
+    for def in defs {
+        assert!(
+            def.get("parentPropDefId").is_none(),
+            "dangling parentPropDefId must be stripped when owner cannot be exported: {def:?}"
+        );
+        assert_eq!(
+            def.text("type"),
+            Some("TEXT"),
+            "inherited type must be backfilled on materialized prop def: {def:?}"
+        );
+    }
+    let pasted_title_id = defs[0].get("id").and_then(Val::as_guid).unwrap();
+    let pasted_sub_id = defs[1].get("id").and_then(Val::as_guid).unwrap();
+    assert_eq!(defs[0].text("name"), Some("Title#994:1"));
+    assert_eq!(defs[1].text("name"), Some("Subtitle#994:3"));
+
+    // Instantiate pasted variant and verify SetComponentProp works by GUID AND by human name!
+    let inst = run_ops(
+        &mut dst_doc,
+        &mut dst_hist,
+        &[EditOp::InstantiateComponent {
+            symbol: pasted_variant,
+            parent: dst_page,
+            x: 150.0,
+            y: 0.0,
+        }],
+    )[0];
+    assert_eq!(
+        resolved_texts(&dst_doc, inst),
+        vec!["DefaultTitle", "FallbackSub"]
+    );
+
+    run_ops(
+        &mut dst_doc,
+        &mut dst_hist,
+        &[
+            EditOp::SetComponentProp {
+                instance: inst,
+                prop: pasted_title_id.to_string(),
+                val: ComponentPropVal::Text("UpdatedByGuid".into()),
+            },
+            EditOp::SetComponentProp {
+                instance: inst,
+                prop: pasted_sub_id.to_string(),
+                val: ComponentPropVal::Text("SubByGuid".into()),
+            },
+        ],
+    );
+    assert_eq!(
+        resolved_texts(&dst_doc, inst),
+        vec!["UpdatedByGuid", "SubByGuid"]
+    );
+
+    run_ops(
+        &mut dst_doc,
+        &mut dst_hist,
+        &[
+            EditOp::SetComponentProp {
+                instance: inst,
+                prop: "Title".into(),
+                val: ComponentPropVal::Text("UpdatedByName".into()),
+            },
+            EditOp::SetComponentProp {
+                instance: inst,
+                prop: "Subtitle".into(),
+                val: ComponentPropVal::Text("SubByName".into()),
+            },
+        ],
+    );
+    assert_eq!(
+        resolved_texts(&dst_doc, inst),
+        vec!["UpdatedByName", "SubByName"]
+    );
 }

@@ -141,33 +141,64 @@ fn outermost_roots(doc: &Document, roots: &[Guid]) -> Vec<Guid> {
         .collect()
 }
 
+#[derive(Clone, Copy, Debug)]
+struct MaterializedPropDef<'a> {
+    prop_type: Option<&'a Val>,
+    name: Option<&'a Val>,
+    initial_value: Option<&'a Val>,
+    var_value: Option<&'a Val>,
+}
+
 /// `componentPropDefs` inheritance resolution for `encode_subset`: follows `parentPropDefId`
-/// links (bounded against cycles) to find the leaf definition that carries `initialValue` or
-/// `varValue`.
-fn resolve_prop_def_leaf<'a>(
+/// links (bounded against cycles) to collect the first defining ancestor's `type`/`name` and
+/// the leaf definition's `initialValue`/`varValue` (if present).
+fn resolve_materialized_prop_def<'a>(
     prop_defs_by_id: &HashMap<Guid, &'a Val>,
     start: Guid,
-) -> Option<&'a Val> {
+) -> MaterializedPropDef<'a> {
+    let mut out = MaterializedPropDef {
+        prop_type: None,
+        name: None,
+        initial_value: None,
+        var_value: None,
+    };
     let mut cur = start;
     let mut seen = HashSet::new();
     while seen.len() < MAX_INSTANCE_DEPTH && seen.insert(cur) {
-        let def = *prop_defs_by_id.get(&cur)?;
+        let Some(&def) = prop_defs_by_id.get(&cur) else {
+            break;
+        };
+        if out.prop_type.is_none()
+            && let Some(ty) = def.get("type")
+            && ty.as_str().is_some()
+        {
+            out.prop_type = Some(ty);
+        }
+        if out.name.is_none()
+            && let Some(name) = def.get("name")
+            && name.as_str().is_some()
+        {
+            out.name = Some(name);
+        }
         if let Some(parent) = def.get("parentPropDefId").and_then(Val::as_guid) {
             cur = parent;
             continue;
         }
-        return (def.get("initialValue").is_some() || def.get("varValue").is_some()).then_some(def);
+        out.initial_value = def.get("initialValue");
+        out.var_value = def.get("varValue");
+        break;
     }
-    None
+    out
 }
 
-/// Replaces `parentPropDefId` with the resolved leaf's `initialValue`/`varValue` on exported
-/// `componentPropDefs` whose owner cannot be included as an internal dependency (e.g., a
-/// non-component container frame or an ancestor enclosing a selected visible root).
+/// Replaces `parentPropDefId` with the resolved ancestor chain's `type`/`name` (when absent on
+/// `def`) and leaf `initialValue`/`varValue` on exported `componentPropDefs` whose owner cannot
+/// be included as an internal dependency (e.g., a non-component container frame or an ancestor
+/// enclosing a selected visible root).
 fn apply_materialized_prop_defs(
     data: &mut Val,
     nid: Guid,
-    materialize: &HashMap<(Guid, Guid), &Val>,
+    materialize: &HashMap<(Guid, Guid), MaterializedPropDef<'_>>,
 ) {
     if materialize.is_empty() {
         return;
@@ -181,17 +212,27 @@ fn apply_materialized_prop_defs(
         let Some(def_id) = def.get("id").and_then(Val::as_guid) else {
             continue;
         };
-        let Some(&leaf_def) = materialize.get(&(nid, def_id)) else {
+        let Some(&mat) = materialize.get(&(nid, def_id)) else {
             continue;
         };
         if let Val::Obj(o) = def {
             o.remove("parentPropDefId");
-            if let Some(iv) = leaf_def.get("initialValue") {
+            if o.get("type").and_then(Val::as_str).is_none()
+                && let Some(ty) = mat.prop_type
+            {
+                o.insert("type", ty.clone().into_owned());
+            }
+            if o.get("name").and_then(Val::as_str).is_none()
+                && let Some(name) = mat.name
+            {
+                o.insert("name", name.clone().into_owned());
+            }
+            if let Some(iv) = mat.initial_value {
                 o.insert("initialValue", iv.clone().into_owned());
             } else {
                 o.remove("initialValue");
             }
-            if let Some(vv) = leaf_def.get("varValue") {
+            if let Some(vv) = mat.var_value {
                 o.insert("varValue", vv.clone().into_owned());
             } else {
                 o.remove("varValue");
@@ -271,7 +312,7 @@ fn encode_subset(
     let mut visited_deps = HashSet::new();
     let mut queued_nodes: HashSet<Guid> = ordered_scene.iter().copied().collect();
     let mut dep_queue: VecDeque<Guid> = ordered_scene.iter().copied().collect();
-    let mut materialize_prop_defs: HashMap<(Guid, Guid), &Val> = HashMap::new();
+    let mut materialize_prop_defs: HashMap<(Guid, Guid), MaterializedPropDef<'_>> = HashMap::new();
 
     while let Some(nid) = dep_queue.pop_front() {
         let Some(node) = doc.node(nid) else {
@@ -302,16 +343,15 @@ fn encode_subset(
                 && !selected_ancestors.contains(&owner_id)
             {
                 refs.push(owner_id);
-            } else if let Some(def_id) = def.get("id").and_then(Val::as_guid)
-                && let Some(leaf_def) = resolve_prop_def_leaf(&prop_defs_by_id, parent_def_id)
-            {
-                materialize_prop_defs.insert((nid, def_id), leaf_def);
-                if let Some(iv) = leaf_def.get("initialValue") {
+            } else if let Some(def_id) = def.get("id").and_then(Val::as_guid) {
+                let mat = resolve_materialized_prop_def(&prop_defs_by_id, parent_def_id);
+                if let Some(iv) = mat.initial_value {
                     collect_guid_references(iv, &mut refs);
                 }
-                if let Some(vv) = leaf_def.get("varValue") {
+                if let Some(vv) = mat.var_value {
                     collect_guid_references(vv, &mut refs);
                 }
+                materialize_prop_defs.insert((nid, def_id), mat);
             }
         }
 
@@ -2075,7 +2115,20 @@ fn alias_lists_compatible(ctx: &ReuseDepCtx<'_>, s_aliases: &[Guid], d_aliases: 
         })
 }
 
+const PAINT_EFFECT_COLOR_VAR_FIELDS: [&str; 4] = [
+    "fillPaints",
+    "strokePaints",
+    "textDecorationFillPaints",
+    "effects",
+];
+
+const STYLE_OVERRIDE_TABLE_CONTAINERS: [&str; 2] = ["textData", "vectorData"];
+
 fn val_has_style_or_var_dep_ref(val: &Val) -> bool {
+    val_has_style_or_var_dep_ref_inner(val, true)
+}
+
+fn val_has_style_or_var_dep_ref_inner(val: &Val, check_tables: bool) -> bool {
     let Val::Obj(o) = val.view() else {
         return false;
     };
@@ -2087,7 +2140,7 @@ fn val_has_style_or_var_dep_ref(val: &Val) -> bool {
     if o.get("variableSetID").and_then(ref_guid).is_some() {
         return true;
     }
-    for field in ["fillPaints", "strokePaints", "effects"] {
+    for field in PAINT_EFFECT_COLOR_VAR_FIELDS {
         if !extract_paint_effect_color_vars(val, field).is_empty() {
             return true;
         }
@@ -2103,16 +2156,31 @@ fn val_has_style_or_var_dep_ref(val: &Val) -> bool {
     if extract_var_data_value_aliases(val).is_none_or(|m| !m.is_empty()) {
         return true;
     }
-    val.path(&["textData", "styleOverrideTable"])
-        .map(Val::items)
-        .unwrap_or_default()
-        .iter()
-        .any(val_has_style_or_var_dep_ref)
+    if !check_tables {
+        return false;
+    }
+    STYLE_OVERRIDE_TABLE_CONTAINERS.iter().any(|&container| {
+        val.path(&[container, "styleOverrideTable"])
+            .map(Val::items)
+            .unwrap_or_default()
+            .iter()
+            .any(|entry| val_has_style_or_var_dep_ref_inner(entry, false))
+    })
 }
 
 fn reused_style_var_deps_compatible(ctx: &ReuseDepCtx<'_>, s_val: &Val, d_val: &Val) -> bool {
+    reused_style_var_deps_compatible_inner(ctx, s_val, d_val, true)
+}
+
+fn reused_style_var_deps_compatible_inner(
+    ctx: &ReuseDepCtx<'_>,
+    s_val: &Val,
+    d_val: &Val,
+    check_tables: bool,
+) -> bool {
     let (Val::Obj(s_obj), Val::Obj(d_obj)) = (s_val.view(), d_val.view()) else {
-        return true;
+        return !val_has_style_or_var_dep_ref_inner(s_val, check_tables)
+            && !val_has_style_or_var_dep_ref_inner(d_val, check_tables);
     };
 
     // 1. Direct style references (`styleIdFor*`, `inherit*StyleID*`).
@@ -2136,7 +2204,7 @@ fn reused_style_var_deps_compatible(ctx: &ReuseDepCtx<'_>, s_val: &Val, d_val: &
     }
 
     // 2. Paint/effect/gradient-stop `colorVar` aliases.
-    for field in ["fillPaints", "strokePaints", "effects"] {
+    for field in PAINT_EFFECT_COLOR_VAR_FIELDS {
         let s_cv = extract_paint_effect_color_vars(s_val, field);
         let d_cv = extract_paint_effect_color_vars(d_val, field);
         if s_cv.len() != d_cv.len() {
@@ -2223,15 +2291,20 @@ fn reused_style_var_deps_compatible(ctx: &ReuseDepCtx<'_>, s_val: &Val, d_val: &
         }
     }
 
-    // 6. Per-run text style/variable references in `textData.styleOverrideTable`.
-    fn extract_style_table(val: &Val) -> Option<HashMap<u32, &Val>> {
+    // 6. Per-run text and per-region vector style/variable references in
+    //    `textData.styleOverrideTable` and `vectorData.styleOverrideTable` (non-recursive,
+    //    matching `crates/render/src/variables.rs`).
+    if !check_tables {
+        return true;
+    }
+    fn extract_style_table<'a>(val: &'a Val, container: &str) -> Option<HashMap<u32, &'a Val>> {
         let mut map = HashMap::new();
         for entry in val
-            .path(&["textData", "styleOverrideTable"])
+            .path(&[container, "styleOverrideTable"])
             .map(Val::items)
             .unwrap_or_default()
         {
-            if !val_has_style_or_var_dep_ref(entry) {
+            if !val_has_style_or_var_dep_ref_inner(entry, false) {
                 continue;
             }
             let sid = entry.get("styleID").and_then(Val::as_u32)?;
@@ -2241,19 +2314,23 @@ fn reused_style_var_deps_compatible(ctx: &ReuseDepCtx<'_>, s_val: &Val, d_val: &
         }
         Some(map)
     }
-    let (Some(s_tbl), Some(d_tbl)) = (extract_style_table(s_val), extract_style_table(d_val))
-    else {
-        return false;
-    };
-    if s_tbl.len() != d_tbl.len() {
-        return false;
-    }
-    for (sid, s_entry) in s_tbl {
-        let Some(&d_entry) = d_tbl.get(&sid) else {
+    for container in STYLE_OVERRIDE_TABLE_CONTAINERS {
+        let (Some(s_tbl), Some(d_tbl)) = (
+            extract_style_table(s_val, container),
+            extract_style_table(d_val, container),
+        ) else {
             return false;
         };
-        if !reused_style_var_deps_compatible(ctx, s_entry, d_entry) {
+        if s_tbl.len() != d_tbl.len() {
             return false;
+        }
+        for (sid, s_entry) in s_tbl {
+            let Some(&d_entry) = d_tbl.get(&sid) else {
+                return false;
+            };
+            if !reused_style_var_deps_compatible_inner(ctx, s_entry, d_entry, false) {
+                return false;
+            }
         }
     }
 
@@ -2507,38 +2584,26 @@ fn reused_val_deps_compatible(ctx: &ReuseDepCtx<'_>, s_val: &Val, d_val: &Val) -
     if !all_payload_node_refs_reused(ctx, s_val, true) {
         return false;
     }
-    for a in s_val
-        .get("componentPropAssignments")
-        .map(Val::items)
-        .unwrap_or_default()
-    {
-        if let Some(sid) = a.get("defID").and_then(Val::as_guid)
-            && map_dep_prop_def(sid, ctx.src_payload_prop_defs, ctx.prop_map).is_none()
-        {
-            return false;
-        }
-    }
-
-    let collect_swap_assigns = |val: &Val| -> HashMap<Guid, Guid> {
+    let collect_assigns = |val: &Val| -> HashMap<Guid, Option<Guid>> {
         let mut map: HashMap<Guid, Option<Guid>> = HashMap::new();
         for a in val
             .get("componentPropAssignments")
             .map(Val::items)
             .unwrap_or_default()
         {
-            if let Some(id) = a.get("defID").and_then(Val::as_guid)
-                && let Some(v) = property_value(a, "value")
-            {
-                map.insert(id, v.as_guid());
+            if let Some(id) = a.get("defID").and_then(Val::as_guid) {
+                let value = property_value(a, "value");
+                let sym = value.as_ref().and_then(Val::as_guid);
+                if value.is_some() || !map.contains_key(&id) {
+                    map.insert(id, sym);
+                }
             }
         }
-        map.into_iter()
-            .filter_map(|(k, v)| v.map(|sym| (k, sym)))
-            .collect()
+        map
     };
 
-    let s_assigns = collect_swap_assigns(s_val);
-    let d_assigns = collect_swap_assigns(d_val);
+    let s_assigns = collect_assigns(s_val);
+    let d_assigns = collect_assigns(d_val);
     if s_assigns.len() != d_assigns.len() {
         return false;
     }
@@ -2547,8 +2612,10 @@ fn reused_val_deps_compatible(ctx: &ReuseDepCtx<'_>, s_val: &Val, d_val: &Val) -
         let Some(did) = map_dep_prop_def(sid, ctx.src_payload_prop_defs, ctx.prop_map) else {
             return false;
         };
-        let d_sym = d_assigns.get(&did).copied();
-        if !dep_guid_matches(Some(s_sym), d_sym, ctx.src_payload_nodes, ctx.node_map) {
+        let Some(&d_sym) = d_assigns.get(&did) else {
+            return false;
+        };
+        if !dep_guid_matches(s_sym, d_sym, ctx.src_payload_nodes, ctx.node_map) {
             return false;
         }
         matched_d_assigns.insert(did);
@@ -2565,12 +2632,7 @@ fn val_has_dep_ref(v: &Val, depth: usize) -> bool {
             .map(Val::items)
             .unwrap_or_default()
             .iter()
-            .any(|a| {
-                a.get("defID").and_then(Val::as_guid).is_some()
-                    && property_value(a, "value")
-                        .and_then(|val| val.as_guid())
-                        .is_some()
-            })
+            .any(|a| a.get("defID").and_then(Val::as_guid).is_some())
         || val_has_style_or_var_dep_ref(v)
     {
         return true;

@@ -89,15 +89,18 @@ fn err<T>(msg: impl Into<String>) -> Result<T, FigError> {
 }
 
 fn u16_at(b: &[u8], at: usize) -> Option<u16> {
-    Some(u16::from_le_bytes(b.get(at..at + 2)?.try_into().ok()?))
+    let end = at.checked_add(2)?;
+    Some(u16::from_le_bytes(b.get(at..end)?.try_into().ok()?))
 }
 
 fn u32_at(b: &[u8], at: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?))
+    let end = at.checked_add(4)?;
+    Some(u32::from_le_bytes(b.get(at..end)?.try_into().ok()?))
 }
 
 fn u64_at(b: &[u8], at: usize) -> Option<u64> {
-    Some(u64::from_le_bytes(b.get(at..at + 8)?.try_into().ok()?))
+    let end = at.checked_add(8)?;
+    Some(u64::from_le_bytes(b.get(at..end)?.try_into().ok()?))
 }
 
 /// Parsed End of Central Directory metadata needed to locate and validate the central directory.
@@ -124,7 +127,10 @@ pub(crate) fn central_directory_info(
         .rev()
         .find(|&i| {
             u32_at(tail, i) == Some(EOCD)
-                && u16_at(tail, i + 20).map(|c| i + 22 + usize::from(c)) == Some(tail.len())
+                && i.checked_add(20)
+                    .and_then(|off| u16_at(tail, off))
+                    .and_then(|c| i.checked_add(22)?.checked_add(usize::from(c)))
+                    == Some(tail.len())
         })
         .ok_or_else(bad)?;
     let disk = u16_at(tail, at + 4).ok_or_else(bad)?;
@@ -153,7 +159,7 @@ pub(crate) fn central_directory_info(
         let rel = rec
             .checked_sub(tail_start)
             .and_then(|r| usize::try_from(r).ok())
-            .filter(|&r| r + 56 <= loc);
+            .filter(|&r| r.checked_add(56).is_some_and(|end| end <= loc));
         match rel {
             Some(rel) if u32_at(tail, rel) == Some(ZIP64_EOCD) => {
                 let z64_disk = u32_at(tail, rel + 16).ok_or_else(bad)?;
@@ -218,9 +224,9 @@ pub fn entries(cd: &[u8]) -> Result<Vec<Entry>, FigError> {
     let mut out = Vec::new();
     let mut at = 0;
     while at < cd.len() {
-        if at + 46 > cd.len() {
+        let Some(name_at) = at.checked_add(46).filter(|&end| end <= cd.len()) else {
             return Err(bad("truncated record"));
-        }
+        };
         if u32_at(cd, at) != Some(CENTRAL) {
             return Err(bad("unexpected signature"));
         }
@@ -233,7 +239,6 @@ pub fn entries(cd: &[u8]) -> Result<Vec<Entry>, FigError> {
         let extra_len = usize::from(u16_at(cd, at + 30).ok_or_else(|| bad("extra"))?);
         let comment_len = usize::from(u16_at(cd, at + 32).ok_or_else(|| bad("comment"))?);
         let mut header_offset = u64::from(u32_at(cd, at + 42).ok_or_else(|| bad("offset"))?);
-        let name_at = at + 46;
         let name_end = name_at
             .checked_add(name_len)
             .ok_or_else(|| bad("truncated name"))?;
@@ -256,16 +261,15 @@ pub fn entries(cd: &[u8]) -> Result<Vec<Entry>, FigError> {
             return err("encrypted .fig archives are not supported");
         }
         // zip64 extra field: 64-bit values for the fields set to 0xFFFFFFFF, in this order.
-        let mut e = 0;
-        while e + 4 <= extra.len() {
+        let mut e: usize = 0;
+        while let Some(field_start) = e.checked_add(4).filter(|&end| end <= extra.len()) {
             let id = u16_at(extra, e).unwrap_or(0);
             let len = usize::from(u16_at(extra, e + 2).unwrap_or(0));
-            let field_end = e
-                .checked_add(4)
-                .and_then(|s| s.checked_add(len))
+            let field_end = field_start
+                .checked_add(len)
                 .ok_or_else(|| bad("truncated extra field"))?;
             let field = extra
-                .get(e + 4..field_end)
+                .get(field_start..field_end)
                 .ok_or_else(|| bad("truncated extra field"))?;
             if id == 1 {
                 let mut f = 0;

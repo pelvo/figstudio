@@ -617,3 +617,58 @@ fn read_entries_and_open_lazy_reject_eocd_entry_count_mismatch() {
         );
     }
 }
+
+/// Builds a malformed ZIP tail of `total_len` bytes (`>= 42`) with a ZIP64 EOCD Locator right
+/// before the EOCD whose relative ZIP64 EOCD offset is `rec_offset`.
+fn crafted_zip64_locator_bytes(total_len: usize, rec_offset: u64, sentinel_eocd: bool) -> Vec<u8> {
+    assert!(total_len >= 42);
+    let mut bytes = vec![0u8; total_len];
+    bytes[0..2].copy_from_slice(b"PK");
+    let eocd_at = total_len - 22;
+    let loc_at = eocd_at - 20;
+    // ZIP64 EOCD Locator
+    bytes[loc_at..loc_at + 4].copy_from_slice(&0x0706_4b50u32.to_le_bytes());
+    bytes[loc_at + 8..loc_at + 16].copy_from_slice(&rec_offset.to_le_bytes());
+    bytes[loc_at + 16..loc_at + 20].copy_from_slice(&1u32.to_le_bytes());
+    // EOCD (comment length = 0)
+    bytes[eocd_at..eocd_at + 4].copy_from_slice(&0x0605_4b50u32.to_le_bytes());
+    if sentinel_eocd {
+        bytes[eocd_at + 8..eocd_at + 10].copy_from_slice(&u16::MAX.to_le_bytes());
+        bytes[eocd_at + 10..eocd_at + 12].copy_from_slice(&u16::MAX.to_le_bytes());
+        bytes[eocd_at + 12..eocd_at + 16].copy_from_slice(&u32::MAX.to_le_bytes());
+        bytes[eocd_at + 16..eocd_at + 20].copy_from_slice(&u32::MAX.to_le_bytes());
+    } else {
+        // Non-sentinel EOCD with out-of-bounds CD offset so `central_directory` still errors
+        // cleanly after rejecting the overflowing ZIP64 locator offset.
+        bytes[eocd_at + 16..eocd_at + 20].copy_from_slice(&10_000u32.to_le_bytes());
+    }
+    bytes
+}
+
+#[test]
+fn zip64_locator_with_overflowing_offset_returns_error_without_panicking() {
+    let dir = tempfile::tempdir().unwrap();
+    for total_len in [64usize, 100] {
+        for rec_offset in [u64::MAX, u64::MAX - 55, u64::MAX - 1] {
+            for sentinel_eocd in [true, false] {
+                let bytes = crafted_zip64_locator_bytes(total_len, rec_offset, sentinel_eocd);
+                assert!(
+                    archive::central_directory(&bytes, bytes.len() as u64).is_err(),
+                    "len={total_len} rec={rec_offset} sentinel={sentinel_eocd}: central_directory must return Err"
+                );
+                assert!(
+                    archive::read_entries(&mut Cursor::new(&bytes), bytes.len() as u64).is_err(),
+                    "len={total_len} rec={rec_offset} sentinel={sentinel_eocd}: read_entries must return Err"
+                );
+                let path = dir.path().join(format!(
+                    "z64_overflow_{total_len}_{rec_offset}_{sentinel_eocd}.fig"
+                ));
+                std::fs::write(&path, &bytes).unwrap();
+                assert!(
+                    Document::open_lazy(&path).is_err(),
+                    "len={total_len} rec={rec_offset} sentinel={sentinel_eocd}: open_lazy must return Err"
+                );
+            }
+        }
+    }
+}
