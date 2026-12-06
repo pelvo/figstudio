@@ -141,6 +141,71 @@ fn outermost_roots(doc: &Document, roots: &[Guid]) -> Vec<Guid> {
         .collect()
 }
 
+/// `componentPropDefs` inheritance resolution for `encode_subset`: follows `parentPropDefId`
+/// links (bounded against cycles) to find the leaf definition that carries `initialValue` or
+/// `varValue`.
+fn resolve_prop_def_leaf<'a>(
+    prop_defs_by_id: &HashMap<Guid, &'a Val>,
+    start: Guid,
+) -> Option<&'a Val> {
+    let mut cur = start;
+    let mut seen = HashSet::new();
+    while seen.len() < MAX_INSTANCE_DEPTH && seen.insert(cur) {
+        let def = *prop_defs_by_id.get(&cur)?;
+        if let Some(parent) = def.get("parentPropDefId").and_then(Val::as_guid) {
+            cur = parent;
+            continue;
+        }
+        return (def.get("initialValue").is_some() || def.get("varValue").is_some()).then_some(def);
+    }
+    None
+}
+
+/// Replaces `parentPropDefId` with the resolved leaf's `initialValue`/`varValue` on exported
+/// `componentPropDefs` whose owner cannot be included as an internal dependency (e.g., a
+/// non-component container frame or an ancestor enclosing a selected visible root).
+fn apply_materialized_prop_defs(
+    data: &mut Val,
+    nid: Guid,
+    materialize: &HashMap<(Guid, Guid), &Val>,
+) {
+    if materialize.is_empty() {
+        return;
+    }
+    data.settle();
+    let Some(Val::Arr(defs)) = data.get_mut("componentPropDefs") else {
+        return;
+    };
+    for def in defs {
+        def.settle();
+        let Some(def_id) = def.get("id").and_then(Val::as_guid) else {
+            continue;
+        };
+        let Some(&leaf_def) = materialize.get(&(nid, def_id)) else {
+            continue;
+        };
+        if let Val::Obj(o) = def {
+            o.remove("parentPropDefId");
+            if let Some(iv) = leaf_def.get("initialValue") {
+                o.insert("initialValue", iv.clone().into_owned());
+            } else {
+                o.remove("initialValue");
+            }
+            if let Some(vv) = leaf_def.get("varValue") {
+                o.insert("varValue", vv.clone().into_owned());
+            } else {
+                o.remove("varValue");
+            }
+        }
+    }
+}
+
+fn is_component_dep_node(node: &Node) -> bool {
+    node.kind == "SYMBOL"
+        || node.kind == "COMPONENT_SET"
+        || node.data.flag("isStateGroup") == Some(true)
+}
+
 /// [`encode_subset_kiwi`], also returning the copied nodes.
 fn encode_subset(
     doc: &Document,
@@ -166,17 +231,90 @@ fn encode_subset(
         collect_subtree_preorder(doc, r, &mut selected_set, &mut ordered_scene);
     }
 
+    // Strict ancestors of selected roots: no dependency may be promoted to an ancestor in this
+    // set, or its subtree would enclose and collide with a visible selected root.
+    let mut selected_ancestors = HashSet::new();
+    for &r in roots {
+        let mut parent = doc.node(r).and_then(|n| n.parent);
+        let mut hops = 0usize;
+        while let Some(p) = parent {
+            if !selected_ancestors.insert(p) {
+                break;
+            }
+            hops += 1;
+            if hops > doc.nodes.len() {
+                break;
+            }
+            parent = doc.node(p).and_then(|n| n.parent);
+        }
+    }
+
+    // Index `componentPropDefs` across `doc` so `parentPropDefId` links resolve to their owning
+    // node (and effective default when the owner cannot be exported).
+    let mut prop_def_owner: HashMap<Guid, Guid> = HashMap::new();
+    let mut prop_defs_by_id: HashMap<Guid, &Val> = HashMap::new();
+    for node in &doc.nodes {
+        for def in node
+            .data
+            .get("componentPropDefs")
+            .map(Val::items)
+            .unwrap_or_default()
+        {
+            if let Some(def_id) = def.get("id").and_then(Val::as_guid) {
+                prop_def_owner.insert(def_id, node.id);
+                prop_defs_by_id.insert(def_id, def);
+            }
+        }
+    }
+
     let mut internal_roots = Vec::new();
     let mut visited_deps = HashSet::new();
+    let mut queued_nodes: HashSet<Guid> = ordered_scene.iter().copied().collect();
     let mut dep_queue: VecDeque<Guid> = ordered_scene.iter().copied().collect();
+    let mut materialize_prop_defs: HashMap<(Guid, Guid), &Val> = HashMap::new();
 
-    // Build quick lookup from asset `(key, version)` or `guid` for local symbols/styles/vars.
     while let Some(nid) = dep_queue.pop_front() {
         let Some(node) = doc.node(nid) else {
             continue;
         };
         let mut refs = Vec::new();
         collect_guid_references(&node.data, &mut refs);
+
+        // Follow `componentPropDefs[*].parentPropDefId` to its owning `SYMBOL`/`STATE_GROUP`, or
+        // materialize its effective default (and enqueue its swap targets) when the owner is a
+        // non-component container or encloses a selected visible root.
+        for def in node
+            .data
+            .get("componentPropDefs")
+            .map(Val::items)
+            .unwrap_or_default()
+        {
+            let Some(parent_def_id) = def.get("parentPropDefId").and_then(Val::as_guid) else {
+                continue;
+            };
+            let Some(&owner_id) = prop_def_owner.get(&parent_def_id) else {
+                continue;
+            };
+            if selected_set.contains(&owner_id) {
+                continue;
+            }
+            if doc.node(owner_id).is_some_and(is_component_dep_node)
+                && !selected_ancestors.contains(&owner_id)
+            {
+                refs.push(owner_id);
+            } else if let Some(def_id) = def.get("id").and_then(Val::as_guid)
+                && let Some(leaf_def) = resolve_prop_def_leaf(&prop_defs_by_id, parent_def_id)
+            {
+                materialize_prop_defs.insert((nid, def_id), leaf_def);
+                if let Some(iv) = leaf_def.get("initialValue") {
+                    collect_guid_references(iv, &mut refs);
+                }
+                if let Some(vv) = leaf_def.get("varValue") {
+                    collect_guid_references(vv, &mut refs);
+                }
+            }
+        }
+
         for target_id in refs {
             if selected_set.contains(&target_id) || !visited_deps.insert(target_id) {
                 continue;
@@ -184,17 +322,26 @@ fn encode_subset(
             let Some(target) = doc.node(target_id) else {
                 continue;
             };
-            // Include local SYMBOL masters (or enclosing STATE_GROUP), styles, and variables.
-            let dep_root = if target.kind == "SYMBOL" {
-                if let Some(p) = target.parent
-                    && doc.node(p).is_some_and(|pn| {
-                        pn.kind == "SYMBOL" || pn.data.flag("isStateGroup") == Some(true)
-                    })
-                {
-                    p
-                } else {
-                    target.id
+            // Include local SYMBOL masters / STATE_GROUPs (promoting only to component ancestors
+            // that do not enclose any selected visible root), styles, and variables.
+            let dep_root = if is_component_dep_node(target) {
+                let mut root = target.id;
+                let mut hops = 0usize;
+                while let Some(p) = doc.node(root).and_then(|n| n.parent) {
+                    hops += 1;
+                    if hops > doc.nodes.len() {
+                        break;
+                    }
+                    if selected_set.contains(&p) || selected_ancestors.contains(&p) {
+                        break;
+                    }
+                    if doc.node(p).is_some_and(is_component_dep_node) {
+                        root = p;
+                    } else {
+                        break;
+                    }
                 }
+                root
             } else if target.data.get("styleType").is_some()
                 || target.kind == "VARIABLE"
                 || target.kind == "VARIABLE_SET"
@@ -209,11 +356,17 @@ fn encode_subset(
                 let mut dep_sub = Vec::new();
                 collect_subtree_preorder(doc, dep_root, &mut HashSet::new(), &mut dep_sub);
                 for sub_id in dep_sub {
-                    dep_queue.push_back(sub_id);
+                    if queued_nodes.insert(sub_id) {
+                        dep_queue.push_back(sub_id);
+                    }
                 }
             }
         }
     }
+
+    // Deduplicate nested dependency roots so an inner SYMBOL/style discovered before its
+    // enclosing SYMBOL/STATE_GROUP is never stripped out onto `internal_canvas_guid`.
+    let internal_roots = outermost_roots(doc, &internal_roots);
 
     // 2. Build synthetic DOCUMENT, visible CANVAS, and optional internal CANVAS.
     // Prefer standard 0:0..2 when free, falling back to unused GUIDs if copied scene
@@ -223,13 +376,19 @@ fn encode_subset(
         collect_subtree_set(doc, iroot, &mut used_guids);
     }
     let mut alloc = GuidAlloc::for_document(doc);
+    let mut alloc_unused = |used: &mut HashSet<Guid>| -> Guid {
+        loop {
+            let fresh = alloc.next_guid();
+            if used.insert(fresh) {
+                return fresh;
+            }
+        }
+    };
     let mut container_guid = |preferred: Guid| {
         if used_guids.insert(preferred) {
             preferred
         } else {
-            let fresh = alloc.next_guid();
-            used_guids.insert(fresh);
-            fresh
+            alloc_unused(&mut used_guids)
         }
     };
     let doc_guid = container_guid(Guid(0, 0));
@@ -295,6 +454,7 @@ fn encode_subset(
         for nid in sub_ids {
             let Some(orig) = doc.node(nid) else { continue };
             let mut data = orig.data.clone().into_owned();
+            apply_materialized_prop_defs(&mut data, nid, &materialize_prop_defs);
             remap_blobs_in_val(&mut data, &doc.blobs, &mut new_blobs, &mut blob_remap);
             if nid == iroot {
                 data.set(
@@ -311,6 +471,17 @@ fn encode_subset(
         }
     }
 
+    // If a selected visible node also lies inside an exported internal master (e.g., copying both
+    // a child inside a SYMBOL and an INSTANCE of that SYMBOL), keep the internal master's node
+    // GUIDs intact and allocate fresh GUIDs for the detached visible copy so `out_nodes` never
+    // contains duplicate GUIDs.
+    let mut scene_clone_map: HashMap<Guid, Guid> = HashMap::new();
+    for &nid in &ordered_scene {
+        if seen_internal.contains(&nid) {
+            scene_clone_map.insert(nid, alloc_unused(&mut used_guids));
+        }
+    }
+
     let root_positions = fractional::n_between(None, None, roots.len());
     let root_pos_map: HashMap<Guid, &str> = roots
         .iter()
@@ -321,13 +492,27 @@ fn encode_subset(
     for nid in ordered_scene {
         let Some(orig) = doc.node(nid) else { continue };
         let mut data = orig.data.clone().into_owned();
+        apply_materialized_prop_defs(&mut data, nid, &materialize_prop_defs);
         remap_blobs_in_val(&mut data, &doc.blobs, &mut new_blobs, &mut blob_remap);
+        if let Some(&fresh) = scene_clone_map.get(&nid) {
+            data.set("guid", fresh.to_val());
+        }
         if let Some(&pos) = root_pos_map.get(&nid) {
             data.set(
                 "parentIndex",
                 Val::Obj(Obj::from([
                     ("guid", canvas_guid.to_val()),
                     ("position", Val::Str(pos.to_string())),
+                ])),
+            );
+        } else if let Some(orig_parent) = orig.parent
+            && let Some(&cloned_parent) = scene_clone_map.get(&orig_parent)
+        {
+            data.set(
+                "parentIndex",
+                Val::Obj(Obj::from([
+                    ("guid", cloned_parent.to_val()),
+                    ("position", Val::Str(orig.position.clone())),
                 ])),
             );
         }
@@ -508,19 +693,47 @@ fn encode_clipboard_html_inner(
 }
 
 /// Decodes a Figma HTML clipboard string (or raw `fig-kiwi` bytes if passed as base64/text).
+///
+/// When HTML `data-buffer` attributes are present, reads `(figma)` and `(figmeta)` strictly from
+/// `data-buffer` and `data-metadata` attributes so marker-like text in display labels cannot
+/// spoof or corrupt decoding. Falls back to bare comment markers only when no `data-buffer`
+/// attribute is present.
 pub fn decode_clipboard_html(html: &str) -> Result<ClipboardPayload, FigError> {
-    let unescaped = html_escape::decode_html_entities(html);
-
-    let kiwi_b64 = extract_marker(&unescaped, "<!--(figma)", "(/figma)-->")
-        .or_else(|| extract_marker(html, "(figma)", "(/figma)"))
+    let data_buffers = extract_tag_attrs(html, "data-buffer");
+    let (kiwi_b64, meta_b64) = if !data_buffers.is_empty() {
+        let kiwi = extract_marker_from_attrs(
+            &data_buffers,
+            "<!--(figma)",
+            "(/figma)-->",
+            "(figma)",
+            "(/figma)",
+        )
         .ok_or_else(|| FigError::malformed("clipboard HTML has no (figma) data-buffer"))?;
+        let data_metas = extract_tag_attrs(html, "data-metadata");
+        let meta = extract_marker_from_attrs(
+            &data_metas,
+            "<!--(figmeta)",
+            "(/figmeta)-->",
+            "(figmeta)",
+            "(/figmeta)",
+        );
+        (kiwi, meta)
+    } else {
+        let unescaped = html_escape::decode_html_entities(html);
+        let kiwi = extract_marker(&unescaped, "<!--(figma)", "(/figma)-->")
+            .or_else(|| extract_marker(&unescaped, "(figma)", "(/figma)"))
+            .map(str::to_owned)
+            .ok_or_else(|| FigError::malformed("clipboard HTML has no (figma) data-buffer"))?;
+        let meta = extract_marker(&unescaped, "<!--(figmeta)", "(/figmeta)-->")
+            .or_else(|| extract_marker(&unescaped, "(figmeta)", "(/figmeta)"))
+            .map(str::to_owned);
+        (kiwi, meta)
+    };
     let kiwi_bytes = B64
         .decode(kiwi_b64.trim())
         .map_err(|e| FigError::malformed(format!("invalid base64 in (figma) buffer: {e}")))?;
 
-    let meta = if let Some(meta_b64) = extract_marker(&unescaped, "<!--(figmeta)", "(/figmeta)-->")
-        .or_else(|| extract_marker(html, "(figmeta)", "(/figmeta)"))
-    {
+    let meta = if let Some(meta_b64) = meta_b64 {
         let meta_bytes = B64
             .decode(meta_b64.trim())
             .map_err(|e| FigError::malformed(format!("invalid base64 in (figmeta): {e}")))?;
@@ -531,7 +744,7 @@ pub fn decode_clipboard_html(html: &str) -> Result<ClipboardPayload, FigError> {
     };
 
     let mut images = Vec::new();
-    if let Some(attr) = extract_tag_attr(html, "data-figstudio-images") {
+    for attr in extract_tag_attrs(html, "data-figstudio-images") {
         let decoded_attr = html_escape::decode_html_entities(attr);
         if let Some(b64) = extract_marker(&decoded_attr, IMAGES_START, IMAGES_END) {
             let json = B64
@@ -551,6 +764,7 @@ pub fn decode_clipboard_html(html: &str) -> Result<ClipboardPayload, FigError> {
                 }
                 images.push((hash, bytes));
             }
+            break;
         }
     }
 
@@ -561,15 +775,39 @@ pub fn decode_clipboard_html(html: &str) -> Result<ClipboardPayload, FigError> {
     })
 }
 
-/// Returns `true` when `s` carries a complete Figma clipboard buffer envelope
-/// (`<!--(figma)...(/figma)-->`, raw or HTML-entity-escaped), so UI paste handlers do not
-/// misroute ordinary plain text mentioning `"(figma)"` into the markup decoder.
-pub fn has_clipboard_envelope(s: &str) -> bool {
-    if !s.contains("(figma)") || !s.contains("(/figma)") {
+fn is_valid_figma_buffer_b64(raw_b64: &str) -> bool {
+    let trimmed = raw_b64.trim();
+    if trimmed.is_empty() {
         return false;
     }
+    let Ok(bytes) = B64.decode(trimmed) else {
+        return false;
+    };
+    bytes.starts_with(b"fig-") || bytes.starts_with(b"PK")
+}
+
+/// Returns `true` when `s` carries a complete Figma clipboard buffer envelope
+/// (`<!--(figma)...(/figma)-->`, raw or HTML-entity-escaped including `&#47;`) containing a
+/// valid base64-encoded Figma (`fig-*` or ZIP) payload, so UI paste handlers do not misroute
+/// ordinary plain text quoting markers into the markup decoder.
+pub fn has_clipboard_envelope(s: &str) -> bool {
+    if !s.contains("figma") {
+        return false;
+    }
+    let data_buffers = extract_tag_attrs(s, "data-buffer");
+    if !data_buffers.is_empty() {
+        return data_buffers.into_iter().any(|attr| {
+            let decoded = html_escape::decode_html_entities(attr);
+            extract_marker(&decoded, "<!--(figma)", "(/figma)-->")
+                .is_some_and(is_valid_figma_buffer_b64)
+        });
+    }
     let unescaped = html_escape::decode_html_entities(s);
-    extract_marker(&unescaped, "<!--(figma)", "(/figma)-->").is_some()
+    let trimmed = unescaped.trim();
+    if !(trimmed.starts_with("<!--(figma)") || trimmed.starts_with("<!--(figmeta)")) {
+        return false;
+    }
+    extract_marker(trimmed, "<!--(figma)", "(/figma)-->").is_some_and(is_valid_figma_buffer_b64)
 }
 
 const IMAGES_START: &str = "<!--(figstudio-images)";
@@ -676,6 +914,13 @@ pub(crate) fn duplicate_subtree_in_doc(
 
     let mut txn = Txn::new("Duplicate node");
     let new_root = nodes[&target];
+    let scoped_ctx = ScopedRemapCtx {
+        src_doc: doc,
+        target_doc: doc,
+        nodes: &nodes,
+        reused_nodes: None,
+        prop_defs: &prop_defs,
+    };
     for &old_id in &sub {
         let Some(orig_node) = doc.node(old_id) else {
             continue;
@@ -685,32 +930,9 @@ pub(crate) fn duplicate_subtree_in_doc(
         if orig_node.kind == "INSTANCE"
             && let Some(defs) = defs.as_ref()
         {
-            let root_master = symbol_id(&orig_node.data);
-            let root_dest_copied = root_master.is_some_and(|m| nodes.contains_key(&m));
-            let mut overrides = Overrides::new(defs.clone());
-            let mut frame_prov = Vec::new();
-            if let Some(m0) = root_master
-                && let Some(sym0) = doc.node(m0)
-            {
-                overrides.enter(sym0, &orig_node.data, &[]);
-                frame_prov.push(FrameProvenance::from_node(&orig_node.data, true));
-            }
-            let ctx = ScopedRemapCtx {
-                doc,
-                nodes: &nodes,
-                prop_defs: &prop_defs,
-            };
-            remap_instance_val_scoped(
-                &mut data,
-                &ctx,
-                &mut overrides,
-                &mut frame_prov,
-                &[],
-                root_master,
-                root_dest_copied,
-            );
+            remap_copied_instance_node(&mut data, orig_node, &scoped_ctx, defs);
         } else {
-            remap_val_fields(&mut data, &nodes, &prop_defs, None, true, false);
+            remap_val_fields(&mut data, &nodes, &prop_defs, true);
         }
         data.set("guid", new_id.to_val());
         if inside_external_symbol
@@ -797,38 +1019,15 @@ fn paste_kiwi_into_with(
         }
     }
 
-    // First pass: map internal canvas dependencies (`SYMBOL`, styles, variables), verifying
-    // that every reused master's nested component references agree with the final mapping.
+    // First pass: collect internal canvas dependencies (`SYMBOL`, styles, variables) AND visible
+    // scene roots so dependency reuse knows about every node in the clipboard payload (including
+    // visible scene masters/styles/variables that will be copied fresh).
     let mut dep_roots = Vec::new();
     for &ic in &src_doc.internal_pages {
         for &dep_root in src_doc.children(ic) {
             if src_doc.node(dep_root).is_some() {
                 dep_roots.push(dep_root);
             }
-        }
-    }
-    let reused_by_dep =
-        select_reused_dependencies(&src_doc, target_doc, &dep_roots, &existing_by_key);
-
-    let mut reused_pairs: Vec<(Guid, Guid)> = Vec::new();
-    let mut reused_prop_defs: Vec<(Guid, Guid)> = Vec::new();
-    let mut copied_pairs: Vec<(Guid, Guid)> = Vec::new();
-    let mut skip_subtrees: HashSet<Guid> = HashSet::new();
-    let mut internal_nodes_to_copy = Vec::new();
-
-    for (dep_root, reused) in dep_roots.into_iter().zip(reused_by_dep) {
-        if let Some(mapping) = reused {
-            reused_pairs.extend(mapping.nodes);
-            reused_prop_defs.extend(mapping.prop_defs);
-            collect_subtree_set(&src_doc, dep_root, &mut skip_subtrees);
-            continue;
-        }
-        let mut sub = Vec::new();
-        collect_subtree_preorder(&src_doc, dep_root, &mut HashSet::new(), &mut sub);
-        for sid in sub {
-            let new_id = alloc.next_guid();
-            copied_pairs.push((sid, new_id));
-            internal_nodes_to_copy.push((sid, sid == dep_root));
         }
     }
 
@@ -855,6 +1054,36 @@ fn paste_kiwi_into_with(
         }
     }
 
+    let reused_by_dep = select_reused_dependencies(
+        &src_doc,
+        target_doc,
+        &dep_roots,
+        &src_scene_roots,
+        &existing_by_key,
+    );
+
+    let mut reused_pairs: Vec<(Guid, Guid)> = Vec::new();
+    let mut reused_prop_defs: Vec<(Guid, Guid)> = Vec::new();
+    let mut copied_pairs: Vec<(Guid, Guid)> = Vec::new();
+    let mut skip_subtrees: HashSet<Guid> = HashSet::new();
+    let mut internal_nodes_to_copy = Vec::new();
+
+    for (dep_root, reused) in dep_roots.into_iter().zip(reused_by_dep) {
+        if let Some(mapping) = reused {
+            reused_pairs.extend(mapping.nodes);
+            reused_prop_defs.extend(mapping.prop_defs);
+            collect_subtree_set(&src_doc, dep_root, &mut skip_subtrees);
+            continue;
+        }
+        let mut sub = Vec::new();
+        collect_subtree_preorder(&src_doc, dep_root, &mut HashSet::new(), &mut sub);
+        for sid in sub {
+            let new_id = alloc.next_guid();
+            copied_pairs.push((sid, new_id));
+            internal_nodes_to_copy.push((sid, sid == dep_root));
+        }
+    }
+
     let mut scene_nodes_to_copy = Vec::new();
     for &sroot in &src_scene_roots {
         if skip_subtrees.contains(&sroot) {
@@ -869,14 +1098,49 @@ fn paste_kiwi_into_with(
         }
     }
 
-    let remap = build_guid_remap(
-        &src_doc,
+    let mut nodes = HashMap::with_capacity(reused_pairs.len() + copied_pairs.len());
+    let mut reused_nodes = HashSet::with_capacity(reused_pairs.len());
+    for &(s_id, d_id) in &reused_pairs {
+        nodes.insert(s_id, d_id);
+        reused_nodes.insert(s_id);
+    }
+    for &(s_id, new_id) in &copied_pairs {
+        nodes.insert(s_id, new_id);
+    }
+    let mut prop_defs =
+        alloc_copied_prop_defs(&src_doc, copied_pairs.iter().map(|&(s, _)| s), alloc);
+    for &(s_def, d_def) in &reused_prop_defs {
+        prop_defs.entry(s_def).or_insert(d_def);
+    }
+
+    let src_defs = internal_nodes_to_copy
+        .iter()
+        .chain(scene_nodes_to_copy.iter())
+        .any(|&(id, _)| src_doc.node(id).is_some_and(|n| n.kind == "INSTANCE"))
+        .then(|| Arc::new(definitions(&src_doc)));
+
+    // If pasting into an existing `SYMBOL`, drop explicit `overrideKey` on pasted scene nodes
+    // outside any pasted nested `SYMBOL` so the enclosing master never ends up with duplicate
+    // `overrideKey`s (mirroring `duplicate_subtree_in_doc`).
+    let inside_external_symbol = has_ancestor_kind(target_doc, target_parent, "SYMBOL");
+    let mut copied_symbol_descendants = HashSet::new();
+    if inside_external_symbol {
+        for &(sid, _) in &scene_nodes_to_copy {
+            if src_doc.node(sid).is_some_and(|n| n.kind == "SYMBOL") {
+                for &child in src_doc.children(sid) {
+                    collect_subtree_set(&src_doc, child, &mut copied_symbol_descendants);
+                }
+            }
+        }
+    }
+
+    let scoped_ctx = ScopedRemapCtx {
+        src_doc: &src_doc,
         target_doc,
-        &reused_pairs,
-        &reused_prop_defs,
-        &copied_pairs,
-        alloc,
-    );
+        nodes: &nodes,
+        reused_nodes: Some(&reused_nodes),
+        prop_defs: &prop_defs,
+    };
 
     // Ensure target document has an internal canvas if we need to paste internal dependencies.
     let target_internal_canvas = if !internal_nodes_to_copy.is_empty() {
@@ -929,10 +1193,16 @@ fn paste_kiwi_into_with(
             let Some(orig) = src_doc.node(old_id) else {
                 continue;
             };
-            let new_id = remap.nodes[&old_id];
+            let new_id = nodes[&old_id];
             let mut data = orig.data.clone().into_owned();
             offset_blobs_in_val(&mut data, blob_base);
-            remap_guids_in_val(&mut data, &remap);
+            if orig.kind == "INSTANCE"
+                && let Some(defs) = src_defs.as_ref()
+            {
+                remap_copied_instance_node(&mut data, orig, &scoped_ctx, defs);
+            } else {
+                remap_val_fields(&mut data, &nodes, &prop_defs, true);
+            }
             data.set("guid", new_id.to_val());
             if is_root {
                 data.set(
@@ -963,11 +1233,23 @@ fn paste_kiwi_into_with(
         let Some(orig) = src_doc.node(old_id) else {
             continue;
         };
-        let new_id = remap.nodes[&old_id];
+        let new_id = nodes[&old_id];
         let mut data = orig.data.clone().into_owned();
         offset_blobs_in_val(&mut data, blob_base);
-        remap_guids_in_val(&mut data, &remap);
+        if orig.kind == "INSTANCE"
+            && let Some(defs) = src_defs.as_ref()
+        {
+            remap_copied_instance_node(&mut data, orig, &scoped_ctx, defs);
+        } else {
+            remap_val_fields(&mut data, &nodes, &prop_defs, true);
+        }
         data.set("guid", new_id.to_val());
+        if inside_external_symbol
+            && !copied_symbol_descendants.contains(&old_id)
+            && let Val::Obj(ref mut o) = data
+        {
+            o.remove("overrideKey");
+        }
         if is_root {
             data.set(
                 "parentIndex",
@@ -987,17 +1269,6 @@ fn paste_kiwi_into_with(
     }
 
     Ok((txn, pasted_roots))
-}
-
-/// Separate remap tables for the three distinct GUID domains in Figma nodes:
-/// - `nodes`: node-ID references (`symbolID`, `overriddenSymbolID`, `parentIndex`, styles, vars, …)
-/// - `override_keys`: override path keys inside `guidPath.guids` (`symbolOverrides` / `derivedSymbolData`)
-/// - `prop_defs`: component property definition IDs (`componentPropDefs`, bindings, assignments)
-#[derive(Debug, Default)]
-struct GuidRemap {
-    nodes: HashMap<Guid, Guid>,
-    override_keys: HashMap<Guid, Guid>,
-    prop_defs: HashMap<Guid, Guid>,
 }
 
 fn explicit_override_key(node: &Node) -> Option<Guid> {
@@ -1029,81 +1300,6 @@ fn alloc_copied_prop_defs(
         }
     }
     prop_defs
-}
-
-/// Builds domain-separated node-reference, override-path-key, and property-definition maps from
-/// reused and freshly copied `(src_id, dst_id)` pairs. Explicit `overrideKey` entries are
-/// populated before unkeyed node IDs and `src_id` fallbacks so explicit override keys are never
-/// shadowed by coincidental node IDs elsewhere in the clipboard payload.
-fn build_guid_remap(
-    src_doc: &Document,
-    target_doc: &Document,
-    reused_pairs: &[(Guid, Guid)],
-    reused_prop_defs: &[(Guid, Guid)],
-    copied_pairs: &[(Guid, Guid)],
-    alloc: &mut GuidAlloc,
-) -> GuidRemap {
-    let mut nodes = HashMap::with_capacity(reused_pairs.len() + copied_pairs.len());
-    let mut override_keys = HashMap::with_capacity(reused_pairs.len() + copied_pairs.len());
-
-    // 1. Node references and explicit `overrideKey` mappings (highest priority).
-    for &(s_id, d_id) in reused_pairs {
-        nodes.insert(s_id, d_id);
-        if let Some(k) = src_doc.node(s_id).and_then(explicit_override_key) {
-            let d_key = target_doc.node(d_id).map_or(d_id, Node::override_key);
-            override_keys.insert(k, d_key);
-        }
-    }
-    for &(s_id, new_id) in copied_pairs {
-        nodes.insert(s_id, new_id);
-        if let Some(k) = src_doc.node(s_id).and_then(explicit_override_key) {
-            // Copied nodes retain their explicit `overrideKey`, so its key identity is unchanged.
-            override_keys.insert(k, k);
-        }
-    }
-
-    // 2. Unkeyed nodes whose effective `override_key()` is their own `src_id`.
-    for &(s_id, d_id) in reused_pairs {
-        if src_doc.node(s_id).and_then(explicit_override_key).is_none() {
-            let d_key = target_doc.node(d_id).map_or(d_id, Node::override_key);
-            override_keys.entry(s_id).or_insert(d_key);
-        }
-    }
-    for &(s_id, new_id) in copied_pairs {
-        if src_doc.node(s_id).and_then(explicit_override_key).is_none() {
-            override_keys.entry(s_id).or_insert(new_id);
-        }
-    }
-
-    // 3. Fallback when a source `guidPath` addressed a node by its raw `src_id` despite an
-    // explicit `overrideKey != src_id`: reused masters redirect to the destination's unique
-    // `override_key()` so override resolution succeeds, while fresh copies keep targeting the
-    // copied node's new ID.
-    for &(s_id, d_id) in reused_pairs {
-        let s_key = src_doc.node(s_id).map_or(s_id, Node::override_key);
-        if s_id != s_key {
-            let d_key = target_doc.node(d_id).map_or(d_id, Node::override_key);
-            override_keys.entry(s_id).or_insert(d_key);
-        }
-    }
-    for &(s_id, new_id) in copied_pairs {
-        let s_key = src_doc.node(s_id).map_or(s_id, Node::override_key);
-        if s_id != s_key {
-            override_keys.entry(s_id).or_insert(new_id);
-        }
-    }
-
-    let mut prop_defs =
-        alloc_copied_prop_defs(src_doc, copied_pairs.iter().map(|&(s, _)| s), alloc);
-    for &(s_def, d_def) in reused_prop_defs {
-        prop_defs.entry(s_def).or_insert(d_def);
-    }
-
-    GuidRemap {
-        nodes,
-        override_keys,
-        prop_defs,
-    }
 }
 
 struct ReusedSubtree {
@@ -1268,10 +1464,15 @@ fn map_reused_prop_defs(
         }
     }
 
-    // Verify all child bindings and `parentPropDefId` links agree with the paired definitions.
+    // Verify local child bindings and `parentPropDefId` links within this single subtree; links
+    // targeting definitions outside this subtree are verified globally in
+    // `reused_node_deps_compatible` once the full cross-dependency `prop_map` is assembled.
     for (s_ref, d_ref) in binding_hints {
-        let expected = prop_map.get(&s_ref).copied().unwrap_or(s_ref);
-        if expected != d_ref {
+        if let Some(&expected) = prop_map.get(&s_ref) {
+            if expected != d_ref {
+                return None;
+            }
+        } else if seen_dst.contains(&d_ref) {
             return None;
         }
     }
@@ -1281,7 +1482,11 @@ fn map_reused_prop_defs(
             d_def.get("parentPropDefId").and_then(Val::as_guid),
         ) {
             (Some(sp), Some(dp)) => {
-                if prop_map.get(&sp).copied().unwrap_or(sp) != dp {
+                if let Some(&expected) = prop_map.get(&sp) {
+                    if expected != dp {
+                        return None;
+                    }
+                } else if seen_dst.contains(&dp) {
                     return None;
                 }
             }
@@ -1502,22 +1707,27 @@ fn collect_guid_references_inner(val: &Val, out: &mut Vec<Guid>, is_root: bool) 
 }
 
 /// Chooses a mutually consistent reuse assignment across all internal dependencies of a pasted
-/// clipboard document. A reused master is kept only when every nested component/dependency
-/// reference inside its subtree agrees with the final dependency mapping; otherwise we try the
-/// next matching candidate or demote that dependency to a fresh import and re-check to a fixed
-/// point.
+/// clipboard document. A reused master is kept only when every nested component, property,
+/// style, variable, and collection dependency reference inside its subtree agrees with the final
+/// mapping (accounting for visible scene nodes in `src_scene_roots` that will be freshly copied);
+/// otherwise we try the next matching candidate or demote that dependency to a fresh import and
+/// re-check to a fixed point.
 fn select_reused_dependencies(
     src_doc: &Document,
     target_doc: &Document,
     dep_roots: &[Guid],
+    src_scene_roots: &[Guid],
     existing_by_key: &HashMap<(String, String), Vec<Guid>>,
 ) -> Vec<Option<ReusedSubtree>> {
-    let mut src_dep_nodes: HashSet<Guid> = HashSet::new();
-    for &dep_root in dep_roots {
-        collect_subtree_set(src_doc, dep_root, &mut src_dep_nodes);
+    // Track ALL nodes and property definitions carried by the clipboard payload (both internal
+    // dependencies AND visible scene subtrees) so a reused dependency referencing a freshly-copied
+    // visible node or prop def can never match an unmapped target GUID.
+    let mut src_payload_nodes: HashSet<Guid> = HashSet::new();
+    for &root in dep_roots.iter().chain(src_scene_roots.iter()) {
+        collect_subtree_set(src_doc, root, &mut src_payload_nodes);
     }
-    let mut src_dep_prop_defs: HashSet<Guid> = HashSet::new();
-    for &nid in &src_dep_nodes {
+    let mut src_payload_prop_defs: HashSet<Guid> = HashSet::new();
+    for &nid in &src_payload_nodes {
         let Some(node) = src_doc.node(nid) else {
             continue;
         };
@@ -1528,7 +1738,7 @@ fn select_reused_dependencies(
             .unwrap_or_default()
         {
             if let Some(def_id) = def.get("id").and_then(Val::as_guid) {
-                src_dep_prop_defs.insert(def_id);
+                src_payload_prop_defs.insert(def_id);
             }
         }
     }
@@ -1566,6 +1776,8 @@ fn select_reused_dependencies(
                      chosen: &[Option<usize>],
                      cand_lists: &[Vec<ReusedSubtree>]|
      -> Option<usize> {
+        let mut used_s_nodes: HashMap<Guid, Guid> = HashMap::new();
+        let mut used_d_nodes: HashMap<Guid, Guid> = HashMap::new();
         let mut used_s_defs: HashMap<Guid, Guid> = HashMap::new();
         let mut used_d_defs: HashMap<Guid, Guid> = HashMap::new();
         for (other, &opt_c) in chosen.iter().enumerate() {
@@ -1573,6 +1785,10 @@ fn select_reused_dependencies(
                 continue;
             }
             if let Some(c) = opt_c {
+                for &(sn, dn) in &cand_lists[other][c].nodes {
+                    used_s_nodes.insert(sn, dn);
+                    used_d_nodes.insert(dn, sn);
+                }
                 for &(sd, dd) in &cand_lists[other][c].prop_defs {
                     used_s_defs.insert(sd, dd);
                     used_d_defs.insert(dd, sd);
@@ -1582,11 +1798,15 @@ fn select_reused_dependencies(
         while cursor[idx] < cand_lists[idx].len() {
             let c = cursor[idx];
             cursor[idx] += 1;
-            let ok = cand_lists[idx][c].prop_defs.iter().all(|&(sd, dd)| {
+            let nodes_ok = cand_lists[idx][c].nodes.iter().all(|&(sn, dn)| {
+                used_s_nodes.get(&sn).is_none_or(|&prev| prev == dn)
+                    && used_d_nodes.get(&dn).is_none_or(|&prev| prev == sn)
+            });
+            let defs_ok = cand_lists[idx][c].prop_defs.iter().all(|&(sd, dd)| {
                 used_s_defs.get(&sd).is_none_or(|&prev| prev == dd)
                     && used_d_defs.get(&dd).is_none_or(|&prev| prev == sd)
             });
-            if ok {
+            if nodes_ok && defs_ok {
                 return Some(c);
             }
         }
@@ -1614,8 +1834,8 @@ fn select_reused_dependencies(
         let dep_ctx = ReuseDepCtx {
             src_doc,
             target_doc,
-            src_dep_nodes: &src_dep_nodes,
-            src_dep_prop_defs: &src_dep_prop_defs,
+            src_payload_nodes: &src_payload_nodes,
+            src_payload_prop_defs: &src_payload_prop_defs,
             src_defs: &src_defs,
             src_known_guids: &src_known_guids,
             node_map: &node_map,
@@ -1650,8 +1870,8 @@ fn select_reused_dependencies(
 struct ReuseDepCtx<'a> {
     src_doc: &'a Document,
     target_doc: &'a Document,
-    src_dep_nodes: &'a HashSet<Guid>,
-    src_dep_prop_defs: &'a HashSet<Guid>,
+    src_payload_nodes: &'a HashSet<Guid>,
+    src_payload_prop_defs: &'a HashSet<Guid>,
     src_defs: &'a OnceCell<Arc<Definitions>>,
     src_known_guids: &'a OnceCell<HashSet<Guid>>,
     node_map: &'a HashMap<Guid, Guid>,
@@ -1680,10 +1900,10 @@ impl ReuseDepCtx<'_> {
 
 fn map_dep_guid(
     g: Guid,
-    src_dep_nodes: &HashSet<Guid>,
+    src_payload_nodes: &HashSet<Guid>,
     node_map: &HashMap<Guid, Guid>,
 ) -> Option<Guid> {
-    if src_dep_nodes.contains(&g) {
+    if src_payload_nodes.contains(&g) {
         node_map.get(&g).copied()
     } else {
         Some(g)
@@ -1692,10 +1912,10 @@ fn map_dep_guid(
 
 fn map_dep_prop_def(
     id: Guid,
-    src_dep_prop_defs: &HashSet<Guid>,
+    src_payload_prop_defs: &HashSet<Guid>,
     prop_map: &HashMap<Guid, Guid>,
 ) -> Option<Guid> {
-    if src_dep_prop_defs.contains(&id) {
+    if src_payload_prop_defs.contains(&id) {
         prop_map.get(&id).copied()
     } else {
         Some(id)
@@ -1705,13 +1925,382 @@ fn map_dep_prop_def(
 fn dep_guid_matches(
     s_guid: Option<Guid>,
     d_guid: Option<Guid>,
-    src_dep_nodes: &HashSet<Guid>,
+    src_payload_nodes: &HashSet<Guid>,
     node_map: &HashMap<Guid, Guid>,
 ) -> bool {
     match (s_guid, d_guid) {
-        (Some(sg), Some(dg)) => map_dep_guid(sg, src_dep_nodes, node_map) == Some(dg),
+        (Some(sg), Some(dg)) => map_dep_guid(sg, src_payload_nodes, node_map) == Some(dg),
         (None, None) => true,
         _ => false,
+    }
+}
+
+fn ref_guid(v: &Val) -> Option<Guid> {
+    v.as_guid().or_else(|| v.get("guid").and_then(Val::as_guid))
+}
+
+fn is_style_ref_key(k: &str) -> bool {
+    k.starts_with("styleIdFor") || (k.starts_with("inherit") && k.contains("StyleID"))
+}
+
+fn collect_alias_guids(val: &Val, out: &mut Vec<Guid>) {
+    match val.view() {
+        Val::Obj(o) => {
+            if let Some(alias) = o.get("alias")
+                && let Some(g) = ref_guid(alias)
+            {
+                out.push(g);
+            }
+            for (k, v) in o.iter() {
+                if k != "alias" {
+                    collect_alias_guids(v, out);
+                }
+            }
+        }
+        Val::Arr(items) => {
+            for item in items {
+                collect_alias_guids(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn extract_paint_effect_color_vars(
+    val: &Val,
+    field: &str,
+) -> Vec<(usize, Option<usize>, Vec<Guid>)> {
+    let mut out = Vec::new();
+    for (idx, item) in val
+        .get(field)
+        .map(Val::items)
+        .unwrap_or_default()
+        .iter()
+        .enumerate()
+    {
+        if let Some(cv) = item.get("colorVar") {
+            let mut aliases = Vec::new();
+            collect_alias_guids(cv, &mut aliases);
+            if !aliases.is_empty() {
+                out.push((idx, None, aliases));
+            }
+        }
+        for (sidx, stop) in item
+            .get("stops")
+            .map(Val::items)
+            .unwrap_or_default()
+            .iter()
+            .enumerate()
+        {
+            if let Some(cv) = stop.get("colorVar") {
+                let mut aliases = Vec::new();
+                collect_alias_guids(cv, &mut aliases);
+                if !aliases.is_empty() {
+                    out.push((idx, Some(sidx), aliases));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn extract_var_consumption_aliases(
+    val: &Val,
+    map_field: &str,
+) -> Option<HashMap<String, Vec<Guid>>> {
+    let mut map = HashMap::new();
+    for entry in val
+        .path(&[map_field, "entries"])
+        .map(Val::items)
+        .unwrap_or_default()
+    {
+        let Some(vd) = entry.get("variableData") else {
+            continue;
+        };
+        if map_field == "parameterConsumptionMap" && vd.text("dataType") == Some("PROP_REF") {
+            continue;
+        }
+        let mut aliases = Vec::new();
+        collect_alias_guids(vd, &mut aliases);
+        if aliases.is_empty() {
+            continue;
+        }
+        let field = entry.text("variableField")?;
+        if map.insert(field.to_string(), aliases).is_some() {
+            return None;
+        }
+    }
+    Some(map)
+}
+
+fn extract_var_data_value_aliases(val: &Val) -> Option<HashMap<Option<Guid>, Vec<Guid>>> {
+    let mut map = HashMap::new();
+    for entry in val
+        .path(&["variableDataValues", "entries"])
+        .map(Val::items)
+        .unwrap_or_default()
+    {
+        let Some(vd) = entry.get("variableData") else {
+            continue;
+        };
+        let mut aliases = Vec::new();
+        collect_alias_guids(vd, &mut aliases);
+        if aliases.is_empty() {
+            continue;
+        }
+        let mode_id = entry.get("modeID").and_then(Val::as_guid);
+        if map.insert(mode_id, aliases).is_some() {
+            return None;
+        }
+    }
+    Some(map)
+}
+
+fn extract_var_mode_sets(val: &Val) -> Vec<(Guid, Option<Guid>)> {
+    val.path(&["variableModeBySetMap", "entries"])
+        .map(Val::items)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|e| {
+            let set_id = e.get("variableSetID").and_then(ref_guid)?;
+            Some((set_id, e.get("variableModeID").and_then(Val::as_guid)))
+        })
+        .collect()
+}
+
+fn alias_lists_compatible(ctx: &ReuseDepCtx<'_>, s_aliases: &[Guid], d_aliases: &[Guid]) -> bool {
+    s_aliases.len() == d_aliases.len()
+        && s_aliases.iter().zip(d_aliases).all(|(&sg, &dg)| {
+            dep_guid_matches(Some(sg), Some(dg), ctx.src_payload_nodes, ctx.node_map)
+        })
+}
+
+fn val_has_style_or_var_dep_ref(val: &Val) -> bool {
+    let Val::Obj(o) = val.view() else {
+        return false;
+    };
+    if o.iter()
+        .any(|(k, v)| is_style_ref_key(k) && ref_guid(v).is_some())
+    {
+        return true;
+    }
+    if o.get("variableSetID").and_then(ref_guid).is_some() {
+        return true;
+    }
+    for field in ["fillPaints", "strokePaints", "effects"] {
+        if !extract_paint_effect_color_vars(val, field).is_empty() {
+            return true;
+        }
+    }
+    for map_field in ["variableConsumptionMap", "parameterConsumptionMap"] {
+        if extract_var_consumption_aliases(val, map_field).is_none_or(|m| !m.is_empty()) {
+            return true;
+        }
+    }
+    if !extract_var_mode_sets(val).is_empty() {
+        return true;
+    }
+    if extract_var_data_value_aliases(val).is_none_or(|m| !m.is_empty()) {
+        return true;
+    }
+    val.path(&["textData", "styleOverrideTable"])
+        .map(Val::items)
+        .unwrap_or_default()
+        .iter()
+        .any(val_has_style_or_var_dep_ref)
+}
+
+fn reused_style_var_deps_compatible(ctx: &ReuseDepCtx<'_>, s_val: &Val, d_val: &Val) -> bool {
+    let (Val::Obj(s_obj), Val::Obj(d_obj)) = (s_val.view(), d_val.view()) else {
+        return true;
+    };
+
+    // 1. Direct style references (`styleIdFor*`, `inherit*StyleID*`).
+    for (k, sv) in s_obj.iter() {
+        if !is_style_ref_key(k) {
+            continue;
+        }
+        let sg = ref_guid(sv);
+        let dg = d_obj.get(k).and_then(ref_guid);
+        if !dep_guid_matches(sg, dg, ctx.src_payload_nodes, ctx.node_map) {
+            return false;
+        }
+    }
+    for (k, dv) in d_obj.iter() {
+        if is_style_ref_key(k)
+            && ref_guid(dv).is_some()
+            && s_obj.get(k).and_then(ref_guid).is_none()
+        {
+            return false;
+        }
+    }
+
+    // 2. Paint/effect/gradient-stop `colorVar` aliases.
+    for field in ["fillPaints", "strokePaints", "effects"] {
+        let s_cv = extract_paint_effect_color_vars(s_val, field);
+        let d_cv = extract_paint_effect_color_vars(d_val, field);
+        if s_cv.len() != d_cv.len() {
+            return false;
+        }
+        for ((si, sstop, sa), (di, dstop, da)) in s_cv.iter().zip(&d_cv) {
+            if si != di || sstop != dstop || !alias_lists_compatible(ctx, sa, da) {
+                return false;
+            }
+        }
+    }
+
+    // 3. `variableConsumptionMap` and non-`PROP_REF` `parameterConsumptionMap` aliases.
+    for map_field in ["variableConsumptionMap", "parameterConsumptionMap"] {
+        let (Some(s_map), Some(d_map)) = (
+            extract_var_consumption_aliases(s_val, map_field),
+            extract_var_consumption_aliases(d_val, map_field),
+        ) else {
+            return false;
+        };
+        if s_map.len() != d_map.len() {
+            return false;
+        }
+        for (field, sa) in &s_map {
+            let Some(da) = d_map.get(field) else {
+                return false;
+            };
+            if !alias_lists_compatible(ctx, sa, da) {
+                return false;
+            }
+        }
+    }
+
+    // 4. `variableModeBySetMap` collection references.
+    let s_modes = extract_var_mode_sets(s_val);
+    let d_modes = extract_var_mode_sets(d_val);
+    if s_modes.len() != d_modes.len() {
+        return false;
+    }
+    if !s_modes.is_empty() {
+        let mut used_d = vec![false; d_modes.len()];
+        for &(s_set, s_mode) in &s_modes {
+            let Some(expected_d_set) = map_dep_guid(s_set, ctx.src_payload_nodes, ctx.node_map)
+            else {
+                return false;
+            };
+            let Some(idx) = d_modes
+                .iter()
+                .enumerate()
+                .position(|(i, &(d_set, d_mode))| {
+                    !used_d[i] && d_set == expected_d_set && d_mode == s_mode
+                })
+            else {
+                return false;
+            };
+            used_d[idx] = true;
+        }
+    }
+
+    // 5. `VARIABLE` collection ownership (`variableSetID`) and `variableDataValues` aliases.
+    if !dep_guid_matches(
+        s_obj.get("variableSetID").and_then(ref_guid),
+        d_obj.get("variableSetID").and_then(ref_guid),
+        ctx.src_payload_nodes,
+        ctx.node_map,
+    ) {
+        return false;
+    }
+    let (Some(s_vd), Some(d_vd)) = (
+        extract_var_data_value_aliases(s_val),
+        extract_var_data_value_aliases(d_val),
+    ) else {
+        return false;
+    };
+    if s_vd.len() != d_vd.len() {
+        return false;
+    }
+    for (mode_id, sa) in &s_vd {
+        let Some(da) = d_vd.get(mode_id) else {
+            return false;
+        };
+        if !alias_lists_compatible(ctx, sa, da) {
+            return false;
+        }
+    }
+
+    // 6. Per-run text style/variable references in `textData.styleOverrideTable`.
+    fn extract_style_table(val: &Val) -> Option<HashMap<u32, &Val>> {
+        let mut map = HashMap::new();
+        for entry in val
+            .path(&["textData", "styleOverrideTable"])
+            .map(Val::items)
+            .unwrap_or_default()
+        {
+            if !val_has_style_or_var_dep_ref(entry) {
+                continue;
+            }
+            let sid = entry.get("styleID").and_then(Val::as_u32)?;
+            if map.insert(sid, entry).is_some() {
+                return None;
+            }
+        }
+        Some(map)
+    }
+    let (Some(s_tbl), Some(d_tbl)) = (extract_style_table(s_val), extract_style_table(d_val))
+    else {
+        return false;
+    };
+    if s_tbl.len() != d_tbl.len() {
+        return false;
+    }
+    for (sid, s_entry) in s_tbl {
+        let Some(&d_entry) = d_tbl.get(&sid) else {
+            return false;
+        };
+        if !reused_style_var_deps_compatible(ctx, s_entry, d_entry) {
+            return false;
+        }
+    }
+
+    true
+}
+
+/// Conservatively checks that no other node-domain GUID inside `s_val` points to a payload node
+/// that is being freshly copied (i.e., in `src_payload_nodes` but absent from `node_map`).
+fn all_payload_node_refs_reused(ctx: &ReuseDepCtx<'_>, val: &Val, is_root: bool) -> bool {
+    match val.view() {
+        Val::Guid(g) => !ctx.src_payload_nodes.contains(g) || ctx.node_map.contains_key(g),
+        Val::Obj(o) => {
+            if let Some(g) = val.as_guid() {
+                return !ctx.src_payload_nodes.contains(&g) || ctx.node_map.contains_key(&g);
+            }
+            for (k, v) in o.iter() {
+                if (is_root && k == "guid")
+                    || matches!(
+                        k,
+                        "parentIndex"
+                            | "overrideKey"
+                            | "guidPath"
+                            | "symbolOverrides"
+                            | "derivedSymbolData"
+                            | "componentPropDefs"
+                            | "componentPropRefs"
+                            | "componentPropAssignments"
+                            | "propRefValue"
+                            | "propDefId"
+                            | "modeID"
+                            | "variableModeID"
+                            | "variableSetDefaultModeID"
+                            | "variableSetModes"
+                    )
+                {
+                    continue;
+                }
+                if !all_payload_node_refs_reused(ctx, v, false) {
+                    return false;
+                }
+            }
+            true
+        }
+        Val::Arr(items) => items
+            .iter()
+            .all(|item| all_payload_node_refs_reused(ctx, item, false)),
+        _ => true,
     }
 }
 
@@ -1746,7 +2335,26 @@ fn reused_node_deps_compatible(ctx: &ReuseDepCtx<'_>, s_id: Guid, d_id: Guid) ->
         return false;
     }
 
-    // Check `componentPropDefs` swap defaults (paired by `prop_map`).
+    // Check child property bindings against the global `src_payload_prop_defs` + `prop_map`.
+    let s_binds = bindings(&s_node.data);
+    let d_binds = bindings(&d_node.data);
+    if s_binds.len() != d_binds.len() {
+        return false;
+    }
+    for (field, s_ref) in s_binds {
+        let Some(d_ref) = d_binds
+            .iter()
+            .find_map(|&(df, dr)| (df == field).then_some(dr))
+        else {
+            return false;
+        };
+        if map_dep_prop_def(s_ref, ctx.src_payload_prop_defs, ctx.prop_map) != Some(d_ref) {
+            return false;
+        }
+    }
+
+    // Check `componentPropDefs` swap defaults and `parentPropDefId` links (paired by global
+    // `prop_map` so cross-dependency or visible-scene owners cannot bypass verification).
     let mut d_defs: HashMap<Guid, &Val> = HashMap::new();
     for d_def in d_node
         .data
@@ -1767,15 +2375,27 @@ fn reused_node_deps_compatible(ctx: &ReuseDepCtx<'_>, s_id: Guid, d_id: Guid) ->
         let Some(sid) = s_def.get("id").and_then(Val::as_guid) else {
             continue;
         };
-        let Some(did) = map_dep_prop_def(sid, ctx.src_dep_prop_defs, ctx.prop_map) else {
+        let Some(did) = map_dep_prop_def(sid, ctx.src_payload_prop_defs, ctx.prop_map) else {
             return false;
         };
         let Some(&d_def) = d_defs.get(&did) else {
             return false;
         };
+        match (
+            s_def.get("parentPropDefId").and_then(Val::as_guid),
+            d_def.get("parentPropDefId").and_then(Val::as_guid),
+        ) {
+            (Some(sp), Some(dp)) => {
+                if map_dep_prop_def(sp, ctx.src_payload_prop_defs, ctx.prop_map) != Some(dp) {
+                    return false;
+                }
+            }
+            (None, None) => {}
+            _ => return false,
+        }
         let s_sym = property_value(s_def, "initialValue").and_then(|v| v.as_guid());
         let d_sym = property_value(d_def, "initialValue").and_then(|v| v.as_guid());
-        if !dep_guid_matches(s_sym, d_sym, ctx.src_dep_nodes, ctx.node_map) {
+        if !dep_guid_matches(s_sym, d_sym, ctx.src_payload_nodes, ctx.node_map) {
             return false;
         }
     }
@@ -1802,24 +2422,28 @@ fn reused_node_deps_compatible(ctx: &ReuseDepCtx<'_>, s_id: Guid, d_id: Guid) ->
         .map(Val::items)
         .unwrap_or_default();
 
-    let s_ovs_has_swaps = s_ovs.iter().any(|v| val_has_swap_ref(v, 0));
-    let d_ovs_has_swaps = d_ovs.iter().any(|v| val_has_swap_ref(v, 0));
-    let s_der_has_swaps = s_der.iter().any(|v| val_has_swap_ref(v, 0));
-    let d_der_has_swaps = d_der.iter().any(|v| val_has_swap_ref(v, 0));
-    if !(s_ovs_has_swaps || d_ovs_has_swaps || s_der_has_swaps || d_der_has_swaps) {
+    let s_ovs_has_deps = s_ovs.iter().any(|v| val_has_dep_ref(v, 0));
+    let d_ovs_has_deps = d_ovs.iter().any(|v| val_has_dep_ref(v, 0));
+    let s_der_has_deps = s_der.iter().any(|v| val_has_dep_ref(v, 0));
+    let d_der_has_deps = d_der.iter().any(|v| val_has_dep_ref(v, 0));
+    if !(s_ovs_has_deps || d_ovs_has_deps || s_der_has_deps || d_der_has_deps) {
         return true;
     }
-    if s_ovs_has_swaps != d_ovs_has_swaps || s_der_has_swaps != d_der_has_swaps {
+    if s_ovs_has_deps != d_ovs_has_deps || s_der_has_deps != d_der_has_deps {
         return false;
     }
 
     let mut overrides = Overrides::new(ctx.defs().clone());
-    if let Some(enc) = enclosing_symbol_ancestor(ctx.src_doc, s_node.id) {
+    let resolved_s = if let Some(enc) = enclosing_symbol_ancestor(ctx.src_doc, s_node.id) {
         // Push enclosing SYMBOL's `componentPropDefs` defaults so `s_node`'s effective master
-        // observes `OVERRIDDEN_SYMBOL_ID` property bindings.
+        // observes `OVERRIDDEN_SYMBOL_ID` property bindings, then leave cleanly.
         overrides.enter(enc, &Val::Obj(Obj::new()), &[]);
-    }
-    let resolved_s = overrides.resolve(ctx.src_doc, s_node, &[]).into_owned();
+        let res = overrides.resolve(ctx.src_doc, s_node, &[]).into_owned();
+        overrides.leave();
+        res
+    } else {
+        s_node.data.clone().into_owned()
+    };
     let Some(m0) = symbol_id(&resolved_s) else {
         return false;
     };
@@ -1843,12 +2467,12 @@ fn reused_node_deps_compatible(ctx: &ReuseDepCtx<'_>, s_id: Guid, d_id: Guid) ->
         scope: root_scope,
         depth: 0,
     };
-    if s_ovs_has_swaps
+    if s_ovs_has_deps
         && !reused_override_list_deps_compatible(ctx, &mut overrides, &cursor, s_ovs, d_ovs)
     {
         return false;
     }
-    if s_der_has_swaps
+    if s_der_has_deps
         && !reused_override_list_deps_compatible(ctx, &mut overrides, &cursor, s_der, d_der)
     {
         return false;
@@ -1864,7 +2488,7 @@ fn reused_val_deps_compatible(ctx: &ReuseDepCtx<'_>, s_val: &Val, d_val: &Val) -
         d_val
             .path(&["symbolData", "symbolID"])
             .and_then(Val::as_guid),
-        ctx.src_dep_nodes,
+        ctx.src_payload_nodes,
         ctx.node_map,
     ) {
         return false;
@@ -1872,10 +2496,27 @@ fn reused_val_deps_compatible(ctx: &ReuseDepCtx<'_>, s_val: &Val, d_val: &Val) -
     if !dep_guid_matches(
         s_val.get("overriddenSymbolID").and_then(Val::as_guid),
         d_val.get("overriddenSymbolID").and_then(Val::as_guid),
-        ctx.src_dep_nodes,
+        ctx.src_payload_nodes,
         ctx.node_map,
     ) {
         return false;
+    }
+    if !reused_style_var_deps_compatible(ctx, s_val, d_val) {
+        return false;
+    }
+    if !all_payload_node_refs_reused(ctx, s_val, true) {
+        return false;
+    }
+    for a in s_val
+        .get("componentPropAssignments")
+        .map(Val::items)
+        .unwrap_or_default()
+    {
+        if let Some(sid) = a.get("defID").and_then(Val::as_guid)
+            && map_dep_prop_def(sid, ctx.src_payload_prop_defs, ctx.prop_map).is_none()
+        {
+            return false;
+        }
     }
 
     let collect_swap_assigns = |val: &Val| -> HashMap<Guid, Guid> {
@@ -1903,11 +2544,11 @@ fn reused_val_deps_compatible(ctx: &ReuseDepCtx<'_>, s_val: &Val, d_val: &Val) -
     }
     let mut matched_d_assigns: HashSet<Guid> = HashSet::with_capacity(s_assigns.len());
     for (sid, s_sym) in s_assigns {
-        let Some(did) = map_dep_prop_def(sid, ctx.src_dep_prop_defs, ctx.prop_map) else {
+        let Some(did) = map_dep_prop_def(sid, ctx.src_payload_prop_defs, ctx.prop_map) else {
             return false;
         };
         let d_sym = d_assigns.get(&did).copied();
-        if !dep_guid_matches(Some(s_sym), d_sym, ctx.src_dep_nodes, ctx.node_map) {
+        if !dep_guid_matches(Some(s_sym), d_sym, ctx.src_payload_nodes, ctx.node_map) {
             return false;
         }
         matched_d_assigns.insert(did);
@@ -1915,7 +2556,7 @@ fn reused_val_deps_compatible(ctx: &ReuseDepCtx<'_>, s_val: &Val, d_val: &Val) -
     matched_d_assigns.len() == d_assigns.len()
 }
 
-fn val_has_swap_ref(v: &Val, depth: usize) -> bool {
+fn val_has_dep_ref(v: &Val, depth: usize) -> bool {
     if v.get("overriddenSymbolID").and_then(Val::as_guid).is_some()
         || v.path(&["symbolData", "symbolID"])
             .and_then(Val::as_guid)
@@ -1930,12 +2571,13 @@ fn val_has_swap_ref(v: &Val, depth: usize) -> bool {
                         .and_then(|val| val.as_guid())
                         .is_some()
             })
+        || val_has_style_or_var_dep_ref(v)
     {
         return true;
     }
     if depth >= MAX_INSTANCE_DEPTH {
-        // Conservatively treat excessively deep nested override lists as swap-bearing so we
-        // never silently skip nested swaps beyond the recursion cap.
+        // Conservatively treat excessively deep nested override lists as dep-bearing so we never
+        // silently skip nested swaps/styles/variables beyond the recursion cap.
         return v
             .path(&["symbolData", "symbolOverrides"])
             .is_some_and(|l| !l.items().is_empty())
@@ -1946,12 +2588,12 @@ fn val_has_swap_ref(v: &Val, depth: usize) -> bool {
         .map(Val::items)
         .unwrap_or_default()
         .iter()
-        .any(|ov| val_has_swap_ref(ov, depth + 1))
+        .any(|ov| val_has_dep_ref(ov, depth + 1))
         || v.get("derivedSymbolData")
             .map(Val::items)
             .unwrap_or_default()
             .iter()
-            .any(|ov| val_has_swap_ref(ov, depth + 1))
+            .any(|ov| val_has_dep_ref(ov, depth + 1))
 }
 
 fn extract_guid_path(entry: &Val) -> Option<Vec<Guid>> {
@@ -2228,13 +2870,13 @@ fn match_dest_override_entry(
                 .get("derivedSymbolData")
                 .map(Val::items)
                 .unwrap_or_default();
-            let d_has_nested_swaps = d_nested_ovs
+            let d_has_nested_deps = d_nested_ovs
                 .iter()
-                .any(|v| val_has_swap_ref(v, src.next_cursor.depth))
+                .any(|v| val_has_dep_ref(v, src.next_cursor.depth))
                 || d_nested_der
                     .iter()
-                    .any(|v| val_has_swap_ref(v, src.next_cursor.depth));
-            if src.has_nested_swaps != d_has_nested_swaps {
+                    .any(|v| val_has_dep_ref(v, src.next_cursor.depth));
+            if src.has_nested_swaps != d_has_nested_deps {
                 continue;
             }
             if src.has_nested_swaps {
@@ -2273,11 +2915,11 @@ fn reused_override_list_deps_compatible(
 ) -> bool {
     let s_refs: Vec<&Val> = s_list
         .iter()
-        .filter(|v| val_has_swap_ref(v, cursor.depth))
+        .filter(|v| val_has_dep_ref(v, cursor.depth))
         .collect();
     let d_refs: Vec<&Val> = d_list
         .iter()
-        .filter(|v| val_has_swap_ref(v, cursor.depth))
+        .filter(|v| val_has_dep_ref(v, cursor.depth))
         .collect();
     if s_refs.len() != d_refs.len() {
         return false;
@@ -2309,14 +2951,14 @@ fn reused_override_list_deps_compatible(
             .get("derivedSymbolData")
             .map(Val::items)
             .unwrap_or_default();
-        let s_has_nested_swaps = s_nested_ovs.iter().any(|v| val_has_swap_ref(v, next_depth))
-            || s_nested_der.iter().any(|v| val_has_swap_ref(v, next_depth));
-        if s_has_nested_swaps && next_depth > MAX_INSTANCE_DEPTH {
+        let s_has_nested_deps = s_nested_ovs.iter().any(|v| val_has_dep_ref(v, next_depth))
+            || s_nested_der.iter().any(|v| val_has_dep_ref(v, next_depth));
+        if s_has_nested_deps && next_depth > MAX_INSTANCE_DEPTH {
             return false;
         }
 
         let Some((expected_path, next_scope, full_prefix, entered)) =
-            resolve_override_entry_path(ctx, overrides, cursor, &s_guids, s_has_nested_swaps)
+            resolve_override_entry_path(ctx, overrides, cursor, &s_guids, s_has_nested_deps)
         else {
             return false;
         };
@@ -2325,7 +2967,7 @@ fn reused_override_list_deps_compatible(
             val: s_ov,
             nested_ovs: s_nested_ovs,
             nested_der: s_nested_der,
-            has_nested_swaps: s_has_nested_swaps,
+            has_nested_swaps: s_has_nested_deps,
             expected_path: &expected_path,
             next_cursor: OverrideCursor {
                 base: &full_prefix,
@@ -2434,38 +3076,20 @@ fn remap_single_guid(val: &mut Val, map: &HashMap<Guid, Guid>) {
     }
 }
 
-fn remap_guids_in_val(val: &mut Val, remap: &GuidRemap) {
-    remap_val_fields(
-        val,
-        &remap.nodes,
-        &remap.prop_defs,
-        Some(&remap.override_keys),
-        true,
-        false,
-    );
-}
-
-/// Remaps GUIDs inside `val` across the node, property-definition, and optional flat
-/// override-key domains. When `override_keys` is `None` (used by scoped same-document
-/// duplication), `guidPath` / `symbolOverrides` / `derivedSymbolData` are left to the scoped
-/// master-aware remapper.
+/// Remaps GUIDs inside `val` across the node and property-definition domains. `overrideKey` is
+/// preserved (or stripped at the call site when pasting/duplicating into an existing `SYMBOL`),
+/// and `guidPath` / `symbolOverrides` / `derivedSymbolData` on `INSTANCE` nodes are handled by
+/// the master-scoped remapper (`remap_copied_instance_node`).
 fn remap_val_fields(
     val: &mut Val,
     nodes: &HashMap<Guid, Guid>,
     prop_defs: &HashMap<Guid, Guid>,
-    override_keys: Option<&HashMap<Guid, Guid>>,
     remap_prop_assignments: bool,
-    in_guid_path: bool,
 ) {
     val.settle();
     match val {
         Val::Guid(g) => {
-            let map = if in_guid_path {
-                override_keys
-            } else {
-                Some(nodes)
-            };
-            if let Some(&new_g) = map.and_then(|m| m.get(g)) {
+            if let Some(&new_g) = nodes.get(g) {
                 *g = new_g;
             }
         }
@@ -2475,98 +3099,61 @@ fn remap_val_fields(
                 .zip(o.get("localID"))
                 .and_then(|(s, l)| Some(Guid(s.as_u32()?, l.as_u32()?)))
             {
-                let map = if in_guid_path {
-                    override_keys
-                } else {
-                    Some(nodes)
-                };
-                if let Some(&new_g) = map.and_then(|m| m.get(&g)) {
+                if let Some(&new_g) = nodes.get(&g) {
                     *val = new_g.to_val();
                 }
                 return;
             }
             let keys: Vec<&'static str> = o.keys().collect();
             for k in keys {
-                if !in_guid_path && k == "overrideKey" {
-                    continue;
-                }
-                if !in_guid_path && override_keys.is_none() && k == "guidPath" {
+                if k == "overrideKey" || k == "guidPath" {
                     continue;
                 }
                 let Some(fv) = o.get_mut(k) else {
                     continue;
                 };
-                if !in_guid_path {
-                    match k {
-                        "componentPropDefs" => {
-                            remap_prop_def_list(fv, nodes, prop_defs);
-                            continue;
-                        }
-                        "componentPropRefs" => {
-                            remap_prop_id_list(fv, "defID", nodes, prop_defs, true);
-                            continue;
-                        }
-                        "componentPropAssignments" => {
-                            remap_prop_id_list(
-                                fv,
-                                "defID",
-                                nodes,
-                                prop_defs,
-                                remap_prop_assignments,
-                            );
-                            continue;
-                        }
-                        "propRefValue" => {
-                            fv.settle();
-                            if let Val::Obj(po) = fv {
-                                if let Some(def_id) = po.get_mut("defId") {
-                                    remap_single_guid(def_id, prop_defs);
-                                }
-                                let pkeys: Vec<&'static str> = po.keys().collect();
-                                for pk in pkeys {
-                                    if pk != "defId"
-                                        && let Some(pfv) = po.get_mut(pk)
-                                    {
-                                        remap_val_fields(
-                                            pfv,
-                                            nodes,
-                                            prop_defs,
-                                            override_keys,
-                                            remap_prop_assignments,
-                                            false,
-                                        );
-                                    }
+                match k {
+                    "componentPropDefs" => {
+                        remap_prop_def_list(fv, nodes, prop_defs);
+                        continue;
+                    }
+                    "componentPropRefs" => {
+                        remap_prop_id_list(fv, "defID", nodes, prop_defs, true);
+                        continue;
+                    }
+                    "componentPropAssignments" => {
+                        remap_prop_id_list(fv, "defID", nodes, prop_defs, remap_prop_assignments);
+                        continue;
+                    }
+                    "propRefValue" => {
+                        fv.settle();
+                        if let Val::Obj(po) = fv {
+                            if let Some(def_id) = po.get_mut("defId") {
+                                remap_single_guid(def_id, prop_defs);
+                            }
+                            let pkeys: Vec<&'static str> = po.keys().collect();
+                            for pk in pkeys {
+                                if pk != "defId"
+                                    && let Some(pfv) = po.get_mut(pk)
+                                {
+                                    remap_val_fields(pfv, nodes, prop_defs, remap_prop_assignments);
                                 }
                             }
-                            continue;
                         }
-                        "propDefId" => {
-                            remap_single_guid(fv, prop_defs);
-                            continue;
-                        }
-                        _ => {}
+                        continue;
                     }
+                    "propDefId" => {
+                        remap_single_guid(fv, prop_defs);
+                        continue;
+                    }
+                    _ => {}
                 }
-                remap_val_fields(
-                    fv,
-                    nodes,
-                    prop_defs,
-                    override_keys,
-                    remap_prop_assignments,
-                    in_guid_path || k == "guidPath",
-                );
+                remap_val_fields(fv, nodes, prop_defs, remap_prop_assignments);
             }
         }
         Val::Arr(items) => {
             for item in items {
-                remap_val_fields(
-                    item,
-                    nodes,
-                    prop_defs,
-                    override_keys,
-                    remap_prop_assignments,
-                    in_guid_path,
-                );
+                remap_val_fields(item, nodes, prop_defs, remap_prop_assignments);
             }
         }
         _ => {}
@@ -2595,7 +3182,7 @@ fn remap_prop_def_list(
             if k == "id" || k == "parentPropDefId" {
                 remap_single_guid(fv, prop_defs);
             } else {
-                remap_val_fields(fv, nodes, prop_defs, None, true, false);
+                remap_val_fields(fv, nodes, prop_defs, true);
             }
         }
     }
@@ -2627,26 +3214,56 @@ fn remap_prop_id_list(
                     remap_single_guid(fv, prop_defs);
                 }
             } else {
-                remap_val_fields(fv, nodes, prop_defs, None, remap_id, false);
+                remap_val_fields(fv, nodes, prop_defs, remap_id);
             }
         }
     }
 }
 
-/// Per-frame copy provenance tracked alongside [`Overrides`] while walking a `guidPath` during
-/// same-document duplication. Each field records independently whether its winning value came from
-/// a node or override patch that is being copied (and thus remapped via `nodes`), so an unrelated
-/// override never reclassifies another field or property assignment.
+/// How a master `SYMBOL` in `src_doc` maps into `target_doc` during duplication or paste.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MasterFate {
+    /// Master is freshly copied into `target_doc`: explicit `overrideKey` stays verbatim while
+    /// unkeyed descendants (and raw-ID fallbacks) remap to `nodes[&child.id]`.
+    Copied,
+    /// Master is reused as an existing `target_doc` master: every matched descendant remaps to
+    /// `target_doc.node(nodes[&child.id]).override_key()`.
+    Reused,
+    /// Master is uncopied (existing master in same-doc duplication) or external (absent from
+    /// `src_doc`): override segments and property-definition IDs stay literal.
+    Unchanged,
+}
+
+impl MasterFate {
+    fn is_remapped(self) -> bool {
+        !matches!(self, Self::Unchanged)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum RemapScope {
+    /// Walking inside an in-document master (`src_doc.node(m).is_some()`).
+    InDoc(Guid, MasterFate),
+    /// Walking inside an external master absent from `src_doc`.
+    External,
+    /// Path left known master structure (unknown segment or non-instance leaf).
+    None,
+}
+
+/// Per-frame remap provenance tracked alongside [`Overrides`] while walking a `guidPath` during
+/// duplication or clipboard paste. Each field records independently whether its winning value
+/// maps into destination GUID space (from a copied node/patch or a verified reused master), so
+/// an unrelated override never reclassifies another field or property assignment.
 #[derive(Clone, Debug)]
 struct FrameProvenance {
-    symbol_overrides_copied: bool,
-    derived_symbol_data_copied: bool,
-    assignment_copied: HashMap<Guid, bool>,
+    symbol_overrides_remapped: bool,
+    derived_symbol_data_remapped: bool,
+    assignment_remapped: HashMap<Guid, bool>,
 }
 
 impl FrameProvenance {
-    fn from_node(data: &Val, copied: bool) -> Self {
-        let mut assignment_copied = HashMap::new();
+    fn from_node(data: &Val, remapped: bool) -> Self {
+        let mut assignment_remapped = HashMap::new();
         for a in data
             .get("componentPropAssignments")
             .map(Val::items)
@@ -2655,49 +3272,49 @@ impl FrameProvenance {
             if let Some(def_id) = a.get("defID").and_then(Val::as_guid)
                 && property_value(a, "value").is_some()
             {
-                assignment_copied.insert(def_id, copied);
+                assignment_remapped.insert(def_id, remapped);
             }
         }
         Self {
-            symbol_overrides_copied: copied,
-            derived_symbol_data_copied: copied,
-            assignment_copied,
+            symbol_overrides_remapped: remapped,
+            derived_symbol_data_remapped: remapped,
+            assignment_remapped,
         }
     }
 
-    fn patch_copied(frames: &[Self], owner_depth: usize, derived: bool) -> bool {
+    fn patch_remapped(frames: &[Self], owner_depth: usize, derived: bool) -> bool {
         frames.get(owner_depth).is_some_and(|fp| {
             if derived {
-                fp.derived_symbol_data_copied
+                fp.derived_symbol_data_remapped
             } else {
-                fp.symbol_overrides_copied
+                fp.symbol_overrides_remapped
             }
         })
     }
 
     /// Computes provenance for a resolved nested instance (`base` merged with `matches` in
     /// [`Val::merged`] order).
-    fn merged(base: &Val, base_copied: bool, matches: &[&Patch], frames: &[Self]) -> Self {
-        let mut out = Self::from_node(base, base_copied);
+    fn merged(base: &Val, base_remapped: bool, matches: &[&Patch], frames: &[Self]) -> Self {
+        let mut out = Self::from_node(base, base_remapped);
         for p in matches {
-            let pc = Self::patch_copied(frames, p.owner_depth, p.derived);
+            let pc = Self::patch_remapped(frames, p.owner_depth, p.derived);
             if p.data.path(&["symbolData", "symbolOverrides"]).is_some() {
-                out.symbol_overrides_copied = pc;
+                out.symbol_overrides_remapped = pc;
             }
             if p.data.get("derivedSymbolData").is_some() {
-                out.derived_symbol_data_copied = pc;
+                out.derived_symbol_data_remapped = pc;
             }
             if let Some(Val::Arr(items)) = p.data.get("componentPropAssignments").map(Val::view) {
                 for a in items {
                     if let Some(def_id) = a.get("defID").and_then(Val::as_guid) {
-                        out.assignment_copied.remove(&def_id);
+                        out.assignment_remapped.remove(&def_id);
                     }
                 }
                 for a in items {
                     if let Some(def_id) = a.get("defID").and_then(Val::as_guid)
                         && property_value(a, "value").is_some()
                     {
-                        out.assignment_copied.insert(def_id, pc);
+                        out.assignment_remapped.insert(def_id, pc);
                     }
                 }
             }
@@ -2707,13 +3324,95 @@ impl FrameProvenance {
 }
 
 struct ScopedRemapCtx<'a> {
-    doc: &'a Document,
+    src_doc: &'a Document,
+    target_doc: &'a Document,
     nodes: &'a HashMap<Guid, Guid>,
+    reused_nodes: Option<&'a HashSet<Guid>>,
     prop_defs: &'a HashMap<Guid, Guid>,
 }
 
-/// Remaps a duplicated `INSTANCE`'s fields and override lists, scoping each `guidPath` segment
-/// and nested `componentPropAssignments` entry to the master it addresses while keeping the live
+impl ScopedRemapCtx<'_> {
+    fn master_fate(&self, master_id: Guid) -> MasterFate {
+        if self.reused_nodes.is_some_and(|r| r.contains(&master_id)) {
+            MasterFate::Reused
+        } else if self.nodes.contains_key(&master_id) {
+            MasterFate::Copied
+        } else {
+            MasterFate::Unchanged
+        }
+    }
+}
+
+/// Remaps a copied `INSTANCE` node (used by both `duplicate_subtree_in_doc` and
+/// `paste_kiwi_into_with`), resolving any enclosing `SYMBOL` `OVERRIDDEN_SYMBOL_ID` default chain
+/// (with chain provenance) so nested instances inside a copied `SYMBOL` remap their own
+/// `symbolOverrides` / `derivedSymbolData` against the effective master.
+fn remap_copied_instance_node(
+    data: &mut Val,
+    orig_node: &Node,
+    ctx: &ScopedRemapCtx<'_>,
+    defs: &Arc<Definitions>,
+) {
+    let mut overrides = Overrides::new(defs.clone());
+    let (resolved_root, root_master, root_source_remapped) =
+        if let Some(enc) = enclosing_symbol_ancestor(ctx.src_doc, orig_node.id) {
+            overrides.enter(enc, &Val::Obj(Obj::new()), &[]);
+            let resolved = overrides.resolve(ctx.src_doc, orig_node, &[]).into_owned();
+            let origin = overrides.symbol_origin(orig_node, &[]);
+            overrides.leave();
+            let source_remapped = match origin {
+                Some(SymbolOrigin::Base) => true,
+                Some(SymbolOrigin::Property(PropertyOrigin::Default { chain })) => {
+                    chain.iter().all(|id| ctx.prop_defs.contains_key(id))
+                }
+                _ => false,
+            };
+            let master = symbol_id(&resolved);
+            (resolved, master, source_remapped)
+        } else {
+            (
+                orig_node.data.clone().into_owned(),
+                symbol_id(&orig_node.data),
+                true,
+            )
+        };
+
+    let root_fate = if root_source_remapped {
+        root_master.map_or(MasterFate::Unchanged, |m| ctx.master_fate(m))
+    } else {
+        MasterFate::Unchanged
+    };
+
+    let mut frame_prov = Vec::new();
+    let root_scope = if let Some(m0) = root_master {
+        if let Some(sym0) = ctx.src_doc.node(m0) {
+            overrides.enter(sym0, &resolved_root, &[]);
+            frame_prov.push(FrameProvenance::from_node(&orig_node.data, true));
+            RemapScope::InDoc(sym0.id, root_fate)
+        } else if let Some(stub) = stub_symbol_node(m0) {
+            overrides.enter(&stub, &resolved_root, &[]);
+            frame_prov.push(FrameProvenance::from_node(&orig_node.data, true));
+            RemapScope::External
+        } else {
+            RemapScope::None
+        }
+    } else {
+        RemapScope::None
+    };
+
+    remap_instance_val_scoped(
+        data,
+        ctx,
+        &mut overrides,
+        &mut frame_prov,
+        &[],
+        root_scope,
+        root_fate,
+    );
+}
+
+/// Remaps a copied `INSTANCE`'s fields and override lists, scoping each `guidPath` segment and
+/// nested `componentPropAssignments` entry to the master it addresses while keeping the live
 /// enclosing [`Overrides`] stack intact so nested override lists observe outer swaps.
 fn remap_instance_val_scoped(
     data: &mut Val,
@@ -2721,13 +3420,14 @@ fn remap_instance_val_scoped(
     overrides: &mut Overrides,
     frame_prov: &mut Vec<FrameProvenance>,
     base: &[Guid],
-    owner_master: Option<Guid>,
-    owner_dest_copied: bool,
+    owner_scope: RemapScope,
+    owner_fate: MasterFate,
 ) {
     data.settle();
     let Val::Obj(o) = data else {
         return;
     };
+    let remap_props = owner_fate.is_remapped();
     let keys: Vec<&'static str> = o.keys().collect();
     for k in keys {
         if k == "overrideKey" || k == "guidPath" {
@@ -2752,35 +3452,19 @@ fn remap_instance_val_scoped(
                                 overrides,
                                 frame_prov,
                                 base,
-                                owner_master,
-                                owner_dest_copied,
+                                owner_scope,
                             );
                         } else {
-                            remap_val_fields(
-                                sfv,
-                                ctx.nodes,
-                                ctx.prop_defs,
-                                None,
-                                owner_dest_copied,
-                                false,
-                            );
+                            remap_val_fields(sfv, ctx.nodes, ctx.prop_defs, remap_props);
                         }
                     }
                 }
             }
             "derivedSymbolData" => {
-                remap_override_list_scoped(
-                    fv,
-                    ctx,
-                    overrides,
-                    frame_prov,
-                    base,
-                    owner_master,
-                    owner_dest_copied,
-                );
+                remap_override_list_scoped(fv, ctx, overrides, frame_prov, base, owner_scope);
             }
             "componentPropAssignments" => {
-                remap_prop_id_list(fv, "defID", ctx.nodes, ctx.prop_defs, owner_dest_copied);
+                remap_prop_id_list(fv, "defID", ctx.nodes, ctx.prop_defs, remap_props);
             }
             "componentPropDefs" => {
                 remap_prop_def_list(fv, ctx.nodes, ctx.prop_defs);
@@ -2792,7 +3476,7 @@ fn remap_instance_val_scoped(
                 remap_single_guid(fv, ctx.prop_defs);
             }
             _ => {
-                remap_val_fields(fv, ctx.nodes, ctx.prop_defs, None, owner_dest_copied, false);
+                remap_val_fields(fv, ctx.nodes, ctx.prop_defs, remap_props);
             }
         }
     }
@@ -2804,8 +3488,7 @@ fn remap_override_list_scoped(
     overrides: &mut Overrides,
     frame_prov: &mut Vec<FrameProvenance>,
     base: &[Guid],
-    owner_master: Option<Guid>,
-    owner_dest_copied: bool,
+    owner_scope: RemapScope,
 ) {
     list.settle();
     let Val::Arr(items) = list else {
@@ -2821,16 +3504,8 @@ fn remap_override_list_scoped(
             .filter_map(Val::as_guid)
             .collect();
 
-        let (remapped_guids, target_master, target_dest_copied, full_prefix, entered) =
-            resolve_and_remap_guid_path(
-                ctx,
-                overrides,
-                frame_prov,
-                base,
-                owner_master,
-                owner_dest_copied,
-                &orig_guids,
-            );
+        let (remapped_guids, target_scope, target_fate, full_prefix, entered) =
+            resolve_and_remap_guid_path(ctx, overrides, frame_prov, base, owner_scope, &orig_guids);
 
         if let Some(Val::Obj(gp)) = entry.get_mut("guidPath")
             && let Some(Val::Arr(raw_guids)) = gp.get_mut("guids")
@@ -2857,8 +3532,8 @@ fn remap_override_list_scoped(
             overrides,
             frame_prov,
             &full_prefix,
-            target_master,
-            target_dest_copied,
+            target_scope,
+            target_fate,
         );
         for _ in 0..entered {
             overrides.leave();
@@ -2867,114 +3542,232 @@ fn remap_override_list_scoped(
     }
 }
 
-/// Walks `guids` segment by segment from `(owner_master, owner_dest_copied)` on the live enclosing
-/// [`Overrides`] stack and [`Overrides::symbol_origin`]. Enters each resolved nested instance onto
-/// `overrides` / `frame_prov` and returns the count of pushed frames so the caller can recurse into
-/// nested override lists under the full enclosing context and then pop them cleanly.
+/// Walks `guids` segment by segment from `owner_scope` on the live enclosing [`Overrides`] stack
+/// and [`Overrides::symbol_origin`]. Enters each resolved nested instance onto `overrides` /
+/// `frame_prov` and returns the count of pushed frames so the caller can recurse into nested
+/// override lists under the full enclosing context and then pop them cleanly.
 fn resolve_and_remap_guid_path(
     ctx: &ScopedRemapCtx<'_>,
     overrides: &mut Overrides,
     frame_prov: &mut Vec<FrameProvenance>,
     base: &[Guid],
-    owner_master: Option<Guid>,
-    owner_dest_copied: bool,
+    owner_scope: RemapScope,
     guids: &[Guid],
-) -> (Vec<Guid>, Option<Guid>, bool, Vec<Guid>, usize) {
+) -> (Vec<Guid>, RemapScope, MasterFate, Vec<Guid>, usize) {
     let mut prefix = base.to_vec();
-    let Some(m0) = owner_master else {
+    if matches!(owner_scope, RemapScope::None) {
         prefix.extend_from_slice(guids);
-        return (guids.to_vec(), None, false, prefix, 0);
-    };
-    if ctx.doc.node(m0).is_none() {
-        prefix.extend_from_slice(guids);
-        return (guids.to_vec(), None, false, prefix, 0);
+        return (
+            guids.to_vec(),
+            RemapScope::None,
+            MasterFate::Unchanged,
+            prefix,
+            0,
+        );
     }
 
-    let mut cur_master = Some(m0);
-    let mut cur_dest_copied = owner_dest_copied;
+    let mut scope = owner_scope;
     let mut remapped = Vec::with_capacity(guids.len());
-    let mut final_master = None;
-    let mut final_dest_copied = false;
+    let mut final_scope = RemapScope::None;
+    let mut final_fate = MasterFate::Unchanged;
     let mut entered = 0usize;
 
     for (idx, &k) in guids.iter().enumerate() {
-        let target_node = cur_master.and_then(|m| find_override_child(ctx.doc, m, k));
-        let new_k = if cur_dest_copied && let Some(target) = target_node {
-            if let Some(ek) = explicit_override_key(target) {
-                if k == ek {
-                    ek
+        let is_last = idx + 1 == guids.len();
+        match scope {
+            RemapScope::InDoc(cur_master, cur_fate) => {
+                let target_node = find_override_child(ctx.src_doc, cur_master, k);
+                let new_k = match (cur_fate, target_node) {
+                    (MasterFate::Copied, Some(target)) => {
+                        if let Some(ek) = explicit_override_key(target) {
+                            if k == ek {
+                                ek
+                            } else {
+                                ctx.nodes.get(&target.id).copied().unwrap_or(k)
+                            }
+                        } else {
+                            ctx.nodes.get(&target.id).copied().unwrap_or(k)
+                        }
+                    }
+                    (MasterFate::Reused, Some(target)) => ctx
+                        .nodes
+                        .get(&target.id)
+                        .and_then(|&d_id| ctx.target_doc.node(d_id))
+                        .map_or(k, Node::override_key),
+                    _ => k,
+                };
+                remapped.push(new_k);
+
+                let active_seg = if let Some(target) = target_node {
+                    let s_key = target.override_key();
+                    if k != s_key {
+                        let mut raw_try = prefix.clone();
+                        raw_try.push(k);
+                        if !overrides.matches(&raw_try).is_empty() {
+                            k
+                        } else {
+                            s_key
+                        }
+                    } else {
+                        s_key
+                    }
                 } else {
-                    ctx.nodes.get(&target.id).copied().unwrap_or(k)
+                    k
+                };
+                prefix.push(active_seg);
+
+                let Some(target) = target_node else {
+                    scope = RemapScope::None;
+                    continue;
+                };
+                if target.kind != "INSTANCE" {
+                    scope = RemapScope::None;
+                    continue;
                 }
-            } else {
-                ctx.nodes.get(&target.id).copied().unwrap_or(k)
+
+                let matches = overrides.matches(&prefix);
+                let resolved = overrides.resolve(ctx.src_doc, target, &prefix).into_owned();
+                let next_master = symbol_id(&resolved);
+
+                let source_remapped = match overrides.symbol_origin(target, &prefix) {
+                    Some(SymbolOrigin::Patch {
+                        owner_depth,
+                        derived,
+                    }) => FrameProvenance::patch_remapped(frame_prov, owner_depth, derived),
+                    Some(SymbolOrigin::Property(PropertyOrigin::Assignment { def_id })) => {
+                        frame_prov
+                            .last()
+                            .and_then(|fp| fp.assignment_remapped.get(&def_id).copied())
+                            .unwrap_or(false)
+                    }
+                    Some(SymbolOrigin::Property(PropertyOrigin::Default { chain })) => {
+                        cur_fate.is_remapped()
+                            && chain.iter().all(|id| ctx.prop_defs.contains_key(id))
+                    }
+                    Some(SymbolOrigin::Base) => cur_fate.is_remapped(),
+                    None => false,
+                };
+                let next_fate = if source_remapped {
+                    next_master.map_or(MasterFate::Unchanged, |nm| ctx.master_fate(nm))
+                } else {
+                    MasterFate::Unchanged
+                };
+                let next_prov = FrameProvenance::merged(
+                    &target.data,
+                    cur_fate.is_remapped(),
+                    &matches,
+                    frame_prov,
+                );
+
+                let next_scope = if let Some(nm) = next_master {
+                    if let Some(nsym) = ctx.src_doc.node(nm)
+                        && overrides.can_enter(nsym.id)
+                    {
+                        overrides.enter(nsym, &resolved, &prefix);
+                        frame_prov.push(next_prov);
+                        entered += 1;
+                        RemapScope::InDoc(nsym.id, next_fate)
+                    } else if ctx.src_doc.node(nm).is_none()
+                        && let Some(stub) = stub_symbol_node(nm)
+                        && overrides.can_enter(stub.id)
+                    {
+                        overrides.enter(&stub, &resolved, &prefix);
+                        frame_prov.push(next_prov);
+                        entered += 1;
+                        RemapScope::External
+                    } else {
+                        RemapScope::None
+                    }
+                } else {
+                    RemapScope::None
+                };
+
+                if is_last {
+                    final_scope = next_scope;
+                    final_fate = next_fate;
+                } else {
+                    scope = next_scope;
+                }
             }
-        } else {
-            k
-        };
-        remapped.push(new_k);
-        prefix.push(k);
+            RemapScope::External => {
+                remapped.push(k);
+                prefix.push(k);
 
-        let Some(target) = target_node else {
-            cur_master = None;
-            cur_dest_copied = false;
-            continue;
-        };
-        if target.kind != "INSTANCE" {
-            cur_master = None;
-            cur_dest_copied = false;
-            continue;
-        }
+                let matches = overrides.matches(&prefix);
+                let mut merged = Val::Obj(Obj::new());
+                for p in &matches {
+                    merged = merged.merged(&p.data);
+                }
+                let (next_master, source_remapped) = if let Some(p) = matches
+                    .iter()
+                    .rev()
+                    .find(|p| p.data.get("overriddenSymbolID").is_some())
+                {
+                    (
+                        p.data.get("overriddenSymbolID").and_then(Val::as_guid),
+                        FrameProvenance::patch_remapped(frame_prov, p.owner_depth, p.derived),
+                    )
+                } else if let Some(p) = matches
+                    .iter()
+                    .rev()
+                    .find(|p| p.data.path(&["symbolData", "symbolID"]).is_some())
+                {
+                    (
+                        p.data
+                            .path(&["symbolData", "symbolID"])
+                            .and_then(Val::as_guid),
+                        FrameProvenance::patch_remapped(frame_prov, p.owner_depth, p.derived),
+                    )
+                } else {
+                    (None, false)
+                };
 
-        let matches = overrides.matches(&prefix);
-        let resolved = overrides.resolve(ctx.doc, target, &prefix).into_owned();
-        let next_master = symbol_id(&resolved);
+                let next_fate = if source_remapped {
+                    next_master.map_or(MasterFate::Unchanged, |nm| ctx.master_fate(nm))
+                } else {
+                    MasterFate::Unchanged
+                };
+                let next_prov =
+                    FrameProvenance::merged(&Val::Obj(Obj::new()), false, &matches, frame_prov);
 
-        let source_copied = match overrides.symbol_origin(target, &prefix) {
-            Some(SymbolOrigin::Patch {
-                owner_depth,
-                derived,
-            }) => FrameProvenance::patch_copied(frame_prov, owner_depth, derived),
-            Some(SymbolOrigin::Property(PropertyOrigin::Assignment { def_id })) => frame_prov
-                .last()
-                .and_then(|fp| fp.assignment_copied.get(&def_id).copied())
-                .unwrap_or(false),
-            Some(SymbolOrigin::Property(PropertyOrigin::Default { chain })) => {
-                cur_dest_copied && chain.iter().all(|id| ctx.prop_defs.contains_key(id))
+                let next_scope = if let Some(nm) = next_master {
+                    if let Some(nsym) = ctx.src_doc.node(nm)
+                        && overrides.can_enter(nsym.id)
+                    {
+                        overrides.enter(nsym, &merged, &prefix);
+                        frame_prov.push(next_prov);
+                        entered += 1;
+                        RemapScope::InDoc(nsym.id, next_fate)
+                    } else if ctx.src_doc.node(nm).is_none()
+                        && let Some(stub) = stub_symbol_node(nm)
+                        && overrides.can_enter(stub.id)
+                    {
+                        overrides.enter(&stub, &merged, &prefix);
+                        frame_prov.push(next_prov);
+                        entered += 1;
+                        RemapScope::External
+                    } else {
+                        RemapScope::External
+                    }
+                } else {
+                    RemapScope::External
+                };
+
+                if is_last {
+                    final_scope = next_scope;
+                    final_fate = next_fate;
+                } else {
+                    scope = next_scope;
+                }
             }
-            Some(SymbolOrigin::Base) => cur_dest_copied,
-            None => false,
-        };
-        let next_dest_copied =
-            source_copied && next_master.is_some_and(|nm| ctx.nodes.contains_key(&nm));
-        let next_prov =
-            FrameProvenance::merged(&target.data, cur_dest_copied, &matches, frame_prov);
-
-        let can_enter_next = next_master
-            .and_then(|nm| ctx.doc.node(nm))
-            .filter(|nsym| overrides.can_enter(nsym.id));
-
-        if let Some(nsym) = can_enter_next {
-            overrides.enter(nsym, &resolved, &prefix);
-            frame_prov.push(next_prov);
-            entered += 1;
-            if idx + 1 < guids.len() {
-                cur_master = Some(nsym.id);
-                cur_dest_copied = next_dest_copied;
-            } else {
-                final_master = Some(nsym.id);
-                final_dest_copied = next_dest_copied;
+            RemapScope::None => {
+                remapped.push(k);
+                prefix.push(k);
             }
-        } else if idx + 1 < guids.len() {
-            cur_master = None;
-            cur_dest_copied = false;
-        } else {
-            final_master = None;
-            final_dest_copied = next_dest_copied;
         }
     }
 
-    (remapped, final_master, final_dest_copied, prefix, entered)
+    (remapped, final_scope, final_fate, prefix, entered)
 }
 
 fn shift_transform(data: &mut Val, dx: f64, dy: f64) {
@@ -3065,9 +3858,32 @@ fn extract_marker<'a>(s: &'a str, start: &str, end: &str) -> Option<&'a str> {
     Some(&rest[..j])
 }
 
-/// Extracts the raw quoted value of HTML attribute `attr` only from inside an opening tag
-/// (`<tag ... attr="..." ...>`), ignoring text content outside tags.
-fn extract_tag_attr<'a>(html: &'a str, attr: &str) -> Option<&'a str> {
+fn extract_marker_from_attrs(
+    attrs: &[&str],
+    comment_start: &str,
+    comment_end: &str,
+    bare_start: &str,
+    bare_end: &str,
+) -> Option<String> {
+    for &attr in attrs {
+        let decoded = html_escape::decode_html_entities(attr);
+        if let Some(found) = extract_marker(&decoded, comment_start, comment_end) {
+            return Some(found.to_owned());
+        }
+    }
+    for &attr in attrs {
+        let decoded = html_escape::decode_html_entities(attr);
+        if let Some(found) = extract_marker(&decoded, bare_start, bare_end) {
+            return Some(found.to_owned());
+        }
+    }
+    None
+}
+
+/// Extracts all raw values of HTML attribute `attr` from inside opening tags
+/// (`<tag ... attr="..." ...>`), ignoring text content outside tags and HTML comments.
+fn extract_tag_attrs<'a>(html: &'a str, attr: &str) -> Vec<&'a str> {
+    let mut out = Vec::new();
     let bytes = html.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
@@ -3144,9 +3960,9 @@ fn extract_tag_attr<'a>(html: &'a str, attr: &str) -> Option<&'a str> {
             if name.eq_ignore_ascii_case(attr)
                 && let Some(v) = val
             {
-                return Some(v);
+                out.push(v);
             }
         }
     }
-    None
+    out
 }
