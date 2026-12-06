@@ -5,8 +5,8 @@ use std::path::PathBuf;
 
 use figstudio_fig::census::CensusReport;
 use figstudio_fig::clipboard::{decode_clipboard_html, encode_clipboard_html, paste_kiwi_into};
-use figstudio_fig::edit::{GuidAlloc, History, Txn, fractional};
-use figstudio_fig::{Document, Obj, Val, intern};
+use figstudio_fig::edit::{EditOp, GuidAlloc, History, Txn, execute_edit_ops, fractional};
+use figstudio_fig::{Document, Guid, Node, Obj, Val, intern};
 
 fn fixture(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -217,4 +217,317 @@ fn census_scans_fixtures_without_leaking_layer_names() {
     assert!(!census.stack_modes.is_empty());
     let md = census.to_markdown();
     assert!(md.contains("Auto-Layout Stack Modes"));
+}
+
+fn synthetic_node(id: Guid, kind: &str, name: &str, parent: Option<(Guid, &str)>) -> Node {
+    let mut obj = Obj::new();
+    obj.insert("guid", id.to_val());
+    obj.insert("type", Val::Enum(intern(kind)));
+    obj.insert("name", Val::Str(name.into()));
+    obj.insert("visible", Val::Bool(true));
+    if let Some((parent_id, pos)) = parent {
+        obj.insert(
+            "parentIndex",
+            Val::Obj(Obj::from([
+                ("guid", parent_id.to_val()),
+                ("position", Val::Str(pos.into())),
+            ])),
+        );
+    }
+    Node::from_data(Val::Obj(obj)).expect("build synthetic node")
+}
+
+#[test]
+fn hierarchy_validates_edits_against_indexed_document_root_when_multiple_documents_exist() {
+    let mut doc = Document::open(fixture("structure.fig")).expect("open structure.fig");
+    let doc1 = doc.root.expect("indexed DOCUMENT root");
+    let page1 = doc.pages[0];
+    let layer = doc.children(page1)[0];
+
+    // Seed a malformed second parentless DOCUMENT (`doc2`) with its own CANVAS (`page2`) and child.
+    let doc2 = Guid(950, 1);
+    let page2 = Guid(950, 2);
+    let stray_frame = Guid(950, 3);
+    let mut nodes = doc.nodes.clone();
+    nodes.push(synthetic_node(doc2, "DOCUMENT", "Stray Document", None));
+    nodes.push(synthetic_node(
+        page2,
+        "CANVAS",
+        "Stray Page",
+        Some((doc2, "!")),
+    ));
+    nodes.push(synthetic_node(
+        stray_frame,
+        "FRAME",
+        "Stray Frame",
+        Some((page2, "!")),
+    ));
+    doc.set_nodes(nodes).expect("seed second DOCUMENT");
+
+    assert_eq!(doc.root, Some(doc1));
+    assert_eq!(doc.pages, vec![page1]);
+    assert_eq!(doc.page_of(layer), Some(page1));
+
+    let before_msg = doc.encode_message().expect("baseline encode_message");
+    let before_rev = doc.revision;
+    let before_pages = doc.pages.clone();
+    let mut history = History::new(32);
+
+    // 1. Moving a layer from `page1` onto `page2` (or under a frame on `page2`) must fail
+    // atomically so the layer cannot leave every indexed page.
+    for new_parent in [page2, stray_frame] {
+        let err = execute_edit_ops(
+            &mut doc,
+            &mut history,
+            &[EditOp::Reparent {
+                target: layer,
+                new_parent,
+                index: None,
+            }],
+            Some("Move off indexed root"),
+            None,
+            false,
+        )
+        .expect_err("reparenting onto a stray DOCUMENT's page must fail");
+        assert!(
+            err.to_string().contains("indexed DOCUMENT root"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(doc.revision, before_rev);
+        assert_eq!(doc.pages, before_pages);
+        assert_eq!(doc.node(layer).unwrap().parent, Some(page1));
+        assert_eq!(doc.page_of(layer), Some(page1));
+        assert_eq!(doc.encode_message().unwrap(), before_msg);
+    }
+
+    // 2. Creating a layer under `page2` must also fail atomically.
+    let create_under_stray_err = execute_edit_ops(
+        &mut doc,
+        &mut history,
+        &[EditOp::CreateShape {
+            id: None,
+            kind: "RECTANGLE".into(),
+            parent: page2,
+            name: Some("Off Root Rect".into()),
+            x: 0.0,
+            y: 0.0,
+            width: 40.0,
+            height: 20.0,
+            fill_hex: Some("#336699".into()),
+            corner_radius: 0.0,
+            count: None,
+            star_inner_scale: None,
+        }],
+        Some("Create under stray page"),
+        None,
+        false,
+    )
+    .expect_err("creating a layer under a stray DOCUMENT's page must fail");
+    assert!(
+        create_under_stray_err
+            .to_string()
+            .contains("indexed DOCUMENT root"),
+        "unexpected error: {create_under_stray_err}"
+    );
+    assert_eq!(doc.revision, before_rev);
+    assert_eq!(doc.encode_message().unwrap(), before_msg);
+
+    // 3. Creating a CANVAS directly under `doc2` must fail atomically.
+    let stray_canvas = Guid(950, 4);
+    let mut create_canvas_txn = Txn::new("Create stray canvas");
+    create_canvas_txn.create_node(
+        stray_canvas,
+        synthetic_node(stray_canvas, "CANVAS", "New Stray Page", Some((doc2, "~"))).data,
+    );
+    let create_canvas_err = doc
+        .apply_txn(&create_canvas_txn)
+        .expect_err("creating a CANVAS under a non-indexed DOCUMENT must fail");
+    assert!(
+        create_canvas_err
+            .to_string()
+            .contains("indexed DOCUMENT root"),
+        "unexpected error: {create_canvas_err}"
+    );
+    assert!(doc.node(stray_canvas).is_none());
+    assert_eq!(doc.revision, before_rev);
+    assert_eq!(doc.encode_message().unwrap(), before_msg);
+
+    // 4. Moving `page1` or reordering `page2` under `doc2` must fail atomically.
+    for canvas_target in [page1, page2] {
+        let err = execute_edit_ops(
+            &mut doc,
+            &mut history,
+            &[EditOp::Reparent {
+                target: canvas_target,
+                new_parent: doc2,
+                index: None,
+            }],
+            Some("Move canvas under stray DOCUMENT"),
+            None,
+            false,
+        )
+        .expect_err("reparenting a CANVAS under a non-indexed DOCUMENT must fail");
+        assert!(
+            err.to_string().contains("indexed DOCUMENT root"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(doc.revision, before_rev);
+        assert_eq!(doc.pages, before_pages);
+        assert_eq!(doc.encode_message().unwrap(), before_msg);
+    }
+
+    // 5. Editing, moving, and creating pages under `doc1` (the indexed root) must still succeed
+    // even while the untouched stray `doc2` record remains in the file.
+    let (created_rep, _) = execute_edit_ops(
+        &mut doc,
+        &mut history,
+        &[
+            EditOp::CreateShape {
+                id: None,
+                kind: "FRAME".into(),
+                parent: page1,
+                name: Some("Container".into()),
+                x: 10.0,
+                y: 10.0,
+                width: 120.0,
+                height: 80.0,
+                fill_hex: Some("#ffffff".into()),
+                corner_radius: 0.0,
+                count: None,
+                star_inner_scale: None,
+            },
+            EditOp::CreatePage {
+                id: None,
+                name: "Indexed Page 2".into(),
+            },
+        ],
+        Some("Create container and page under indexed root"),
+        None,
+        false,
+    )
+    .expect("edits under indexed DOCUMENT root must succeed");
+    let container = created_rep.created_ids[0];
+    let indexed_page2 = created_rep.created_ids[1];
+    assert_eq!(doc.pages, vec![page1, indexed_page2]);
+
+    execute_edit_ops(
+        &mut doc,
+        &mut history,
+        &[
+            EditOp::Reparent {
+                target: layer,
+                new_parent: container,
+                index: None,
+            },
+            EditOp::Rename {
+                target: layer,
+                name: "Moved Layer".into(),
+            },
+        ],
+        Some("Move and rename within page1"),
+        None,
+        false,
+    )
+    .expect("moving and editing a layer within page1 must succeed");
+    assert_eq!(doc.node(layer).unwrap().parent, Some(container));
+    assert_eq!(doc.node(layer).unwrap().name, "Moved Layer");
+    assert_eq!(doc.page_of(layer), Some(page1));
+
+    while history.undo(&mut doc).unwrap().is_some() {}
+    assert_eq!(doc.encode_message().unwrap(), before_msg);
+}
+
+#[test]
+fn hierarchy_rejects_canvas_and_layer_edits_under_parented_indexed_document() {
+    let mut doc = Document::open(fixture("structure.fig")).expect("open structure.fig");
+    let doc1 = doc.root.expect("indexed DOCUMENT root");
+    let page1 = doc.pages[0];
+    let layer = doc.children(page1)[0];
+
+    // Seed a malformed file where the first (indexed) DOCUMENT itself has a parent.
+    let wrapper = Guid(951, 1);
+    let mut nodes = doc.nodes.clone();
+    nodes.push(synthetic_node(wrapper, "FRAME", "Wrapper", None));
+    let doc1_node = nodes
+        .iter_mut()
+        .find(|n| n.id == doc1)
+        .expect("indexed DOCUMENT node");
+    doc1_node.data.set(
+        "parentIndex",
+        Val::Obj(Obj::from([
+            ("guid", wrapper.to_val()),
+            ("position", Val::Str("!".into())),
+        ])),
+    );
+    *doc1_node = Node::from_data(doc1_node.data.clone()).expect("rebuild parented DOCUMENT");
+    doc.set_nodes(nodes).expect("seed parented DOCUMENT");
+
+    assert_eq!(doc.root, Some(doc1));
+    assert_eq!(doc.node(doc1).unwrap().parent, Some(wrapper));
+
+    let before_msg = doc.encode_message().expect("baseline encode_message");
+    let before_rev = doc.revision;
+    let mut history = History::new(16);
+
+    // Creating a CANVAS under the parented indexed DOCUMENT must fail atomically.
+    let err = execute_edit_ops(
+        &mut doc,
+        &mut history,
+        &[EditOp::CreatePage {
+            id: None,
+            name: "Page Under Parented Doc".into(),
+        }],
+        Some("Create page under parented DOCUMENT"),
+        None,
+        false,
+    )
+    .expect_err("creating a CANVAS under a parented DOCUMENT must fail");
+    assert!(
+        err.to_string().contains("indexed DOCUMENT root"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(doc.revision, before_rev);
+    assert_eq!(doc.encode_message().unwrap(), before_msg);
+
+    // Reparenting an existing CANVAS under the parented indexed DOCUMENT must fail atomically.
+    let err = execute_edit_ops(
+        &mut doc,
+        &mut history,
+        &[EditOp::Reparent {
+            target: page1,
+            new_parent: doc1,
+            index: None,
+        }],
+        Some("Reorder page under parented DOCUMENT"),
+        None,
+        false,
+    )
+    .expect_err("reparenting a CANVAS under a parented DOCUMENT must fail");
+    assert!(
+        err.to_string().contains("indexed DOCUMENT root"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(doc.revision, before_rev);
+    assert_eq!(doc.encode_message().unwrap(), before_msg);
+
+    // Reparenting a layer onto `page1` (whose DOCUMENT is not parentless) must fail atomically.
+    let err = execute_edit_ops(
+        &mut doc,
+        &mut history,
+        &[EditOp::Reparent {
+            target: layer,
+            new_parent: page1,
+            index: None,
+        }],
+        Some("Reparent layer under parented DOCUMENT"),
+        None,
+        false,
+    )
+    .expect_err("reparenting a layer under a parented DOCUMENT must fail");
+    assert!(
+        err.to_string().contains("indexed DOCUMENT root"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(doc.revision, before_rev);
+    assert_eq!(doc.encode_message().unwrap(), before_msg);
 }

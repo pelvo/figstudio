@@ -740,16 +740,20 @@ fn check_page_hierarchy(
         return Ok(());
     }
     let doc_count = nodes.iter().filter(|n| n.kind == "DOCUMENT").count();
+    let indexed_root = nodes.iter().find(|n| n.kind == "DOCUMENT").map(|n| n.id);
+    let is_indexed_root =
+        |n: &Node| Some(n.id) == indexed_root && n.kind == "DOCUMENT" && n.parent.is_none();
     let mut reachable = HashSet::new();
     for &id in touched {
         let Some(&idx) = index.get(&id) else {
             continue;
         };
         let node = &nodes[idx];
-        let parent_kind = node
+        let parent = node
             .parent
             .and_then(|pid| index.get(&pid))
-            .map(|&pi| nodes[pi].kind.as_str());
+            .map(|&pi| &nodes[pi]);
+        let parent_kind = parent.map(|p| p.kind.as_str());
         match node.kind.as_str() {
             "DOCUMENT" => {
                 if node.parent.is_some() {
@@ -773,9 +777,9 @@ fn check_page_hierarchy(
                 }
             }
             "CANVAS" => {
-                if parent_kind != Some("DOCUMENT") {
+                if !parent.is_some_and(is_indexed_root) {
                     return Err(FigError::malformed(format!(
-                        "node {id}: CANVAS page must be parented directly under DOCUMENT"
+                        "node {id}: CANVAS page must be parented directly under the indexed DOCUMENT root"
                     )));
                 }
             }
@@ -813,15 +817,12 @@ fn check_page_hierarchy(
                                 parent.kind, parent.id
                             )));
                         }
-                        if ancestor.kind == "CANVAS"
-                            && parent.kind == "DOCUMENT"
-                            && parent.parent.is_none()
-                        {
+                        if ancestor.kind == "CANVAS" && is_indexed_root(parent) {
                             break;
                         }
                         if ancestor.kind == "CANVAS" || parent.kind == "DOCUMENT" {
                             return Err(FigError::malformed(format!(
-                                "node {id}: edited parent chain does not reach a page under DOCUMENT"
+                                "node {id}: edited parent chain does not reach a page under the indexed DOCUMENT root"
                             )));
                         }
                         ancestor = parent;
