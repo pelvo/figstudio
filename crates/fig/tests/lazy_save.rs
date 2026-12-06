@@ -1352,3 +1352,338 @@ fn lazy_save_rejects_deflated_entry_with_trailing_bytes_and_protects_destination
         "multi-chunk deflated payload with 1 trailing byte must fail write_lazy_archive"
     );
 }
+
+/// Decrements EOCD's (and, if present, ZIP64 EOCD's) `disk_entries` and `total_entries` by 1
+/// while keeping the central directory byte slice intact so `zip::ZipArchive` stops one entry
+/// short of the central directory's actual records.
+fn patch_eocd_total_entries_minus_one(bytes: &mut [u8]) {
+    let eocd_sig = 0x0605_4b50u32.to_le_bytes();
+    let eocd_at = (0..=bytes.len().saturating_sub(22))
+        .rev()
+        .find(|&i| {
+            bytes[i..i + 4] == eocd_sig
+                && i + 22
+                    + usize::from(u16::from_le_bytes(
+                        bytes[i + 20..i + 22].try_into().unwrap(),
+                    ))
+                    == bytes.len()
+        })
+        .expect("EOCD present");
+    let disk_entries = u16::from_le_bytes(bytes[eocd_at + 8..eocd_at + 10].try_into().unwrap());
+    let total_entries = u16::from_le_bytes(bytes[eocd_at + 10..eocd_at + 12].try_into().unwrap());
+    assert!(total_entries >= 2, "need at least 2 entries to decrement");
+    if disk_entries != u16::MAX {
+        bytes[eocd_at + 8..eocd_at + 10].copy_from_slice(&(disk_entries - 1).to_le_bytes());
+    }
+    if total_entries != u16::MAX {
+        bytes[eocd_at + 10..eocd_at + 12].copy_from_slice(&(total_entries - 1).to_le_bytes());
+    }
+    if eocd_at >= 20 && bytes[eocd_at - 20..eocd_at - 16] == 0x0706_4b50u32.to_le_bytes() {
+        let z64_off = usize::try_from(u64::from_le_bytes(
+            bytes[eocd_at - 12..eocd_at - 4].try_into().unwrap(),
+        ))
+        .unwrap();
+        assert_eq!(
+            &bytes[z64_off..z64_off + 4],
+            &0x0606_4b50u32.to_le_bytes(),
+            "ZIP64 EOCD signature"
+        );
+        let z64_disk = u64::from_le_bytes(bytes[z64_off + 24..z64_off + 32].try_into().unwrap());
+        let z64_total = u64::from_le_bytes(bytes[z64_off + 32..z64_off + 40].try_into().unwrap());
+        bytes[z64_off + 24..z64_off + 32].copy_from_slice(&(z64_disk - 1).to_le_bytes());
+        bytes[z64_off + 32..z64_off + 40].copy_from_slice(&(z64_total - 1).to_le_bytes());
+    }
+}
+
+#[test]
+fn browser_lazy_save_rejects_eocd_entry_count_below_central_directory() {
+    use figstudio_fig::archive;
+    use figstudio_fig::lazy_save::LazyArchiveMeta;
+
+    // 1. Standard (non-ZIP64) archive whose last entry is an image entry.
+    let (clean_bytes, ..) = synthetic_archive_bytes();
+    let mut truncated_eocd = clean_bytes.clone();
+    patch_eocd_total_entries_minus_one(&mut truncated_eocd);
+
+    let file_len = truncated_eocd.len() as u64;
+    let tail_len = archive::TAIL_LEN.min(file_len) as usize;
+    let tail = truncated_eocd[truncated_eocd.len() - tail_len..].to_vec();
+    let (cd_offset, cd_size) = archive::central_directory(&tail, file_len).unwrap();
+    let cd = truncated_eocd[cd_offset as usize..(cd_offset + cd_size) as usize].to_vec();
+    let cd_entries = archive::entries(&cd).unwrap();
+    let zip_count = zip::ZipArchive::new(Cursor::new(&truncated_eocd))
+        .unwrap()
+        .len();
+    assert_eq!(
+        zip_count + 1,
+        cd_entries.len(),
+        "EOCD must declare one fewer entry than the central directory records"
+    );
+
+    // Browser lazy save must reject mismatched EOCD entry counts up front rather than planning a
+    // copy that silently drops the final image entry.
+    assert!(
+        LazyArchiveMeta::from_directory(file_len, tail, cd_offset, cd).is_err(),
+        "LazyArchiveMeta::from_directory must reject EOCD total_entries < CD entry count"
+    );
+    let doc = open_browser_lazy(&truncated_eocd);
+    assert!(
+        plan_browser_lazy(&truncated_eocd, &doc).is_err(),
+        "browser lazy plan must reject EOCD total_entries < CD entry count"
+    );
+    assert!(
+        doc.write_lazy_archive(Cursor::new(&truncated_eocd), Cursor::new(Vec::new()))
+            .is_err(),
+        "desktop write_lazy_archive must also reject EOCD total_entries < CD entry count"
+    );
+
+    // 2. Genuine ZIP64 EOCD + Locator archive: matching entry count plans cleanly, while
+    //    decrementing ZIP64 EOCD total_entries by 1 is rejected by LazyArchiveMeta::from_directory.
+    let base = Document::open(fixture("structure.fig")).unwrap();
+    let canvas = base.encode_canvas().unwrap();
+    let img_data = vec![0xCDu8; 4096];
+    let img_hash = figstudio_fig::sha1::sha1_hex(&img_data);
+    let mut z = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let stored =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    z.start_file("canvas.fig", stored).unwrap();
+    z.write_all(&canvas).unwrap();
+    z.start_file(format!("images/{img_hash}"), stored).unwrap();
+    z.write_all(&img_data).unwrap();
+    let raw_zip = z.finish().unwrap().into_inner();
+
+    let build_z64 = |declared_entries: u64| -> Vec<u8> {
+        let eocd_at = raw_zip.len() - 22;
+        let cd_size = u64::from(u32::from_le_bytes(
+            raw_zip[eocd_at + 12..eocd_at + 16].try_into().unwrap(),
+        ));
+        let cd_offset = u64::from(u32::from_le_bytes(
+            raw_zip[eocd_at + 16..eocd_at + 20].try_into().unwrap(),
+        ));
+        let mut out = raw_zip[..eocd_at].to_vec();
+        let z64_off = out.len() as u64;
+        out.extend_from_slice(&0x0606_4b50u32.to_le_bytes());
+        out.extend_from_slice(&44u64.to_le_bytes());
+        out.extend_from_slice(&45u16.to_le_bytes());
+        out.extend_from_slice(&45u16.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&declared_entries.to_le_bytes());
+        out.extend_from_slice(&declared_entries.to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0x0706_4b50u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&z64_off.to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&u16::MAX.to_le_bytes());
+        out.extend_from_slice(&u16::MAX.to_le_bytes());
+        out.extend_from_slice(&u32::MAX.to_le_bytes());
+        out.extend_from_slice(&u32::MAX.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    };
+
+    let z64_clean = build_z64(2);
+    let z64_clean_doc = open_browser_lazy(&z64_clean);
+    let z64_parts = plan_browser_lazy(&z64_clean, &z64_clean_doc).expect("clean ZIP64 plans ok");
+    let z64_rebuilt = assemble_parts(&z64_clean, &z64_parts);
+    assert_eq!(
+        Document::from_bytes(&z64_rebuilt)
+            .unwrap()
+            .images
+            .get(&img_hash),
+        Some(&img_data)
+    );
+
+    let z64_truncated = build_z64(1);
+    let z64_len = z64_truncated.len() as u64;
+    let z64_tail_len = archive::TAIL_LEN.min(z64_len) as usize;
+    let z64_tail = z64_truncated[z64_truncated.len() - z64_tail_len..].to_vec();
+    let (z64_cd_off, z64_cd_size) = archive::central_directory(&z64_tail, z64_len).unwrap();
+    let z64_cd = z64_truncated[z64_cd_off as usize..(z64_cd_off + z64_cd_size) as usize].to_vec();
+    assert!(
+        LazyArchiveMeta::from_directory(z64_len, z64_tail, z64_cd_off, z64_cd).is_err(),
+        "LazyArchiveMeta::from_directory must reject ZIP64 EOCD total_entries < CD entry count"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn save_copy_checked_resolves_relative_out_path_for_symlinked_source() {
+    use std::path::Path;
+
+    let root = tempfile::tempdir().unwrap();
+    let dir_a = root.path().join("dir_a");
+    let dir_b = root.path().join("dir_b");
+    let dir_c = root.path().join("dir_c");
+    let sub_b = dir_b.join("sub");
+    std::fs::create_dir_all(&dir_a).unwrap();
+    std::fs::create_dir_all(&sub_b).unwrap();
+    std::fs::create_dir_all(&dir_c).unwrap();
+
+    let (bytes, deflated_hash, deflated_data, stored_hash, stored_data, _empty_hash) =
+        synthetic_archive_bytes();
+    let real_src = dir_b.join("real.fig");
+    std::fs::write(&real_src, &bytes).unwrap();
+    let link_src = dir_a.join("link.fig");
+    std::os::unix::fs::symlink(&real_src, &link_src).unwrap();
+
+    let canon_dir_b = std::fs::canonicalize(&dir_b).unwrap();
+    let canon_sub_b = std::fs::canonicalize(&sub_b).unwrap();
+
+    // Prepare destination traps inside dir_b:
+    // - dangling symlink destination
+    let dangling_dest = dir_b.join("dangling_dest.fig");
+    std::os::unix::fs::symlink(dir_b.join("never.fig"), &dangling_dest).unwrap();
+    // - symlink destination pointing to an existing file
+    let existing_sibling = dir_b.join("existing_sibling.fig");
+    std::fs::write(&existing_sibling, b"keep-existing-sibling").unwrap();
+    let live_dest_link = dir_b.join("live_dest_link.fig");
+    std::os::unix::fs::symlink(&existing_sibling, &live_dest_link).unwrap();
+    // - symlinked directory inside dir_b escaping to dir_c
+    let escape_dir = dir_b.join("escape_dir");
+    std::os::unix::fs::symlink(&dir_c, &escape_dir).unwrap();
+    // - hard link to real_src inside dir_b
+    let hardlink_src = dir_b.join("hardlink_src.fig");
+    std::fs::hard_link(&real_src, &hardlink_src).unwrap();
+
+    for (lazy, copy_name, nested_name) in [
+        (false, "eager_copy.fig", "sub/eager_nested.fig"),
+        (true, "lazy_copy.fig", "sub/lazy_nested.fig"),
+    ] {
+        let mut doc = if lazy {
+            Document::open_lazy(&link_src).expect("open_lazy via symlink")
+        } else {
+            Document::open(&link_src).expect("open via symlink")
+        };
+        let target = doc.children(doc.pages[0])[0];
+        let mut txn = Txn::new("rename via symlink");
+        txn.set_field(target, "name", Val::Str(format!("SymlinkCopy-{lazy}")));
+        doc.apply_txn(&txn).unwrap();
+
+        // 1. Valid sibling relative copy resolves into canonical dir_b, not dir_a.
+        let saved = doc
+            .save_copy_checked(Some(&link_src), Path::new(copy_name), false, true)
+            .unwrap_or_else(|e| panic!("lazy={lazy}: relative sibling copy must succeed: {e}"));
+        assert_eq!(saved, canon_dir_b.join(copy_name));
+        assert!(
+            !dir_a.join(copy_name).exists(),
+            "lazy={lazy}: copy must land in canonical target dir_b, not symlink dir_a"
+        );
+        let reopened = Document::open(&saved).expect("reopen saved copy");
+        assert_eq!(
+            reopened.node(target).unwrap().name,
+            format!("SymlinkCopy-{lazy}")
+        );
+        assert_eq!(reopened.images.get(&deflated_hash), Some(&deflated_data));
+        assert_eq!(reopened.images.get(&stored_hash), Some(&stored_data));
+
+        // 2. Valid nested relative copy inside dir_b/sub succeeds.
+        let nested = doc
+            .save_copy_checked(Some(&link_src), Path::new(nested_name), false, true)
+            .unwrap_or_else(|e| panic!("lazy={lazy}: nested relative copy must succeed: {e}"));
+        assert_eq!(
+            nested,
+            canon_sub_b.join(Path::new(nested_name).file_name().unwrap())
+        );
+        assert!(Document::open(&nested).is_ok());
+
+        // 3. Path traversal is still refused.
+        assert!(
+            doc.save_copy_checked(Some(&link_src), Path::new("../escape.fig"), false, true)
+                .is_err(),
+            "lazy={lazy}: '..' traversal must be rejected"
+        );
+        // 4. Non-.fig extension is still refused.
+        assert!(
+            doc.save_copy_checked(Some(&link_src), Path::new("bad.txt"), false, true)
+                .is_err(),
+            "lazy={lazy}: non-.fig extension must be rejected"
+        );
+        // 5. Symlink destinations inside dir_b (dangling or live) are still refused.
+        assert!(
+            doc.save_copy_checked(Some(&link_src), Path::new("dangling_dest.fig"), true, true)
+                .is_err(),
+            "lazy={lazy}: dangling symlink destination must be rejected"
+        );
+        assert!(!dir_b.join("never.fig").exists());
+        assert!(
+            doc.save_copy_checked(Some(&link_src), Path::new("live_dest_link.fig"), true, true)
+                .is_err(),
+            "lazy={lazy}: live symlink destination must be rejected"
+        );
+        assert_eq!(
+            std::fs::read(&existing_sibling).unwrap(),
+            b"keep-existing-sibling"
+        );
+        // 6. Symlinked subdirectory escaping dir_b is still refused.
+        assert!(
+            doc.save_copy_checked(
+                Some(&link_src),
+                Path::new("escape_dir/out.fig"),
+                false,
+                true
+            )
+            .is_err(),
+            "lazy={lazy}: symlinked subdir escaping confinement must be rejected"
+        );
+        assert!(!dir_c.join("out.fig").exists());
+        // 7. Absolute path in dir_a (outside canonical dir_b) is still refused when confined.
+        let outside_abs = dir_a.join("outside.fig");
+        assert!(
+            doc.save_copy_checked(Some(&link_src), &outside_abs, false, true)
+                .is_err(),
+            "lazy={lazy}: absolute path in dir_a outside dir_b confinement must be rejected"
+        );
+        assert!(!outside_abs.exists());
+        // 8. Overwriting real.fig via relative name or hard link is still refused even with overwrite=true.
+        for overwrite in [false, true] {
+            assert!(
+                doc.save_copy_checked(Some(&link_src), Path::new("real.fig"), overwrite, true)
+                    .is_err(),
+                "lazy={lazy} overwrite={overwrite}: must refuse to overwrite real source"
+            );
+            assert!(
+                doc.save_copy_checked(
+                    Some(&link_src),
+                    Path::new("hardlink_src.fig"),
+                    overwrite,
+                    true,
+                )
+                .is_err(),
+                "lazy={lazy} overwrite={overwrite}: must refuse to overwrite hard link to real source"
+            );
+        }
+        // 9. Refusing to clobber existing sibling when overwrite=false.
+        assert!(
+            doc.save_copy_checked(
+                Some(&link_src),
+                Path::new("existing_sibling.fig"),
+                false,
+                true,
+            )
+            .is_err(),
+            "lazy={lazy}: overwrite=false must refuse existing sibling"
+        );
+    }
+
+    assert_eq!(
+        std::fs::read(&real_src).unwrap(),
+        bytes,
+        "original source file must remain untouched"
+    );
+    for dir in [&dir_a, &dir_b, &sub_b, &dir_c] {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.ends_with(".saving"),
+                "temp file left behind in {}: {name}",
+                dir.display()
+            );
+        }
+    }
+}

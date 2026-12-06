@@ -330,9 +330,10 @@ impl Document {
     /// Writes a `.fig` copy to `raw_dst` with path-safety checks:
     /// - rejects any `..` (`ParentDir`) traversal component,
     /// - requires a `.fig` extension,
-    /// - resolves relative paths against `source_path`'s parent directory when available,
-    /// - optionally confines the canonical destination directory inside `source_path`'s directory
-    ///   (and fails when there is no source file on disk to confine to),
+    /// - resolves relative paths against the canonical source file's parent directory when
+    ///   `source_path` exists on disk (falling back to `source_path`'s parent directory otherwise),
+    /// - optionally confines the canonical destination directory inside the canonical source
+    ///   file's directory (and fails when there is no source file on disk to confine to),
     /// - unconditionally refuses to overwrite `source_path` (even when `overwrite` is `true`),
     ///   comparing file identity so a differently cased name on a case-insensitive disk is caught,
     /// - refuses to replace an existing file unless `overwrite` is `true`. The final no-overwrite
@@ -369,8 +370,27 @@ impl Document {
             .file_name()
             .ok_or_else(|| FigError::malformed("save_copy outPath has no file name"))?;
 
-        let src_dir = source_path
+        let existing_source = source_path.filter(|p| p.exists());
+        if confine_to_source_dir && existing_source.is_none() {
+            return Err(FigError::malformed(
+                "save_copy needs the source .fig on disk to keep outPath inside its folder",
+            ));
+        }
+        let canon_src = match existing_source {
+            Some(sp) => Some(
+                std::fs::canonicalize(sp)
+                    .map_err(|e| FigError::io(format!("source file {}", sp.display()), e))?,
+            ),
+            None => None,
+        };
+
+        // Resolve relative `raw_dst` against the canonical source parent when the source exists
+        // on disk so a symlinked `source_path` (`/dir_a/link.fig -> /dir_b/real.fig`) resolves
+        // sibling copies into `/dir_b` consistently with confinement against `canon_src.parent()`.
+        let src_dir = canon_src
+            .as_deref()
             .and_then(|p| p.parent())
+            .or_else(|| source_path.and_then(|p| p.parent()))
             .filter(|d| !d.as_os_str().is_empty());
         let resolved = if raw_dst.is_relative() {
             match src_dir {
@@ -388,57 +408,55 @@ impl Document {
         let canon_dst_parent = std::fs::canonicalize(dst_parent).map_err(|e| {
             FigError::io(format!("destination directory {}", dst_parent.display()), e)
         })?;
-
-        let existing_source = source_path.filter(|p| p.exists());
-        if confine_to_source_dir && existing_source.is_none() {
-            return Err(FigError::malformed(
-                "save_copy needs the source .fig on disk to keep outPath inside its folder",
-            ));
-        }
-        if let Some(sp) = existing_source {
-            let canon_src = std::fs::canonicalize(sp)
-                .map_err(|e| FigError::io(format!("source file {}", sp.display()), e))?;
-            if confine_to_source_dir
-                && let Some(canon_src_dir) = canon_src.parent()
-                && !canon_dst_parent.starts_with(canon_src_dir)
-            {
-                return Err(FigError::malformed(format!(
-                    "save_copy outPath must stay inside {}",
-                    canon_src_dir.display()
-                )));
-            }
-            let target_in_canon_dir = canon_dst_parent.join(file_name);
-            if target_in_canon_dir == canon_src
-                || same_file::is_same_file(sp, &resolved).unwrap_or(false)
-            {
-                return Err(FigError::malformed(
-                    "save_copy refuses to overwrite the original source file",
-                ));
-            }
-            if let Ok(canon_existing) = std::fs::canonicalize(&resolved)
-                && canon_existing == canon_src
-            {
-                return Err(FigError::malformed(
-                    "save_copy refuses to overwrite the original source file",
-                ));
-            }
-        }
-
-        if let Ok(meta) = std::fs::symlink_metadata(&resolved) {
-            if meta.file_type().is_symlink() {
-                return Err(FigError::malformed(
-                    "save_copy refuses to write through a symlink destination",
-                ));
-            }
-            if !overwrite {
-                return Err(FigError::malformed(format!(
-                    "{} already exists; pass overwrite: true to replace it",
-                    resolved.display()
-                )));
-            }
-        }
-
         let final_dst = canon_dst_parent.join(file_name);
+
+        if let (Some(sp), Some(canon_src)) = (existing_source, canon_src.as_deref()) {
+            if confine_to_source_dir {
+                let Some(canon_src_dir) = canon_src.parent() else {
+                    return Err(FigError::malformed(
+                        "save_copy cannot confine outPath without a source directory",
+                    ));
+                };
+                if !canon_dst_parent.starts_with(canon_src_dir) {
+                    return Err(FigError::malformed(format!(
+                        "save_copy outPath must stay inside {}",
+                        canon_src_dir.display()
+                    )));
+                }
+            }
+            if final_dst == canon_src
+                || same_file::is_same_file(sp, &resolved).unwrap_or(false)
+                || same_file::is_same_file(sp, &final_dst).unwrap_or(false)
+            {
+                return Err(FigError::malformed(
+                    "save_copy refuses to overwrite the original source file",
+                ));
+            }
+            if std::fs::canonicalize(&resolved).is_ok_and(|c| c == canon_src)
+                || std::fs::canonicalize(&final_dst).is_ok_and(|c| c == canon_src)
+            {
+                return Err(FigError::malformed(
+                    "save_copy refuses to overwrite the original source file",
+                ));
+            }
+        }
+
+        for candidate in [&resolved, &final_dst] {
+            if let Ok(meta) = std::fs::symlink_metadata(candidate) {
+                if meta.file_type().is_symlink() {
+                    return Err(FigError::malformed(
+                        "save_copy refuses to write through a symlink destination",
+                    ));
+                }
+                if !overwrite {
+                    return Err(FigError::malformed(format!(
+                        "{} already exists; pass overwrite: true to replace it",
+                        candidate.display()
+                    )));
+                }
+            }
+        }
+
         self.write_archive_to_temp_and_commit(source_path, &final_dst, overwrite)?;
         Ok(final_dst)
     }
@@ -586,15 +604,25 @@ pub fn write_bytes_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<(), Fi
     result
 }
 
-/// Streams every entry of a staged ZIP `.fig` file through a fixed buffer before publication so
-/// corrupt payloads, CRC mismatches, duplicate entry names, or missing `canvas.fig` never reach
-/// the destination path.
+/// Streams every raw entry of a staged ZIP `.fig` file through
+/// [`crate::lazy_save::EntryVerifier`] in constant memory before publication so corrupt payloads,
+/// trailing bytes after deflate end-of-stream, incomplete deflate streams, EOCD/central-directory
+/// mismatches, CRC mismatches, duplicate entry names, or missing `canvas.fig` never reach the
+/// destination path.
 fn verify_staged_zip(path: &std::path::Path) -> Result<(), FigError> {
     let io = |e: std::io::Error| FigError::io("cannot verify staged archive", e);
     let zip_err =
         |e: zip::result::ZipError| FigError::archive("staged archive failed verification", e);
-    let file = std::fs::File::open(path).map_err(io)?;
+    let mut file = std::fs::File::open(path).map_err(io)?;
+    let len = file.metadata().map_err(io)?.len();
+    let (cd_entries, _) = crate::archive::read_entries_with_fingerprint(&mut file, len)?;
+    std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(0)).map_err(io)?;
     let mut archive = zip::ZipArchive::new(std::io::BufReader::new(file)).map_err(zip_err)?;
+    if archive.offset() != 0 || archive.len() != cd_entries.len() {
+        return Err(FigError::malformed(
+            "staged archive layout does not match central directory",
+        ));
+    }
     if archive.has_duplicate_names() {
         return Err(FigError::malformed(
             "staged archive contains duplicate entry names",
@@ -602,37 +630,53 @@ fn verify_staged_zip(path: &std::path::Path) -> Result<(), FigError> {
     }
     let mut saw_canvas = false;
     let mut buf = [0u8; 64 * 1024];
-    for i in 0..archive.len() {
-        let mut entry = archive.by_index(i).map_err(zip_err)?;
-        let name = entry.name().map_err(zip_err)?.into_owned();
-        if name == "canvas.fig" {
-            saw_canvas = true;
+    for (i, cd_entry) in cd_entries.iter().enumerate() {
+        let mut entry = archive.by_index_raw(i).map_err(zip_err)?;
+        if entry.encrypted() {
+            return Err(FigError::malformed(
+                "staged archive contains encrypted entries",
+            ));
         }
-        let mut entry_bytes = 0usize;
-        let mut canvas_head = [0u8; 4];
-        let mut canvas_head_len = 0usize;
+        let name = entry.name().map_err(zip_err)?.into_owned();
+        let method = match entry.compression() {
+            zip::CompressionMethod::Stored => 0,
+            zip::CompressionMethod::Deflated => 8,
+            m => {
+                return Err(FigError::malformed(format!(
+                    "staged archive entry {name} uses unsupported compression {m:?}"
+                )));
+            }
+        };
+        if method != cd_entry.method
+            || entry.crc32() != cd_entry.crc32
+            || entry.size() != cd_entry.size
+            || entry.compressed_size() != cd_entry.compressed_size
+            || entry.header_start() != cd_entry.header_offset
+        {
+            return Err(FigError::malformed(
+                "staged archive entry metadata does not match central directory",
+            ));
+        }
+        let mut verifier = crate::lazy_save::EntryVerifier::new(
+            name.clone(),
+            entry.compression(),
+            entry.crc32(),
+            entry.size(),
+            entry.compressed_size(),
+        )?;
         loop {
             let n = entry.read(&mut buf).map_err(io)?;
             if n == 0 {
                 break;
             }
-            if name == "canvas.fig" && canvas_head_len < 4 {
-                let take = (4 - canvas_head_len).min(n);
-                canvas_head[canvas_head_len..canvas_head_len + take].copy_from_slice(&buf[..take]);
-                canvas_head_len += take;
-            }
-            entry_bytes = entry_bytes
-                .checked_add(n)
-                .filter(|&total| total <= crate::doc::MAX_CHUNK_BYTES)
-                .ok_or_else(|| {
-                    FigError::limit(format!(
-                        "{name} inflates past the {}-byte limit",
-                        crate::doc::MAX_CHUNK_BYTES
-                    ))
-                })?;
+            verifier.update(&buf[..n])?;
         }
-        if name == "canvas.fig" && (entry_bytes < 12 || &canvas_head != b"fig-") {
-            return Err(FigError::malformed("staged canvas.fig is not readable"));
+        let verified = verifier.finish_summary()?;
+        if name == "canvas.fig" {
+            saw_canvas = true;
+            if verified.size < 12 || verified.head_len < 4 || &verified.head != b"fig-" {
+                return Err(FigError::malformed("staged canvas.fig is not readable"));
+            }
         }
     }
     if !saw_canvas {
@@ -883,6 +927,146 @@ mod tests {
                 .file_type()
                 .is_file(),
             "existing destination must not be replaced by the staged entry"
+        );
+    }
+
+    /// Builds a staged `.fig` ZIP whose `images/test` entry stores `raw_deflate` as method=8
+    /// with `size = plain.len()` and `crc32 = crc(plain)` in both local header and central directory.
+    fn staged_zip_with_patched_deflate(plain: &[u8], raw_deflate: &[u8]) -> Vec<u8> {
+        let fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/structure.fig");
+        let canvas = Document::open(&fixture).unwrap().encode_canvas().unwrap();
+        let mut crc = flate2::Crc::new();
+        crc.update(plain);
+        let expected_crc = crc.sum();
+
+        let mut z = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let stored = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        let deflated = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        z.start_file("canvas.fig", stored).unwrap();
+        z.write_all(&canvas).unwrap();
+        z.start_file("custom/empty_deflated.txt", deflated).unwrap();
+        z.add_directory("images/", stored).unwrap();
+        z.start_file("images/test", stored).unwrap();
+        z.write_all(raw_deflate).unwrap();
+        let mut bytes = z.finish().unwrap().into_inner();
+
+        let file_len = bytes.len() as u64;
+        let tail_len = crate::archive::TAIL_LEN.min(file_len) as usize;
+        let (cd_offset, cd_size) =
+            crate::archive::central_directory(&bytes[bytes.len() - tail_len..], file_len).unwrap();
+        let cd_start = usize::try_from(cd_offset).unwrap();
+        let cd_end = cd_start + usize::try_from(cd_size).unwrap();
+
+        let mut at = cd_start;
+        let mut patched = false;
+        while at + 46 <= cd_end {
+            assert_eq!(&bytes[at..at + 4], &[0x50, 0x4b, 0x01, 0x02]);
+            let name_len = usize::from(u16::from_le_bytes(
+                bytes[at + 28..at + 30].try_into().unwrap(),
+            ));
+            let extra_len = usize::from(u16::from_le_bytes(
+                bytes[at + 30..at + 32].try_into().unwrap(),
+            ));
+            let comment_len = usize::from(u16::from_le_bytes(
+                bytes[at + 32..at + 34].try_into().unwrap(),
+            ));
+            if &bytes[at + 46..at + 46 + name_len] == b"images/test" {
+                let local_off = usize::try_from(u32::from_le_bytes(
+                    bytes[at + 42..at + 46].try_into().unwrap(),
+                ))
+                .unwrap();
+                assert_eq!(&bytes[local_off..local_off + 4], &[0x50, 0x4b, 0x03, 0x04]);
+                let uncomp = u32::try_from(plain.len()).unwrap();
+                bytes[at + 10..at + 12].copy_from_slice(&8u16.to_le_bytes());
+                bytes[at + 16..at + 20].copy_from_slice(&expected_crc.to_le_bytes());
+                bytes[at + 24..at + 28].copy_from_slice(&uncomp.to_le_bytes());
+
+                bytes[local_off + 8..local_off + 10].copy_from_slice(&8u16.to_le_bytes());
+                bytes[local_off + 14..local_off + 18].copy_from_slice(&expected_crc.to_le_bytes());
+                bytes[local_off + 22..local_off + 26].copy_from_slice(&uncomp.to_le_bytes());
+                patched = true;
+                break;
+            }
+            at += 46 + name_len + extra_len + comment_len;
+        }
+        assert!(patched);
+        bytes
+    }
+
+    #[test]
+    fn verify_staged_zip_rejects_deflate_trailing_bytes_missing_eob_and_eocd_mismatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain: Vec<u8> = b"STAGED-ZIP-VERIFY-PAYLOAD-0123456789"
+            .iter()
+            .copied()
+            .cycle()
+            .take(40 * 1024)
+            .collect();
+        let mut enc =
+            flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(&plain).unwrap();
+        let valid_def = enc.finish().unwrap();
+
+        // 1. Positive control: valid deflated entry + empty deflated entry passes verify_staged_zip.
+        let clean_bytes = staged_zip_with_patched_deflate(&plain, &valid_def);
+        let clean_path = dir.path().join("clean.fig");
+        std::fs::write(&clean_path, &clean_bytes).unwrap();
+        verify_staged_zip(&clean_path).expect("clean staged zip must pass verification");
+
+        // 2. Trailing bytes after deflate end-of-stream inside declared compressed range must fail.
+        for (name, trailing) in [
+            ("trail_one.fig", &[0x00u8][..]),
+            ("trail_four.fig", b"\xDE\xAD\xBE\xEF"),
+        ] {
+            let mut padded = valid_def.clone();
+            padded.extend_from_slice(trailing);
+            let bad_bytes = staged_zip_with_patched_deflate(&plain, &padded);
+            // Sanity check: zip::ZipArchive::by_index accepts it without complaint, proving the
+            // strict EntryVerifier check in verify_staged_zip is what catches it.
+            {
+                let mut z = zip::ZipArchive::new(Cursor::new(&bad_bytes)).unwrap();
+                let mut e = z.by_name("images/test").unwrap();
+                let mut out = Vec::new();
+                e.read_to_end(&mut out).unwrap();
+                assert_eq!(out, plain);
+            }
+            let bad_path = dir.path().join(name);
+            std::fs::write(&bad_path, &bad_bytes).unwrap();
+            assert!(
+                verify_staged_zip(&bad_path).is_err(),
+                "{name}: verify_staged_zip must reject deflated entry with trailing bytes"
+            );
+        }
+
+        // 3. Truncated deflate stream missing BFINAL=1 EOB (matching size & CRC32) must fail.
+        let mut non_final = vec![0x00, 0x05, 0x00, 0xfa, 0xff];
+        non_final.extend_from_slice(b"hello");
+        let no_eob_bytes = staged_zip_with_patched_deflate(b"hello", &non_final);
+        let no_eob_path = dir.path().join("no_eob.fig");
+        std::fs::write(&no_eob_path, &no_eob_bytes).unwrap();
+        assert!(
+            verify_staged_zip(&no_eob_path).is_err(),
+            "verify_staged_zip must reject deflated entry missing BFINAL=1 EOB"
+        );
+
+        // 4. Staged ZIP whose EOCD total_entries < CD entry count must fail.
+        let mut eocd_bad = clean_bytes;
+        let eocd_at = eocd_bad.len() - 22;
+        assert_eq!(
+            &eocd_bad[eocd_at..eocd_at + 4],
+            &0x0605_4b50u32.to_le_bytes()
+        );
+        let total = u16::from_le_bytes(eocd_bad[eocd_at + 10..eocd_at + 12].try_into().unwrap());
+        eocd_bad[eocd_at + 8..eocd_at + 10].copy_from_slice(&(total - 1).to_le_bytes());
+        eocd_bad[eocd_at + 10..eocd_at + 12].copy_from_slice(&(total - 1).to_le_bytes());
+        let eocd_bad_path = dir.path().join("eocd_bad.fig");
+        std::fs::write(&eocd_bad_path, &eocd_bad).unwrap();
+        assert!(
+            verify_staged_zip(&eocd_bad_path).is_err(),
+            "verify_staged_zip must reject staged archive with EOCD total_entries < CD entry count"
         );
     }
 }

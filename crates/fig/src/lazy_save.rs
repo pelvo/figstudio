@@ -167,11 +167,14 @@ fn write_new_images<W: Write + Seek>(
     Ok(())
 }
 
-/// Bounded CRC32 sink verifying that an entry does not inflate beyond its limit.
+/// Bounded CRC32 sink verifying that an entry does not inflate beyond its limit, while
+/// capturing the first 4 decoded bytes for header validation in constant memory.
 struct BoundedCrcWriter {
     crc: flate2::Crc,
     written: u64,
     limit: u64,
+    head: [u8; 4],
+    head_len: usize,
 }
 
 impl BoundedCrcWriter {
@@ -180,6 +183,8 @@ impl BoundedCrcWriter {
             crc: flate2::Crc::new(),
             written: 0,
             limit,
+            head: [0u8; 4],
+            head_len: 0,
         }
     }
 }
@@ -196,6 +201,11 @@ impl Write for BoundedCrcWriter {
                 "archive entry inflates past its declared size",
             ));
         }
+        if self.head_len < self.head.len() {
+            let take = (self.head.len() - self.head_len).min(buf.len());
+            self.head[self.head_len..self.head_len + take].copy_from_slice(&buf[..take]);
+            self.head_len += take;
+        }
         self.crc.update(buf);
         self.written = next;
         Ok(buf.len())
@@ -206,42 +216,20 @@ impl Write for BoundedCrcWriter {
     }
 }
 
-const DEFLATE_SCRATCH_BYTES: usize = 32 * 1024;
+/// Summary returned by [`EntryVerifier::finish_summary`] for staged-archive checks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct VerifiedEntry {
+    pub size: u64,
+    pub head: [u8; 4],
+    pub head_len: usize,
+}
 
 enum EntryCodecCheck {
     Stored(BoundedCrcWriter),
     Deflated {
-        decompress: flate2::Decompress,
+        deflate: crate::archive::StrictDeflate,
         crc: BoundedCrcWriter,
-        scratch: Box<[u8]>,
-        stream_end: bool,
     },
-}
-
-fn decompress_step(
-    decompress: &mut flate2::Decompress,
-    input: &[u8],
-    scratch: &mut [u8],
-    flush: flate2::FlushDecompress,
-) -> io::Result<(flate2::Status, usize, usize)> {
-    let before_in = decompress.total_in();
-    let before_out = decompress.total_out();
-    let status = decompress
-        .decompress(input, scratch, flush)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    let consumed = decompress
-        .total_in()
-        .checked_sub(before_in)
-        .and_then(|n| usize::try_from(n).ok())
-        .filter(|&n| n <= input.len())
-        .ok_or_else(|| io::Error::other("deflate input counter out of bounds"))?;
-    let produced = decompress
-        .total_out()
-        .checked_sub(before_out)
-        .and_then(|n| usize::try_from(n).ok())
-        .filter(|&n| n <= scratch.len())
-        .ok_or_else(|| io::Error::other("deflate output counter out of bounds"))?;
-    Ok((status, consumed, produced))
 }
 
 /// Bounded streaming verifier for a single raw ZIP entry payload.
@@ -255,6 +243,7 @@ pub struct EntryVerifier {
     expected_size: u64,
     expected_compressed: u64,
     compressed_read: u64,
+    failed: bool,
 }
 
 /// Counts and expected checksums only; never prints entry names or hashes.
@@ -309,10 +298,8 @@ impl EntryVerifier {
                 EntryCodecCheck::Stored(BoundedCrcWriter::new(expected_size))
             }
             zip::CompressionMethod::Deflated => EntryCodecCheck::Deflated {
-                decompress: flate2::Decompress::new(false),
+                deflate: crate::archive::StrictDeflate::new(),
                 crc: BoundedCrcWriter::new(expected_size),
-                scratch: vec![0u8; DEFLATE_SCRATCH_BYTES].into_boxed_slice(),
-                stream_end: false,
             },
             m => {
                 return Err(FigError::malformed(format!(
@@ -327,6 +314,7 @@ impl EntryVerifier {
             expected_size,
             expected_compressed,
             compressed_read: 0,
+            failed: false,
         })
     }
 
@@ -337,6 +325,20 @@ impl EntryVerifier {
     }
 
     pub(crate) fn update_io(&mut self, buf: &[u8]) -> io::Result<()> {
+        let res = self.update_io_inner(buf);
+        if res.is_err() {
+            self.failed = true;
+        }
+        res
+    }
+
+    fn update_io_inner(&mut self, buf: &[u8]) -> io::Result<()> {
+        if self.failed {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "archive entry verification already failed",
+            ));
+        }
         self.compressed_read = self
             .compressed_read
             .checked_add(buf.len() as u64)
@@ -349,61 +351,24 @@ impl EntryVerifier {
         }
         match &mut self.codec {
             EntryCodecCheck::Stored(crc) => crc.write_all(buf),
-            EntryCodecCheck::Deflated {
-                decompress,
-                crc,
-                scratch,
-                stream_end,
-            } => {
-                if buf.is_empty() {
-                    return Ok(());
-                }
-                if *stream_end {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "trailing bytes after deflate stream end",
-                    ));
-                }
-                let mut off = 0;
-                while off < buf.len() {
-                    let (status, consumed, produced) = decompress_step(
-                        decompress,
-                        &buf[off..],
-                        scratch,
-                        flate2::FlushDecompress::None,
-                    )?;
-                    if produced > 0 {
-                        crc.write_all(&scratch[..produced])?;
-                    }
-                    off += consumed;
-                    match status {
-                        flate2::Status::StreamEnd => {
-                            *stream_end = true;
-                            if off < buf.len() {
-                                return Err(io::Error::new(
-                                    io::ErrorKind::InvalidData,
-                                    "trailing bytes after deflate stream end",
-                                ));
-                            }
-                            break;
-                        }
-                        flate2::Status::Ok | flate2::Status::BufError => {
-                            if consumed == 0 && produced == 0 {
-                                return Err(io::Error::new(
-                                    io::ErrorKind::InvalidData,
-                                    "deflate decoder made no progress before end of stream",
-                                ));
-                            }
-                        }
-                    }
-                }
-                Ok(())
+            EntryCodecCheck::Deflated { deflate, crc } => {
+                deflate.update(buf, |chunk| crc.write_all(chunk))
             }
         }
     }
 
     /// Finalizes decoding and checks compressed length, uncompressed length, and CRC32.
     pub fn finish(self) -> Result<(), FigError> {
+        self.finish_summary().map(|_| ())
+    }
+
+    pub(crate) fn finish_summary(self) -> Result<VerifiedEntry, FigError> {
+        if self.failed {
+            return Err(FigError::malformed(format!(
+                "corrupt archive entry {}: verification failed during streaming",
+                self.name
+            )));
+        }
         if self.compressed_read != self.expected_compressed {
             return Err(FigError::malformed(format!(
                 "corrupt archive entry {}: read {} of {} compressed bytes",
@@ -412,47 +377,15 @@ impl EntryVerifier {
         }
         let writer = match self.codec {
             EntryCodecCheck::Stored(w) => w,
-            EntryCodecCheck::Deflated {
-                mut decompress,
-                mut crc,
-                mut scratch,
-                mut stream_end,
-            } => {
-                while !stream_end {
-                    let (status, _, produced) = decompress_step(
-                        &mut decompress,
-                        &[],
-                        &mut scratch,
-                        flate2::FlushDecompress::Finish,
-                    )
+            EntryCodecCheck::Deflated { deflate, mut crc } => {
+                deflate
+                    .finish(self.expected_compressed, |chunk| crc.write_all(chunk))
                     .map_err(|e| {
-                        FigError::io(format!("corrupt deflated archive entry {}", self.name), e)
+                        FigError::malformed(format!(
+                            "corrupt deflated archive entry {}: {e}",
+                            self.name
+                        ))
                     })?;
-                    if produced > 0 {
-                        crc.write_all(&scratch[..produced]).map_err(|e| {
-                            FigError::malformed(format!("corrupt archive entry {}: {e}", self.name))
-                        })?;
-                    }
-                    match status {
-                        flate2::Status::StreamEnd => {
-                            stream_end = true;
-                        }
-                        flate2::Status::Ok | flate2::Status::BufError if produced > 0 => {}
-                        flate2::Status::Ok | flate2::Status::BufError => {
-                            return Err(FigError::malformed(format!(
-                                "corrupt deflated archive entry {}: incomplete deflate stream",
-                                self.name
-                            )));
-                        }
-                    }
-                }
-                let consumed = decompress.total_in();
-                if consumed != self.expected_compressed {
-                    return Err(FigError::malformed(format!(
-                        "corrupt deflated archive entry {}: deflate stream consumed {} of {} compressed bytes",
-                        self.name, consumed, self.expected_compressed
-                    )));
-                }
                 crc
             }
         };
@@ -468,7 +401,11 @@ impl EntryVerifier {
                 self.name
             )));
         }
-        Ok(())
+        Ok(VerifiedEntry {
+            size: writer.written,
+            head: writer.head,
+            head_len: writer.head_len,
+        })
     }
 }
 
@@ -652,7 +589,7 @@ impl LazyArchiveMeta {
         Ok(())
     }
 
-    fn verify_doc(&self, doc: &Document) -> Result<(), FigError> {
+    fn verify_doc(&self, doc: &Document) -> Result<usize, FigError> {
         if !doc.source.lazy {
             return Err(FigError::malformed(
                 "lazy archive plan requires a document opened lazily",
@@ -678,7 +615,7 @@ impl LazyArchiveMeta {
                 "source .fig archive changed since it was opened",
             ));
         }
-        Ok(())
+        Ok(expected.entry_count)
     }
 
     /// Validates and stores the central-directory metadata of a source `.fig` archive from
@@ -689,37 +626,78 @@ impl LazyArchiveMeta {
         cd_offset: u64,
         cd: Vec<u8>,
     ) -> Result<Self, FigError> {
-        if (tail.len() as u64) > file_len {
-            return Err(FigError::malformed("archive tail is longer than file"));
-        }
-        if cd_offset
+        let tail_start = file_len
+            .checked_sub(tail.len() as u64)
+            .ok_or_else(|| FigError::malformed("archive tail is longer than file"))?;
+        let cd_end = cd_offset
             .checked_add(cd.len() as u64)
-            .is_none_or(|end| end > file_len)
-        {
-            return Err(FigError::malformed("central directory outside the file"));
+            .filter(|&end| end <= file_len)
+            .ok_or_else(|| FigError::malformed("central directory outside the file"))?;
+        let cd_info = crate::archive::central_directory_info(&tail, file_len)?;
+        if cd_info.offset != cd_offset || cd_info.size != cd.len() as u64 {
+            return Err(FigError::malformed(
+                "central directory range does not match archive tail",
+            ));
         }
+        // When `tail` overlaps `cd` (small archives), both slices must agree byte-for-byte so
+        // `MetadataOnlyReader` and `archive::entries(&self.cd)` see identical central-directory data.
+        let overlap_start = tail_start.max(cd_offset);
+        let overlap_end = file_len.min(cd_end);
+        if overlap_start < overlap_end {
+            let tail_rel = usize::try_from(overlap_start - tail_start)
+                .map_err(|_| FigError::malformed("archive tail overlap out of range"))?;
+            let cd_rel = usize::try_from(overlap_start - cd_offset)
+                .map_err(|_| FigError::malformed("central directory overlap out of range"))?;
+            let overlap_len = usize::try_from(overlap_end - overlap_start)
+                .map_err(|_| FigError::malformed("central directory overlap out of range"))?;
+            if tail.get(tail_rel..tail_rel + overlap_len) != cd.get(cd_rel..cd_rel + overlap_len) {
+                return Err(FigError::malformed(
+                    "central directory bytes disagree with archive tail",
+                ));
+            }
+        }
+        let parsed = crate::archive::entries(&cd)?;
         let meta = Self {
             file_len,
             tail,
             cd_offset,
             cd,
         };
-        // Validate the central directory immediately so malformed archives fail early.
-        let _ = meta.open_archive(
+        // Validate the central directory immediately so malformed archives (including EOCD
+        // `total_entries` differing from central-directory record count) fail early.
+        let archive = meta.open_archive(
             HashMap::new(),
             Rc::new(RefCell::new(PayloadBridge::default())),
         )?;
+        if archive.offset() != 0
+            || archive.len() != parsed.len()
+            || archive.len() as u64 != cd_info.total_entries
+        {
+            return Err(FigError::malformed(
+                "source .fig archive entry count does not match central directory",
+            ));
+        }
         Ok(meta)
     }
 
     /// Unique local-header byte offsets (each [`LOCAL_HEADER_LEN`] bytes) needed from the
     /// source file to plan a lazy save of `doc`.
     pub fn needed_local_headers(&self, doc: &Document) -> Result<Vec<u64>, FigError> {
-        self.verify_doc(doc)?;
+        let expected_count = self.verify_doc(doc)?;
         let archive = self.open_archive(
             HashMap::new(),
             Rc::new(RefCell::new(PayloadBridge::default())),
         )?;
+        if archive.offset() != 0 || archive.len() != expected_count {
+            return Err(FigError::malformed(
+                "source .fig archive layout does not match the opened document",
+            ));
+        }
+        if archive.has_duplicate_names() {
+            return Err(FigError::malformed(
+                "source .fig archive contains duplicate entry names",
+            ));
+        }
         let mut seen = HashSet::new();
         let mut offsets = Vec::new();
         for i in 0..archive.len() {
@@ -757,13 +735,18 @@ impl LazyArchiveMeta {
         doc: &Document,
         local_headers: &[(u64, [u8; 30])],
     ) -> Result<Vec<ArchivePart>, FigError> {
-        self.verify_doc(doc)?;
+        let expected_count = self.verify_doc(doc)?;
         let mut headers = HashMap::with_capacity(local_headers.len());
         for &(offset, bytes) in local_headers {
             headers.insert(offset, bytes);
         }
         let bridge = Rc::new(RefCell::new(PayloadBridge::default()));
         let mut src_zip = self.open_archive(headers, Rc::clone(&bridge))?;
+        if src_zip.offset() != 0 || src_zip.len() != expected_count {
+            return Err(FigError::malformed(
+                "source .fig archive layout does not match the opened document",
+            ));
+        }
         if src_zip.has_duplicate_names() {
             return Err(FigError::malformed(
                 "source .fig archive contains duplicate entry names",
@@ -1139,4 +1122,72 @@ fn seek_offset(base: u64, delta: i64) -> io::Result<u64> {
     let target = i128::from(base) + i128::from(delta);
     u64::try_from(target)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "seek offset out of range"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+    use std::path::PathBuf;
+
+    #[test]
+    fn needed_local_headers_and_plan_reject_eocd_entry_count_below_central_directory() {
+        let fixture =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/structure.fig");
+        let base = Document::open(&fixture).unwrap();
+        let canvas = base.encode_canvas().unwrap();
+        let img = vec![0x55u8; 2048];
+        let img_hash = crate::sha1::sha1_hex(&img);
+
+        let mut z = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let stored = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        z.start_file("canvas.fig", stored).unwrap();
+        z.write_all(&canvas).unwrap();
+        z.start_file(format!("images/{img_hash}"), stored).unwrap();
+        z.write_all(&img).unwrap();
+        let mut bytes = z.finish().unwrap().into_inner();
+
+        // Decrement EOCD disk_entries and total_entries from 2 to 1 while keeping both CD records.
+        let eocd_at = bytes.len() - 22;
+        assert_eq!(&bytes[eocd_at..eocd_at + 4], &0x0605_4b50u32.to_le_bytes());
+        bytes[eocd_at + 8..eocd_at + 10].copy_from_slice(&1u16.to_le_bytes());
+        bytes[eocd_at + 10..eocd_at + 12].copy_from_slice(&1u16.to_le_bytes());
+
+        let file_len = bytes.len() as u64;
+        let tail_len = crate::archive::TAIL_LEN.min(file_len) as usize;
+        let tail = bytes[bytes.len() - tail_len..].to_vec();
+        let (cd_offset, cd_size) = crate::archive::central_directory(&tail, file_len).unwrap();
+        let cd = bytes[cd_offset as usize..(cd_offset + cd_size) as usize].to_vec();
+        let cd_entries = crate::archive::entries(&cd).unwrap();
+        assert_eq!(cd_entries.len(), 2);
+
+        let mut eager = HashMap::new();
+        eager.insert("canvas.fig".to_owned(), canvas);
+        let doc = Document::from_lazy(cd_entries.clone(), eager).unwrap();
+
+        // Construct LazyArchiveMeta directly to verify needed_local_headers and plan enforce
+        // `src_zip.len() == expected_count` independently of from_directory.
+        let meta = LazyArchiveMeta {
+            file_len,
+            tail,
+            cd_offset,
+            cd,
+        };
+        assert!(
+            meta.needed_local_headers(&doc).is_err(),
+            "needed_local_headers must reject EOCD total_entries < expected entry count"
+        );
+        let headers: Vec<(u64, [u8; 30])> = cd_entries
+            .iter()
+            .map(|e| {
+                let off = usize::try_from(e.header_offset).unwrap();
+                (e.header_offset, bytes[off..off + 30].try_into().unwrap())
+            })
+            .collect();
+        assert!(
+            meta.plan(&doc, &headers).is_err(),
+            "plan must reject EOCD total_entries < expected entry count rather than dropping entries"
+        );
+    }
 }
