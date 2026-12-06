@@ -836,3 +836,519 @@ fn browser_lazy_save_verifies_source_ranges_in_bounded_chunks() {
     over.update(&bytes[off..off + len]).unwrap();
     assert!(over.update(&[0u8]).is_err(), "extra byte must fail update");
 }
+
+fn deflate_raw_with_crc(plain: &[u8]) -> (Vec<u8>, u32) {
+    let mut enc = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+    enc.write_all(plain).unwrap();
+    let compressed = enc.finish().unwrap();
+    let mut crc = flate2::Crc::new();
+    crc.update(plain);
+    (compressed, crc.sum())
+}
+
+fn synthetic_entry(
+    name: &str,
+    method: u16,
+    crc32: u32,
+    compressed_size: u64,
+    size: u64,
+) -> figstudio_fig::archive::Entry {
+    figstudio_fig::archive::Entry {
+        name: name.to_owned(),
+        method,
+        crc32,
+        compressed_size,
+        size,
+        header_offset: 0,
+    }
+}
+
+/// Feeds `chunks` into `EntryVerifier` and returns the first error from `update` or `finish`.
+fn verify_chunks(
+    entry: &figstudio_fig::archive::Entry,
+    chunks: &[&[u8]],
+) -> Result<(), figstudio_fig::FigError> {
+    let mut verifier = figstudio_fig::lazy_save::EntryVerifier::from_entry(entry)?;
+    for chunk in chunks {
+        verifier.update(chunk)?;
+    }
+    verifier.finish()
+}
+
+#[test]
+fn entry_verifier_requires_deflate_stream_to_consume_full_compressed_range() {
+    use figstudio_fig::lazy_save::EntryVerifier;
+
+    let small_plain = b"small deflated payload for range verification";
+    let (small_deflated, small_crc) = deflate_raw_with_crc(small_plain);
+
+    // >32 KiB uncompressed payload so output spans multiple internal 32 KiB scratch drains.
+    let large_plain: Vec<u8> = b"LARGE-DEFLATED-PAYLOAD-0123456789abcdef"
+        .iter()
+        .copied()
+        .cycle()
+        .take(96 * 1024)
+        .collect();
+    let (large_deflated, large_crc) = deflate_raw_with_crc(&large_plain);
+
+    for (label, plain, deflated, crc) in [
+        ("small", small_plain.as_slice(), &small_deflated, small_crc),
+        ("large", large_plain.as_slice(), &large_deflated, large_crc),
+    ] {
+        // 1. Valid stream: single chunk + empty update, and byte-by-byte feeding.
+        let valid_entry = synthetic_entry(
+            &format!("images/{label}"),
+            8,
+            crc,
+            deflated.len() as u64,
+            plain.len() as u64,
+        );
+        verify_chunks(&valid_entry, &[deflated.as_slice(), &[]])
+            .unwrap_or_else(|e| panic!("{label} valid single-chunk failed: {e}"));
+
+        let mut byte_verifier = EntryVerifier::from_entry(&valid_entry).unwrap();
+        for b in deflated.chunks(1) {
+            byte_verifier
+                .update(b)
+                .unwrap_or_else(|e| panic!("{label} valid 1-byte chunk failed: {e}"));
+        }
+        byte_verifier
+            .finish()
+            .unwrap_or_else(|e| panic!("{label} valid 1-byte finish failed: {e}"));
+
+        // 2. Trailing 1 byte and trailing multi-byte garbage in the SAME chunk.
+        for trailing in [&[0x00u8][..], &[0xFFu8][..], b"TRAILING-GARBAGE"] {
+            let mut padded = deflated.clone();
+            padded.extend_from_slice(trailing);
+            let padded_entry = synthetic_entry(
+                &format!("images/{label}_same"),
+                8,
+                crc,
+                padded.len() as u64,
+                plain.len() as u64,
+            );
+            let err = verify_chunks(&padded_entry, &[&padded]).expect_err(&format!(
+                "{label}: trailing {} bytes in same chunk must be rejected",
+                trailing.len()
+            ));
+            assert!(
+                err.to_string().contains("trailing") || err.to_string().contains("deflate"),
+                "{label}: unexpected error for same-chunk trailing bytes: {err}"
+            );
+
+            // Even if a caller ignores the update() error and calls finish(), finish() must fail.
+            let mut ignored = EntryVerifier::from_entry(&padded_entry).unwrap();
+            let _ = ignored.update(&padded);
+            assert!(
+                ignored.finish().is_err(),
+                "{label}: finish() must also reject trailing bytes if update error was ignored"
+            );
+
+            // 3. Trailing bytes delivered in a SEPARATE chunk after the valid stream finished.
+            let mut sep = EntryVerifier::from_entry(&padded_entry).unwrap();
+            sep.update(deflated)
+                .unwrap_or_else(|e| panic!("{label}: valid prefix chunk failed: {e}"));
+            let sep_err = sep.update(trailing).expect_err(&format!(
+                "{label}: trailing {} bytes in separate chunk must fail update()",
+                trailing.len()
+            ));
+            assert!(
+                sep_err.to_string().contains("trailing") || sep_err.to_string().contains("deflate"),
+                "{label}: unexpected error for separate-chunk trailing bytes: {sep_err}"
+            );
+            assert!(
+                sep.finish().is_err(),
+                "{label}: finish() must also fail after separate-chunk trailing bytes"
+            );
+
+            // 4. Byte-by-byte feeding of a stream with trailing bytes must fail.
+            let mut by_byte = EntryVerifier::from_entry(&padded_entry).unwrap();
+            let mut saw_err = false;
+            for b in padded.chunks(1) {
+                if by_byte.update(b).is_err() {
+                    saw_err = true;
+                    break;
+                }
+            }
+            if !saw_err {
+                saw_err = by_byte.finish().is_err();
+            }
+            assert!(
+                saw_err,
+                "{label}: 1-byte feeding with {} trailing bytes must fail",
+                trailing.len()
+            );
+        }
+    }
+
+    // 5. Valid empty deflate payload (0 uncompressed bytes -> 2-byte [0x03, 0x00] stream).
+    let (empty_deflated, empty_crc) = deflate_raw_with_crc(b"");
+    assert_eq!(empty_crc, 0);
+    let empty_entry = synthetic_entry("images/empty_def", 8, 0, empty_deflated.len() as u64, 0);
+    verify_chunks(&empty_entry, &[&empty_deflated]).expect("valid empty deflate single chunk");
+    let byte_slices: Vec<&[u8]> = empty_deflated.chunks(1).collect();
+    verify_chunks(&empty_entry, &byte_slices).expect("valid empty deflate byte-by-byte");
+
+    // Empty deflate with trailing byte (same chunk and next chunk) must fail.
+    let mut empty_padded = empty_deflated.clone();
+    empty_padded.push(0x00);
+    let empty_padded_entry =
+        synthetic_entry("images/empty_def_trail", 8, 0, empty_padded.len() as u64, 0);
+    assert!(
+        verify_chunks(&empty_padded_entry, &[&empty_padded]).is_err(),
+        "empty deflate with trailing byte in same chunk must fail"
+    );
+    assert!(
+        verify_chunks(&empty_padded_entry, &[&empty_deflated, &[0x00]]).is_err(),
+        "empty deflate with trailing byte in next chunk must fail"
+    );
+
+    // 0 compressed bytes is valid for Stored(0) but incomplete for Deflated(8).
+    let zero_stored = synthetic_entry("images/zero_stored", 0, 0, 0, 0);
+    verify_chunks(&zero_stored, &[]).expect("0-byte stored entry passes");
+    let zero_deflated = synthetic_entry("images/zero_deflated", 8, 0, 0, 0);
+    assert!(
+        verify_chunks(&zero_deflated, &[]).is_err(),
+        "0-compressed-byte deflated entry must fail as incomplete stream"
+    );
+
+    // 6. Truncated deflate stream: non-final stored block decoding to "hello" (exact size + CRC)
+    //    but missing its BFINAL=1 terminator block.
+    let mut hello_crc = flate2::Crc::new();
+    hello_crc.update(b"hello");
+    let hello_crc = hello_crc.sum();
+    let mut non_final_block = vec![0x00, 0x05, 0x00, 0xfa, 0xff];
+    non_final_block.extend_from_slice(b"hello");
+    let truncated_entry = synthetic_entry(
+        "images/truncated_no_eob",
+        8,
+        hello_crc,
+        non_final_block.len() as u64,
+        5,
+    );
+    assert!(
+        verify_chunks(&truncated_entry, &[&non_final_block]).is_err(),
+        "truncated deflate stream missing final block must fail even when size and CRC match"
+    );
+    // Appending the final empty fixed-Huffman block [0x03, 0x00] completes the stream cleanly.
+    let mut completed = non_final_block.clone();
+    completed.extend_from_slice(&[0x03, 0x00]);
+    let completed_entry = synthetic_entry(
+        "images/completed_eob",
+        8,
+        hello_crc,
+        completed.len() as u64,
+        5,
+    );
+    verify_chunks(&completed_entry, &[&completed]).expect("completed two-block deflate passes");
+    // Adding 1 trailing byte after that final block must fail.
+    let mut over_completed = completed;
+    over_completed.push(0x42);
+    let over_completed_entry = synthetic_entry(
+        "images/over_completed",
+        8,
+        hello_crc,
+        over_completed.len() as u64,
+        5,
+    );
+    assert!(
+        verify_chunks(&over_completed_entry, &[&over_completed]).is_err(),
+        "trailing byte after completed multi-block deflate must fail"
+    );
+
+    // Missing compressed bytes (fewer supplied than declared) still fails cleanly.
+    let short_entry = synthetic_entry(
+        "images/short_feed",
+        8,
+        small_crc,
+        small_deflated.len() as u64,
+        small_plain.len() as u64,
+    );
+    assert!(
+        verify_chunks(&short_entry, &[&small_deflated[..small_deflated.len() - 1]]).is_err(),
+        "missing compressed bytes must fail finish"
+    );
+
+    // 7. Every entry of a real public fixture verifies cleanly through EntryVerifier.
+    let fixture_bytes = std::fs::read(fixture("structure.fig")).unwrap();
+    let mut fixture_cursor = Cursor::new(&fixture_bytes);
+    let fixture_entries =
+        figstudio_fig::archive::read_entries(&mut fixture_cursor, fixture_bytes.len() as u64)
+            .unwrap();
+    assert!(!fixture_entries.is_empty());
+    for entry in &fixture_entries {
+        let raw = figstudio_fig::archive::read_raw(&mut fixture_cursor, entry).unwrap();
+        verify_chunks(entry, &[&raw])
+            .unwrap_or_else(|e| panic!("fixture entry {} failed EntryVerifier: {e}", entry.name));
+    }
+}
+
+/// Builds a synthetic `.fig` ZIP archive whose deflated image entry stores `valid_deflate || trailing`
+/// with both local header and central directory declaring `compressed_size = valid_deflate.len() + trailing.len()`,
+/// while `size` and `crc32` match the uncompressed payload.
+fn archive_with_deflate_trailing_bytes(
+    deflated_data: Vec<u8>,
+    trailing: &[u8],
+) -> (Vec<u8>, String, Vec<u8>) {
+    let base = Document::open(fixture("structure.fig")).expect("open structure.fig");
+    let canvas = base.encode_canvas().expect("encode canvas");
+    let thumb = base.thumbnail.clone().expect("structure.fig has thumbnail");
+
+    let deflated_hash = figstudio_fig::sha1::sha1_hex(&deflated_data);
+    let (valid_deflate, expected_crc) = deflate_raw_with_crc(&deflated_data);
+
+    let mut raw_payload = valid_deflate;
+    raw_payload.extend_from_slice(trailing);
+
+    // Put a 96 KiB stored image after the deflated entry so the deflated payload sits strictly
+    // before `TAIL_LEN`.
+    let stored_data = vec![0x33u8; 96 * 1024];
+    let stored_hash = figstudio_fig::sha1::sha1_hex(&stored_data);
+    let target_name = format!("images/{deflated_hash}");
+
+    let mut z = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let stored =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    let deflated_opts = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    z.start_file("canvas.fig", stored).unwrap();
+    z.write_all(&canvas).unwrap();
+    z.start_file("meta.json", stored).unwrap();
+    z.write_all(br#"{"file_name":"Trailing Range Check"}"#)
+        .unwrap();
+    z.start_file("thumbnail.png", stored).unwrap();
+    z.write_all(&thumb).unwrap();
+    // Real ZipWriter 0-byte deflated entry (writes a 2-byte `[0x03, 0x00]` deflate stream).
+    z.start_file("custom/empty_deflated.txt", deflated_opts)
+        .unwrap();
+    z.add_directory("images/", stored).unwrap();
+    // Write the raw `[valid_deflate || trailing]` bytes as Stored first so every archive offset
+    // and `compressed_size` is exact, then patch method, crc32, and uncompressed size in both
+    // the local header and the central directory record.
+    z.start_file(&target_name, stored).unwrap();
+    z.write_all(&raw_payload).unwrap();
+    z.start_file(format!("images/{stored_hash}"), stored)
+        .unwrap();
+    z.write_all(&stored_data).unwrap();
+    let mut bytes = z.finish().unwrap().into_inner();
+
+    let file_len = bytes.len() as u64;
+    let tail_len = figstudio_fig::archive::TAIL_LEN.min(file_len) as usize;
+    let (cd_offset, cd_size) =
+        figstudio_fig::archive::central_directory(&bytes[bytes.len() - tail_len..], file_len)
+            .unwrap();
+    let cd_start = usize::try_from(cd_offset).unwrap();
+    let cd_end = cd_start + usize::try_from(cd_size).unwrap();
+
+    // Locate target entry in central directory and patch both CD and local header.
+    let mut at = cd_start;
+    let mut patched = false;
+    while at + 46 <= cd_end {
+        assert_eq!(&bytes[at..at + 4], &[0x50, 0x4b, 0x01, 0x02]);
+        let name_len = usize::from(u16::from_le_bytes(
+            bytes[at + 28..at + 30].try_into().unwrap(),
+        ));
+        let extra_len = usize::from(u16::from_le_bytes(
+            bytes[at + 30..at + 32].try_into().unwrap(),
+        ));
+        let comment_len = usize::from(u16::from_le_bytes(
+            bytes[at + 32..at + 34].try_into().unwrap(),
+        ));
+        let name = &bytes[at + 46..at + 46 + name_len];
+        if name == target_name.as_bytes() {
+            let local_off = usize::try_from(u32::from_le_bytes(
+                bytes[at + 42..at + 46].try_into().unwrap(),
+            ))
+            .unwrap();
+            assert_eq!(&bytes[local_off..local_off + 4], &[0x50, 0x4b, 0x03, 0x04]);
+            let declared_comp = u32::try_from(raw_payload.len()).unwrap();
+            let declared_uncomp = u32::try_from(deflated_data.len()).unwrap();
+
+            // Central directory: method=8, crc32, uncompressed_size (compressed_size already matches).
+            assert_eq!(
+                u32::from_le_bytes(bytes[at + 20..at + 24].try_into().unwrap()),
+                declared_comp
+            );
+            bytes[at + 10..at + 12].copy_from_slice(&8u16.to_le_bytes());
+            bytes[at + 16..at + 20].copy_from_slice(&expected_crc.to_le_bytes());
+            bytes[at + 24..at + 28].copy_from_slice(&declared_uncomp.to_le_bytes());
+
+            // Local file header: method=8, crc32, uncompressed_size (compressed_size already matches).
+            assert_eq!(
+                u32::from_le_bytes(bytes[local_off + 18..local_off + 22].try_into().unwrap()),
+                declared_comp
+            );
+            bytes[local_off + 8..local_off + 10].copy_from_slice(&8u16.to_le_bytes());
+            bytes[local_off + 14..local_off + 18].copy_from_slice(&expected_crc.to_le_bytes());
+            bytes[local_off + 22..local_off + 26].copy_from_slice(&declared_uncomp.to_le_bytes());
+
+            patched = true;
+            break;
+        }
+        at += 46 + name_len + extra_len + comment_len;
+    }
+    assert!(patched, "target deflated entry must be patched");
+    (bytes, deflated_hash, deflated_data)
+}
+
+#[test]
+fn lazy_save_rejects_deflated_entry_with_trailing_bytes_and_protects_destination() {
+    use figstudio_fig::lazy_save::{ArchivePart, EntryVerifier};
+
+    let repetitive_data: Vec<u8> = b"TRAILING-RANGE-DEFLATED-IMAGE-0123456789"
+        .iter()
+        .copied()
+        .cycle()
+        .take(48 * 1024)
+        .collect();
+
+    // Positive control: 0 trailing bytes (plus real 0-byte deflated entry) saves and reopens cleanly.
+    let (clean_bytes, clean_hash, clean_data) =
+        archive_with_deflate_trailing_bytes(repetitive_data.clone(), &[]);
+    let dir = tempfile::tempdir().unwrap();
+    let clean_src = dir.path().join("clean.fig");
+    let clean_dst = dir.path().join("clean_copy.fig");
+    std::fs::write(&clean_src, &clean_bytes).unwrap();
+    let mut clean_doc = Document::open_lazy(&clean_src).expect("open_lazy clean");
+    let clean_target = clean_doc.children(clean_doc.pages[0])[0];
+    let mut txn = Txn::new("rename clean");
+    txn.set_field(clean_target, "name", Val::Str("CleanDeflateOk".into()));
+    clean_doc.apply_txn(&txn).unwrap();
+    clean_doc
+        .save_copy_checked(Some(&clean_src), &clean_dst, false, true)
+        .expect("0-trailing-byte patched deflated archive must save cleanly");
+    let reopened = Document::open(&clean_dst).expect("reopen clean copy");
+    assert_eq!(reopened.node(clean_target).unwrap().name, "CleanDeflateOk");
+    assert_eq!(reopened.images.get(&clean_hash), Some(&clean_data));
+
+    // Negative case 1: valid deflate stream + trailing bytes inside the declared compressed range,
+    // with matching uncompressed size and CRC32.
+    let (bad_bytes, bad_hash, bad_data) =
+        archive_with_deflate_trailing_bytes(repetitive_data, b"\xDE\xAD\xBE\xEF");
+    // Sanity check: the entry inflates to `bad_data` with matching CRC32 in standard zip::ZipArchive,
+    // proving the only defect is the trailing bytes inside the declared deflate range.
+    {
+        let mut z = zip::ZipArchive::new(Cursor::new(&bad_bytes)).expect("parsable zip");
+        let mut entry = z.by_name(&format!("images/{bad_hash}")).unwrap();
+        assert_eq!(entry.compression(), zip::CompressionMethod::Deflated);
+        let mut inflated = Vec::new();
+        entry.read_to_end(&mut inflated).unwrap();
+        assert_eq!(inflated, bad_data);
+    }
+
+    let bad_dir = tempfile::tempdir().unwrap();
+    let bad_src = bad_dir.path().join("trailing.fig");
+    let new_dst = bad_dir.path().join("new_copy.fig");
+    let sentinel = bad_dir.path().join("sentinel.fig");
+    std::fs::write(&bad_src, &bad_bytes).unwrap();
+    std::fs::write(&sentinel, b"untouched-destination").unwrap();
+
+    let mut bad_doc = Document::open_lazy(&bad_src).expect("open_lazy trailing");
+    let bad_target = bad_doc.children(bad_doc.pages[0])[0];
+    let mut bad_txn = Txn::new("rename bad");
+    bad_txn.set_field(bad_target, "name", Val::Str("ShouldNotPublish".into()));
+    bad_doc.apply_txn(&bad_txn).unwrap();
+
+    assert!(
+        bad_doc
+            .write_lazy_archive(Cursor::new(&bad_bytes), Cursor::new(Vec::new()))
+            .is_err(),
+        "write_lazy_archive must reject deflated entry with trailing bytes in declared range"
+    );
+    assert!(
+        bad_doc
+            .save_copy_checked(Some(&bad_src), &new_dst, false, true)
+            .is_err(),
+        "save_copy_checked must reject deflated entry with trailing bytes"
+    );
+    assert!(
+        !new_dst.exists(),
+        "failed lazy save must not publish new destination"
+    );
+    assert!(
+        bad_doc
+            .save_copy_checked(Some(&bad_src), &sentinel, true, true)
+            .is_err(),
+        "overwrite save_copy_checked must reject deflated entry with trailing bytes"
+    );
+    assert_eq!(
+        std::fs::read(&sentinel).unwrap(),
+        b"untouched-destination",
+        "existing destination must remain untouched on failure"
+    );
+    assert!(
+        bad_doc
+            .save_with_lazy_source(Some(&bad_src), &sentinel)
+            .is_err(),
+        "save_with_lazy_source must reject deflated entry with trailing bytes"
+    );
+    assert_eq!(
+        std::fs::read(&sentinel).unwrap(),
+        b"untouched-destination",
+        "existing destination must remain untouched after save_with_lazy_source failure"
+    );
+
+    // Ensure no `.saving` temp files were left behind.
+    let mut names: Vec<String> = std::fs::read_dir(bad_dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["sentinel.fig", "trailing.fig"]);
+
+    // Browser zero-copy verification path must also reject the trailing-byte SourceRange.
+    let browser_doc = open_browser_lazy(&bad_bytes);
+    let parts = plan_browser_lazy(&bad_bytes, &browser_doc).expect("metadata-only plan");
+    let mut verify_result = Ok(());
+    for part in &parts {
+        if let ArchivePart::SourceRange { offset, len, entry } = part {
+            let start = usize::try_from(*offset).unwrap();
+            let end = start + usize::try_from(*len).unwrap();
+            let mut verifier = EntryVerifier::from_entry(entry).unwrap();
+            for chunk in bad_bytes[start..end].chunks(4096) {
+                if let Err(e) = verifier.update(chunk) {
+                    verify_result = Err(e);
+                    break;
+                }
+            }
+            if verify_result.is_ok()
+                && let Err(e) = verifier.finish()
+            {
+                verify_result = Err(e);
+            }
+            if verify_result.is_err() {
+                break;
+            }
+        }
+    }
+    assert!(
+        verify_result.is_err(),
+        "browser SourceRange verification must reject deflated entry with trailing bytes"
+    );
+
+    // Negative case 2: incompressible >16 KiB deflated payload spanning multiple `io::copy`
+    // streaming chunks (8 KiB each) with a single trailing byte at the end of the range.
+    let mut state = 0x1234_5678_9ABC_DEF0u64;
+    let incompressible: Vec<u8> = (0..16 * 1024)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state & 0xFF) as u8
+        })
+        .collect();
+    let (multi_clean, _, _) = archive_with_deflate_trailing_bytes(incompressible.clone(), &[]);
+    let multi_clean_doc = open_browser_lazy(&multi_clean);
+    multi_clean_doc
+        .write_lazy_archive(Cursor::new(&multi_clean), Cursor::new(Vec::new()))
+        .expect("multi-chunk deflated payload without trailing bytes succeeds");
+
+    let (multi_bad, _, _) = archive_with_deflate_trailing_bytes(incompressible, &[0x00]);
+    let multi_bad_doc = open_browser_lazy(&multi_bad);
+    assert!(
+        multi_bad_doc
+            .write_lazy_archive(Cursor::new(&multi_bad), Cursor::new(Vec::new()))
+            .is_err(),
+        "multi-chunk deflated payload with 1 trailing byte must fail write_lazy_archive"
+    );
+}

@@ -206,18 +206,48 @@ impl Write for BoundedCrcWriter {
     }
 }
 
+const DEFLATE_SCRATCH_BYTES: usize = 32 * 1024;
+
 enum EntryCodecCheck {
     Stored(BoundedCrcWriter),
     Deflated {
-        decoder: flate2::write::DeflateDecoder<BoundedCrcWriter>,
-        ended: bool,
+        decompress: flate2::Decompress,
+        crc: BoundedCrcWriter,
+        scratch: Box<[u8]>,
+        stream_end: bool,
     },
+}
+
+fn decompress_step(
+    decompress: &mut flate2::Decompress,
+    input: &[u8],
+    scratch: &mut [u8],
+    flush: flate2::FlushDecompress,
+) -> io::Result<(flate2::Status, usize, usize)> {
+    let before_in = decompress.total_in();
+    let before_out = decompress.total_out();
+    let status = decompress
+        .decompress(input, scratch, flush)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let consumed = decompress
+        .total_in()
+        .checked_sub(before_in)
+        .and_then(|n| usize::try_from(n).ok())
+        .filter(|&n| n <= input.len())
+        .ok_or_else(|| io::Error::other("deflate input counter out of bounds"))?;
+    let produced = decompress
+        .total_out()
+        .checked_sub(before_out)
+        .and_then(|n| usize::try_from(n).ok())
+        .filter(|&n| n <= scratch.len())
+        .ok_or_else(|| io::Error::other("deflate output counter out of bounds"))?;
+    Ok((status, consumed, produced))
 }
 
 /// Bounded streaming verifier for a single raw ZIP entry payload.
 ///
-/// Checks compressed byte count, uncompressed size limit, deflate stream integrity (when
-/// deflated), and uncompressed CRC32 in constant memory.
+/// Checks exact compressed range consumption, uncompressed size limit, deflate stream integrity
+/// (when deflated), and uncompressed CRC32 in constant memory.
 pub struct EntryVerifier {
     name: String,
     codec: EntryCodecCheck,
@@ -279,8 +309,10 @@ impl EntryVerifier {
                 EntryCodecCheck::Stored(BoundedCrcWriter::new(expected_size))
             }
             zip::CompressionMethod::Deflated => EntryCodecCheck::Deflated {
-                decoder: flate2::write::DeflateDecoder::new(BoundedCrcWriter::new(expected_size)),
-                ended: false,
+                decompress: flate2::Decompress::new(false),
+                crc: BoundedCrcWriter::new(expected_size),
+                scratch: vec![0u8; DEFLATE_SCRATCH_BYTES].into_boxed_slice(),
+                stream_end: false,
             },
             m => {
                 return Err(FigError::malformed(format!(
@@ -317,18 +349,53 @@ impl EntryVerifier {
         }
         match &mut self.codec {
             EntryCodecCheck::Stored(crc) => crc.write_all(buf),
-            EntryCodecCheck::Deflated { decoder, ended } => {
-                if *ended {
+            EntryCodecCheck::Deflated {
+                decompress,
+                crc,
+                scratch,
+                stream_end,
+            } => {
+                if buf.is_empty() {
                     return Ok(());
+                }
+                if *stream_end {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "trailing bytes after deflate stream end",
+                    ));
                 }
                 let mut off = 0;
                 while off < buf.len() {
-                    let n = decoder.write(&buf[off..])?;
-                    if n == 0 {
-                        *ended = true;
-                        break;
+                    let (status, consumed, produced) = decompress_step(
+                        decompress,
+                        &buf[off..],
+                        scratch,
+                        flate2::FlushDecompress::None,
+                    )?;
+                    if produced > 0 {
+                        crc.write_all(&scratch[..produced])?;
                     }
-                    off += n;
+                    off += consumed;
+                    match status {
+                        flate2::Status::StreamEnd => {
+                            *stream_end = true;
+                            if off < buf.len() {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "trailing bytes after deflate stream end",
+                                ));
+                            }
+                            break;
+                        }
+                        flate2::Status::Ok | flate2::Status::BufError => {
+                            if consumed == 0 && produced == 0 {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "deflate decoder made no progress before end of stream",
+                                ));
+                            }
+                        }
+                    }
                 }
                 Ok(())
             }
@@ -345,9 +412,49 @@ impl EntryVerifier {
         }
         let writer = match self.codec {
             EntryCodecCheck::Stored(w) => w,
-            EntryCodecCheck::Deflated { decoder, .. } => decoder.finish().map_err(|e| {
-                FigError::io(format!("corrupt deflated archive entry {}", self.name), e)
-            })?,
+            EntryCodecCheck::Deflated {
+                mut decompress,
+                mut crc,
+                mut scratch,
+                mut stream_end,
+            } => {
+                while !stream_end {
+                    let (status, _, produced) = decompress_step(
+                        &mut decompress,
+                        &[],
+                        &mut scratch,
+                        flate2::FlushDecompress::Finish,
+                    )
+                    .map_err(|e| {
+                        FigError::io(format!("corrupt deflated archive entry {}", self.name), e)
+                    })?;
+                    if produced > 0 {
+                        crc.write_all(&scratch[..produced]).map_err(|e| {
+                            FigError::malformed(format!("corrupt archive entry {}: {e}", self.name))
+                        })?;
+                    }
+                    match status {
+                        flate2::Status::StreamEnd => {
+                            stream_end = true;
+                        }
+                        flate2::Status::Ok | flate2::Status::BufError if produced > 0 => {}
+                        flate2::Status::Ok | flate2::Status::BufError => {
+                            return Err(FigError::malformed(format!(
+                                "corrupt deflated archive entry {}: incomplete deflate stream",
+                                self.name
+                            )));
+                        }
+                    }
+                }
+                let consumed = decompress.total_in();
+                if consumed != self.expected_compressed {
+                    return Err(FigError::malformed(format!(
+                        "corrupt deflated archive entry {}: deflate stream consumed {} of {} compressed bytes",
+                        self.name, consumed, self.expected_compressed
+                    )));
+                }
+                crc
+            }
         };
         if writer.written != self.expected_size {
             return Err(FigError::malformed(format!(
