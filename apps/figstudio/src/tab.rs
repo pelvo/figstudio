@@ -381,30 +381,76 @@ impl Tab {
         }
     }
 
-    /// Reselects the [`Tab::new`] fallback page when `self.page` no longer exists in `self.doc`,
-    /// and clears a deleted selection so the layer panel never stays stuck on a deleted page.
-    pub fn reconcile_page(&mut self) {
-        let valid = self.doc.pages.contains(&self.page)
-            || self.doc.internal_pages.contains(&self.page)
+    fn is_valid_page(&self, page: Guid) -> bool {
+        self.doc.pages.contains(&page)
+            || self.doc.internal_pages.contains(&page)
             || (self.doc.pages.is_empty()
                 && self.doc.internal_pages.is_empty()
-                && self.doc.root == Some(self.page));
-        if !valid {
-            let fallback = self
-                .doc
-                .pages
-                .first()
-                .copied()
-                .or_else(|| self.doc.internal_pages.first().copied())
-                .or(self.doc.root)
-                .unwrap_or(figstudio_fig::Guid(0, 0));
+                && self.doc.root == Some(page))
+    }
+
+    fn fallback_page(&self) -> Guid {
+        self.doc
+            .pages
+            .first()
+            .copied()
+            .or_else(|| self.doc.internal_pages.first().copied())
+            .or(self.doc.root)
+            .unwrap_or(figstudio_fig::Guid(0, 0))
+    }
+
+    /// Reselects the [`Tab::new`] fallback page when `self.page` no longer exists in `self.doc`,
+    /// stops Prototype Preview if its screen or saved canvas page disappeared, and clears any
+    /// deleted selection, text selection, hover, reveal or fit targets.
+    pub fn reconcile_page(&mut self) {
+        if let Some(preview) = self.preview.as_ref() {
+            let screen = preview.player.screen();
+            let screen_page = self.doc.page_of(screen);
+            let screen_valid = self.doc.node(screen).is_some()
+                && screen_page.is_some_and(|p| self.is_valid_page(p));
+            let canvas_valid = self.is_valid_page(preview.canvas.0);
+            if !screen_valid || !canvas_valid {
+                self.stop_preview();
+            } else {
+                if let Some(page) = screen_page
+                    && page != self.page
+                {
+                    self.page = page;
+                }
+                self.reread();
+            }
+        }
+        if !self.is_valid_page(self.page) {
+            let fallback = self.fallback_page();
             self.set_page(fallback);
         }
         if let Some(sel) = self.selection
             && self.doc.node(sel).is_none()
         {
-            self.selection = None;
-            self.inner = None;
+            self.select(None);
+        }
+        if let Some(path) = &self.inner
+            && !self.pick_cache.with(&self.doc, |_, definitions| {
+                figstudio_fig::resolve::resolve_path_with(&self.doc, definitions, path).is_ok()
+            })
+        {
+            self.set_inner(None);
+        }
+        if let Some(ts) = self.text_select
+            && (self.selection.is_none()
+                || (self.inner.is_none() && self.selection != Some(ts.node))
+                || self.doc.node(ts.node).is_none_or(|n| n.kind != "TEXT"))
+        {
+            self.text_select = None;
+        }
+        if self.hover.is_some_and(|id| self.doc.node(id).is_none()) {
+            self.hover = None;
+        }
+        if self.fit_node.is_some_and(|id| self.doc.node(id).is_none()) {
+            self.fit_node = None;
+        }
+        if self.reveal.is_some_and(|id| self.doc.node(id).is_none()) {
+            self.reveal = None;
         }
     }
 
@@ -451,10 +497,16 @@ impl Tab {
     pub fn stop_preview(&mut self) {
         if let Some(preview) = self.preview.take() {
             let (page, view) = preview.canvas;
-            self.set_page(page);
             self.fit_node = None;
-            self.fit_pending = false;
-            self.view = view;
+            if self.is_valid_page(page) {
+                self.set_page(page);
+                self.fit_pending = false;
+                self.view = view;
+            } else {
+                let fallback = self.fallback_page();
+                self.set_page(fallback);
+                self.fit_pending = true;
+            }
         }
     }
 

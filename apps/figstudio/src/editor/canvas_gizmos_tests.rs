@@ -608,3 +608,242 @@ fn paste_plain_text_containing_figma_marker_creates_text_layer() {
         Some("Review notes (figma) v2")
     );
 }
+
+#[test]
+fn deleting_text_node_clears_text_select_hover_and_fit_node() {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let path = crate::ui_tests::fixture("structure.fig");
+    let doc = Arc::new(Document::open(&path).unwrap());
+    let page = doc.pages[0];
+    let mut tab = Tab::new(1, path, doc, None, Duration::ZERO);
+
+    let sibling = crate::editor::apply_tab_ops(
+        &mut tab,
+        &[shape("RECTANGLE", page, 40.0, 40.0, 80.0, 40.0)],
+        Some("Create sibling"),
+        None,
+    )
+    .unwrap()[0];
+    let text_id = crate::editor::apply_tab_ops(
+        &mut tab,
+        &[EditOp::CreateText {
+            id: None,
+            parent: page,
+            x: 160.0,
+            y: 40.0,
+            characters: "Hello world".into(),
+            font_family: "Inter".into(),
+            font_style: "Regular".into(),
+            font_size: 16.0,
+            fill_hex: "#000000".into(),
+        }],
+        Some("Create text"),
+        None,
+    )
+    .unwrap()[0];
+
+    // 1. Deleting the selected TEXT node on the same page must clear text_select, hover, and
+    // fit_node so canvas gizmos and marquee selection are not locked out.
+    tab.select(Some(text_id));
+    tab.text_select = Some(crate::text_select::Selection {
+        node: text_id,
+        anchor: 0,
+        head: 5,
+    });
+    tab.hover = Some(text_id);
+    tab.fit_node = Some(text_id);
+    crate::editor::apply_tab_ops(
+        &mut tab,
+        &[EditOp::DeleteNode { target: text_id }],
+        Some("Delete text"),
+        None,
+    )
+    .unwrap();
+    assert!(tab.selection.is_none());
+    assert!(tab.inner.is_none());
+    assert!(
+        tab.text_select.is_none(),
+        "deleting a selected TEXT node must clear text_select"
+    );
+    assert!(
+        tab.hover.is_none(),
+        "deleting a hovered node must clear hover"
+    );
+    assert!(
+        tab.fit_node.is_none(),
+        "deleting a fit_node target must clear fit_node"
+    );
+
+    // 2. Undoing creation of a TEXT node while text_select/hover/fit_node target it must clear
+    // all three as well.
+    assert!(crate::editor::undo_tab(&mut tab).unwrap().is_some());
+    assert!(tab.doc.node(text_id).is_some());
+    tab.select(Some(text_id));
+    tab.text_select = Some(crate::text_select::Selection {
+        node: text_id,
+        anchor: 1,
+        head: 4,
+    });
+    tab.hover = Some(text_id);
+    tab.fit_node = Some(text_id);
+    assert!(crate::editor::undo_tab(&mut tab).unwrap().is_some());
+    assert!(tab.doc.node(text_id).is_none());
+    assert!(tab.selection.is_none());
+    assert!(tab.text_select.is_none());
+    assert!(tab.hover.is_none());
+    assert!(tab.fit_node.is_none());
+
+    // 3. Deleting a non-selected hovered/fit_node sibling preserves the valid selection while
+    // clearing dangling hover and fit_node targets.
+    assert!(crate::editor::redo_tab(&mut tab).unwrap().is_some());
+    tab.select(Some(sibling));
+    tab.hover = Some(text_id);
+    tab.fit_node = Some(text_id);
+    crate::editor::apply_tab_ops(
+        &mut tab,
+        &[EditOp::DeleteNode { target: text_id }],
+        Some("Delete non-selected text"),
+        None,
+    )
+    .unwrap();
+    assert_eq!(tab.selection, Some(sibling));
+    assert!(tab.hover.is_none());
+    assert!(tab.fit_node.is_none());
+}
+
+#[test]
+fn deleting_preview_screen_or_canvas_page_reconciles_preview_cleanly() {
+    use figstudio_render::prototype::{self, Step};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let path = crate::ui_tests::fixture("structure.fig");
+    let doc = Arc::new(Document::open(&path).unwrap());
+    let first_page = doc.pages[0];
+    let screen_a = prototype::start(&doc, first_page, None).expect("fixture has a frame");
+    let mut tabs = vec![Tab::new(1, path, doc, None, Duration::ZERO)];
+
+    // Add a second page with its own previewable frame.
+    crate::editor::handle_wasm_mutation(
+        &mut tabs,
+        1,
+        "apply_edits",
+        &serde_json::json!({
+            "ops": [{ "op": "create_page", "name": "Preview Page" }],
+        }),
+    )
+    .unwrap();
+    let second_page = *tabs[0].doc.pages.last().unwrap();
+    assert_ne!(second_page, first_page);
+    let screen_b = crate::editor::apply_tab_ops(
+        &mut tabs[0],
+        &[shape("FRAME", second_page, 100.0, 100.0, 320.0, 240.0)],
+        Some("Create preview screen"),
+        None,
+    )
+    .unwrap()[0];
+
+    // 1. Deleting the active preview screen while its page survives stops preview and restores
+    // the saved pre-preview page and view.
+    tabs[0].set_page(second_page);
+    let saved_view = crate::tab::View {
+        zoom: 1.75,
+        pan: egui::vec2(42.0, -18.0),
+    };
+    tabs[0].view = saved_view;
+    assert!(tabs[0].start_preview(false));
+    assert_eq!(tabs[0].preview.as_ref().unwrap().player.screen(), screen_b);
+    crate::editor::handle_wasm_mutation(
+        &mut tabs,
+        1,
+        "apply_edits",
+        &serde_json::json!({
+            "ops": [{ "op": "delete_node", "target": screen_b.to_string() }],
+        }),
+    )
+    .unwrap();
+    assert!(
+        tabs[0].preview.is_none(),
+        "deleting the active preview screen must stop preview"
+    );
+    assert_eq!(tabs[0].page, second_page);
+    assert_eq!(tabs[0].view, saved_view);
+    assert!(tabs[0].fit_node.is_none());
+
+    // Restore screen_b for the remaining cases.
+    crate::editor::handle_wasm_mutation(&mut tabs, 1, "undo", &serde_json::json!({})).unwrap();
+    assert!(tabs[0].doc.node(screen_b).is_some());
+
+    // 2. Deleting preview.canvas.0 while preview navigated to a surviving screen on another page
+    // stops preview and leaves tab.page on a valid fallback page, never the deleted page.
+    tabs[0].set_page(second_page);
+    assert!(tabs[0].start_preview(false));
+    assert!(tabs[0].preview_go(Some(Step::Navigate(screen_a))));
+    assert_eq!(tabs[0].preview.as_ref().unwrap().player.screen(), screen_a);
+    assert_eq!(tabs[0].preview.as_ref().unwrap().canvas.0, second_page);
+    crate::editor::handle_wasm_mutation(
+        &mut tabs,
+        1,
+        "apply_edits",
+        &serde_json::json!({
+            "ops": [{ "op": "delete_node", "target": second_page.to_string() }],
+        }),
+    )
+    .unwrap();
+    assert!(
+        tabs[0].preview.is_none(),
+        "deleting preview.canvas.0 must stop preview"
+    );
+    assert_eq!(tabs[0].page, first_page);
+    assert!(tabs[0].fit_pending);
+    tabs[0].stop_preview();
+    assert_eq!(tabs[0].page, first_page);
+
+    // 3. Deleting second_page when both preview.canvas.0 and preview.player.screen() live on it.
+    crate::editor::handle_wasm_mutation(&mut tabs, 1, "undo", &serde_json::json!({})).unwrap();
+    tabs[0].set_page(second_page);
+    assert!(tabs[0].start_preview(false));
+    crate::editor::handle_wasm_mutation(
+        &mut tabs,
+        1,
+        "apply_edits",
+        &serde_json::json!({
+            "ops": [{ "op": "delete_node", "target": second_page.to_string() }],
+        }),
+    )
+    .unwrap();
+    assert!(tabs[0].preview.is_none());
+    assert_eq!(tabs[0].page, first_page);
+    assert!(tabs[0].fit_pending);
+    assert!(tabs[0].fit_node.is_none());
+
+    // 4. Direct stop_preview() fallback: even if preview.canvas.0 disappeared before stop_preview,
+    // exiting preview never restores the deleted page.
+    crate::editor::handle_wasm_mutation(&mut tabs, 1, "undo", &serde_json::json!({})).unwrap();
+    tabs[0].set_page(second_page);
+    assert!(tabs[0].start_preview(false));
+    {
+        let tab = &mut tabs[0];
+        let doc_mut = Arc::make_mut(&mut tab.doc);
+        execute_edit_ops(
+            doc_mut,
+            &mut tab.history,
+            &[EditOp::DeleteNode {
+                target: second_page,
+            }],
+            Some("Delete page directly"),
+            None,
+            false,
+        )
+        .unwrap();
+    }
+    tabs[0].stop_preview();
+    assert!(tabs[0].preview.is_none());
+    assert_eq!(
+        tabs[0].page, first_page,
+        "stop_preview must never restore a deleted preview.canvas.0 page"
+    );
+    assert!(tabs[0].fit_pending);
+}

@@ -204,8 +204,224 @@ async fn session(mut socket: WebSocket, bridge: Arc<Bridge>) {
             }
         }
     }
+    if let Some(retired) = session.into_retired() {
+        tokio::spawn(retired.reap());
+    }
 }
 
 /// The browser app has no folders to search for the local copy of a figma.com link.
 const NO_LOCAL_COPIES: &str =
     "the browser app cannot open local copies; open the .fig file in the browser tab first";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bridge::BridgeConfig;
+    use futures_util::{SinkExt, StreamExt};
+    use std::path::Path;
+    use tokio_tungstenite::tungstenite::{Message as WsMessage, client::IntoClientRequest};
+
+    type ClientSocket = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
+
+    async fn connect_authed(addr: std::net::SocketAddr) -> ClientSocket {
+        let mut req = format!("ws://{addr}/bridge").into_client_request().unwrap();
+        req.headers_mut()
+            .insert("Origin", "http://localhost:8765".parse().unwrap());
+        let (mut socket, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+        let hello = serde_json::to_string(&ClientMessage::Hello {
+            token: "test-secret".into(),
+            version: PROTOCOL_VERSION,
+        })
+        .unwrap();
+        socket.send(WsMessage::Text(hello.into())).await.unwrap();
+        let frame = tokio::time::timeout(Duration::from_secs(5), socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let welcome: ServerMessage = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+        assert_eq!(
+            welcome,
+            ServerMessage::Welcome {
+                version: PROTOCOL_VERSION
+            }
+        );
+        socket
+    }
+
+    async fn upload_tab(socket: &mut ClientSocket, tab: u64, name: &str, bytes: &[u8]) {
+        let open = serde_json::to_string(&ClientMessage::Open {
+            tab,
+            name: name.into(),
+            size: bytes.len() as u64,
+        })
+        .unwrap();
+        socket.send(WsMessage::Text(open.into())).await.unwrap();
+        for chunk in bytes.chunks(64 * 1024) {
+            socket
+                .send(WsMessage::Binary(chunk.to_vec().into()))
+                .await
+                .unwrap();
+        }
+        let end = serde_json::to_string(&ClientMessage::End { tab }).unwrap();
+        socket.send(WsMessage::Text(end.into())).await.unwrap();
+        // Ordering barrier: an End for an unknown tab replies only after End { tab } finishes.
+        let barrier = serde_json::to_string(&ClientMessage::End { tab: 999 }).unwrap();
+        socket.send(WsMessage::Text(barrier.into())).await.unwrap();
+        let frame = tokio::time::timeout(Duration::from_secs(5), socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let reply: ServerMessage = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+        assert!(matches!(reply, ServerMessage::Error { tab: Some(999), .. }));
+    }
+
+    async fn wait_removed(path: &Path) -> bool {
+        for _ in 0..100 {
+            if !path.exists() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        !path.exists()
+    }
+
+    #[tokio::test]
+    async fn disconnect_and_reconnect_preserve_referenced_revision_files_until_document_drops() {
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let shutdown = CancellationToken::new();
+        let bridge = Arc::new(Bridge {
+            config: BridgeConfig {
+                token: "test-secret".into(),
+                origins: vec!["http://localhost:8765".into()],
+                max_upload_bytes: 8 * 1024 * 1024,
+            },
+            snapshot: Arc::new(std::sync::RwLock::new(Arc::new(Snapshot::default()))),
+            commands: std::sync::Mutex::new(rx),
+            wake: Arc::new(tokio::sync::Notify::new()),
+            owner: tokio::sync::Mutex::new(()),
+            connection: std::sync::Mutex::new(None),
+            shutdown: shutdown.clone(),
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = axum::Router::new()
+            .route("/bridge", axum::routing::get(upgrade))
+            .with_state(bridge.clone());
+        let server = tokio::spawn(
+            axum::serve(listener, router)
+                .with_graceful_shutdown(shutdown.clone().cancelled_owned())
+                .into_future(),
+        );
+
+        let fixture = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/structure.fig"
+        ))
+        .unwrap();
+
+        // Session 1: upload rev1 (hold Arc<Document>), replace with rev2 (hold Arc<Document>),
+        // plus an unreferenced tab 8 whose revision dir should be reaped on disconnect.
+        let mut ws1 = connect_authed(addr).await;
+        upload_tab(&mut ws1, 7, "structure.fig", &fixture).await;
+        let (rev1_doc, rev1_path) = {
+            let snap = bridge.snapshot.read().unwrap().clone();
+            let tab = snap.tabs.iter().find(|t| t.id == 7).unwrap();
+            (Arc::clone(&tab.doc), tab.path.clone())
+        };
+        let rev1_dir = rev1_path.parent().unwrap().to_path_buf();
+        let session1_dir = rev1_dir.parent().unwrap().to_path_buf();
+
+        upload_tab(&mut ws1, 7, "structure.fig", &fixture).await;
+        let (rev2_doc, rev2_path) = {
+            let snap = bridge.snapshot.read().unwrap().clone();
+            let tab = snap.tabs.iter().find(|t| t.id == 7).unwrap();
+            (Arc::clone(&tab.doc), tab.path.clone())
+        };
+        let rev2_dir = rev2_path.parent().unwrap().to_path_buf();
+        assert_ne!(rev1_path, rev2_path);
+
+        upload_tab(&mut ws1, 8, "unreferenced.fig", &fixture).await;
+        let unref_dir = {
+            let snap = bridge.snapshot.read().unwrap().clone();
+            snap.tabs
+                .iter()
+                .find(|t| t.id == 8)
+                .unwrap()
+                .path
+                .parent()
+                .unwrap()
+                .to_path_buf()
+        };
+
+        // Reconnect with ws2: Welcome proves ws1 exited session() and released bridge.owner.
+        let mut ws2 = connect_authed(addr).await;
+        assert!(matches!(
+            ws1.next().await.unwrap().unwrap(),
+            WsMessage::Close(_)
+        ));
+
+        // Both referenced revisions stay readable while their Arc<Document> handles are alive.
+        assert!(
+            rev1_path.exists() && std::fs::read(&rev1_path).unwrap() == fixture,
+            "retired rev1 must remain readable across WS reconnect while Arc<Document> is held"
+        );
+        assert!(
+            rev2_path.exists() && std::fs::read(&rev2_path).unwrap() == fixture,
+            "active rev2 must remain readable across WS reconnect while Arc<Document> is held"
+        );
+        assert!(session1_dir.exists());
+        assert!(
+            wait_removed(&unref_dir).await,
+            "unreferenced tab 8 revision dir must be reaped promptly after disconnect"
+        );
+
+        // Dropping rev1_doc reaps rev1 while rev2 and session1_dir stay alive.
+        drop(rev1_doc);
+        assert!(wait_removed(&rev1_dir).await, "rev1 dir must be reaped");
+        assert!(
+            rev2_path.exists() && std::fs::read(&rev2_path).unwrap() == fixture,
+            "rev2 must stay readable until its own Arc<Document> drops"
+        );
+        assert!(session1_dir.exists());
+
+        // Dropping rev2_doc reaps rev2 and removes the session1 TempDir completely.
+        drop(rev2_doc);
+        assert!(wait_removed(&rev2_dir).await, "rev2 dir must be reaped");
+        assert!(
+            wait_removed(&session1_dir).await,
+            "session1 TempDir must be removed once the last Arc<Document> drops"
+        );
+
+        // Plain disconnect on ws2 while holding an Arc<Document> follows the same lifecycle.
+        upload_tab(&mut ws2, 1, "structure.fig", &fixture).await;
+        let (ws2_doc, ws2_path) = {
+            let snap = bridge.snapshot.read().unwrap().clone();
+            let tab = snap.tabs.iter().find(|t| t.id == 1).unwrap();
+            (Arc::clone(&tab.doc), tab.path.clone())
+        };
+        let ws2_dir = ws2_path.parent().unwrap().to_path_buf();
+        let session2_dir = ws2_dir.parent().unwrap().to_path_buf();
+        ws2.close(None).await.unwrap();
+        for _ in 0..100 {
+            if bridge.snapshot.read().unwrap().tabs.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(bridge.snapshot.read().unwrap().tabs.is_empty());
+        assert!(
+            ws2_path.exists() && std::fs::read(&ws2_path).unwrap() == fixture,
+            "ws2 revision must remain readable after plain disconnect while Arc<Document> is held"
+        );
+        drop(ws2_doc);
+        assert!(wait_removed(&ws2_dir).await);
+        assert!(wait_removed(&session2_dir).await);
+
+        shutdown.cancel();
+        server.await.unwrap().unwrap();
+    }
+}

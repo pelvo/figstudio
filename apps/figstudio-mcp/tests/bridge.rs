@@ -540,3 +540,269 @@ async fn replacing_or_closing_bridge_tab_removes_completed_revision_files() {
     client.cancel().await.unwrap();
     bridge.finish().await;
 }
+
+#[tokio::test]
+async fn open_with_255_byte_name_and_aborted_uploads_leave_no_orphaned_revision_dirs() {
+    let bridge = BridgeTest::start(2 * 1024 * 1024).await;
+    let client = ()
+        .serve(StreamableHttpClientTransport::from_uri(Arc::<str>::from(
+            format!("http://{}/mcp", bridge.addr),
+        )))
+        .await
+        .unwrap();
+    let mut socket = bridge.socket("test-pairing-secret").await;
+    assert_eq!(
+        receive(&mut socket).await,
+        ServerMessage::Welcome {
+            version: PROTOCOL_VERSION
+        }
+    );
+
+    // Seed one valid tab so we can inspect the live session directory.
+    upload(&mut socket).await;
+    let tabs = call(&client, "list_open_tabs", json!({}))
+        .await
+        .structured_content
+        .unwrap();
+    let rev1 = std::path::PathBuf::from(tabs["tabs"][0]["path"].as_str().unwrap());
+    let session_dir = rev1.parent().unwrap().parent().unwrap().to_owned();
+    let dir_count = || std::fs::read_dir(&session_dir).unwrap().count();
+    assert_eq!(dir_count(), 1);
+
+    // 252-byte and 255-byte names without ".fig" exceed NAME_MAX once ".fig" is appended;
+    // both must fail cleanly without leaving an empty revision dir behind.
+    for len in [252, 255] {
+        send(
+            &mut socket,
+            ClientMessage::Open {
+                tab: 8,
+                name: "a".repeat(len),
+                size: 10,
+            },
+        )
+        .await;
+        assert!(
+            matches!(
+                receive(&mut socket).await,
+                ServerMessage::Error { tab: Some(8), .. }
+            ),
+            "name of {len} bytes without .fig must be rejected"
+        );
+        assert_eq!(
+            dir_count(),
+            1,
+            "rejected {len}-byte name must not leave an orphaned revision dir"
+        );
+    }
+
+    // A 251-byte name without ".fig" becomes exactly 255 bytes with ".fig" and succeeds.
+    let bytes = fixture();
+    send(
+        &mut socket,
+        ClientMessage::Open {
+            tab: 8,
+            name: "b".repeat(251),
+            size: bytes.len() as u64,
+        },
+    )
+    .await;
+    for chunk in bytes.chunks(64 * 1024) {
+        socket
+            .send(Message::Binary(chunk.to_vec().into()))
+            .await
+            .unwrap();
+    }
+    send(&mut socket, ClientMessage::End { tab: 8 }).await;
+    send(&mut socket, ClientMessage::Close { tab: 8 }).await;
+    send(&mut socket, ClientMessage::End { tab: 99 }).await;
+    assert!(matches!(
+        receive(&mut socket).await,
+        ServerMessage::Error { tab: Some(99), .. }
+    ));
+    assert_eq!(dir_count(), 1);
+
+    // Declared-size overflow aborts the upload and removes its revision dir.
+    send(
+        &mut socket,
+        ClientMessage::Open {
+            tab: 9,
+            name: "overflow.fig".into(),
+            size: 2,
+        },
+    )
+    .await;
+    socket
+        .send(Message::Binary(vec![1, 2, 3].into()))
+        .await
+        .unwrap();
+    assert!(matches!(
+        receive(&mut socket).await,
+        ServerMessage::Error { tab: Some(9), .. }
+    ));
+    assert_eq!(dir_count(), 1);
+
+    // Incomplete upload at End removes its revision dir.
+    send(
+        &mut socket,
+        ClientMessage::Open {
+            tab: 10,
+            name: "short.fig".into(),
+            size: 10,
+        },
+    )
+    .await;
+    socket
+        .send(Message::Binary(vec![1, 2].into()))
+        .await
+        .unwrap();
+    send(&mut socket, ClientMessage::End { tab: 10 }).await;
+    assert!(matches!(
+        receive(&mut socket).await,
+        ServerMessage::Error { tab: Some(10), .. }
+    ));
+    assert_eq!(dir_count(), 1);
+
+    // Failed .fig decode at End removes its revision dir.
+    send(
+        &mut socket,
+        ClientMessage::Open {
+            tab: 11,
+            name: "corrupt.fig".into(),
+            size: 4,
+        },
+    )
+    .await;
+    socket
+        .send(Message::Binary(b"junk".to_vec().into()))
+        .await
+        .unwrap();
+    send(&mut socket, ClientMessage::End { tab: 11 }).await;
+    assert!(matches!(
+        receive(&mut socket).await,
+        ServerMessage::Error { tab: Some(11), .. }
+    ));
+    assert_eq!(dir_count(), 1);
+
+    client.cancel().await.unwrap();
+    bridge.finish().await;
+}
+
+#[tokio::test]
+async fn disconnect_and_reconnect_keeps_revision_readable_while_inflight_tool_holds_document() {
+    let bridge = BridgeTest::start(8 * 1024 * 1024).await;
+    let client = Arc::new(
+        ().serve(StreamableHttpClientTransport::from_uri(Arc::<str>::from(
+            format!("http://{}/mcp", bridge.addr),
+        )))
+        .await
+        .unwrap(),
+    );
+    let mut socket = bridge.socket("test-pairing-secret").await;
+    assert_eq!(
+        receive(&mut socket).await,
+        ServerMessage::Welcome {
+            version: PROTOCOL_VERSION
+        }
+    );
+
+    let motion_bytes = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/fixtures/motion.fig"
+    ))
+    .unwrap();
+    send(
+        &mut socket,
+        ClientMessage::Open {
+            tab: 7,
+            name: "motion.fig".into(),
+            size: motion_bytes.len() as u64,
+        },
+    )
+    .await;
+    for chunk in motion_bytes.chunks(64 * 1024) {
+        socket
+            .send(Message::Binary(chunk.to_vec().into()))
+            .await
+            .unwrap();
+    }
+    send(&mut socket, ClientMessage::End { tab: 7 }).await;
+    send(&mut socket, ClientMessage::End { tab: 99 }).await;
+    assert!(matches!(
+        receive(&mut socket).await,
+        ServerMessage::Error { tab: Some(99), .. }
+    ));
+
+    let tabs = call(&client, "list_open_tabs", json!({}))
+        .await
+        .structured_content
+        .unwrap();
+    let rev1 = std::path::PathBuf::from(tabs["tabs"][0]["path"].as_str().unwrap());
+    let rev1_dir = rev1.parent().unwrap().to_owned();
+    let session_dir = rev1_dir.parent().unwrap().to_owned();
+    assert!(rev1.exists());
+
+    // Start an in-flight blocking MCP tool call that holds Arc<Document> across WS reconnect.
+    let tool_client = Arc::clone(&client);
+    let inflight = tokio::spawn(async move {
+        call(
+            &tool_client,
+            "export_motion",
+            json!({"nodeId": "1:1106", "format": "webm", "scale": 0.75, "fps": 30}),
+        )
+        .await
+    });
+    // Give the HTTP request time to pick the active tab's Arc<Document> and enter spawn_blocking.
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    assert!(
+        !inflight.is_finished(),
+        "export_motion must still be running when browser reconnects"
+    );
+
+    // Reconnect with a replacement browser socket; Welcome proves the old session exited.
+    let mut replacement = bridge.socket("test-pairing-secret").await;
+    assert_eq!(
+        receive(&mut replacement).await,
+        ServerMessage::Welcome {
+            version: PROTOCOL_VERSION
+        }
+    );
+    assert!(matches!(
+        socket.next().await.unwrap().unwrap(),
+        Message::Close(_)
+    ));
+
+    // While the in-flight tool still holds Arc<Document>, rev1 must remain readable on disk.
+    assert!(
+        !inflight.is_finished(),
+        "export_motion must still be in-flight after WS reconnect"
+    );
+    assert!(
+        rev1.exists() && std::fs::read(&rev1).is_ok_and(|data| data == motion_bytes),
+        "revision file must remain readable after WS reconnect while an in-flight tool holds Arc<Document>"
+    );
+    assert!(session_dir.exists());
+
+    // Once the in-flight tool finishes and drops its Arc<Document>, rev1 and its TempDir must be reaped.
+    let result = inflight.await.unwrap();
+    assert_ne!(
+        result.is_error,
+        Some(true),
+        "in-flight tool must have picked the document before disconnect and succeeded: {result:?}"
+    );
+    let mut cleaned = false;
+    for _ in 0..100 {
+        if !rev1.exists() && !rev1_dir.exists() && !session_dir.exists() {
+            cleaned = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(
+        cleaned,
+        "reaper must remove revision dir and TempDir once the last Arc<Document> drops"
+    );
+
+    replacement.close(None).await.unwrap();
+    Arc::try_unwrap(client).unwrap().cancel().await.unwrap();
+    bridge.finish().await;
+}
