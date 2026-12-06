@@ -1438,3 +1438,2360 @@ fn explicit_override_key_is_not_shadowed_by_a_copied_scene_node_with_the_same_gu
         Some("Kept")
     );
 }
+
+// ---- Nested clipboard swap path matching (PR #90 blocker) -------------------------------
+
+fn resolved_text_at(doc: &Document, path: &[Guid]) -> String {
+    let resolved = resolve_path(doc, &InstancePath::new(path.to_vec()).unwrap()).unwrap();
+    resolved
+        .data
+        .path(&["textData", "characters"])
+        .and_then(Val::as_str)
+        .unwrap()
+        .to_string()
+}
+
+fn resolved_slot_texts(doc: &Document, instance: Guid) -> Vec<(String, String)> {
+    let walk = resolve_instance(doc, instance).unwrap();
+    assert_eq!(
+        walk.skipped_instances, 0,
+        "instance {instance} must resolve without skipped nested instances"
+    );
+    let mut out = Vec::new();
+    let mut cur_slot = String::new();
+    for r in &walk.nodes {
+        if r.data.text("type") == Some("INSTANCE") {
+            cur_slot = r.data.text("name").unwrap_or("").to_string();
+        } else if r.data.text("type") == Some("TEXT")
+            && let Some(chars) = r
+                .data
+                .path(&["textData", "characters"])
+                .and_then(Val::as_str)
+        {
+            out.push((cur_slot.clone(), chars.to_string()));
+        }
+    }
+    out
+}
+
+fn swap_ov(path: &[Guid], target: Guid) -> Val {
+    Val::Obj(Obj::from([
+        ("guidPath", guid_path(path)),
+        ("overriddenSymbolID", target.to_val()),
+    ]))
+}
+
+fn prop_swap_def(def_id: Guid, name: &str, default_sym: Guid) -> Val {
+    Val::Obj(Obj::from([
+        ("id", def_id.to_val()),
+        ("name", Val::Str(name.into())),
+        ("type", Val::Enum(intern("INSTANCE_SWAP"))),
+        (
+            "initialValue",
+            Val::Obj(Obj::from([("guidValue", default_sym.to_val())])),
+        ),
+    ]))
+}
+
+fn prop_swap_ref(def_id: Guid) -> Val {
+    Val::Arr(vec![Val::Obj(Obj::from([
+        ("defID", def_id.to_val()),
+        (
+            "componentPropNodeField",
+            Val::Enum(intern("OVERRIDDEN_SYMBOL_ID")),
+        ),
+    ]))])
+}
+
+fn prop_swap_ov(path: &[Guid], def_id: Guid, target: Guid) -> Val {
+    Val::Obj(Obj::from([
+        ("guidPath", guid_path(path)),
+        (
+            "componentPropAssignments",
+            Val::Arr(vec![Val::Obj(Obj::from([
+                ("defID", def_id.to_val()),
+                (
+                    "value",
+                    Val::Obj(Obj::from([("guidValue", target.to_val())])),
+                ),
+            ]))]),
+        ),
+    ]))
+}
+
+#[test]
+fn nested_swap_reuse_rejects_swapped_layer_paths_and_selects_matching_candidate() {
+    // Source Outer -> MidInst (instance of Mid) overrides unkeyed SlotLeft -> IconA ("Alpha")
+    // and SlotRight -> IconB ("Beta"). Destination first has a master with the exact same swap
+    // targets assigned to the OPPOSITE layers (SlotLeft -> IconB, SlotRight -> IconA).
+    let mut src = Document::open(fixture("structure.fig")).unwrap();
+    let (doc_id, page_id) = (Guid(0, 0), Guid(0, 1));
+    let (s_def, s_def_txt) = (Guid(1, 1), Guid(1, 2));
+    let (s_a, s_a_txt) = (Guid(1, 3), Guid(1, 4));
+    let (s_b, s_b_txt) = (Guid(1, 5), Guid(1, 6));
+    let (s_mid, s_left, s_right) = (Guid(1, 10), Guid(1, 11), Guid(1, 12));
+    let (s_outer, s_mid_inst, s_inst) = (Guid(1, 20), Guid(1, 21), Guid(1, 30));
+
+    let src_nodes: Vec<Node> = [
+        node_val(doc_id, "DOCUMENT", "Document", None, &[]),
+        node_val(page_id, "CANVAS", "Page 1", Some((doc_id, "!")), &[]),
+        node_val(
+            s_def,
+            "SYMBOL",
+            "IconDefault",
+            Some((page_id, "!")),
+            &[("key", Val::Str("path-icon-def".into()))],
+        ),
+        node_val(
+            s_def_txt,
+            "TEXT",
+            "Glyph",
+            Some((s_def, "!")),
+            &[("textData", text_data("Default"))],
+        ),
+        node_val(
+            s_a,
+            "SYMBOL",
+            "IconA",
+            Some((page_id, "\"")),
+            &[("key", Val::Str("path-icon-a".into()))],
+        ),
+        node_val(
+            s_a_txt,
+            "TEXT",
+            "Glyph",
+            Some((s_a, "!")),
+            &[("textData", text_data("Alpha"))],
+        ),
+        node_val(
+            s_b,
+            "SYMBOL",
+            "IconB",
+            Some((page_id, "#")),
+            &[("key", Val::Str("path-icon-b".into()))],
+        ),
+        node_val(
+            s_b_txt,
+            "TEXT",
+            "Glyph",
+            Some((s_b, "!")),
+            &[("textData", text_data("Beta"))],
+        ),
+        node_val(
+            s_mid,
+            "SYMBOL",
+            "Mid",
+            Some((page_id, "$")),
+            &[("key", Val::Str("path-mid".into()))],
+        ),
+        node_val(
+            s_left,
+            "INSTANCE",
+            "SlotLeft",
+            Some((s_mid, "!")),
+            &[(
+                "symbolData",
+                Val::Obj(Obj::from([("symbolID", s_def.to_val())])),
+            )],
+        ),
+        node_val(
+            s_right,
+            "INSTANCE",
+            "SlotRight",
+            Some((s_mid, "\"")),
+            &[(
+                "symbolData",
+                Val::Obj(Obj::from([("symbolID", s_def.to_val())])),
+            )],
+        ),
+        node_val(
+            s_outer,
+            "SYMBOL",
+            "Outer",
+            Some((page_id, "%")),
+            &[("key", Val::Str("path-outer".into()))],
+        ),
+        node_val(
+            s_mid_inst,
+            "INSTANCE",
+            "MidInst",
+            Some((s_outer, "!")),
+            &[(
+                "symbolData",
+                Val::Obj(Obj::from([
+                    ("symbolID", s_mid.to_val()),
+                    (
+                        "symbolOverrides",
+                        Val::Arr(vec![swap_ov(&[s_left], s_a), swap_ov(&[s_right], s_b)]),
+                    ),
+                ])),
+            )],
+        ),
+        node_val(
+            s_inst,
+            "INSTANCE",
+            "OuterUse",
+            Some((page_id, "&")),
+            &[(
+                "symbolData",
+                Val::Obj(Obj::from([("symbolID", s_outer.to_val())])),
+            )],
+        ),
+    ]
+    .into_iter()
+    .map(|v| Node::from_data(v).unwrap())
+    .collect();
+    src.set_nodes(src_nodes).unwrap();
+    assert_eq!(
+        resolved_slot_texts(&src, s_inst),
+        vec![
+            ("SlotLeft".into(), "Alpha".into()),
+            ("SlotRight".into(), "Beta".into()),
+        ]
+    );
+    let kiwi = encode_subset_kiwi(&src, &[s_inst], 1, "nested-paths").unwrap();
+
+    // Case 1: destination ONLY has a wrong Outer candidate (swapped SlotLeft/SlotRight targets)
+    // with distinct unkeyed GUIDs (5:*). Paste must NOT reuse it and must import a fresh Outer.
+    let mut dst = Document::open(fixture("structure.fig")).unwrap();
+    let (d_def, d_def_txt) = (Guid(5, 1), Guid(5, 2));
+    let (d_a, d_a_txt) = (Guid(5, 3), Guid(5, 4));
+    let (d_b, d_b_txt) = (Guid(5, 5), Guid(5, 6));
+    let (d_mid, d_left, d_right) = (Guid(5, 10), Guid(5, 11), Guid(5, 12));
+    let (d_outer_wrong, d_mid_inst_wrong) = (Guid(5, 20), Guid(5, 21));
+
+    let base_dst_nodes = vec![
+        node_val(doc_id, "DOCUMENT", "Document", None, &[]),
+        node_val(page_id, "CANVAS", "Page 1", Some((doc_id, "!")), &[]),
+        node_val(
+            d_def,
+            "SYMBOL",
+            "IconDefault",
+            Some((page_id, "!")),
+            &[("key", Val::Str("path-icon-def".into()))],
+        ),
+        node_val(
+            d_def_txt,
+            "TEXT",
+            "Glyph",
+            Some((d_def, "!")),
+            &[("textData", text_data("Default"))],
+        ),
+        node_val(
+            d_a,
+            "SYMBOL",
+            "IconA",
+            Some((page_id, "\"")),
+            &[("key", Val::Str("path-icon-a".into()))],
+        ),
+        node_val(
+            d_a_txt,
+            "TEXT",
+            "Glyph",
+            Some((d_a, "!")),
+            &[("textData", text_data("Alpha"))],
+        ),
+        node_val(
+            d_b,
+            "SYMBOL",
+            "IconB",
+            Some((page_id, "#")),
+            &[("key", Val::Str("path-icon-b".into()))],
+        ),
+        node_val(
+            d_b_txt,
+            "TEXT",
+            "Glyph",
+            Some((d_b, "!")),
+            &[("textData", text_data("Beta"))],
+        ),
+        node_val(
+            d_mid,
+            "SYMBOL",
+            "Mid",
+            Some((page_id, "$")),
+            &[("key", Val::Str("path-mid".into()))],
+        ),
+        node_val(
+            d_left,
+            "INSTANCE",
+            "SlotLeft",
+            Some((d_mid, "!")),
+            &[(
+                "symbolData",
+                Val::Obj(Obj::from([("symbolID", d_def.to_val())])),
+            )],
+        ),
+        node_val(
+            d_right,
+            "INSTANCE",
+            "SlotRight",
+            Some((d_mid, "\"")),
+            &[(
+                "symbolData",
+                Val::Obj(Obj::from([("symbolID", d_def.to_val())])),
+            )],
+        ),
+        node_val(
+            d_outer_wrong,
+            "SYMBOL",
+            "Outer",
+            Some((page_id, "%")),
+            &[("key", Val::Str("path-outer".into()))],
+        ),
+        node_val(
+            d_mid_inst_wrong,
+            "INSTANCE",
+            "MidInst",
+            Some((d_outer_wrong, "!")),
+            &[(
+                "symbolData",
+                Val::Obj(Obj::from([
+                    ("symbolID", d_mid.to_val()),
+                    (
+                        "symbolOverrides",
+                        Val::Arr(vec![swap_ov(&[d_left], d_b), swap_ov(&[d_right], d_a)]),
+                    ),
+                ])),
+            )],
+        ),
+    ];
+    dst.set_nodes(
+        base_dst_nodes
+            .iter()
+            .cloned()
+            .map(|v| Node::from_data(v).unwrap())
+            .collect(),
+    )
+    .unwrap();
+
+    let (txn1, pasted1) = paste_kiwi_into(&dst, &kiwi, page_id, (0.0, 0.0)).unwrap();
+    let mut hist = History::new(16);
+    hist.execute(&mut dst, txn1).unwrap();
+    assert_ne!(
+        symbol_of(&dst, pasted1[0]),
+        d_outer_wrong,
+        "must not reuse destination master that swaps nested targets onto the wrong layers"
+    );
+    assert_eq!(
+        resolved_slot_texts(&dst, pasted1[0]),
+        vec![
+            ("SlotLeft".into(), "Alpha".into()),
+            ("SlotRight".into(), "Beta".into()),
+        ],
+        "pasted instance resolved swapped components on nested layers"
+    );
+
+    // Case 2: destination has BOTH the wrong candidate first AND a matching second candidate
+    // (even with override entries listed in opposite array order). Paste must skip the wrong
+    // candidate and reuse the matching second candidate without importing a third Outer master.
+    let mut dst2 = Document::open(fixture("structure.fig")).unwrap();
+    let (d_outer_right, d_mid_inst_right) = (Guid(5, 30), Guid(5, 31));
+    let mut dst2_nodes = base_dst_nodes;
+    dst2_nodes.push(node_val(
+        d_outer_right,
+        "SYMBOL",
+        "Outer",
+        Some((page_id, "&")),
+        &[("key", Val::Str("path-outer".into()))],
+    ));
+    dst2_nodes.push(node_val(
+        d_mid_inst_right,
+        "INSTANCE",
+        "MidInst",
+        Some((d_outer_right, "!")),
+        &[(
+            "symbolData",
+            Val::Obj(Obj::from([
+                ("symbolID", d_mid.to_val()),
+                (
+                    "symbolOverrides",
+                    Val::Arr(vec![swap_ov(&[d_right], d_b), swap_ov(&[d_left], d_a)]),
+                ),
+            ])),
+        )],
+    ));
+    dst2.set_nodes(
+        dst2_nodes
+            .into_iter()
+            .map(|v| Node::from_data(v).unwrap())
+            .collect(),
+    )
+    .unwrap();
+
+    let outer_count_before = dst2
+        .nodes
+        .iter()
+        .filter(|n| n.kind == "SYMBOL" && n.data.text("key") == Some("path-outer"))
+        .count();
+    let (txn2, pasted2) = paste_kiwi_into(&dst2, &kiwi, page_id, (0.0, 0.0)).unwrap();
+    let mut hist2 = History::new(16);
+    hist2.execute(&mut dst2, txn2).unwrap();
+    assert_eq!(
+        symbol_of(&dst2, pasted2[0]),
+        d_outer_right,
+        "paste should reject the swapped candidate and reuse the matching second candidate"
+    );
+    let outer_count_after = dst2
+        .nodes
+        .iter()
+        .filter(|n| n.kind == "SYMBOL" && n.data.text("key") == Some("path-outer"))
+        .count();
+    assert_eq!(outer_count_after, outer_count_before);
+    assert_eq!(
+        resolved_slot_texts(&dst2, pasted2[0]),
+        vec![
+            ("SlotLeft".into(), "Alpha".into()),
+            ("SlotRight".into(), "Beta".into()),
+        ]
+    );
+}
+
+#[test]
+fn nested_swap_reuse_checks_derived_symbol_data_and_prop_assignment_paths() {
+    // Exercises both `derivedSymbolData` swaps and `componentPropAssignments` swaps inside
+    // `symbolOverrides` on two nested slots sharing the same `INSTANCE_SWAP` property def.
+    let mut src = Document::open(fixture("structure.fig")).unwrap();
+    let (doc_id, page_id) = (Guid(0, 0), Guid(0, 1));
+    let (s_def, s_def_txt) = (Guid(1, 1), Guid(1, 2));
+    let (s_a, s_a_txt) = (Guid(1, 3), Guid(1, 4));
+    let (s_b, s_b_txt) = (Guid(1, 5), Guid(1, 6));
+    let (s_card, s_card_slot, s_prop) = (Guid(1, 7), Guid(1, 8), Guid(9, 1));
+    let (s_mid, s_left, s_right) = (Guid(1, 10), Guid(1, 11), Guid(1, 12));
+    let (s_outer_prop, s_mid_inst_prop, s_inst_prop) = (Guid(1, 20), Guid(1, 21), Guid(1, 30));
+    let (s_outer_der, s_mid_inst_der, s_inst_der) = (Guid(1, 22), Guid(1, 23), Guid(1, 31));
+
+    let src_nodes: Vec<Node> = [
+        node_val(doc_id, "DOCUMENT", "Document", None, &[]),
+        node_val(page_id, "CANVAS", "Page 1", Some((doc_id, "!")), &[]),
+        node_val(
+            s_def,
+            "SYMBOL",
+            "IconDefault",
+            Some((page_id, "!")),
+            &[("key", Val::Str("dp-def".into()))],
+        ),
+        node_val(
+            s_def_txt,
+            "TEXT",
+            "Glyph",
+            Some((s_def, "!")),
+            &[("textData", text_data("Default"))],
+        ),
+        node_val(
+            s_a,
+            "SYMBOL",
+            "IconA",
+            Some((page_id, "\"")),
+            &[("key", Val::Str("dp-a".into()))],
+        ),
+        node_val(
+            s_a_txt,
+            "TEXT",
+            "Glyph",
+            Some((s_a, "!")),
+            &[("textData", text_data("Alpha"))],
+        ),
+        node_val(
+            s_b,
+            "SYMBOL",
+            "IconB",
+            Some((page_id, "#")),
+            &[("key", Val::Str("dp-b".into()))],
+        ),
+        node_val(
+            s_b_txt,
+            "TEXT",
+            "Glyph",
+            Some((s_b, "!")),
+            &[("textData", text_data("Beta"))],
+        ),
+        node_val(
+            s_card,
+            "SYMBOL",
+            "Card",
+            Some((page_id, "$")),
+            &[
+                ("key", Val::Str("dp-card".into())),
+                (
+                    "componentPropDefs",
+                    Val::Arr(vec![prop_swap_def(s_prop, "Icon", s_def)]),
+                ),
+            ],
+        ),
+        node_val(
+            s_card_slot,
+            "INSTANCE",
+            "CardSlot",
+            Some((s_card, "!")),
+            &[
+                (
+                    "symbolData",
+                    Val::Obj(Obj::from([("symbolID", s_def.to_val())])),
+                ),
+                ("componentPropRefs", prop_swap_ref(s_prop)),
+            ],
+        ),
+        node_val(
+            s_mid,
+            "SYMBOL",
+            "Mid",
+            Some((page_id, "%")),
+            &[("key", Val::Str("dp-mid".into()))],
+        ),
+        node_val(
+            s_left,
+            "INSTANCE",
+            "SlotLeft",
+            Some((s_mid, "!")),
+            &[(
+                "symbolData",
+                Val::Obj(Obj::from([("symbolID", s_card.to_val())])),
+            )],
+        ),
+        node_val(
+            s_right,
+            "INSTANCE",
+            "SlotRight",
+            Some((s_mid, "\"")),
+            &[(
+                "symbolData",
+                Val::Obj(Obj::from([("symbolID", s_card.to_val())])),
+            )],
+        ),
+        node_val(
+            s_outer_prop,
+            "SYMBOL",
+            "OuterProp",
+            Some((page_id, "&")),
+            &[("key", Val::Str("dp-outer-prop".into()))],
+        ),
+        node_val(
+            s_mid_inst_prop,
+            "INSTANCE",
+            "MidInst",
+            Some((s_outer_prop, "!")),
+            &[(
+                "symbolData",
+                Val::Obj(Obj::from([
+                    ("symbolID", s_mid.to_val()),
+                    (
+                        "symbolOverrides",
+                        Val::Arr(vec![
+                            prop_swap_ov(&[s_left], s_prop, s_a),
+                            prop_swap_ov(&[s_right], s_prop, s_b),
+                        ]),
+                    ),
+                ])),
+            )],
+        ),
+        node_val(
+            s_inst_prop,
+            "INSTANCE",
+            "UseProp",
+            Some((page_id, "'")),
+            &[(
+                "symbolData",
+                Val::Obj(Obj::from([("symbolID", s_outer_prop.to_val())])),
+            )],
+        ),
+        node_val(
+            s_outer_der,
+            "SYMBOL",
+            "OuterDer",
+            Some((page_id, "(")),
+            &[("key", Val::Str("dp-outer-der".into()))],
+        ),
+        node_val(
+            s_mid_inst_der,
+            "INSTANCE",
+            "MidInst",
+            Some((s_outer_der, "!")),
+            &[
+                (
+                    "symbolData",
+                    Val::Obj(Obj::from([("symbolID", s_mid.to_val())])),
+                ),
+                (
+                    "derivedSymbolData",
+                    Val::Arr(vec![swap_ov(&[s_left], s_a), swap_ov(&[s_right], s_b)]),
+                ),
+            ],
+        ),
+        node_val(
+            s_inst_der,
+            "INSTANCE",
+            "UseDer",
+            Some((page_id, ")")),
+            &[(
+                "symbolData",
+                Val::Obj(Obj::from([("symbolID", s_outer_der.to_val())])),
+            )],
+        ),
+    ]
+    .into_iter()
+    .map(|v| Node::from_data(v).unwrap())
+    .collect();
+    src.set_nodes(src_nodes).unwrap();
+
+    let kiwi_prop = encode_subset_kiwi(&src, &[s_inst_prop], 1, "dp-prop").unwrap();
+    let kiwi_der = encode_subset_kiwi(&src, &[s_inst_der], 2, "dp-der").unwrap();
+
+    // Build destination with swapped prop-assignment and derivedSymbolData masters.
+    let mut dst = Document::open(fixture("structure.fig")).unwrap();
+    let (d_def, d_def_txt) = (Guid(5, 1), Guid(5, 2));
+    let (d_a, d_a_txt) = (Guid(5, 3), Guid(5, 4));
+    let (d_b, d_b_txt) = (Guid(5, 5), Guid(5, 6));
+    let (d_card, d_card_slot, d_prop) = (Guid(5, 7), Guid(5, 8), Guid(9, 2));
+    let (d_mid, d_left, d_right) = (Guid(5, 10), Guid(5, 11), Guid(5, 12));
+    let (d_outer_prop_wrong, d_mid_prop_wrong) = (Guid(5, 20), Guid(5, 21));
+    let (d_outer_der_wrong, d_mid_der_wrong) = (Guid(5, 22), Guid(5, 23));
+
+    let dst_nodes: Vec<Node> = [
+        node_val(doc_id, "DOCUMENT", "Document", None, &[]),
+        node_val(page_id, "CANVAS", "Page 1", Some((doc_id, "!")), &[]),
+        node_val(
+            d_def,
+            "SYMBOL",
+            "IconDefault",
+            Some((page_id, "!")),
+            &[("key", Val::Str("dp-def".into()))],
+        ),
+        node_val(
+            d_def_txt,
+            "TEXT",
+            "Glyph",
+            Some((d_def, "!")),
+            &[("textData", text_data("Default"))],
+        ),
+        node_val(
+            d_a,
+            "SYMBOL",
+            "IconA",
+            Some((page_id, "\"")),
+            &[("key", Val::Str("dp-a".into()))],
+        ),
+        node_val(
+            d_a_txt,
+            "TEXT",
+            "Glyph",
+            Some((d_a, "!")),
+            &[("textData", text_data("Alpha"))],
+        ),
+        node_val(
+            d_b,
+            "SYMBOL",
+            "IconB",
+            Some((page_id, "#")),
+            &[("key", Val::Str("dp-b".into()))],
+        ),
+        node_val(
+            d_b_txt,
+            "TEXT",
+            "Glyph",
+            Some((d_b, "!")),
+            &[("textData", text_data("Beta"))],
+        ),
+        node_val(
+            d_card,
+            "SYMBOL",
+            "Card",
+            Some((page_id, "$")),
+            &[
+                ("key", Val::Str("dp-card".into())),
+                (
+                    "componentPropDefs",
+                    Val::Arr(vec![prop_swap_def(d_prop, "Icon", d_def)]),
+                ),
+            ],
+        ),
+        node_val(
+            d_card_slot,
+            "INSTANCE",
+            "CardSlot",
+            Some((d_card, "!")),
+            &[
+                (
+                    "symbolData",
+                    Val::Obj(Obj::from([("symbolID", d_def.to_val())])),
+                ),
+                ("componentPropRefs", prop_swap_ref(d_prop)),
+            ],
+        ),
+        node_val(
+            d_mid,
+            "SYMBOL",
+            "Mid",
+            Some((page_id, "%")),
+            &[("key", Val::Str("dp-mid".into()))],
+        ),
+        node_val(
+            d_left,
+            "INSTANCE",
+            "SlotLeft",
+            Some((d_mid, "!")),
+            &[(
+                "symbolData",
+                Val::Obj(Obj::from([("symbolID", d_card.to_val())])),
+            )],
+        ),
+        node_val(
+            d_right,
+            "INSTANCE",
+            "SlotRight",
+            Some((d_mid, "\"")),
+            &[(
+                "symbolData",
+                Val::Obj(Obj::from([("symbolID", d_card.to_val())])),
+            )],
+        ),
+        node_val(
+            d_outer_prop_wrong,
+            "SYMBOL",
+            "OuterProp",
+            Some((page_id, "&")),
+            &[("key", Val::Str("dp-outer-prop".into()))],
+        ),
+        node_val(
+            d_mid_prop_wrong,
+            "INSTANCE",
+            "MidInst",
+            Some((d_outer_prop_wrong, "!")),
+            &[(
+                "symbolData",
+                Val::Obj(Obj::from([
+                    ("symbolID", d_mid.to_val()),
+                    (
+                        "symbolOverrides",
+                        Val::Arr(vec![
+                            prop_swap_ov(&[d_left], d_prop, d_b),
+                            prop_swap_ov(&[d_right], d_prop, d_a),
+                        ]),
+                    ),
+                ])),
+            )],
+        ),
+        node_val(
+            d_outer_der_wrong,
+            "SYMBOL",
+            "OuterDer",
+            Some((page_id, "'")),
+            &[("key", Val::Str("dp-outer-der".into()))],
+        ),
+        node_val(
+            d_mid_der_wrong,
+            "INSTANCE",
+            "MidInst",
+            Some((d_outer_der_wrong, "!")),
+            &[
+                (
+                    "symbolData",
+                    Val::Obj(Obj::from([("symbolID", d_mid.to_val())])),
+                ),
+                (
+                    "derivedSymbolData",
+                    Val::Arr(vec![swap_ov(&[d_left], d_b), swap_ov(&[d_right], d_a)]),
+                ),
+            ],
+        ),
+    ]
+    .into_iter()
+    .map(|v| Node::from_data(v).unwrap())
+    .collect();
+    dst.set_nodes(dst_nodes).unwrap();
+
+    let mut hist = History::new(16);
+    let (txn_prop, p_prop) = paste_kiwi_into(&dst, &kiwi_prop, page_id, (0.0, 0.0)).unwrap();
+    hist.execute(&mut dst, txn_prop).unwrap();
+    assert_ne!(
+        symbol_of(&dst, p_prop[0]),
+        d_outer_prop_wrong,
+        "must not reuse master whose componentPropAssignments swap targets are on opposite layers"
+    );
+    let imported_outer_prop = symbol_of(&dst, p_prop[0]);
+    let imported_mid_inst_prop = dst.children(imported_outer_prop)[0];
+    assert_eq!(
+        resolved_text_at(
+            &dst,
+            &[
+                p_prop[0],
+                imported_mid_inst_prop,
+                d_left,
+                d_card_slot,
+                d_a_txt
+            ]
+        ),
+        "Alpha"
+    );
+    assert_eq!(
+        resolved_text_at(
+            &dst,
+            &[
+                p_prop[0],
+                imported_mid_inst_prop,
+                d_right,
+                d_card_slot,
+                d_b_txt
+            ]
+        ),
+        "Beta"
+    );
+
+    // Second paste must reuse the newly imported matching prop master.
+    let (txn_prop2, p_prop2) = paste_kiwi_into(&dst, &kiwi_prop, page_id, (40.0, 0.0)).unwrap();
+    hist.execute(&mut dst, txn_prop2).unwrap();
+    assert_eq!(symbol_of(&dst, p_prop2[0]), imported_outer_prop);
+
+    let (txn_der, p_der) = paste_kiwi_into(&dst, &kiwi_der, page_id, (80.0, 0.0)).unwrap();
+    hist.execute(&mut dst, txn_der).unwrap();
+    assert_ne!(
+        symbol_of(&dst, p_der[0]),
+        d_outer_der_wrong,
+        "must not reuse master whose derivedSymbolData swaps are on opposite layers"
+    );
+    assert_eq!(
+        resolved_slot_texts(&dst, p_der[0]),
+        vec![
+            ("SlotLeft".into(), "Alpha".into()),
+            ("SlotRight".into(), "Beta".into()),
+        ]
+    );
+    // Second paste must reuse the newly imported matching derived master.
+    let imported_outer_der = symbol_of(&dst, p_der[0]);
+    let (txn_der2, p_der2) = paste_kiwi_into(&dst, &kiwi_der, page_id, (120.0, 0.0)).unwrap();
+    hist.execute(&mut dst, txn_der2).unwrap();
+    assert_eq!(symbol_of(&dst, p_der2[0]), imported_outer_der);
+}
+
+#[test]
+fn nested_swap_reuse_resolves_multi_segment_outer_swap_and_colliding_master_keys() {
+    // 1. Multi-segment path `[Mid2Slot, AltLeft]` / `[Mid2Slot, AltRight]` where `[Mid2Slot]`
+    //    is itself swapped from `InnerDefault` to `InnerAlt` (and `[Mid2Slot]` appears AFTER
+    //    the 2-segment entries).
+    // 2. Two reused masters with colliding override keys in different scopes:
+    //    - `ScopeA` has explicit `overrideKey = 2:10` (kept as `2:10` in dst)
+    //    - `ScopeB` has unkeyed `id = 2:10` (remapped to `6:10` in dst)
+    let mut src = Document::open(fixture("structure.fig")).unwrap();
+    let (doc_id, page_id) = (Guid(0, 0), Guid(0, 1));
+    let (s_def, s_def_txt) = (Guid(1, 1), Guid(1, 2));
+    let (s_a, s_a_txt) = (Guid(1, 3), Guid(1, 4));
+    let (s_b, s_b_txt) = (Guid(1, 5), Guid(1, 6));
+    let (s_inner_def, s_inner_def_leaf) = (Guid(1, 10), Guid(1, 11));
+    let (s_inner_alt, s_alt_left, s_alt_right) = (Guid(1, 12), Guid(1, 13), Guid(1, 14));
+    let (s_mid1, s_mid2_slot) = (Guid(1, 15), Guid(1, 16));
+    let (s_scope_a, s_sa_left, s_sa_right) = (Guid(1, 30), Guid(1, 31), Guid(1, 32));
+    let (s_scope_b, s_sb_left, s_sb_right) = (Guid(2, 1), Guid(2, 10), Guid(2, 11));
+    let (s_outer, s_mid1_inst, s_sa_inst, s_sb_inst, s_inst) = (
+        Guid(1, 40),
+        Guid(1, 41),
+        Guid(1, 42),
+        Guid(1, 43),
+        Guid(1, 50),
+    );
+
+    let src_nodes: Vec<Node> = [
+        node_val(doc_id, "DOCUMENT", "Document", None, &[]),
+        node_val(page_id, "CANVAS", "Page 1", Some((doc_id, "!")), &[]),
+        node_val(
+            s_def,
+            "SYMBOL",
+            "IconDefault",
+            Some((page_id, "!")),
+            &[("key", Val::Str("ms-def".into()))],
+        ),
+        node_val(
+            s_def_txt,
+            "TEXT",
+            "Glyph",
+            Some((s_def, "!")),
+            &[("textData", text_data("Default"))],
+        ),
+        node_val(
+            s_a,
+            "SYMBOL",
+            "IconA",
+            Some((page_id, "\"")),
+            &[("key", Val::Str("ms-a".into()))],
+        ),
+        node_val(
+            s_a_txt,
+            "TEXT",
+            "Glyph",
+            Some((s_a, "!")),
+            &[("textData", text_data("Alpha"))],
+        ),
+        node_val(
+            s_b,
+            "SYMBOL",
+            "IconB",
+            Some((page_id, "#")),
+            &[("key", Val::Str("ms-b".into()))],
+        ),
+        node_val(
+            s_b_txt,
+            "TEXT",
+            "Glyph",
+            Some((s_b, "!")),
+            &[("textData", text_data("Beta"))],
+        ),
+        node_val(
+            s_inner_def,
+            "SYMBOL",
+            "InnerDefault",
+            Some((page_id, "$")),
+            &[("key", Val::Str("ms-inner-def".into()))],
+        ),
+        node_val(
+            s_inner_def_leaf,
+            "TEXT",
+            "Unused",
+            Some((s_inner_def, "!")),
+            &[("textData", text_data("Unused"))],
+        ),
+        node_val(
+            s_inner_alt,
+            "SYMBOL",
+            "InnerAlt",
+            Some((page_id, "%")),
+            &[("key", Val::Str("ms-inner-alt".into()))],
+        ),
+        node_val(
+            s_alt_left,
+            "INSTANCE",
+            "AltLeft",
+            Some((s_inner_alt, "!")),
+            &[(
+                "symbolData",
+                Val::Obj(Obj::from([("symbolID", s_def.to_val())])),
+            )],
+        ),
+        node_val(
+            s_alt_right,
+            "INSTANCE",
+            "AltRight",
+            Some((s_inner_alt, "\"")),
+            &[(
+                "symbolData",
+                Val::Obj(Obj::from([("symbolID", s_def.to_val())])),
+            )],
+        ),
+        node_val(
+            s_mid1,
+            "SYMBOL",
+            "Mid1",
+            Some((page_id, "&")),
+            &[("key", Val::Str("ms-mid1".into()))],
+        ),
+        node_val(
+            s_mid2_slot,
+            "INSTANCE",
+            "Mid2Slot",
+            Some((s_mid1, "!")),
+            &[(
+                "symbolData",
+                Val::Obj(Obj::from([("symbolID", s_inner_def.to_val())])),
+            )],
+        ),
+        node_val(
+            s_scope_a,
+            "SYMBOL",
+            "ScopeA",
+            Some((page_id, "'")),
+            &[("key", Val::Str("ms-scope-a".into()))],
+        ),
+        node_val(
+            s_sa_left,
+            "INSTANCE",
+            "SALeft",
+            Some((s_scope_a, "!")),
+            &[
+                // Explicit overrideKey intentionally collides with `s_sb_left.id` (`2:10`).
+                ("overrideKey", s_sb_left.to_val()),
+                (
+                    "symbolData",
+                    Val::Obj(Obj::from([("symbolID", s_def.to_val())])),
+                ),
+            ],
+        ),
+        node_val(
+            s_sa_right,
+            "INSTANCE",
+            "SARight",
+            Some((s_scope_a, "\"")),
+            &[
+                ("overrideKey", s_sb_right.to_val()),
+                (
+                    "symbolData",
+                    Val::Obj(Obj::from([("symbolID", s_def.to_val())])),
+                ),
+            ],
+        ),
+        node_val(
+            s_scope_b,
+            "SYMBOL",
+            "ScopeB",
+            Some((page_id, "(")),
+            &[("key", Val::Str("ms-scope-b".into()))],
+        ),
+        node_val(
+            s_sb_left,
+            "INSTANCE",
+            "SBLeft",
+            Some((s_scope_b, "!")),
+            &[(
+                "symbolData",
+                Val::Obj(Obj::from([("symbolID", s_def.to_val())])),
+            )],
+        ),
+        node_val(
+            s_sb_right,
+            "INSTANCE",
+            "SBRight",
+            Some((s_scope_b, "\"")),
+            &[(
+                "symbolData",
+                Val::Obj(Obj::from([("symbolID", s_def.to_val())])),
+            )],
+        ),
+        node_val(
+            s_outer,
+            "SYMBOL",
+            "Outer",
+            Some((page_id, ")")),
+            &[("key", Val::Str("ms-outer".into()))],
+        ),
+        node_val(
+            s_mid1_inst,
+            "INSTANCE",
+            "Mid1Inst",
+            Some((s_outer, "!")),
+            &[(
+                "symbolData",
+                Val::Obj(Obj::from([
+                    ("symbolID", s_mid1.to_val()),
+                    (
+                        "symbolOverrides",
+                        Val::Arr(vec![
+                            swap_ov(&[s_mid2_slot, s_alt_left], s_a),
+                            swap_ov(&[s_mid2_slot, s_alt_right], s_b),
+                            // Outer segment swap placed AFTER the 2-segment entries.
+                            swap_ov(&[s_mid2_slot], s_inner_alt),
+                        ]),
+                    ),
+                ])),
+            )],
+        ),
+        node_val(
+            s_sa_inst,
+            "INSTANCE",
+            "ScopeAInst",
+            Some((s_outer, "\"")),
+            &[(
+                "symbolData",
+                Val::Obj(Obj::from([
+                    ("symbolID", s_scope_a.to_val()),
+                    (
+                        "symbolOverrides",
+                        Val::Arr(vec![
+                            swap_ov(&[s_sb_left], s_a),
+                            swap_ov(&[s_sb_right], s_b),
+                        ]),
+                    ),
+                ])),
+            )],
+        ),
+        node_val(
+            s_sb_inst,
+            "INSTANCE",
+            "ScopeBInst",
+            Some((s_outer, "#")),
+            &[(
+                "symbolData",
+                Val::Obj(Obj::from([
+                    ("symbolID", s_scope_b.to_val()),
+                    (
+                        "symbolOverrides",
+                        Val::Arr(vec![
+                            swap_ov(&[s_sb_left], s_a),
+                            swap_ov(&[s_sb_right], s_b),
+                        ]),
+                    ),
+                ])),
+            )],
+        ),
+        node_val(
+            s_inst,
+            "INSTANCE",
+            "Use",
+            Some((page_id, "*")),
+            &[(
+                "symbolData",
+                Val::Obj(Obj::from([("symbolID", s_outer.to_val())])),
+            )],
+        ),
+    ]
+    .into_iter()
+    .map(|v| Node::from_data(v).unwrap())
+    .collect();
+    src.set_nodes(src_nodes).unwrap();
+    let kiwi = encode_subset_kiwi(&src, &[s_inst], 1, "ms-test").unwrap();
+
+    // Destination has distinct unkeyed GUIDs (5:* and 6:*) plus TWO Outer candidates:
+    // - candidate 0 (`d_outer_wrong`): swaps AltLeft/AltRight on the 2-segment path
+    // - candidate 1 (`d_outer_right`): matches all 3 instances (including per-scope `2:10` vs `6:10`)
+    let mut dst = Document::open(fixture("structure.fig")).unwrap();
+    let (d_def, d_def_txt) = (Guid(5, 1), Guid(5, 2));
+    let (d_a, d_a_txt) = (Guid(5, 3), Guid(5, 4));
+    let (d_b, d_b_txt) = (Guid(5, 5), Guid(5, 6));
+    let (d_inner_def, d_inner_def_leaf) = (Guid(5, 10), Guid(5, 11));
+    let (d_inner_alt, d_alt_left, d_alt_right) = (Guid(5, 12), Guid(5, 13), Guid(5, 14));
+    let (d_mid1, d_mid2_slot) = (Guid(5, 15), Guid(5, 16));
+    let (d_scope_a, d_sa_left, d_sa_right) = (Guid(5, 30), Guid(5, 31), Guid(5, 32));
+    let (d_scope_b, d_sb_left, d_sb_right) = (Guid(6, 1), Guid(6, 10), Guid(6, 11));
+    let (d_outer_wrong, d_w_m1, d_w_sa, d_w_sb) =
+        (Guid(5, 40), Guid(5, 41), Guid(5, 42), Guid(5, 43));
+    let (d_outer_right, d_r_m1, d_r_sa, d_r_sb) =
+        (Guid(5, 50), Guid(5, 51), Guid(5, 52), Guid(5, 53));
+
+    let dst_nodes: Vec<Node> = [
+        node_val(doc_id, "DOCUMENT", "Document", None, &[]),
+        node_val(page_id, "CANVAS", "Page 1", Some((doc_id, "!")), &[]),
+        node_val(
+            d_def,
+            "SYMBOL",
+            "IconDefault",
+            Some((page_id, "!")),
+            &[("key", Val::Str("ms-def".into()))],
+        ),
+        node_val(
+            d_def_txt,
+            "TEXT",
+            "Glyph",
+            Some((d_def, "!")),
+            &[("textData", text_data("Default"))],
+        ),
+        node_val(
+            d_a,
+            "SYMBOL",
+            "IconA",
+            Some((page_id, "\"")),
+            &[("key", Val::Str("ms-a".into()))],
+        ),
+        node_val(
+            d_a_txt,
+            "TEXT",
+            "Glyph",
+            Some((d_a, "!")),
+            &[("textData", text_data("Alpha"))],
+        ),
+        node_val(
+            d_b,
+            "SYMBOL",
+            "IconB",
+            Some((page_id, "#")),
+            &[("key", Val::Str("ms-b".into()))],
+        ),
+        node_val(
+            d_b_txt,
+            "TEXT",
+            "Glyph",
+            Some((d_b, "!")),
+            &[("textData", text_data("Beta"))],
+        ),
+        node_val(
+            d_inner_def,
+            "SYMBOL",
+            "InnerDefault",
+            Some((page_id, "$")),
+            &[("key", Val::Str("ms-inner-def".into()))],
+        ),
+        node_val(
+            d_inner_def_leaf,
+            "TEXT",
+            "Unused",
+            Some((d_inner_def, "!")),
+            &[("textData", text_data("Unused"))],
+        ),
+        node_val(
+            d_inner_alt,
+            "SYMBOL",
+            "InnerAlt",
+            Some((page_id, "%")),
+            &[("key", Val::Str("ms-inner-alt".into()))],
+        ),
+        node_val(
+            d_alt_left,
+            "INSTANCE",
+            "AltLeft",
+            Some((d_inner_alt, "!")),
+            &[(
+                "symbolData",
+                Val::Obj(Obj::from([("symbolID", d_def.to_val())])),
+            )],
+        ),
+        node_val(
+            d_alt_right,
+            "INSTANCE",
+            "AltRight",
+            Some((d_inner_alt, "\"")),
+            &[(
+                "symbolData",
+                Val::Obj(Obj::from([("symbolID", d_def.to_val())])),
+            )],
+        ),
+        node_val(
+            d_mid1,
+            "SYMBOL",
+            "Mid1",
+            Some((page_id, "&")),
+            &[("key", Val::Str("ms-mid1".into()))],
+        ),
+        node_val(
+            d_mid2_slot,
+            "INSTANCE",
+            "Mid2Slot",
+            Some((d_mid1, "!")),
+            &[(
+                "symbolData",
+                Val::Obj(Obj::from([("symbolID", d_inner_def.to_val())])),
+            )],
+        ),
+        node_val(
+            d_scope_a,
+            "SYMBOL",
+            "ScopeA",
+            Some((page_id, "'")),
+            &[("key", Val::Str("ms-scope-a".into()))],
+        ),
+        node_val(
+            d_sa_left,
+            "INSTANCE",
+            "SALeft",
+            Some((d_scope_a, "!")),
+            &[
+                ("overrideKey", s_sb_left.to_val()),
+                (
+                    "symbolData",
+                    Val::Obj(Obj::from([("symbolID", d_def.to_val())])),
+                ),
+            ],
+        ),
+        node_val(
+            d_sa_right,
+            "INSTANCE",
+            "SARight",
+            Some((d_scope_a, "\"")),
+            &[
+                ("overrideKey", s_sb_right.to_val()),
+                (
+                    "symbolData",
+                    Val::Obj(Obj::from([("symbolID", d_def.to_val())])),
+                ),
+            ],
+        ),
+        node_val(
+            d_scope_b,
+            "SYMBOL",
+            "ScopeB",
+            Some((page_id, "(")),
+            &[("key", Val::Str("ms-scope-b".into()))],
+        ),
+        node_val(
+            d_sb_left,
+            "INSTANCE",
+            "SBLeft",
+            Some((d_scope_b, "!")),
+            &[(
+                "symbolData",
+                Val::Obj(Obj::from([("symbolID", d_def.to_val())])),
+            )],
+        ),
+        node_val(
+            d_sb_right,
+            "INSTANCE",
+            "SBRight",
+            Some((d_scope_b, "\"")),
+            &[(
+                "symbolData",
+                Val::Obj(Obj::from([("symbolID", d_def.to_val())])),
+            )],
+        ),
+        // Candidate 0: swapped 2-segment leaf paths.
+        node_val(
+            d_outer_wrong,
+            "SYMBOL",
+            "Outer",
+            Some((page_id, ")")),
+            &[("key", Val::Str("ms-outer".into()))],
+        ),
+        node_val(
+            d_w_m1,
+            "INSTANCE",
+            "Mid1Inst",
+            Some((d_outer_wrong, "!")),
+            &[(
+                "symbolData",
+                Val::Obj(Obj::from([
+                    ("symbolID", d_mid1.to_val()),
+                    (
+                        "symbolOverrides",
+                        Val::Arr(vec![
+                            swap_ov(&[d_mid2_slot], d_inner_alt),
+                            swap_ov(&[d_mid2_slot, d_alt_left], d_b),
+                            swap_ov(&[d_mid2_slot, d_alt_right], d_a),
+                        ]),
+                    ),
+                ])),
+            )],
+        ),
+        node_val(
+            d_w_sa,
+            "INSTANCE",
+            "ScopeAInst",
+            Some((d_outer_wrong, "\"")),
+            &[(
+                "symbolData",
+                Val::Obj(Obj::from([
+                    ("symbolID", d_scope_a.to_val()),
+                    (
+                        "symbolOverrides",
+                        Val::Arr(vec![
+                            swap_ov(&[s_sb_left], d_a),
+                            swap_ov(&[s_sb_right], d_b),
+                        ]),
+                    ),
+                ])),
+            )],
+        ),
+        node_val(
+            d_w_sb,
+            "INSTANCE",
+            "ScopeBInst",
+            Some((d_outer_wrong, "#")),
+            &[(
+                "symbolData",
+                Val::Obj(Obj::from([
+                    ("symbolID", d_scope_b.to_val()),
+                    (
+                        "symbolOverrides",
+                        Val::Arr(vec![
+                            swap_ov(&[d_sb_left], d_a),
+                            swap_ov(&[d_sb_right], d_b),
+                        ]),
+                    ),
+                ])),
+            )],
+        ),
+        // Candidate 1: exact match across 2-segment outer-swapped path and colliding master scopes.
+        node_val(
+            d_outer_right,
+            "SYMBOL",
+            "Outer",
+            Some((page_id, "*")),
+            &[("key", Val::Str("ms-outer".into()))],
+        ),
+        node_val(
+            d_r_m1,
+            "INSTANCE",
+            "Mid1Inst",
+            Some((d_outer_right, "!")),
+            &[(
+                "symbolData",
+                Val::Obj(Obj::from([
+                    ("symbolID", d_mid1.to_val()),
+                    (
+                        "symbolOverrides",
+                        Val::Arr(vec![
+                            swap_ov(&[d_mid2_slot], d_inner_alt),
+                            swap_ov(&[d_mid2_slot, d_alt_left], d_a),
+                            swap_ov(&[d_mid2_slot, d_alt_right], d_b),
+                        ]),
+                    ),
+                ])),
+            )],
+        ),
+        node_val(
+            d_r_sa,
+            "INSTANCE",
+            "ScopeAInst",
+            Some((d_outer_right, "\"")),
+            &[(
+                "symbolData",
+                Val::Obj(Obj::from([
+                    ("symbolID", d_scope_a.to_val()),
+                    (
+                        "symbolOverrides",
+                        Val::Arr(vec![
+                            swap_ov(&[s_sb_left], d_a),
+                            swap_ov(&[s_sb_right], d_b),
+                        ]),
+                    ),
+                ])),
+            )],
+        ),
+        node_val(
+            d_r_sb,
+            "INSTANCE",
+            "ScopeBInst",
+            Some((d_outer_right, "#")),
+            &[(
+                "symbolData",
+                Val::Obj(Obj::from([
+                    ("symbolID", d_scope_b.to_val()),
+                    (
+                        "symbolOverrides",
+                        Val::Arr(vec![
+                            swap_ov(&[d_sb_left], d_a),
+                            swap_ov(&[d_sb_right], d_b),
+                        ]),
+                    ),
+                ])),
+            )],
+        ),
+    ]
+    .into_iter()
+    .map(|v| Node::from_data(v).unwrap())
+    .collect();
+    dst.set_nodes(dst_nodes).unwrap();
+
+    let (txn, pasted) = paste_kiwi_into(&dst, &kiwi, page_id, (0.0, 0.0)).unwrap();
+    let mut hist = History::new(16);
+    hist.execute(&mut dst, txn).unwrap();
+    assert_eq!(
+        symbol_of(&dst, pasted[0]),
+        d_outer_right,
+        "paste must reject the swapped 2-segment candidate and reuse the per-scope matching candidate"
+    );
+    assert_eq!(
+        resolved_slot_texts(&dst, pasted[0]),
+        vec![
+            ("AltLeft".into(), "Alpha".into()),
+            ("AltRight".into(), "Beta".into()),
+            ("SALeft".into(), "Alpha".into()),
+            ("SARight".into(), "Beta".into()),
+            ("SBLeft".into(), "Alpha".into()),
+            ("SBRight".into(), "Beta".into()),
+        ]
+    );
+}
+
+#[test]
+fn nested_swap_reuse_handles_duplicate_paths_raw_id_external_and_malformed_paths() {
+    let (doc_id, page_id) = (Guid(0, 0), Guid(0, 1));
+
+    // ---- (a) Duplicate entries on the SAME guidPath preserve winning order ----
+    {
+        let mut src = Document::open(fixture("structure.fig")).unwrap();
+        let (s_def, s_def_txt) = (Guid(1, 1), Guid(1, 2));
+        let (s_a, s_a_txt) = (Guid(1, 3), Guid(1, 4));
+        let (s_b, s_b_txt) = (Guid(1, 5), Guid(1, 6));
+        let (s_mid, s_slot) = (Guid(1, 10), Guid(1, 11));
+        let (s_outer, s_mid_inst, s_inst) = (Guid(1, 20), Guid(1, 21), Guid(1, 30));
+
+        let src_nodes: Vec<Node> = [
+            node_val(doc_id, "DOCUMENT", "Document", None, &[]),
+            node_val(page_id, "CANVAS", "Page 1", Some((doc_id, "!")), &[]),
+            node_val(
+                s_def,
+                "SYMBOL",
+                "Def",
+                Some((page_id, "!")),
+                &[("key", Val::Str("dup-def".into()))],
+            ),
+            node_val(
+                s_def_txt,
+                "TEXT",
+                "Glyph",
+                Some((s_def, "!")),
+                &[("textData", text_data("Def"))],
+            ),
+            node_val(
+                s_a,
+                "SYMBOL",
+                "A",
+                Some((page_id, "\"")),
+                &[("key", Val::Str("dup-a".into()))],
+            ),
+            node_val(
+                s_a_txt,
+                "TEXT",
+                "Glyph",
+                Some((s_a, "!")),
+                &[("textData", text_data("Alpha"))],
+            ),
+            node_val(
+                s_b,
+                "SYMBOL",
+                "B",
+                Some((page_id, "#")),
+                &[("key", Val::Str("dup-b".into()))],
+            ),
+            node_val(
+                s_b_txt,
+                "TEXT",
+                "Glyph",
+                Some((s_b, "!")),
+                &[("textData", text_data("Beta"))],
+            ),
+            node_val(
+                s_mid,
+                "SYMBOL",
+                "Mid",
+                Some((page_id, "$")),
+                &[("key", Val::Str("dup-mid".into()))],
+            ),
+            node_val(
+                s_slot,
+                "INSTANCE",
+                "Slot",
+                Some((s_mid, "!")),
+                &[(
+                    "symbolData",
+                    Val::Obj(Obj::from([("symbolID", s_def.to_val())])),
+                )],
+            ),
+            node_val(
+                s_outer,
+                "SYMBOL",
+                "Outer",
+                Some((page_id, "%")),
+                &[("key", Val::Str("dup-outer".into()))],
+            ),
+            node_val(
+                s_mid_inst,
+                "INSTANCE",
+                "MidInst",
+                Some((s_outer, "!")),
+                &[(
+                    "symbolData",
+                    Val::Obj(Obj::from([
+                        ("symbolID", s_mid.to_val()),
+                        (
+                            "symbolOverrides",
+                            Val::Arr(vec![
+                                swap_ov(&[s_slot], s_a),
+                                // Later entry on the same path wins -> Beta.
+                                swap_ov(&[s_slot], s_b),
+                            ]),
+                        ),
+                    ])),
+                )],
+            ),
+            node_val(
+                s_inst,
+                "INSTANCE",
+                "Use",
+                Some((page_id, "&")),
+                &[(
+                    "symbolData",
+                    Val::Obj(Obj::from([("symbolID", s_outer.to_val())])),
+                )],
+            ),
+        ]
+        .into_iter()
+        .map(|v| Node::from_data(v).unwrap())
+        .collect();
+        src.set_nodes(src_nodes).unwrap();
+        let kiwi = encode_subset_kiwi(&src, &[s_inst], 1, "dup-path").unwrap();
+
+        let mut dst = Document::open(fixture("structure.fig")).unwrap();
+        let (d_def, d_def_txt) = (Guid(5, 1), Guid(5, 2));
+        let (d_a, d_a_txt) = (Guid(5, 3), Guid(5, 4));
+        let (d_b, d_b_txt) = (Guid(5, 5), Guid(5, 6));
+        let (d_mid, d_slot) = (Guid(5, 10), Guid(5, 11));
+        let (d_outer_rev, d_mid_inst_rev) = (Guid(5, 20), Guid(5, 21));
+        let dst_nodes: Vec<Node> = [
+            node_val(doc_id, "DOCUMENT", "Document", None, &[]),
+            node_val(page_id, "CANVAS", "Page 1", Some((doc_id, "!")), &[]),
+            node_val(
+                d_def,
+                "SYMBOL",
+                "Def",
+                Some((page_id, "!")),
+                &[("key", Val::Str("dup-def".into()))],
+            ),
+            node_val(
+                d_def_txt,
+                "TEXT",
+                "Glyph",
+                Some((d_def, "!")),
+                &[("textData", text_data("Def"))],
+            ),
+            node_val(
+                d_a,
+                "SYMBOL",
+                "A",
+                Some((page_id, "\"")),
+                &[("key", Val::Str("dup-a".into()))],
+            ),
+            node_val(
+                d_a_txt,
+                "TEXT",
+                "Glyph",
+                Some((d_a, "!")),
+                &[("textData", text_data("Alpha"))],
+            ),
+            node_val(
+                d_b,
+                "SYMBOL",
+                "B",
+                Some((page_id, "#")),
+                &[("key", Val::Str("dup-b".into()))],
+            ),
+            node_val(
+                d_b_txt,
+                "TEXT",
+                "Glyph",
+                Some((d_b, "!")),
+                &[("textData", text_data("Beta"))],
+            ),
+            node_val(
+                d_mid,
+                "SYMBOL",
+                "Mid",
+                Some((page_id, "$")),
+                &[("key", Val::Str("dup-mid".into()))],
+            ),
+            node_val(
+                d_slot,
+                "INSTANCE",
+                "Slot",
+                Some((d_mid, "!")),
+                &[(
+                    "symbolData",
+                    Val::Obj(Obj::from([("symbolID", d_def.to_val())])),
+                )],
+            ),
+            node_val(
+                d_outer_rev,
+                "SYMBOL",
+                "Outer",
+                Some((page_id, "%")),
+                &[("key", Val::Str("dup-outer".into()))],
+            ),
+            node_val(
+                d_mid_inst_rev,
+                "INSTANCE",
+                "MidInst",
+                Some((d_outer_rev, "!")),
+                &[(
+                    "symbolData",
+                    Val::Obj(Obj::from([
+                        ("symbolID", d_mid.to_val()),
+                        (
+                            "symbolOverrides",
+                            Val::Arr(vec![
+                                swap_ov(&[d_slot], d_b),
+                                // Reversed order: Alpha wins in dst instead of Beta!
+                                swap_ov(&[d_slot], d_a),
+                            ]),
+                        ),
+                    ])),
+                )],
+            ),
+        ]
+        .into_iter()
+        .map(|v| Node::from_data(v).unwrap())
+        .collect();
+        dst.set_nodes(dst_nodes).unwrap();
+
+        let (txn, pasted) = paste_kiwi_into(&dst, &kiwi, page_id, (0.0, 0.0)).unwrap();
+        let mut hist = History::new(8);
+        hist.execute(&mut dst, txn).unwrap();
+        assert_ne!(
+            symbol_of(&dst, pasted[0]),
+            d_outer_rev,
+            "must not reuse master with reversed duplicate-path override order"
+        );
+        assert_eq!(
+            resolved_slot_texts(&dst, pasted[0]),
+            vec![("Slot".into(), "Beta".into())]
+        );
+        // Second paste reuses the freshly imported master whose duplicate-path order matches.
+        let imported_outer = symbol_of(&dst, pasted[0]);
+        let (txn2, pasted2) = paste_kiwi_into(&dst, &kiwi, page_id, (20.0, 0.0)).unwrap();
+        hist.execute(&mut dst, txn2).unwrap();
+        assert_eq!(
+            symbol_of(&dst, pasted2[0]),
+            imported_outer,
+            "matching duplicate-path override order should reuse the master"
+        );
+    }
+
+    // ---- (b) Raw-id fallback vs canonical overrideKey ----
+    {
+        let explicit_key = Guid(9, 42);
+        let (s_def, s_a, s_mid, s_slot, s_outer, s_mid_inst, s_inst) = (
+            Guid(1, 1),
+            Guid(1, 2),
+            Guid(1, 10),
+            Guid(1, 11),
+            Guid(1, 20),
+            Guid(1, 21),
+            Guid(1, 30),
+        );
+        let make_src = |ov_seg: Guid| {
+            let mut d = Document::open(fixture("structure.fig")).unwrap();
+            let nodes: Vec<Node> = [
+                node_val(doc_id, "DOCUMENT", "Document", None, &[]),
+                node_val(page_id, "CANVAS", "Page 1", Some((doc_id, "!")), &[]),
+                node_val(
+                    s_def,
+                    "SYMBOL",
+                    "Def",
+                    Some((page_id, "!")),
+                    &[("key", Val::Str("raw-def".into()))],
+                ),
+                node_val(
+                    s_a,
+                    "SYMBOL",
+                    "A",
+                    Some((page_id, "\"")),
+                    &[("key", Val::Str("raw-a".into()))],
+                ),
+                node_val(
+                    s_mid,
+                    "SYMBOL",
+                    "Mid",
+                    Some((page_id, "#")),
+                    &[("key", Val::Str("raw-mid".into()))],
+                ),
+                node_val(
+                    s_slot,
+                    "INSTANCE",
+                    "Slot",
+                    Some((s_mid, "!")),
+                    &[
+                        ("overrideKey", explicit_key.to_val()),
+                        (
+                            "symbolData",
+                            Val::Obj(Obj::from([("symbolID", s_def.to_val())])),
+                        ),
+                    ],
+                ),
+                node_val(
+                    s_outer,
+                    "SYMBOL",
+                    "Outer",
+                    Some((page_id, "$")),
+                    &[("key", Val::Str("raw-outer".into()))],
+                ),
+                node_val(
+                    s_mid_inst,
+                    "INSTANCE",
+                    "MidInst",
+                    Some((s_outer, "!")),
+                    &[(
+                        "symbolData",
+                        Val::Obj(Obj::from([
+                            ("symbolID", s_mid.to_val()),
+                            ("symbolOverrides", Val::Arr(vec![swap_ov(&[ov_seg], s_a)])),
+                        ])),
+                    )],
+                ),
+                node_val(
+                    s_inst,
+                    "INSTANCE",
+                    "Use",
+                    Some((page_id, "%")),
+                    &[(
+                        "symbolData",
+                        Val::Obj(Obj::from([("symbolID", s_outer.to_val())])),
+                    )],
+                ),
+            ]
+            .into_iter()
+            .map(|v| Node::from_data(v).unwrap())
+            .collect();
+            d.set_nodes(nodes).unwrap();
+            encode_subset_kiwi(&d, &[s_inst], 1, "raw-fallback").unwrap()
+        };
+        let kiwi_canonical = make_src(explicit_key);
+        let kiwi_raw = make_src(s_slot);
+
+        let (d_def, d_a, d_mid, d_slot, d_outer, d_mid_inst) = (
+            Guid(5, 1),
+            Guid(5, 2),
+            Guid(5, 10),
+            Guid(5, 11),
+            Guid(5, 20),
+            Guid(5, 21),
+        );
+        let make_dst = |ov_seg: Guid| {
+            let mut d = Document::open(fixture("structure.fig")).unwrap();
+            let nodes: Vec<Node> = [
+                node_val(doc_id, "DOCUMENT", "Document", None, &[]),
+                node_val(page_id, "CANVAS", "Page 1", Some((doc_id, "!")), &[]),
+                node_val(
+                    d_def,
+                    "SYMBOL",
+                    "Def",
+                    Some((page_id, "!")),
+                    &[("key", Val::Str("raw-def".into()))],
+                ),
+                node_val(
+                    d_a,
+                    "SYMBOL",
+                    "A",
+                    Some((page_id, "\"")),
+                    &[("key", Val::Str("raw-a".into()))],
+                ),
+                node_val(
+                    d_mid,
+                    "SYMBOL",
+                    "Mid",
+                    Some((page_id, "#")),
+                    &[("key", Val::Str("raw-mid".into()))],
+                ),
+                node_val(
+                    d_slot,
+                    "INSTANCE",
+                    "Slot",
+                    Some((d_mid, "!")),
+                    &[
+                        ("overrideKey", explicit_key.to_val()),
+                        (
+                            "symbolData",
+                            Val::Obj(Obj::from([("symbolID", d_def.to_val())])),
+                        ),
+                    ],
+                ),
+                node_val(
+                    d_outer,
+                    "SYMBOL",
+                    "Outer",
+                    Some((page_id, "$")),
+                    &[("key", Val::Str("raw-outer".into()))],
+                ),
+                node_val(
+                    d_mid_inst,
+                    "INSTANCE",
+                    "MidInst",
+                    Some((d_outer, "!")),
+                    &[(
+                        "symbolData",
+                        Val::Obj(Obj::from([
+                            ("symbolID", d_mid.to_val()),
+                            ("symbolOverrides", Val::Arr(vec![swap_ov(&[ov_seg], d_a)])),
+                        ])),
+                    )],
+                ),
+            ]
+            .into_iter()
+            .map(|v| Node::from_data(v).unwrap())
+            .collect();
+            d.set_nodes(nodes).unwrap();
+            d
+        };
+
+        // Canonical source `[9:42]` MUST NOT reuse destination with broken raw `[5:11]`.
+        let mut dst_raw = make_dst(d_slot);
+        let (txn, p) = paste_kiwi_into(&dst_raw, &kiwi_canonical, page_id, (0.0, 0.0)).unwrap();
+        History::new(4).execute(&mut dst_raw, txn).unwrap();
+        assert_ne!(
+            symbol_of(&dst_raw, p[0]),
+            d_outer,
+            "canonical overrideKey must not match non-canonical raw destination node ID"
+        );
+
+        // Raw-id source `[1:11]` reuses destination with canonical `[9:42]`.
+        let mut dst_canon = make_dst(explicit_key);
+        let (txn, p) = paste_kiwi_into(&dst_canon, &kiwi_raw, page_id, (0.0, 0.0)).unwrap();
+        History::new(4).execute(&mut dst_canon, txn).unwrap();
+        assert_eq!(
+            symbol_of(&dst_canon, p[0]),
+            d_outer,
+            "raw-id source path should remap to destination override_key() consistently with build_guid_remap"
+        );
+    }
+
+    // ---- (c) External master & missing/empty guidPath handled conservatively without panic ----
+    {
+        let (ext_mid, ext_left, ext_right) = (Guid(80, 1), Guid(80, 10), Guid(80, 11));
+        let (s_a, s_b, s_outer, s_mid_inst, s_inst) = (
+            Guid(1, 3),
+            Guid(1, 5),
+            Guid(1, 20),
+            Guid(1, 21),
+            Guid(1, 30),
+        );
+        let make_ext_src = |ovs: Vec<Val>| {
+            let mut d = Document::open(fixture("structure.fig")).unwrap();
+            let nodes: Vec<Node> = [
+                node_val(doc_id, "DOCUMENT", "Document", None, &[]),
+                node_val(page_id, "CANVAS", "Page 1", Some((doc_id, "!")), &[]),
+                node_val(
+                    s_a,
+                    "SYMBOL",
+                    "A",
+                    Some((page_id, "!")),
+                    &[("key", Val::Str("ext-a".into()))],
+                ),
+                node_val(
+                    s_b,
+                    "SYMBOL",
+                    "B",
+                    Some((page_id, "\"")),
+                    &[("key", Val::Str("ext-b".into()))],
+                ),
+                node_val(
+                    s_outer,
+                    "SYMBOL",
+                    "Outer",
+                    Some((page_id, "#")),
+                    &[("key", Val::Str("ext-outer".into()))],
+                ),
+                node_val(
+                    s_mid_inst,
+                    "INSTANCE",
+                    "MidInst",
+                    Some((s_outer, "!")),
+                    &[(
+                        "symbolData",
+                        Val::Obj(Obj::from([
+                            ("symbolID", ext_mid.to_val()),
+                            ("symbolOverrides", Val::Arr(ovs)),
+                        ])),
+                    )],
+                ),
+                node_val(
+                    s_inst,
+                    "INSTANCE",
+                    "Use",
+                    Some((page_id, "$")),
+                    &[(
+                        "symbolData",
+                        Val::Obj(Obj::from([("symbolID", s_outer.to_val())])),
+                    )],
+                ),
+            ]
+            .into_iter()
+            .map(|v| Node::from_data(v).unwrap())
+            .collect();
+            d.set_nodes(nodes).unwrap();
+            encode_subset_kiwi(&d, &[s_inst], 1, "ext-test").unwrap()
+        };
+
+        let kiwi_ext = make_ext_src(vec![swap_ov(&[ext_left], s_a), swap_ov(&[ext_right], s_b)]);
+        // Swap entry with missing/empty `guidPath`.
+        let kiwi_malformed = make_ext_src(vec![
+            Val::Obj(Obj::from([("overriddenSymbolID", s_a.to_val())])),
+            Val::Obj(Obj::from([
+                ("guidPath", guid_path(&[])),
+                ("overriddenSymbolID", s_b.to_val()),
+            ])),
+        ]);
+
+        let (d_a, d_b, d_outer, d_mid_inst) = (Guid(5, 3), Guid(5, 5), Guid(5, 20), Guid(5, 21));
+        let make_ext_dst = |ovs: Vec<Val>| {
+            let mut d = Document::open(fixture("structure.fig")).unwrap();
+            let nodes: Vec<Node> = [
+                node_val(doc_id, "DOCUMENT", "Document", None, &[]),
+                node_val(page_id, "CANVAS", "Page 1", Some((doc_id, "!")), &[]),
+                node_val(
+                    d_a,
+                    "SYMBOL",
+                    "A",
+                    Some((page_id, "!")),
+                    &[("key", Val::Str("ext-a".into()))],
+                ),
+                node_val(
+                    d_b,
+                    "SYMBOL",
+                    "B",
+                    Some((page_id, "\"")),
+                    &[("key", Val::Str("ext-b".into()))],
+                ),
+                node_val(
+                    d_outer,
+                    "SYMBOL",
+                    "Outer",
+                    Some((page_id, "#")),
+                    &[("key", Val::Str("ext-outer".into()))],
+                ),
+                node_val(
+                    d_mid_inst,
+                    "INSTANCE",
+                    "MidInst",
+                    Some((d_outer, "!")),
+                    &[(
+                        "symbolData",
+                        Val::Obj(Obj::from([
+                            ("symbolID", ext_mid.to_val()),
+                            ("symbolOverrides", Val::Arr(ovs)),
+                        ])),
+                    )],
+                ),
+            ]
+            .into_iter()
+            .map(|v| Node::from_data(v).unwrap())
+            .collect();
+            d.set_nodes(nodes).unwrap();
+            d
+        };
+
+        // External master with swapped layers MUST NOT reuse.
+        let mut dst_ext_wrong =
+            make_ext_dst(vec![swap_ov(&[ext_left], d_b), swap_ov(&[ext_right], d_a)]);
+        let (txn, p) = paste_kiwi_into(&dst_ext_wrong, &kiwi_ext, page_id, (0.0, 0.0)).unwrap();
+        History::new(4).execute(&mut dst_ext_wrong, txn).unwrap();
+        assert_ne!(
+            symbol_of(&dst_ext_wrong, p[0]),
+            d_outer,
+            "external master with swapped override paths must not be reused"
+        );
+
+        // External master with matching layers IS reused.
+        let mut dst_ext_right =
+            make_ext_dst(vec![swap_ov(&[ext_left], d_a), swap_ov(&[ext_right], d_b)]);
+        let (txn, p) = paste_kiwi_into(&dst_ext_right, &kiwi_ext, page_id, (0.0, 0.0)).unwrap();
+        History::new(4).execute(&mut dst_ext_right, txn).unwrap();
+        assert_eq!(
+            symbol_of(&dst_ext_right, p[0]),
+            d_outer,
+            "external master with matching override paths should be reused"
+        );
+
+        // Malformed (missing/empty `guidPath`) must not panic and must conservatively refuse reuse.
+        let mut dst_for_malformed =
+            make_ext_dst(vec![swap_ov(&[ext_left], d_a), swap_ov(&[ext_right], d_b)]);
+        let (txn, p) =
+            paste_kiwi_into(&dst_for_malformed, &kiwi_malformed, page_id, (0.0, 0.0)).unwrap();
+        History::new(4)
+            .execute(&mut dst_for_malformed, txn)
+            .unwrap();
+        assert_ne!(
+            symbol_of(&dst_for_malformed, p[0]),
+            d_outer,
+            "missing/empty guidPath must conservatively refuse reuse instead of matching by swap targets alone"
+        );
+
+        // Non-GUID element in destination `guidPath.guids` must not panic and must refuse reuse.
+        let mut dst_bad_item = make_ext_dst(vec![
+            Val::Obj(Obj::from([
+                (
+                    "guidPath",
+                    Val::Obj(Obj::from([(
+                        "guids",
+                        Val::Arr(vec![Val::Str("bad".into())]),
+                    )])),
+                ),
+                ("overriddenSymbolID", d_a.to_val()),
+            ])),
+            swap_ov(&[ext_right], d_b),
+        ]);
+        let (txn, p) = paste_kiwi_into(&dst_bad_item, &kiwi_ext, page_id, (0.0, 0.0)).unwrap();
+        History::new(4).execute(&mut dst_bad_item, txn).unwrap();
+        assert_ne!(
+            symbol_of(&dst_bad_item, p[0]),
+            d_outer,
+            "malformed non-GUID element in destination guidPath must conservatively refuse reuse"
+        );
+    }
+
+    // ---- (d) Nested `symbolData.symbolOverrides` inside an override entry ----
+    {
+        let (s_def, s_def_txt) = (Guid(1, 1), Guid(1, 2));
+        let (s_a, s_a_txt) = (Guid(1, 3), Guid(1, 4));
+        let (s_b, s_b_txt) = (Guid(1, 5), Guid(1, 6));
+        let (s_mid2, s_left, s_right) = (Guid(1, 10), Guid(1, 11), Guid(1, 12));
+        let (s_mid1, s_mid2_slot) = (Guid(1, 15), Guid(1, 16));
+        let (s_outer, s_mid1_inst, s_inst) = (Guid(1, 20), Guid(1, 21), Guid(1, 30));
+
+        let nested_entry = |outer_seg: Guid, inner_ovs: Vec<Val>| {
+            Val::Obj(Obj::from([
+                ("guidPath", guid_path(&[outer_seg])),
+                (
+                    "symbolData",
+                    Val::Obj(Obj::from([("symbolOverrides", Val::Arr(inner_ovs))])),
+                ),
+            ]))
+        };
+
+        let mut src = Document::open(fixture("structure.fig")).unwrap();
+        let src_nodes: Vec<Node> = [
+            node_val(doc_id, "DOCUMENT", "Document", None, &[]),
+            node_val(page_id, "CANVAS", "Page 1", Some((doc_id, "!")), &[]),
+            node_val(
+                s_def,
+                "SYMBOL",
+                "Def",
+                Some((page_id, "!")),
+                &[("key", Val::Str("nl-def".into()))],
+            ),
+            node_val(
+                s_def_txt,
+                "TEXT",
+                "Glyph",
+                Some((s_def, "!")),
+                &[("textData", text_data("Def"))],
+            ),
+            node_val(
+                s_a,
+                "SYMBOL",
+                "A",
+                Some((page_id, "\"")),
+                &[("key", Val::Str("nl-a".into()))],
+            ),
+            node_val(
+                s_a_txt,
+                "TEXT",
+                "Glyph",
+                Some((s_a, "!")),
+                &[("textData", text_data("Alpha"))],
+            ),
+            node_val(
+                s_b,
+                "SYMBOL",
+                "B",
+                Some((page_id, "#")),
+                &[("key", Val::Str("nl-b".into()))],
+            ),
+            node_val(
+                s_b_txt,
+                "TEXT",
+                "Glyph",
+                Some((s_b, "!")),
+                &[("textData", text_data("Beta"))],
+            ),
+            node_val(
+                s_mid2,
+                "SYMBOL",
+                "Mid2",
+                Some((page_id, "$")),
+                &[("key", Val::Str("nl-mid2".into()))],
+            ),
+            node_val(
+                s_left,
+                "INSTANCE",
+                "SlotLeft",
+                Some((s_mid2, "!")),
+                &[(
+                    "symbolData",
+                    Val::Obj(Obj::from([("symbolID", s_def.to_val())])),
+                )],
+            ),
+            node_val(
+                s_right,
+                "INSTANCE",
+                "SlotRight",
+                Some((s_mid2, "\"")),
+                &[(
+                    "symbolData",
+                    Val::Obj(Obj::from([("symbolID", s_def.to_val())])),
+                )],
+            ),
+            node_val(
+                s_mid1,
+                "SYMBOL",
+                "Mid1",
+                Some((page_id, "%")),
+                &[("key", Val::Str("nl-mid1".into()))],
+            ),
+            node_val(
+                s_mid2_slot,
+                "INSTANCE",
+                "Mid2Slot",
+                Some((s_mid1, "!")),
+                &[(
+                    "symbolData",
+                    Val::Obj(Obj::from([("symbolID", s_mid2.to_val())])),
+                )],
+            ),
+            node_val(
+                s_outer,
+                "SYMBOL",
+                "Outer",
+                Some((page_id, "&")),
+                &[("key", Val::Str("nl-outer".into()))],
+            ),
+            node_val(
+                s_mid1_inst,
+                "INSTANCE",
+                "Mid1Inst",
+                Some((s_outer, "!")),
+                &[(
+                    "symbolData",
+                    Val::Obj(Obj::from([
+                        ("symbolID", s_mid1.to_val()),
+                        (
+                            "symbolOverrides",
+                            Val::Arr(vec![nested_entry(
+                                s_mid2_slot,
+                                vec![swap_ov(&[s_left], s_a), swap_ov(&[s_right], s_b)],
+                            )]),
+                        ),
+                    ])),
+                )],
+            ),
+            node_val(
+                s_inst,
+                "INSTANCE",
+                "Use",
+                Some((page_id, "'")),
+                &[(
+                    "symbolData",
+                    Val::Obj(Obj::from([("symbolID", s_outer.to_val())])),
+                )],
+            ),
+        ]
+        .into_iter()
+        .map(|v| Node::from_data(v).unwrap())
+        .collect();
+        src.set_nodes(src_nodes).unwrap();
+        let kiwi = encode_subset_kiwi(&src, &[s_inst], 1, "nested-list").unwrap();
+
+        let (d_def, d_def_txt) = (Guid(5, 1), Guid(5, 2));
+        let (d_a, d_a_txt) = (Guid(5, 3), Guid(5, 4));
+        let (d_b, d_b_txt) = (Guid(5, 5), Guid(5, 6));
+        let (d_mid2, d_left, d_right) = (Guid(5, 10), Guid(5, 11), Guid(5, 12));
+        let (d_mid1, d_mid2_slot) = (Guid(5, 15), Guid(5, 16));
+        let (d_outer_wrong, d_mid1_wrong) = (Guid(5, 20), Guid(5, 21));
+
+        let mut dst = Document::open(fixture("structure.fig")).unwrap();
+        let dst_nodes: Vec<Node> = [
+            node_val(doc_id, "DOCUMENT", "Document", None, &[]),
+            node_val(page_id, "CANVAS", "Page 1", Some((doc_id, "!")), &[]),
+            node_val(
+                d_def,
+                "SYMBOL",
+                "Def",
+                Some((page_id, "!")),
+                &[("key", Val::Str("nl-def".into()))],
+            ),
+            node_val(
+                d_def_txt,
+                "TEXT",
+                "Glyph",
+                Some((d_def, "!")),
+                &[("textData", text_data("Def"))],
+            ),
+            node_val(
+                d_a,
+                "SYMBOL",
+                "A",
+                Some((page_id, "\"")),
+                &[("key", Val::Str("nl-a".into()))],
+            ),
+            node_val(
+                d_a_txt,
+                "TEXT",
+                "Glyph",
+                Some((d_a, "!")),
+                &[("textData", text_data("Alpha"))],
+            ),
+            node_val(
+                d_b,
+                "SYMBOL",
+                "B",
+                Some((page_id, "#")),
+                &[("key", Val::Str("nl-b".into()))],
+            ),
+            node_val(
+                d_b_txt,
+                "TEXT",
+                "Glyph",
+                Some((d_b, "!")),
+                &[("textData", text_data("Beta"))],
+            ),
+            node_val(
+                d_mid2,
+                "SYMBOL",
+                "Mid2",
+                Some((page_id, "$")),
+                &[("key", Val::Str("nl-mid2".into()))],
+            ),
+            node_val(
+                d_left,
+                "INSTANCE",
+                "SlotLeft",
+                Some((d_mid2, "!")),
+                &[(
+                    "symbolData",
+                    Val::Obj(Obj::from([("symbolID", d_def.to_val())])),
+                )],
+            ),
+            node_val(
+                d_right,
+                "INSTANCE",
+                "SlotRight",
+                Some((d_mid2, "\"")),
+                &[(
+                    "symbolData",
+                    Val::Obj(Obj::from([("symbolID", d_def.to_val())])),
+                )],
+            ),
+            node_val(
+                d_mid1,
+                "SYMBOL",
+                "Mid1",
+                Some((page_id, "%")),
+                &[("key", Val::Str("nl-mid1".into()))],
+            ),
+            node_val(
+                d_mid2_slot,
+                "INSTANCE",
+                "Mid2Slot",
+                Some((d_mid1, "!")),
+                &[(
+                    "symbolData",
+                    Val::Obj(Obj::from([("symbolID", d_mid2.to_val())])),
+                )],
+            ),
+            node_val(
+                d_outer_wrong,
+                "SYMBOL",
+                "Outer",
+                Some((page_id, "&")),
+                &[("key", Val::Str("nl-outer".into()))],
+            ),
+            node_val(
+                d_mid1_wrong,
+                "INSTANCE",
+                "Mid1Inst",
+                Some((d_outer_wrong, "!")),
+                &[(
+                    "symbolData",
+                    Val::Obj(Obj::from([
+                        ("symbolID", d_mid1.to_val()),
+                        (
+                            "symbolOverrides",
+                            Val::Arr(vec![nested_entry(
+                                d_mid2_slot,
+                                vec![swap_ov(&[d_left], d_b), swap_ov(&[d_right], d_a)],
+                            )]),
+                        ),
+                    ])),
+                )],
+            ),
+        ]
+        .into_iter()
+        .map(|v| Node::from_data(v).unwrap())
+        .collect();
+        dst.set_nodes(dst_nodes).unwrap();
+
+        let mut hist = History::new(8);
+        let (txn, p) = paste_kiwi_into(&dst, &kiwi, page_id, (0.0, 0.0)).unwrap();
+        hist.execute(&mut dst, txn).unwrap();
+        assert_ne!(
+            symbol_of(&dst, p[0]),
+            d_outer_wrong,
+            "nested symbolOverrides list inside an override entry must reject swapped targets"
+        );
+        assert_eq!(
+            resolved_slot_texts(&dst, p[0]),
+            vec![
+                ("SlotLeft".into(), "Alpha".into()),
+                ("SlotRight".into(), "Beta".into()),
+            ]
+        );
+        let imported_outer = symbol_of(&dst, p[0]);
+        let (txn2, p2) = paste_kiwi_into(&dst, &kiwi, page_id, (40.0, 0.0)).unwrap();
+        hist.execute(&mut dst, txn2).unwrap();
+        assert_eq!(
+            symbol_of(&dst, p2[0]),
+            imported_outer,
+            "matching nested symbolOverrides list inside an override entry should reuse the master"
+        );
+    }
+}

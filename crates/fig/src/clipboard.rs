@@ -4,6 +4,7 @@
 //! Figma (`⌘V` or `⌘⌥A` + `⌘⇧R`), and pasting Figma clipboard HTML or raw `fig-kiwi` bytes
 //! into an open [`Document`] as an undoable [`Txn`].
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
@@ -15,8 +16,8 @@ use serde::{Deserialize, Serialize};
 use crate::doc::Source;
 use crate::edit::{GuidAlloc, Txn, fractional};
 use crate::resolve::{
-    Overrides, Patch, PropertyOrigin, SymbolOrigin, bindings, definitions, find_override_child,
-    property_value, symbol_id,
+    Definitions, MAX_INSTANCE_DEPTH, Overrides, Patch, PropertyOrigin, SymbolOrigin, bindings,
+    definitions, find_override_child, property_value, symbol_id,
 };
 use crate::{Codec, Document, FigError, Guid, Node, Obj, Val};
 
@@ -1515,6 +1516,24 @@ fn select_reused_dependencies(
     for &dep_root in dep_roots {
         collect_subtree_set(src_doc, dep_root, &mut src_dep_nodes);
     }
+    let mut src_dep_prop_defs: HashSet<Guid> = HashSet::new();
+    for &nid in &src_dep_nodes {
+        let Some(node) = src_doc.node(nid) else {
+            continue;
+        };
+        for def in node
+            .data
+            .get("componentPropDefs")
+            .map(Val::items)
+            .unwrap_or_default()
+        {
+            if let Some(def_id) = def.get("id").and_then(Val::as_guid) {
+                src_dep_prop_defs.insert(def_id);
+            }
+        }
+    }
+    let src_defs: OnceCell<Arc<Definitions>> = OnceCell::new();
+    let src_known_guids: OnceCell<HashSet<Guid>> = OnceCell::new();
 
     let mut cand_lists: Vec<Vec<ReusedSubtree>> = Vec::with_capacity(dep_roots.len());
     for &dep_root in dep_roots {
@@ -1592,20 +1611,24 @@ fn select_reused_dependencies(
             }
         }
 
+        let dep_ctx = ReuseDepCtx {
+            src_doc,
+            target_doc,
+            src_dep_nodes: &src_dep_nodes,
+            src_dep_prop_defs: &src_dep_prop_defs,
+            src_defs: &src_defs,
+            src_known_guids: &src_known_guids,
+            node_map: &node_map,
+            prop_map: &prop_map,
+        };
+
         let mut changed = false;
         for i in 0..dep_roots.len() {
             let Some(c) = chosen[i] else { continue };
-            let compatible = cand_lists[i][c].nodes.iter().all(|&(s_id, d_id)| {
-                reused_node_deps_compatible(
-                    src_doc,
-                    target_doc,
-                    s_id,
-                    d_id,
-                    &src_dep_nodes,
-                    &node_map,
-                    &prop_map,
-                )
-            });
+            let compatible = cand_lists[i][c]
+                .nodes
+                .iter()
+                .all(|&(s_id, d_id)| reused_node_deps_compatible(&dep_ctx, s_id, d_id));
             if !compatible {
                 chosen[i] = pick_next(i, &mut cursor, &chosen, &cand_lists);
                 changed = true;
@@ -1624,6 +1647,37 @@ fn select_reused_dependencies(
         .collect()
 }
 
+struct ReuseDepCtx<'a> {
+    src_doc: &'a Document,
+    target_doc: &'a Document,
+    src_dep_nodes: &'a HashSet<Guid>,
+    src_dep_prop_defs: &'a HashSet<Guid>,
+    src_defs: &'a OnceCell<Arc<Definitions>>,
+    src_known_guids: &'a OnceCell<HashSet<Guid>>,
+    node_map: &'a HashMap<Guid, Guid>,
+    prop_map: &'a HashMap<Guid, Guid>,
+}
+
+impl ReuseDepCtx<'_> {
+    fn defs(&self) -> &Arc<Definitions> {
+        self.src_defs
+            .get_or_init(|| Arc::new(definitions(self.src_doc)))
+    }
+
+    fn known_guids(&self) -> &HashSet<Guid> {
+        self.src_known_guids.get_or_init(|| {
+            let mut set = HashSet::with_capacity(self.src_doc.nodes.len() * 2);
+            for n in &self.src_doc.nodes {
+                set.insert(n.id);
+                if let Some(k) = explicit_override_key(n) {
+                    set.insert(k);
+                }
+            }
+            set
+        })
+    }
+}
+
 fn map_dep_guid(
     g: Guid,
     src_dep_nodes: &HashSet<Guid>,
@@ -1633,6 +1687,18 @@ fn map_dep_guid(
         node_map.get(&g).copied()
     } else {
         Some(g)
+    }
+}
+
+fn map_dep_prop_def(
+    id: Guid,
+    src_dep_prop_defs: &HashSet<Guid>,
+    prop_map: &HashMap<Guid, Guid>,
+) -> Option<Guid> {
+    if src_dep_prop_defs.contains(&id) {
+        prop_map.get(&id).copied()
+    } else {
+        Some(id)
     }
 }
 
@@ -1649,25 +1715,34 @@ fn dep_guid_matches(
     }
 }
 
-fn reused_node_deps_compatible(
-    src_doc: &Document,
-    target_doc: &Document,
-    s_id: Guid,
-    d_id: Guid,
-    src_dep_nodes: &HashSet<Guid>,
-    node_map: &HashMap<Guid, Guid>,
-    prop_map: &HashMap<Guid, Guid>,
-) -> bool {
-    let (Some(s_node), Some(d_node)) = (src_doc.node(s_id), target_doc.node(d_id)) else {
+fn enclosing_symbol_ancestor(doc: &Document, start: Guid) -> Option<&Node> {
+    let mut cur = doc.node(start)?.parent;
+    let mut seen = HashSet::new();
+    while let Some(id) = cur {
+        if !seen.insert(id) {
+            break;
+        }
+        let node = doc.node(id)?;
+        if node.kind == "SYMBOL" {
+            return Some(node);
+        }
+        cur = node.parent;
+    }
+    None
+}
+
+fn stub_symbol_node(id: Guid) -> Option<Node> {
+    let mut obj = Obj::new();
+    obj.insert("guid", id.to_val());
+    obj.insert("type", Val::Enum(crate::intern("SYMBOL")));
+    Node::from_data(Val::Obj(obj))
+}
+
+fn reused_node_deps_compatible(ctx: &ReuseDepCtx<'_>, s_id: Guid, d_id: Guid) -> bool {
+    let (Some(s_node), Some(d_node)) = (ctx.src_doc.node(s_id), ctx.target_doc.node(d_id)) else {
         return false;
     };
-    if !reused_val_deps_compatible(
-        &s_node.data,
-        &d_node.data,
-        src_dep_nodes,
-        node_map,
-        prop_map,
-    ) {
+    if !reused_val_deps_compatible(ctx, &s_node.data, &d_node.data) {
         return false;
     }
 
@@ -1692,13 +1767,15 @@ fn reused_node_deps_compatible(
         let Some(sid) = s_def.get("id").and_then(Val::as_guid) else {
             continue;
         };
-        let did = prop_map.get(&sid).copied().unwrap_or(sid);
+        let Some(did) = map_dep_prop_def(sid, ctx.src_dep_prop_defs, ctx.prop_map) else {
+            return false;
+        };
         let Some(&d_def) = d_defs.get(&did) else {
             return false;
         };
         let s_sym = property_value(s_def, "initialValue").and_then(|v| v.as_guid());
         let d_sym = property_value(d_def, "initialValue").and_then(|v| v.as_guid());
-        if !dep_guid_matches(s_sym, d_sym, src_dep_nodes, node_map) {
+        if !dep_guid_matches(s_sym, d_sym, ctx.src_dep_nodes, ctx.node_map) {
             return false;
         }
     }
@@ -1714,9 +1791,6 @@ fn reused_node_deps_compatible(
         .path(&["symbolData", "symbolOverrides"])
         .map(Val::items)
         .unwrap_or_default();
-    if !reused_override_list_deps_compatible(s_ovs, d_ovs, src_dep_nodes, node_map, prop_map) {
-        return false;
-    }
     let s_der = s_node
         .data
         .get("derivedSymbolData")
@@ -1727,16 +1801,62 @@ fn reused_node_deps_compatible(
         .get("derivedSymbolData")
         .map(Val::items)
         .unwrap_or_default();
-    reused_override_list_deps_compatible(s_der, d_der, src_dep_nodes, node_map, prop_map)
+
+    let s_ovs_has_swaps = s_ovs.iter().any(|v| val_has_swap_ref(v, 0));
+    let d_ovs_has_swaps = d_ovs.iter().any(|v| val_has_swap_ref(v, 0));
+    let s_der_has_swaps = s_der.iter().any(|v| val_has_swap_ref(v, 0));
+    let d_der_has_swaps = d_der.iter().any(|v| val_has_swap_ref(v, 0));
+    if !(s_ovs_has_swaps || d_ovs_has_swaps || s_der_has_swaps || d_der_has_swaps) {
+        return true;
+    }
+    if s_ovs_has_swaps != d_ovs_has_swaps || s_der_has_swaps != d_der_has_swaps {
+        return false;
+    }
+
+    let mut overrides = Overrides::new(ctx.defs().clone());
+    if let Some(enc) = enclosing_symbol_ancestor(ctx.src_doc, s_node.id) {
+        // Push enclosing SYMBOL's `componentPropDefs` defaults so `s_node`'s effective master
+        // observes `OVERRIDDEN_SYMBOL_ID` property bindings.
+        overrides.enter(enc, &Val::Obj(Obj::new()), &[]);
+    }
+    let resolved_s = overrides.resolve(ctx.src_doc, s_node, &[]).into_owned();
+    let Some(m0) = symbol_id(&resolved_s) else {
+        return false;
+    };
+    let root_scope = if let Some(sym0) = ctx.src_doc.node(m0) {
+        if !overrides.can_enter(sym0.id) {
+            return false;
+        }
+        overrides.enter(sym0, &resolved_s, &[]);
+        PathScope::InDoc(sym0.id)
+    } else if let Some(stub) = stub_symbol_node(m0)
+        && overrides.can_enter(stub.id)
+    {
+        overrides.enter(&stub, &resolved_s, &[]);
+        PathScope::External
+    } else {
+        return false;
+    };
+
+    let cursor = OverrideCursor {
+        base: &[],
+        scope: root_scope,
+        depth: 0,
+    };
+    if s_ovs_has_swaps
+        && !reused_override_list_deps_compatible(ctx, &mut overrides, &cursor, s_ovs, d_ovs)
+    {
+        return false;
+    }
+    if s_der_has_swaps
+        && !reused_override_list_deps_compatible(ctx, &mut overrides, &cursor, s_der, d_der)
+    {
+        return false;
+    }
+    true
 }
 
-fn reused_val_deps_compatible(
-    s_val: &Val,
-    d_val: &Val,
-    src_dep_nodes: &HashSet<Guid>,
-    node_map: &HashMap<Guid, Guid>,
-    prop_map: &HashMap<Guid, Guid>,
-) -> bool {
+fn reused_val_deps_compatible(ctx: &ReuseDepCtx<'_>, s_val: &Val, d_val: &Val) -> bool {
     if !dep_guid_matches(
         s_val
             .path(&["symbolData", "symbolID"])
@@ -1744,90 +1864,484 @@ fn reused_val_deps_compatible(
         d_val
             .path(&["symbolData", "symbolID"])
             .and_then(Val::as_guid),
-        src_dep_nodes,
-        node_map,
+        ctx.src_dep_nodes,
+        ctx.node_map,
     ) {
         return false;
     }
     if !dep_guid_matches(
         s_val.get("overriddenSymbolID").and_then(Val::as_guid),
         d_val.get("overriddenSymbolID").and_then(Val::as_guid),
-        src_dep_nodes,
-        node_map,
+        ctx.src_dep_nodes,
+        ctx.node_map,
     ) {
         return false;
     }
 
-    let mut d_assigns: HashMap<Guid, Option<Guid>> = HashMap::new();
-    for a in d_val
-        .get("componentPropAssignments")
-        .map(Val::items)
-        .unwrap_or_default()
-    {
-        if let Some(did) = a.get("defID").and_then(Val::as_guid)
-            && let Some(sym) = property_value(a, "value").and_then(|v| v.as_guid())
+    let collect_swap_assigns = |val: &Val| -> HashMap<Guid, Guid> {
+        let mut map: HashMap<Guid, Option<Guid>> = HashMap::new();
+        for a in val
+            .get("componentPropAssignments")
+            .map(Val::items)
+            .unwrap_or_default()
         {
-            d_assigns.insert(did, Some(sym));
-        }
-    }
-    let mut matched_d_assigns: HashSet<Guid> = HashSet::new();
-    for a in s_val
-        .get("componentPropAssignments")
-        .map(Val::items)
-        .unwrap_or_default()
-    {
-        if let Some(sid) = a.get("defID").and_then(Val::as_guid)
-            && let Some(sym) = property_value(a, "value").and_then(|v| v.as_guid())
-        {
-            let did = prop_map.get(&sid).copied().unwrap_or(sid);
-            let d_sym = d_assigns.get(&did).copied().flatten();
-            if !dep_guid_matches(Some(sym), d_sym, src_dep_nodes, node_map) {
-                return false;
+            if let Some(id) = a.get("defID").and_then(Val::as_guid)
+                && let Some(v) = property_value(a, "value")
+            {
+                map.insert(id, v.as_guid());
             }
-            matched_d_assigns.insert(did);
+        }
+        map.into_iter()
+            .filter_map(|(k, v)| v.map(|sym| (k, sym)))
+            .collect()
+    };
+
+    let s_assigns = collect_swap_assigns(s_val);
+    let d_assigns = collect_swap_assigns(d_val);
+    if s_assigns.len() != d_assigns.len() {
+        return false;
+    }
+    let mut matched_d_assigns: HashSet<Guid> = HashSet::with_capacity(s_assigns.len());
+    for (sid, s_sym) in s_assigns {
+        let Some(did) = map_dep_prop_def(sid, ctx.src_dep_prop_defs, ctx.prop_map) else {
+            return false;
+        };
+        let d_sym = d_assigns.get(&did).copied();
+        if !dep_guid_matches(Some(s_sym), d_sym, ctx.src_dep_nodes, ctx.node_map) {
+            return false;
+        }
+        matched_d_assigns.insert(did);
+    }
+    matched_d_assigns.len() == d_assigns.len()
+}
+
+fn val_has_swap_ref(v: &Val, depth: usize) -> bool {
+    if v.get("overriddenSymbolID").and_then(Val::as_guid).is_some()
+        || v.path(&["symbolData", "symbolID"])
+            .and_then(Val::as_guid)
+            .is_some()
+        || v.get("componentPropAssignments")
+            .map(Val::items)
+            .unwrap_or_default()
+            .iter()
+            .any(|a| {
+                a.get("defID").and_then(Val::as_guid).is_some()
+                    && property_value(a, "value")
+                        .and_then(|val| val.as_guid())
+                        .is_some()
+            })
+    {
+        return true;
+    }
+    if depth >= MAX_INSTANCE_DEPTH {
+        // Conservatively treat excessively deep nested override lists as swap-bearing so we
+        // never silently skip nested swaps beyond the recursion cap.
+        return v
+            .path(&["symbolData", "symbolOverrides"])
+            .is_some_and(|l| !l.items().is_empty())
+            || v.get("derivedSymbolData")
+                .is_some_and(|l| !l.items().is_empty());
+    }
+    v.path(&["symbolData", "symbolOverrides"])
+        .map(Val::items)
+        .unwrap_or_default()
+        .iter()
+        .any(|ov| val_has_swap_ref(ov, depth + 1))
+        || v.get("derivedSymbolData")
+            .map(Val::items)
+            .unwrap_or_default()
+            .iter()
+            .any(|ov| val_has_swap_ref(ov, depth + 1))
+}
+
+fn extract_guid_path(entry: &Val) -> Option<Vec<Guid>> {
+    let raw_guids = match entry.path(&["guidPath", "guids"])?.view() {
+        Val::Arr(items) => items,
+        _ => return None,
+    };
+    if raw_guids.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(raw_guids.len());
+    for item in raw_guids {
+        out.push(item.as_guid()?);
+    }
+    Some(out)
+}
+
+#[derive(Clone, Copy, Debug)]
+enum PathScope {
+    /// Walking inside an in-document master (`src_doc.node(m).is_some()`).
+    InDoc(Guid),
+    /// Walking inside an external master absent from `src_doc`.
+    External,
+    /// Encountered an unresolvable/stale segment inside an in-document master.
+    Stale,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct OverrideCursor<'a> {
+    base: &'a [Guid],
+    scope: PathScope,
+    depth: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ExpectedSegment {
+    /// Canonical destination segment: explicit `overrideKey`, unkeyed node `id` remapped to
+    /// `d_child.override_key()`, or literal external/stale segment.
+    Exact(Guid),
+    /// Source addressed `s_child` by raw `s_child.id != s_child.override_key()`: matches
+    /// canonical `d_child.override_key()` (matching `build_guid_remap`) or unshadowed `d_child.id`.
+    CanonicalOrRaw { canonical: Guid, raw: Option<Guid> },
+}
+
+impl ExpectedSegment {
+    fn has_raw_alt(self) -> bool {
+        matches!(self, Self::CanonicalOrRaw { raw: Some(_), .. })
+    }
+
+    fn matches_raw_preferred(self, d: Guid) -> bool {
+        match self {
+            Self::Exact(g) => d == g,
+            Self::CanonicalOrRaw { canonical, raw } => raw.map_or(d == canonical, |r| d == r),
         }
     }
-    d_assigns.keys().all(|did| matched_d_assigns.contains(did))
+
+    fn matches_any(self, d: Guid) -> bool {
+        match self {
+            Self::Exact(g) => d == g,
+            Self::CanonicalOrRaw { canonical, raw } => d == canonical || raw == Some(d),
+        }
+    }
+}
+
+fn path_matches(expected: &[ExpectedSegment], d_path: &[Guid], raw_preferred: bool) -> bool {
+    expected.len() == d_path.len()
+        && expected.iter().zip(d_path).all(|(&e, &d)| {
+            if raw_preferred {
+                e.matches_raw_preferred(d)
+            } else {
+                e.matches_any(d)
+            }
+        })
+}
+
+/// Resolves `guids` segment-by-segment in per-master scope on the live [`Overrides`] stack,
+/// producing the remapped destination `ExpectedSegment` path and entering intermediate (and, when
+/// `need_enter_last`, final) nested instances onto `overrides`. Returns `None` without leaking any
+/// pushed frames on any unmapped/unreused/broken segment.
+fn resolve_override_entry_path(
+    ctx: &ReuseDepCtx<'_>,
+    overrides: &mut Overrides,
+    cursor: &OverrideCursor<'_>,
+    guids: &[Guid],
+    need_enter_last: bool,
+) -> Option<(Vec<ExpectedSegment>, PathScope, Vec<Guid>, usize)> {
+    let mut entered = 0usize;
+    let res = (|| -> Option<(Vec<ExpectedSegment>, PathScope, Vec<Guid>)> {
+        let mut scope = cursor.scope;
+        let mut prefix = cursor.base.to_vec();
+        let mut expected = Vec::with_capacity(guids.len());
+
+        for (idx, &k) in guids.iter().enumerate() {
+            let need_enter = idx + 1 < guids.len() || need_enter_last;
+            match scope {
+                PathScope::InDoc(cur_master) => {
+                    if let Some(s_child) = find_override_child(ctx.src_doc, cur_master, k) {
+                        let &d_child_id = ctx.node_map.get(&s_child.id)?;
+                        let d_child = ctx.target_doc.node(d_child_id)?;
+                        let s_key = s_child.override_key();
+                        let d_key = d_child.override_key();
+
+                        let seg = if k == s_key {
+                            ExpectedSegment::Exact(d_key)
+                        } else {
+                            let unshadowed_raw = d_child.id != d_key
+                                && ctx
+                                    .node_map
+                                    .get(&cur_master)
+                                    .copied()
+                                    .and_then(|dm| {
+                                        find_override_child(ctx.target_doc, dm, d_child.id)
+                                    })
+                                    .is_some_and(|n| n.id == d_child.id);
+                            ExpectedSegment::CanonicalOrRaw {
+                                canonical: d_key,
+                                raw: unshadowed_raw.then_some(d_child.id),
+                            }
+                        };
+                        expected.push(seg);
+
+                        let active_seg = if k != s_key {
+                            let mut raw_try = prefix.clone();
+                            raw_try.push(k);
+                            if !overrides.matches(&raw_try).is_empty() {
+                                k
+                            } else {
+                                s_key
+                            }
+                        } else {
+                            s_key
+                        };
+                        prefix.push(active_seg);
+
+                        if !need_enter {
+                            continue;
+                        }
+                        if s_child.kind != "INSTANCE" {
+                            return None;
+                        }
+                        let resolved = overrides
+                            .resolve(ctx.src_doc, s_child, &prefix)
+                            .into_owned();
+                        let next_master = symbol_id(&resolved)?;
+                        if let Some(nsym) = ctx.src_doc.node(next_master) {
+                            if !overrides.can_enter(nsym.id) {
+                                return None;
+                            }
+                            overrides.enter(nsym, &resolved, &prefix);
+                            entered += 1;
+                            scope = PathScope::InDoc(nsym.id);
+                        } else if let Some(stub) = stub_symbol_node(next_master)
+                            && overrides.can_enter(stub.id)
+                        {
+                            overrides.enter(&stub, &resolved, &prefix);
+                            entered += 1;
+                            scope = PathScope::External;
+                        } else {
+                            return None;
+                        }
+                    } else {
+                        // Missing segment inside an in-document master: only allow literal
+                        // stale-to-stale match when `k` is unknown to `src_doc` and does not
+                        // match any layer of the paired destination master.
+                        if ctx.known_guids().contains(&k) {
+                            return None;
+                        }
+                        let d_master = ctx.node_map.get(&cur_master).copied()?;
+                        if find_override_child(ctx.target_doc, d_master, k).is_some() {
+                            return None;
+                        }
+                        expected.push(ExpectedSegment::Exact(k));
+                        prefix.push(k);
+                        scope = PathScope::Stale;
+                    }
+                }
+                PathScope::External => {
+                    expected.push(ExpectedSegment::Exact(k));
+                    prefix.push(k);
+                    if !need_enter {
+                        continue;
+                    }
+                    let matches = overrides.matches(&prefix);
+                    let mut merged = Val::Obj(Obj::new());
+                    for p in &matches {
+                        merged = merged.merged(&p.data);
+                    }
+                    if let Some(nm) = symbol_id(&merged) {
+                        if let Some(nsym) = ctx.src_doc.node(nm) {
+                            if !overrides.can_enter(nsym.id) {
+                                return None;
+                            }
+                            overrides.enter(nsym, &merged, &prefix);
+                            entered += 1;
+                            scope = PathScope::InDoc(nsym.id);
+                        } else if let Some(stub) = stub_symbol_node(nm)
+                            && overrides.can_enter(stub.id)
+                        {
+                            overrides.enter(&stub, &merged, &prefix);
+                            entered += 1;
+                            scope = PathScope::External;
+                        } else {
+                            return None;
+                        }
+                    }
+                }
+                PathScope::Stale => {
+                    if ctx.known_guids().contains(&k) {
+                        return None;
+                    }
+                    expected.push(ExpectedSegment::Exact(k));
+                    prefix.push(k);
+                }
+            }
+        }
+
+        Some((expected, scope, prefix))
+    })();
+
+    match res {
+        Some((expected, scope, prefix)) => Some((expected, scope, prefix, entered)),
+        None => {
+            for _ in 0..entered {
+                overrides.leave();
+            }
+            None
+        }
+    }
+}
+
+struct SrcOverrideEntry<'a> {
+    val: &'a Val,
+    nested_ovs: &'a [Val],
+    nested_der: &'a [Val],
+    has_nested_swaps: bool,
+    expected_path: &'a [ExpectedSegment],
+    next_cursor: OverrideCursor<'a>,
+}
+
+fn match_dest_override_entry(
+    ctx: &ReuseDepCtx<'_>,
+    overrides: &mut Overrides,
+    src: &SrcOverrideEntry<'_>,
+    d_refs: &[&Val],
+    d_paths: &[Vec<Guid>],
+    used_d: &mut [bool],
+) -> bool {
+    let passes: &[bool] = if src.expected_path.iter().any(|s| s.has_raw_alt()) {
+        &[true, false]
+    } else {
+        &[false]
+    };
+    for &raw_preferred in passes {
+        for (idx, d_ov) in d_refs.iter().enumerate() {
+            if used_d[idx] || !path_matches(src.expected_path, &d_paths[idx], raw_preferred) {
+                continue;
+            }
+            // Entries targeting different `guidPath`s commute, but duplicate entries targeting
+            // the same `guidPath` are merged in array order (later wins), so only the earliest
+            // unused destination entry for a given path may match.
+            let is_first_unused_for_path =
+                (0..idx).all(|prev| used_d[prev] || d_paths[prev] != d_paths[idx]);
+            if !is_first_unused_for_path {
+                continue;
+            }
+            if !reused_val_deps_compatible(ctx, src.val, d_ov) {
+                continue;
+            }
+            let d_nested_ovs = d_ov
+                .path(&["symbolData", "symbolOverrides"])
+                .map(Val::items)
+                .unwrap_or_default();
+            let d_nested_der = d_ov
+                .get("derivedSymbolData")
+                .map(Val::items)
+                .unwrap_or_default();
+            let d_has_nested_swaps = d_nested_ovs
+                .iter()
+                .any(|v| val_has_swap_ref(v, src.next_cursor.depth))
+                || d_nested_der
+                    .iter()
+                    .any(|v| val_has_swap_ref(v, src.next_cursor.depth));
+            if src.has_nested_swaps != d_has_nested_swaps {
+                continue;
+            }
+            if src.has_nested_swaps {
+                if src.next_cursor.depth > MAX_INSTANCE_DEPTH {
+                    continue;
+                }
+                if !reused_override_list_deps_compatible(
+                    ctx,
+                    overrides,
+                    &src.next_cursor,
+                    src.nested_ovs,
+                    d_nested_ovs,
+                ) || !reused_override_list_deps_compatible(
+                    ctx,
+                    overrides,
+                    &src.next_cursor,
+                    src.nested_der,
+                    d_nested_der,
+                ) {
+                    continue;
+                }
+            }
+            used_d[idx] = true;
+            return true;
+        }
+    }
+    false
 }
 
 fn reused_override_list_deps_compatible(
+    ctx: &ReuseDepCtx<'_>,
+    overrides: &mut Overrides,
+    cursor: &OverrideCursor<'_>,
     s_list: &[Val],
     d_list: &[Val],
-    src_dep_nodes: &HashSet<Guid>,
-    node_map: &HashMap<Guid, Guid>,
-    prop_map: &HashMap<Guid, Guid>,
 ) -> bool {
-    let has_swap_ref = |v: &Val| -> bool {
-        v.get("overriddenSymbolID").and_then(Val::as_guid).is_some()
-            || v.path(&["symbolData", "symbolID"])
-                .and_then(Val::as_guid)
-                .is_some()
-            || v.get("componentPropAssignments")
-                .map(Val::items)
-                .unwrap_or_default()
-                .iter()
-                .any(|a| {
-                    property_value(a, "value")
-                        .and_then(|val| val.as_guid())
-                        .is_some()
-                })
-    };
-    let s_refs: Vec<&Val> = s_list.iter().filter(|v| has_swap_ref(v)).collect();
-    let d_refs: Vec<&Val> = d_list.iter().filter(|v| has_swap_ref(v)).collect();
+    let s_refs: Vec<&Val> = s_list
+        .iter()
+        .filter(|v| val_has_swap_ref(v, cursor.depth))
+        .collect();
+    let d_refs: Vec<&Val> = d_list
+        .iter()
+        .filter(|v| val_has_swap_ref(v, cursor.depth))
+        .collect();
     if s_refs.len() != d_refs.len() {
         return false;
     }
-    // Pair swap-bearing override entries by checking that each source entry matches a distinct
-    // destination entry's swap targets.
-    let mut used_d = vec![false; d_refs.len()];
-    for s_ov in s_refs {
-        let Some(pos) = d_refs.iter().enumerate().position(|(idx, d_ov)| {
-            !used_d[idx]
-                && reused_val_deps_compatible(s_ov, d_ov, src_dep_nodes, node_map, prop_map)
-        }) else {
+    if s_refs.is_empty() {
+        return true;
+    }
+    let mut d_paths = Vec::with_capacity(d_refs.len());
+    for d_ov in &d_refs {
+        let Some(path) = extract_guid_path(d_ov) else {
             return false;
         };
-        used_d[pos] = true;
+        d_paths.push(path);
+    }
+
+    // Pair swap-bearing override entries by matching both their remapped `guidPath` (in per-master
+    // scope, preserving order among duplicate entries on the same path) and their swap targets.
+    let mut used_d = vec![false; d_refs.len()];
+    for s_ov in s_refs {
+        let Some(s_guids) = extract_guid_path(s_ov) else {
+            return false;
+        };
+        let next_depth = cursor.depth + 1;
+        let s_nested_ovs = s_ov
+            .path(&["symbolData", "symbolOverrides"])
+            .map(Val::items)
+            .unwrap_or_default();
+        let s_nested_der = s_ov
+            .get("derivedSymbolData")
+            .map(Val::items)
+            .unwrap_or_default();
+        let s_has_nested_swaps = s_nested_ovs.iter().any(|v| val_has_swap_ref(v, next_depth))
+            || s_nested_der.iter().any(|v| val_has_swap_ref(v, next_depth));
+        if s_has_nested_swaps && next_depth > MAX_INSTANCE_DEPTH {
+            return false;
+        }
+
+        let Some((expected_path, next_scope, full_prefix, entered)) =
+            resolve_override_entry_path(ctx, overrides, cursor, &s_guids, s_has_nested_swaps)
+        else {
+            return false;
+        };
+
+        let src_entry = SrcOverrideEntry {
+            val: s_ov,
+            nested_ovs: s_nested_ovs,
+            nested_der: s_nested_der,
+            has_nested_swaps: s_has_nested_swaps,
+            expected_path: &expected_path,
+            next_cursor: OverrideCursor {
+                base: &full_prefix,
+                scope: next_scope,
+                depth: next_depth,
+            },
+        };
+        let matched =
+            match_dest_override_entry(ctx, overrides, &src_entry, &d_refs, &d_paths, &mut used_d);
+
+        for _ in 0..entered {
+            overrides.leave();
+        }
+        if !matched {
+            return false;
+        }
     }
     true
 }
