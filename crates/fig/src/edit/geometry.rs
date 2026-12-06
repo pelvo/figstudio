@@ -801,7 +801,7 @@ pub(crate) const SHAPE_GEOMETRY_INPUTS: &[&str] = &[
 ];
 
 /// Fields whose change invalidates pre-baked `strokeGeometry` (mirrors `crates/render/src/stroke.rs`).
-const STROKE_SHAPE_INPUTS: &[&str] = &[
+pub(crate) const STROKE_SHAPE_INPUTS: &[&str] = &[
     "strokeWeight",
     "strokeAlign",
     "strokeJoin",
@@ -832,6 +832,10 @@ pub(crate) const TEXT_LAYOUT_INPUTS: &[&str] = &[
     "paragraphSpacing",
     "textCase",
     "textDecoration",
+    "textDecorationThickness",
+    "textUnderlineOffset",
+    "textDecorationStyle",
+    "textDecorationSkipInk",
     "textTruncation",
     "maxLines",
     "listSpacing",
@@ -873,7 +877,7 @@ pub(crate) fn patch_touches_any(set: &Obj, unset: &[String], keys: &[&str]) -> b
 
 /// Whether a `VECTOR` node carries both a `vectorNetworkBlob` index and positive finite
 /// `normalizedSize`, allowing `fillGeometry` to be rescaled from its vector network on `size` edits.
-fn vector_is_rescalable(data: &Val) -> bool {
+pub(crate) fn vector_is_rescalable(data: &Val) -> bool {
     data.path(&["vectorData", "vectorNetworkBlob"])
         .and_then(Val::as_u32)
         .is_some()

@@ -101,27 +101,28 @@ impl Txn {
         self.patches.push((id, NodePatch::Delete));
     }
 
-    /// Merges `later` onto `self` (used when coalescing drag preview ticks into one undo step).
-    /// Note: `self` and `later` here are *inverse* transactions where `later` was captured
-    /// after `self`; to undo both in reverse order, `later` runs first, then `self`.
+    /// Combines two inverse transactions for coalesced undo: `later_inv` was captured after
+    /// `earlier_inv`, so during undo `later_inv` runs first and `earlier_inv` runs second
+    /// (meaning `earlier_inv`'s final disposition for any image hash supersedes `later_inv`'s).
     pub fn prepend_earlier_inverse(mut later_inv: Txn, earlier_inv: Txn) -> Txn {
         later_inv.patches.extend(earlier_inv.patches);
         if earlier_inv.truncate_blobs_to.is_some() {
             later_inv.truncate_blobs_to = earlier_inv.truncate_blobs_to;
         }
         later_inv.add_blobs.extend(earlier_inv.add_blobs);
-        for (h, b) in earlier_inv.add_images {
-            later_inv.remove_images.retain(|x| x != &h);
-            if !later_inv.add_images.iter().any(|(eh, _)| eh == &h) {
-                later_inv.add_images.push((h, b));
-            }
-        }
+        // Within a single Txn, `apply_txn_with_policy` runs `remove_images` before `add_images`,
+        // so process `earlier_inv.remove_images` first and `earlier_inv.add_images` second so
+        // `earlier_inv`'s net image state supersedes `later_inv`'s for every touched hash.
         for h in earlier_inv.remove_images {
-            if !later_inv.add_images.iter().any(|(eh, _)| eh == &h)
-                && !later_inv.remove_images.contains(&h)
-            {
+            later_inv.add_images.retain(|(eh, _)| eh != &h);
+            if !later_inv.remove_images.contains(&h) {
                 later_inv.remove_images.push(h);
             }
+        }
+        for (h, b) in earlier_inv.add_images {
+            later_inv.remove_images.retain(|x| x != &h);
+            later_inv.add_images.retain(|(eh, _)| eh != &h);
+            later_inv.add_images.push((h, b));
         }
         later_inv
     }
@@ -395,8 +396,8 @@ impl Document {
         let mut parent_touched: HashSet<Guid> = HashSet::new();
         let mut type_touched: HashSet<Guid> = HashSet::new();
         let mut deleted_ids: HashSet<Guid> = HashSet::new();
-        let mut deleted_symbols: HashSet<Guid> = HashSet::new();
-        let mut deleted_prop_defs: HashSet<Guid> = HashSet::new();
+        let mut removed_symbols: HashSet<Guid> = HashSet::new();
+        let mut removed_prop_defs: HashSet<Guid> = HashSet::new();
         let mut dirty = Dirty::default();
         let mut inv_patches: Vec<(Guid, NodePatch)> = Vec::with_capacity(txn.patches.len());
 
@@ -434,10 +435,18 @@ impl Document {
                     if remove_iter.peek().is_some_and(|&r_idx| r_idx == idx) {
                         remove_iter.next();
                         deleted_ids.insert(node.id);
-                        if node.kind == "SYMBOL" {
-                            deleted_symbols.insert(node.id);
+                        if node.kind == "SYMBOL"
+                            || self
+                                .index
+                                .get(&node.id)
+                                .is_some_and(|&orig_i| self.nodes[orig_i].kind == "SYMBOL")
+                        {
+                            removed_symbols.insert(node.id);
                         }
-                        record_prop_defs(&node.data, &mut deleted_prop_defs);
+                        record_prop_defs(&node.data, &mut removed_prop_defs);
+                        if let Some(&orig_i) = self.index.get(&node.id) {
+                            record_prop_defs(&self.nodes[orig_i].data, &mut removed_prop_defs);
+                        }
                         removed_nodes.push((idx, node));
                     } else {
                         kept.push(node);
@@ -491,6 +500,9 @@ impl Document {
                         }
                         match map.get_raw(key) {
                             Some(old_raw) => {
+                                if key == "componentPropDefs" {
+                                    record_prop_defs_val(old_raw, &mut removed_prop_defs);
+                                }
                                 inv_set.insert(key, old_raw.clone());
                             }
                             None if set.contains_key(key) => inv_unset.push(key.to_string()),
@@ -525,6 +537,9 @@ impl Document {
                     if touched_keys.contains("type") {
                         type_touched.insert(*id);
                         hierarchy_touched.insert(*id);
+                        if old_kind == "SYMBOL" && rebuilt.kind != "SYMBOL" {
+                            removed_symbols.insert(*id);
+                        }
                     }
                     *node = rebuilt;
                     inv_patches.push((
@@ -572,8 +587,8 @@ impl Document {
                 &parent_touched,
                 &type_touched,
                 &deleted_ids,
-                &deleted_symbols,
-                &deleted_prop_defs,
+                &removed_symbols,
+                &removed_prop_defs,
             )?;
         }
 
@@ -654,15 +669,17 @@ fn is_deleted_guid(id: Guid, index: &HashMap<Guid, usize>, deleted_ids: &HashSet
     deleted_ids.contains(&id) && !index.contains_key(&id)
 }
 
-fn record_prop_defs(data: &Val, out: &mut HashSet<Guid>) {
-    for def in data
-        .get("componentPropDefs")
-        .map(Val::items)
-        .unwrap_or_default()
-    {
+fn record_prop_defs_val(val: &Val, out: &mut HashSet<Guid>) {
+    for def in val.items() {
         if let Some(id) = def.get("id").and_then(Val::as_guid) {
             out.insert(id);
         }
+    }
+}
+
+fn record_prop_defs(data: &Val, out: &mut HashSet<Guid>) {
+    if let Some(defs) = data.get("componentPropDefs") {
+        record_prop_defs_val(defs, out);
     }
 }
 
@@ -677,8 +694,8 @@ fn check_page_hierarchy(
     parent_touched: &HashSet<Guid>,
     type_touched: &HashSet<Guid>,
     deleted_ids: &HashSet<Guid>,
-    deleted_symbols: &HashSet<Guid>,
-    deleted_prop_defs: &HashSet<Guid>,
+    removed_symbols: &HashSet<Guid>,
+    removed_prop_defs: &HashSet<Guid>,
 ) -> Result<(), FigError> {
     if !deleted_ids.is_empty() {
         for node in nodes {
@@ -691,50 +708,54 @@ fn check_page_hierarchy(
                 )));
             }
         }
-        let gone_ids: HashSet<Guid> = deleted_ids
+    }
+    let gone_ids: HashSet<Guid> = deleted_ids
+        .iter()
+        .copied()
+        .filter(|id| !index.contains_key(id))
+        .collect();
+    let gone_symbols: HashSet<Guid> = removed_symbols
+        .iter()
+        .copied()
+        .filter(|id| !index.get(id).is_some_and(|&i| nodes[i].kind == "SYMBOL"))
+        .collect();
+    let gone_prop_defs: HashSet<Guid> = if removed_prop_defs.is_empty() {
+        HashSet::new()
+    } else {
+        let mut surviving_defs = HashSet::new();
+        for node in nodes {
+            record_prop_defs(&node.data, &mut surviving_defs);
+        }
+        removed_prop_defs
             .iter()
             .copied()
-            .filter(|id| !index.contains_key(id))
-            .collect();
-        let gone_symbols: HashSet<Guid> = deleted_symbols
-            .iter()
-            .copied()
-            .filter(|id| !index.contains_key(id))
-            .collect();
-        let gone_prop_defs: HashSet<Guid> = if deleted_prop_defs.is_empty() {
-            HashSet::new()
-        } else {
-            let mut surviving_defs = HashSet::new();
-            for node in nodes {
-                record_prop_defs(&node.data, &mut surviving_defs);
-            }
-            deleted_prop_defs
-                .iter()
-                .copied()
-                .filter(|id| !surviving_defs.contains(id))
-                .collect()
-        };
-        if (!gone_ids.is_empty() || !gone_prop_defs.is_empty())
-            && let Some((node_id, kind, ref_kind)) = crate::resolve::find_deleted_symbol_reference(
-                nodes,
-                &gone_ids,
-                &gone_symbols,
-                &gone_prop_defs,
-            )
-        {
-            return match ref_kind {
-                crate::resolve::DeletedRefKind::Symbol(sym_id) => {
+            .filter(|id| !surviving_defs.contains(id))
+            .collect()
+    };
+    if (!gone_ids.is_empty() || !gone_symbols.is_empty() || !gone_prop_defs.is_empty())
+        && let Some((node_id, kind, ref_kind)) = crate::resolve::find_deleted_symbol_reference(
+            nodes,
+            &gone_ids,
+            &gone_symbols,
+            &gone_prop_defs,
+        )
+    {
+        return match ref_kind {
+            crate::resolve::DeletedRefKind::Symbol(sym_id) => {
+                if gone_ids.contains(&sym_id) {
                     Err(FigError::malformed(format!(
                         "cannot delete component master {sym_id} while surviving {kind} {node_id} references it"
                     )))
-                }
-                crate::resolve::DeletedRefKind::PropDef(def_id) => {
+                } else {
                     Err(FigError::malformed(format!(
-                        "cannot delete component property definition {def_id} while surviving {kind} {node_id} inherits from it"
+                        "cannot change component master {sym_id} from SYMBOL while surviving {kind} {node_id} references it"
                     )))
                 }
-            };
-        }
+            }
+            crate::resolve::DeletedRefKind::PropDef(def_id) => Err(FigError::malformed(format!(
+                "cannot remove component property definition {def_id} while surviving {kind} {node_id} inherits from it"
+            ))),
+        };
     }
     if touched.is_empty() {
         return Ok(());

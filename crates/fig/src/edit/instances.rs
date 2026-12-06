@@ -1,15 +1,19 @@
 //! Components (`SYMBOL`), Variants (`STATE_GROUP`), Component Properties, Instance Overrides
 //! (`symbolData.symbolOverrides`), Instance Swap, and Detach Instance.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::edit::geometry::matrix_2x3;
+use crate::edit::geometry::{
+    SHAPE_GEOMETRY_INPUTS, STROKE_SHAPE_INPUTS, TEXT_LAYOUT_INPUTS, encode_path_commands,
+    has_visible_paints, make_path_entry, matrix_2x3, rebuild_shape_geometry, vector_is_rescalable,
+};
 use crate::edit::{GuidAlloc, Txn, fractional};
 use crate::resolve::{
-    SHAPE_GEOMETRY, STYLED_PAINTS, SWAP_INHERITED, inherit_swapped, resolve_instance,
-    swap_inherited_patch, symbol_id,
+    MAX_RESOLVED_NODES, Overrides, SHAPE_GEOMETRY, STYLED_PAINTS, SWAP_INHERITED, definitions,
+    inherit_swapped, merge, scale_inherited, swap_inherited_patch, symbol_id,
 };
 use crate::{Document, FigError, Guid, Node, Obj, Val, intern};
 
@@ -237,11 +241,23 @@ pub fn set_component_prop_assignment(
         )));
     }
 
-    let def_id = resolve_prop_def_id(doc, inst, prop_name_or_id).ok_or_else(|| {
+    let (def_id, def) = resolve_prop_def(doc, inst, prop_name_or_id).ok_or_else(|| {
         FigError::malformed(format!(
             "component property {prop_name_or_id:?} not found on instance {instance_id}"
         ))
     })?;
+    let expected_type = match &val {
+        ComponentPropVal::Bool(_) => "BOOL",
+        ComponentPropVal::Text(_) => "TEXT",
+        ComponentPropVal::InstanceSwap(_) => "INSTANCE_SWAP",
+    };
+    let actual_type = resolve_prop_def_type(doc, def);
+    if actual_type != Some(expected_type) {
+        return Err(FigError::malformed(format!(
+            "component property {prop_name_or_id:?} ({def_id}) has type {}, expected {expected_type}",
+            actual_type.unwrap_or("<missing>")
+        )));
+    }
 
     let mut list: Vec<Val> = inst
         .data
@@ -268,7 +284,14 @@ pub fn set_component_prop_assignment(
         ("defID", def_id.to_val()),
         ("value", Val::Obj(value_obj)),
     ])));
-    txn.set_field(instance_id, "componentPropAssignments", Val::Arr(list));
+    let mut set = Obj::with_capacity(1);
+    set.insert("componentPropAssignments", Val::Arr(list));
+    let unset = if inst.data.get("derivedSymbolData").is_some() {
+        vec!["derivedSymbolData".to_string()]
+    } else {
+        Vec::new()
+    };
+    txn.modify(instance_id, set, unset);
     Ok(())
 }
 
@@ -286,14 +309,36 @@ pub fn switch_instance_variant(
             "missing instance {instance_id}"
         )));
     };
+    if inst.kind != "INSTANCE" {
+        return Err(FigError::malformed(format!(
+            "node {instance_id} is {}, expected INSTANCE",
+            inst.kind
+        )));
+    }
     let cur_sym_id = crate::resolve::symbol_id(&inst.data)
         .ok_or_else(|| FigError::malformed("instance has no symbolID"))?;
     let Some(cur_sym) = doc.node(cur_sym_id) else {
         return Err(FigError::malformed(format!("missing symbol {cur_sym_id}")));
     };
+    if cur_sym.kind != "SYMBOL" {
+        return Err(FigError::malformed(format!(
+            "node {cur_sym_id} is {}, expected SYMBOL",
+            cur_sym.kind
+        )));
+    }
     let Some(group_id) = cur_sym.parent else {
         return Err(FigError::malformed("symbol has no parent state group"));
     };
+    let Some(group) = doc.node(group_id) else {
+        return Err(FigError::malformed(format!(
+            "missing parent state group {group_id}"
+        )));
+    };
+    if !is_state_group(group) {
+        return Err(FigError::malformed(format!(
+            "parent {group_id} of symbol {cur_sym_id} is not a state group"
+        )));
+    }
 
     let mut desired = parse_variant_name(&cur_sym.name);
     for (k, v) in variant_pairs {
@@ -342,7 +387,7 @@ pub fn switch_instance_variant(
             for ov in overrides.iter_mut() {
                 if let Some(Val::Arr(guids)) =
                     ov.get_mut("guidPath").and_then(|gp| gp.get_mut("guids"))
-                    && guids.len() == 1
+                    && !guids.is_empty()
                     && let Some(old_g) = guids[0].as_guid()
                     && let Some(&mapped_g) = key_remap.get(&old_g)
                 {
@@ -396,7 +441,8 @@ pub fn swap_instance_symbol(
 }
 
 /// Detaches `instance_id` into an independent `FRAME` subtree with every override, swap,
-/// component property, and uniform scale materialized via [`resolve_instance`].
+/// component property, and uniform scale materialized via the shared [`Overrides`] merge,
+/// dropping or rebuilding stale derived text and path caches.
 pub fn detach_instance(
     doc: &Document,
     txn: &mut Txn,
@@ -414,15 +460,7 @@ pub fn detach_instance(
         )));
     }
 
-    let resolved = resolve_instance(doc, instance_id).map_err(|e| {
-        FigError::malformed(format!("cannot resolve instance {instance_id}: {e:?}"))
-    })?;
-    if resolved.truncated {
-        // Deleting the instance after copying a partial tree would lose the rest.
-        return Err(FigError::malformed(format!(
-            "instance {instance_id} is too large to detach"
-        )));
-    }
+    let resolved = walk_instance_for_detach(doc, instance_id)?;
 
     let new_root_id = alloc.next_guid();
     let mut root_data = inst.data.clone().into_owned();
@@ -436,22 +474,22 @@ pub fn detach_instance(
     // sibling counters for fractional positions.
     let mut parent_stack: Vec<Guid> = vec![new_root_id];
     let mut sibling_prev: HashMap<Guid, Option<String>> = HashMap::new();
-    for (idx, r) in resolved.nodes.iter().enumerate() {
+    for (idx, r) in resolved.iter().enumerate() {
         let depth = r.level.max(1);
         parent_stack.truncate(depth);
         let parent_guid = *parent_stack.last().unwrap_or(&new_root_id);
 
         let cid = alloc.next_guid();
-        let mut data = r.data.clone().into_owned();
+        let mut data = r.data.clone();
         let has_expanded_kids = resolved
-            .nodes
             .get(idx + 1)
             .is_some_and(|next| next.level > r.level);
 
         if data.text("type") == Some("INSTANCE") && has_expanded_kids {
-            let base = doc.node(r.node).map_or(&r.data, |n| &n.data);
+            let base = doc.node(r.source).map_or(&r.data, |n| &n.data);
             materialize_instance_as_frame(doc, base, &mut data);
         }
+        sanitize_detached_derived_caches(doc, txn, &mut data, r.stale);
         if let Val::Obj(ref mut o) = data {
             o.insert("guid", cid.to_val());
             o.remove("overrideKey");
@@ -472,6 +510,282 @@ pub fn detach_instance(
 
     txn.delete_node(instance_id);
     Ok(new_root_id)
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct DetachStaleness {
+    derived_text: bool,
+    text_decorations: bool,
+    fill_geometry: bool,
+    stroke_geometry: bool,
+    vector_data_changed: bool,
+}
+
+#[derive(Debug)]
+struct DetachedNode {
+    source: Guid,
+    data: Val,
+    level: usize,
+    stale: DetachStaleness,
+}
+
+#[derive(Debug)]
+enum DetachStep {
+    Visit(Guid, Vec<Guid>, usize),
+    Children(Guid, Vec<Guid>, usize, usize),
+    Leave,
+}
+
+/// Decoration / text-style fields whose non-derived override invalidates `derivedTextData.decorations`
+/// while preserving exact stored glyphs (mirrors `crates/render/src/lib.rs`).
+const DECORATION_OVERRIDE_KEYS: [&str; 7] = [
+    "textDecoration",
+    "textDecorationThickness",
+    "textUnderlineOffset",
+    "textDecorationStyle",
+    "textDecorationSkipInk",
+    "styleIdForText",
+    "inheritTextStyleID",
+];
+
+fn walk_instance_for_detach(
+    doc: &Document,
+    instance_id: Guid,
+) -> Result<Vec<DetachedNode>, FigError> {
+    let inst = doc
+        .node(instance_id)
+        .ok_or_else(|| FigError::malformed(format!("missing instance {instance_id}")))?;
+    let root_sym = symbol_id(&inst.data)
+        .and_then(|id| doc.node(id))
+        .ok_or_else(|| {
+            FigError::malformed(format!(
+                "cannot resolve instance {instance_id}: missing component master"
+            ))
+        })?;
+
+    let mut overrides = Overrides::new(Arc::new(definitions(doc)));
+    if !overrides.can_enter(root_sym.id) {
+        return Err(FigError::malformed(format!(
+            "cannot resolve instance {instance_id}: component cycle or depth limit"
+        )));
+    }
+    overrides.enter(root_sym, &inst.data, &[]);
+
+    let mut stack = vec![
+        DetachStep::Leave,
+        DetachStep::Children(root_sym.id, Vec::new(), 1, 0),
+    ];
+    let mut nodes = Vec::new();
+    while let Some(step) = stack.pop() {
+        match step {
+            DetachStep::Leave => overrides.leave(),
+            DetachStep::Children(parent, base, level, index) => {
+                if let Some(&child) = doc.children(parent).get(index) {
+                    stack.push(DetachStep::Children(parent, base.clone(), level, index + 1));
+                    stack.push(DetachStep::Visit(child, base, level));
+                }
+            }
+            DetachStep::Visit(id, base, level) => {
+                let Some(child) = doc.node(id) else {
+                    continue;
+                };
+                if nodes.len() >= MAX_RESOLVED_NODES {
+                    // Deleting the instance after copying a partial tree would lose the rest.
+                    return Err(FigError::malformed(format!(
+                        "instance {instance_id} is too large to detach"
+                    )));
+                }
+                let mut path = base.clone();
+                path.push(child.override_key());
+                let (data, stale) = resolve_node_for_detach(doc, &overrides, child, &path);
+                if child.kind == "INSTANCE" {
+                    if let Some(nested_sym) = symbol_id(&data).and_then(|sid| doc.node(sid))
+                        && overrides.can_enter(nested_sym.id)
+                    {
+                        overrides.enter(nested_sym, &data, &path);
+                        stack.push(DetachStep::Leave);
+                        stack.push(DetachStep::Children(nested_sym.id, path, level + 1, 0));
+                    }
+                } else {
+                    stack.push(DetachStep::Children(id, base, level + 1, 0));
+                }
+                nodes.push(DetachedNode {
+                    source: id,
+                    data,
+                    level,
+                    stale,
+                });
+            }
+        }
+    }
+    Ok(nodes)
+}
+
+fn resolve_node_for_detach(
+    doc: &Document,
+    overrides: &Overrides,
+    child: &Node,
+    path: &[Guid],
+) -> (Val, DetachStaleness) {
+    let matches = overrides.matches(path);
+    let property_patch = overrides.property_patch(&child.data);
+    let mut derived_text_stale = child.kind == "TEXT"
+        && property_patch
+            .get("textData")
+            .is_some_and(|t| child.data.get("textData") != Some(t));
+    let mut text_decorations_stale = false;
+    let mut fill_geom_stale = derived_text_stale;
+    let mut stroke_geom_stale = derived_text_stale;
+    let mut vector_data_changed = false;
+
+    let mut data = merge(&child.data, &property_patch, &matches, |data, p| {
+        if SHAPE_GEOMETRY_INPUTS
+            .iter()
+            .any(|k| p.data.get(k).is_some_and(|v| data.get(k) != Some(v)))
+        {
+            fill_geom_stale = true;
+            stroke_geom_stale = true;
+            if p.data
+                .get("vectorData")
+                .is_some_and(|v| data.get("vectorData") != Some(v))
+            {
+                vector_data_changed = true;
+            }
+        }
+        if let Some(next_fill_geom) = p.data.get("fillGeometry") {
+            if data.get("fillGeometry") != Some(next_fill_geom) {
+                stroke_geom_stale = true;
+            }
+            fill_geom_stale = false;
+        }
+        if !p.derived
+            && STROKE_SHAPE_INPUTS
+                .iter()
+                .any(|k| p.data.get(k).is_some_and(|v| data.get(k) != Some(v)))
+        {
+            stroke_geom_stale = true;
+        }
+        if !p.derived
+            && let Some(next_paints) = p.data.get("strokePaints")
+            && data.get("strokePaints") != Some(next_paints)
+        {
+            let had_vis = has_visible_paints(data.get("strokePaints"));
+            let has_vis = has_visible_paints(Some(next_paints));
+            if !had_vis || !has_vis {
+                stroke_geom_stale = true;
+            }
+        }
+        if p.data.get("strokeGeometry").is_some() {
+            stroke_geom_stale = false;
+        }
+        if child.kind == "TEXT" {
+            if !p.derived {
+                let text_glyph_changed = p.data.get("textData").is_some()
+                    || TEXT_LAYOUT_INPUTS.iter().any(|k| {
+                        !DECORATION_OVERRIDE_KEYS.contains(k)
+                            && p.data.get(k).is_some_and(|v| data.get(k) != Some(v))
+                    });
+                if text_glyph_changed {
+                    derived_text_stale = true;
+                    fill_geom_stale = true;
+                    stroke_geom_stale = true;
+                }
+                let detaches_text_style = p.data.get("styleIdForText").is_none()
+                    && p.data.get("inheritTextStyleID").is_none()
+                    && (data.get("styleIdForText").is_some()
+                        || data.get("inheritTextStyleID").is_some())
+                    && DECORATION_OVERRIDE_KEYS[..5]
+                        .iter()
+                        .any(|k| p.data.get(k).is_some());
+                if detaches_text_style
+                    || DECORATION_OVERRIDE_KEYS
+                        .iter()
+                        .any(|k| p.data.get(k).is_some_and(|v| data.get(k) != Some(v)))
+                {
+                    text_decorations_stale = true;
+                }
+            }
+            if p.derived && p.data.get("derivedTextData").is_some() {
+                derived_text_stale = false;
+                text_decorations_stale = false;
+            }
+        }
+    });
+
+    scale_inherited(&mut data, |field| overrides.outer_scale(&matches, field));
+    if data.get("fillGeometry").is_some()
+        && (overrides.outer_scale(&matches, "fillGeometry") - 1.0).abs() > 1e-6
+    {
+        fill_geom_stale = true;
+    }
+    if data.get("strokeGeometry").is_some()
+        && (overrides.outer_scale(&matches, "strokeGeometry") - 1.0).abs() > 1e-6
+    {
+        stroke_geom_stale = true;
+    }
+    inherit_swapped(doc, &child.data, &mut data);
+
+    (
+        data.into_owned(),
+        DetachStaleness {
+            derived_text: derived_text_stale,
+            text_decorations: text_decorations_stale,
+            fill_geometry: fill_geom_stale,
+            stroke_geometry: stroke_geom_stale,
+            vector_data_changed,
+        },
+    )
+}
+
+fn sanitize_detached_derived_caches(
+    doc: &Document,
+    txn: &mut Txn,
+    data: &mut Val,
+    stale: DetachStaleness,
+) {
+    let eff_kind = data.text("type").unwrap_or("").to_string();
+    if eff_kind == "TEXT" {
+        if stale.derived_text {
+            if let Val::Obj(o) = data {
+                o.remove("derivedTextData");
+            }
+        } else if stale.text_decorations
+            && let Some(Val::Obj(derived)) = data.get_mut("derivedTextData")
+        {
+            derived.remove("decorations");
+        }
+    }
+
+    if stale.fill_geometry && data.get("fillGeometry").is_some() {
+        if let Some(cmds) = rebuild_shape_geometry(&eff_kind, data) {
+            let blob_idx = doc.blobs.len() + txn.add_blobs.len();
+            txn.add_blobs.push(encode_path_commands(&cmds));
+            if let Val::Obj(o) = data {
+                o.insert(
+                    "fillGeometry",
+                    Val::Arr(vec![make_path_entry(blob_idx, false)]),
+                );
+            }
+        } else if (eff_kind == "INSTANCE"
+            || eff_kind == "TEXT"
+            || (eff_kind == "VECTOR" && (stale.vector_data_changed || vector_is_rescalable(data))))
+            && let Val::Obj(o) = data
+        {
+            o.remove("fillGeometry");
+        }
+    }
+
+    if stale.stroke_geometry && data.get("strokeGeometry").is_some() {
+        let can_drop_stroke = rebuild_shape_geometry(&eff_kind, data).is_some()
+            || eff_kind == "INSTANCE"
+            || (eff_kind == "TEXT" && (stale.derived_text || stale.fill_geometry))
+            || (eff_kind == "VECTOR"
+                && (stale.vector_data_changed
+                    || (stale.fill_geometry && vector_is_rescalable(data))));
+        if can_drop_stroke && let Val::Obj(o) = data {
+            o.remove("strokeGeometry");
+        }
+    }
 }
 
 /// Converts a `FRAME` node into a reusable `SYMBOL` master component in place.
@@ -627,7 +941,14 @@ fn materialize_instance_as_frame(doc: &Document, base: &Val, data: &mut Val) {
                     }
                 }
             }
-            inherit_missing(o, master, &SWAP_INHERITED);
+            let inherited_shape = inherit_missing_tracking(o, master, &SWAP_INHERITED);
+            if inherited_shape.0 {
+                for key in SHAPE_GEOMETRY {
+                    o.remove(key);
+                }
+            } else if inherited_shape.1 {
+                o.remove("strokeGeometry");
+            }
             inherit_missing(o, master, &AUTO_LAYOUT_CONTAINER);
             fix_resized_hug_axes(o, master);
         }
@@ -719,6 +1040,22 @@ fn inherit_missing(obj: &mut Obj, master: &Node, keys: &[&'static str]) {
     }
 }
 
+/// Copies missing keys from `master` and returns `(shape_inherited, stroke_inherited)`.
+fn inherit_missing_tracking(obj: &mut Obj, master: &Node, keys: &[&'static str]) -> (bool, bool) {
+    let mut shape_changed = false;
+    let mut stroke_changed = false;
+    for &key in keys {
+        if obj.get(key).is_none()
+            && let Some(value) = master.data.get(key)
+        {
+            obj.insert(key, value.clone());
+            shape_changed |= SHAPE_GEOMETRY_INPUTS.contains(&key);
+            stroke_changed |= STROKE_SHAPE_INPUTS.contains(&key);
+        }
+    }
+    (shape_changed, stroke_changed)
+}
+
 /// The value of `field` in `instance`'s override entry for `override_path`, if set.
 pub(crate) fn existing_override_field(
     doc: &Document,
@@ -746,15 +1083,33 @@ fn path_guids(entry: &Val) -> Vec<Guid> {
         .collect()
 }
 
-fn resolve_prop_def_id(doc: &Document, inst: &Node, query: &str) -> Option<Guid> {
-    if let Ok(g) = query.parse::<Guid>() {
-        return Some(g);
-    }
+fn is_state_group(node: &Node) -> bool {
+    node.kind == "COMPONENT_SET" || node.data.flag("isStateGroup") == Some(true)
+}
+
+fn resolve_prop_def<'a>(doc: &'a Document, inst: &Node, query: &str) -> Option<(Guid, &'a Val)> {
     let sym_id = crate::resolve::symbol_id(&inst.data)?;
     let sym = doc.node(sym_id)?;
     let mut holders = vec![sym];
-    if let Some(p) = sym.parent.and_then(|pid| doc.node(pid)) {
+    if let Some(p) = sym.parent.and_then(|pid| doc.node(pid))
+        && is_state_group(p)
+    {
         holders.push(p);
+    }
+    if let Ok(query_guid) = query.parse::<Guid>() {
+        for h in &holders {
+            for def in h
+                .data
+                .get("componentPropDefs")
+                .map(Val::items)
+                .unwrap_or_default()
+            {
+                if def.get("id").and_then(Val::as_guid) == Some(query_guid) {
+                    return Some((query_guid, def));
+                }
+            }
+        }
+        return None;
     }
     for h in holders {
         for def in h
@@ -763,12 +1118,41 @@ fn resolve_prop_def_id(doc: &Document, inst: &Node, query: &str) -> Option<Guid>
             .map(Val::items)
             .unwrap_or_default()
         {
+            let Some(id) = def.get("id").and_then(Val::as_guid) else {
+                continue;
+            };
             let name = def.text("name").unwrap_or("");
             let base_name = name.split('#').next().unwrap_or(name).trim();
             if name == query || base_name.eq_ignore_ascii_case(query) {
-                return def.get("id").and_then(Val::as_guid);
+                return Some((id, def));
             }
         }
+    }
+    None
+}
+
+fn resolve_prop_def_type<'a>(doc: &'a Document, def: &'a Val) -> Option<&'a str> {
+    if let Some(ty) = def.text("type") {
+        return Some(ty);
+    }
+    let mut cur = def.get("parentPropDefId").and_then(Val::as_guid);
+    let mut steps = 0usize;
+    while let Some(parent_id) = cur
+        && steps < 24
+    {
+        steps += 1;
+        let parent_def = doc.nodes.iter().find_map(|n| {
+            n.data
+                .get("componentPropDefs")
+                .map(Val::items)
+                .unwrap_or_default()
+                .iter()
+                .find(|d| d.get("id").and_then(Val::as_guid) == Some(parent_id))
+        })?;
+        if let Some(ty) = parent_def.text("type") {
+            return Some(ty);
+        }
+        cur = parent_def.get("parentPropDefId").and_then(Val::as_guid);
     }
     None
 }
@@ -783,17 +1167,33 @@ pub fn parse_variant_name(name: &str) -> HashMap<String, String> {
     out
 }
 
+/// Collects unambiguous `(kind, name) -> override_key` signatures within `root`, stopping at
+/// nested `INSTANCE` / `SYMBOL` boundaries and omitting duplicate `(kind, name)` collisions.
 fn collect_layer_signatures(doc: &Document, root: Guid) -> HashMap<(String, String), Guid> {
-    let mut map = HashMap::new();
+    let mut map: HashMap<(String, String), Option<Guid>> = HashMap::new();
     let mut stack: Vec<Guid> = doc.children(root).to_vec();
+    let mut seen: HashSet<Guid> = HashSet::new();
     while let Some(id) = stack.pop() {
-        if let Some(n) = doc.node(id) {
-            map.entry((n.kind.clone(), n.name.clone()))
-                .or_insert_with(|| n.override_key());
+        if !seen.insert(id) {
+            continue;
+        }
+        let Some(n) = doc.node(id) else {
+            continue;
+        };
+        if n.kind == "SYMBOL" {
+            continue;
+        }
+        let sig = (n.kind.clone(), n.name.clone());
+        map.entry(sig)
+            .and_modify(|slot| *slot = None)
+            .or_insert_with(|| Some(n.override_key()));
+        if n.kind != "INSTANCE" {
             stack.extend_from_slice(doc.children(id));
         }
     }
-    map
+    map.into_iter()
+        .filter_map(|(sig, key)| key.map(|k| (sig, k)))
+        .collect()
 }
 
 #[cfg(test)]

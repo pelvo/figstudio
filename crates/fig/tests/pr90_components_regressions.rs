@@ -1713,6 +1713,9 @@ fn swapping_a_top_level_instance_updates_inherited_appearance_and_detaches_clean
 
     // 4. SwitchVariant also updates inherited appearance from the old variant to the new variant.
     let group = run(&mut doc, &mut history, &[frame(page, 250.0, 60.0)])[0];
+    let mut sg = Txn::new("mark state group");
+    sg.set_field(group, "isStateGroup", Val::Bool(true));
+    doc.apply_txn(&sg).unwrap();
     let var_default = run(
         &mut doc,
         &mut history,
