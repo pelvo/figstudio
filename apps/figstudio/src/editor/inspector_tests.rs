@@ -684,3 +684,160 @@ fn autolayout_grid_inspector_reads_and_edits_column_and_row_gaps() {
         "unset GRID gap must start from 0.0 rather than 8.0 (+10 drag -> ~10, not ~18), got {unset_col_gap}"
     );
 }
+
+#[test]
+fn switching_active_autolayout_with_unset_gap_to_horiz_or_vert_keeps_zero_gap() {
+    use egui_kittest::kittest::Queryable;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/stacks_wrap.fig");
+    let doc = Arc::new(Document::open(&path).unwrap());
+    let mut tab = Tab::new(1, path, doc, None, Duration::ZERO);
+    let page = tab.page;
+
+    let make_frame = |tab: &mut Tab, x: f64| {
+        apply_tab_ops(
+            tab,
+            &[EditOp::CreateShape {
+                id: None,
+                kind: "FRAME".into(),
+                parent: page,
+                name: None,
+                x,
+                y: 10.0,
+                width: 200.0,
+                height: 120.0,
+                corner_radius: 0.0,
+                fill_hex: None,
+                count: None,
+                star_inner_scale: None,
+            }],
+            None,
+            None,
+        )
+        .unwrap()[0]
+    };
+
+    // 1. Active HORIZONTAL frame with unset stackSpacing (displayed as 0) switching to Vert
+    // must keep 0.0 rather than jumping to 8.0.
+    let horiz_unset = make_frame(&mut tab, 10.0);
+    apply_tab_ops(
+        &mut tab,
+        &[EditOp::SetAutoLayout {
+            target: horiz_unset,
+            mode: "HORIZONTAL".into(),
+            spacing: None,
+            counter_spacing: None,
+            padding: Some([12.0, 12.0, 12.0, 12.0]),
+            primary_sizing: Some("FIXED".into()),
+            counter_sizing: Some("FIXED".into()),
+            primary_align: None,
+            counter_align: None,
+            wrap: None,
+        }],
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        tab.doc.node(horiz_unset).unwrap().data.num("stackSpacing"),
+        None
+    );
+
+    // 2. Active GRID frame with unset gridColumnGap (displayed as 0) switching to Horiz must
+    // keep 0.0 rather than jumping to 8.0.
+    let grid_unset = make_frame(&mut tab, 240.0);
+    apply_tab_ops(
+        &mut tab,
+        &[EditOp::SetAutoLayout {
+            target: grid_unset,
+            mode: "GRID".into(),
+            spacing: None,
+            counter_spacing: None,
+            padding: Some([12.0, 12.0, 12.0, 12.0]),
+            primary_sizing: Some("FIXED".into()),
+            counter_sizing: Some("FIXED".into()),
+            primary_align: None,
+            counter_align: None,
+            wrap: None,
+        }],
+        None,
+        None,
+    )
+    .unwrap();
+
+    // 3. Active GRID frame with explicit gridColumnGap = 24 carries over 24.0 to Horiz.
+    let grid_set = make_frame(&mut tab, 470.0);
+    apply_tab_ops(
+        &mut tab,
+        &[EditOp::SetAutoLayout {
+            target: grid_set,
+            mode: "GRID".into(),
+            spacing: Some(24.0),
+            counter_spacing: Some(16.0),
+            padding: Some([12.0, 12.0, 12.0, 12.0]),
+            primary_sizing: Some("FIXED".into()),
+            counter_sizing: Some("FIXED".into()),
+            primary_align: None,
+            counter_align: None,
+            wrap: None,
+        }],
+        None,
+        None,
+    )
+    .unwrap();
+
+    // 4. Plain frame (stackMode = NONE, unset gap) enabling Auto-Layout still defaults to 8.0.
+    let plain_none = make_frame(&mut tab, 700.0);
+
+    tab.select(Some(horiz_unset));
+    let mut h = Harness::new_ui_state(properties_edit_controls, tab);
+    h.run();
+    h.get_by_label("Edit Layer").click();
+    h.run_steps(3);
+
+    h.get_by_label("Vert").click();
+    h.run_steps(2);
+    let data = &h.state().doc.node(horiz_unset).unwrap().data;
+    assert_eq!(data.text("stackMode"), Some("VERTICAL"));
+    assert_eq!(
+        data.num("stackSpacing"),
+        Some(0.0),
+        "switching active HORIZONTAL with unset gap to Vert must preserve 0.0, not jump to 8.0"
+    );
+
+    h.state_mut().select(Some(grid_unset));
+    h.run_steps(3);
+    h.get_by_label("Horiz").click();
+    h.run_steps(2);
+    let data = &h.state().doc.node(grid_unset).unwrap().data;
+    assert_eq!(data.text("stackMode"), Some("HORIZONTAL"));
+    assert_eq!(
+        data.num("stackSpacing"),
+        Some(0.0),
+        "switching active GRID with unset gap to Horiz must preserve 0.0, not jump to 8.0"
+    );
+
+    h.state_mut().select(Some(grid_set));
+    h.run_steps(3);
+    h.get_by_label("Horiz").click();
+    h.run_steps(2);
+    let data = &h.state().doc.node(grid_set).unwrap().data;
+    assert_eq!(data.text("stackMode"), Some("HORIZONTAL"));
+    assert_eq!(
+        data.num("stackSpacing"),
+        Some(24.0),
+        "switching active GRID with gridColumnGap=24 to Horiz must carry over 24.0"
+    );
+
+    h.state_mut().select(Some(plain_none));
+    h.run_steps(3);
+    h.get_by_label("Horiz").click();
+    h.run_steps(2);
+    let data = &h.state().doc.node(plain_none).unwrap().data;
+    assert_eq!(data.text("stackMode"), Some("HORIZONTAL"));
+    assert_eq!(
+        data.num("stackSpacing"),
+        Some(8.0),
+        "enabling Auto-Layout from NONE with unset gap must still default to 8.0"
+    );
+}

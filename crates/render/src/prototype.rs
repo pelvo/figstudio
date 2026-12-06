@@ -921,12 +921,38 @@ impl Player {
         moved
     }
 
+    /// Keeps only visited screens matching `keep`, collapsing consecutive duplicates.
+    ///
+    /// Returns `false` (leaving `history` non-empty so [`Self::screen`] stays valid) when no
+    /// visited screen remains. When the active screen is dropped, clears per-screen
+    /// interaction state and resets the delay clock.
+    #[must_use]
+    pub fn retain_screens(&mut self, mut keep: impl FnMut(Guid) -> bool) -> bool {
+        let before = self.screen();
+        let mut kept = Vec::with_capacity(self.history.len());
+        for &screen in &self.history {
+            if keep(screen) && kept.last() != Some(&screen) {
+                kept.push(screen);
+            }
+        }
+        if kept.is_empty() {
+            return false;
+        }
+        self.history = kept;
+        if self.screen() != before {
+            self.left_screen();
+            self.since = self.now;
+        }
+        true
+    }
+
     fn left_screen(&mut self) {
         // A new screen starts scrolled to the top, as Figma's do by default.
         self.state.scrolls.clear();
         self.hovered.clear();
         self.pressed = None;
         self.reverts.clear();
+        self.scroll_rest = None;
     }
 
     /// Acts on a pointer event over `screen` (its links read with this player's state);

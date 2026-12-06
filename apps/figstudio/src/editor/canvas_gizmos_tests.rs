@@ -847,3 +847,571 @@ fn deleting_preview_screen_or_canvas_page_reconciles_preview_cleanly() {
     );
     assert!(tabs[0].fit_pending);
 }
+
+#[test]
+fn surviving_preview_refreshes_tile_doc_on_edits_paste_and_navigation() {
+    use figstudio_render::prototype::{self, Layer, Step};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let path = crate::ui_tests::fixture("structure.fig");
+    let doc = Arc::new(Document::open(&path).unwrap());
+    let first_page = doc.pages[0];
+    let screen_a = prototype::start(&doc, first_page, None).expect("fixture has a frame");
+    let mut tabs = vec![Tab::new(1, path, doc, None, Duration::ZERO)];
+    let screen_b = crate::editor::apply_tab_ops(
+        &mut tabs[0],
+        &[shape("FRAME", first_page, 800.0, 100.0, 320.0, 240.0)],
+        Some("Create second screen"),
+        None,
+    )
+    .unwrap()[0];
+    let copy_source = crate::editor::apply_tab_ops(
+        &mut tabs[0],
+        &[shape("RECTANGLE", first_page, 20.0, 20.0, 40.0, 40.0)],
+        Some("Create paste source"),
+        None,
+    )
+    .unwrap()[0];
+    let paste_html = figstudio_fig::clipboard::encode_clipboard_html(
+        &tabs[0].doc,
+        &[copy_source],
+        1,
+        None,
+        None,
+    )
+    .unwrap();
+
+    tabs[0].select(Some(screen_a));
+    assert!(tabs[0].start_preview(false));
+    let before_doc = tabs[0].tile_doc();
+    assert_eq!(before_doc, tabs[0].doc.instance);
+
+    // 1. A surviving edit on the previewed screen must advance preview.drawn.0 / tile_doc().
+    crate::editor::handle_wasm_mutation(
+        &mut tabs,
+        1,
+        "apply_edits",
+        &serde_json::json!({
+            "ops": [{ "op": "rename", "target": screen_a.to_string(), "name": "Edited Screen" }],
+        }),
+    )
+    .unwrap();
+    assert!(tabs[0].preview.is_some());
+    assert_ne!(tabs[0].doc.instance, before_doc);
+    assert_eq!(
+        tabs[0].tile_doc(),
+        tabs[0].doc.instance,
+        "surviving apply_edits must refresh preview.drawn.0 to invalidate stale cached tiles"
+    );
+
+    // 2. Undo while preview survives must also advance tile_doc().
+    let after_edit_doc = tabs[0].tile_doc();
+    crate::editor::handle_wasm_mutation(&mut tabs, 1, "undo", &serde_json::json!({})).unwrap();
+    assert!(tabs[0].preview.is_some());
+    assert_ne!(tabs[0].doc.instance, after_edit_doc);
+    assert_eq!(tabs[0].tile_doc(), tabs[0].doc.instance);
+
+    // 3. MCP paste_from_figma while preview is active must reconcile preview.drawn.0 without
+    // setting selection in preview mode.
+    let before_paste_doc = tabs[0].tile_doc();
+    crate::editor::handle_wasm_mutation(
+        &mut tabs,
+        1,
+        "paste_from_figma",
+        &serde_json::json!({
+            "html": paste_html,
+            "parentId": screen_a.to_string(),
+        }),
+    )
+    .unwrap();
+    assert!(tabs[0].preview.is_some());
+    assert!(
+        tabs[0].selection.is_none(),
+        "paste_from_figma while Prototype Preview is active must not select the pasted layer"
+    );
+    assert_ne!(tabs[0].doc.instance, before_paste_doc);
+    assert_eq!(
+        tabs[0].tile_doc(),
+        tabs[0].doc.instance,
+        "paste_from_figma while Prototype Preview is active must refresh preview.drawn.0"
+    );
+
+    // 4. Surviving edit with non-empty prototype State (a variant swap) must still re-hash
+    // preview.drawn.0 against the new doc.instance.
+    assert!(tabs[0].preview_go(Some(Step::Swap {
+        target: Layer::Node(screen_a),
+        to: screen_b,
+    })));
+    let swapped_tile_doc = tabs[0].tile_doc();
+    crate::editor::handle_wasm_mutation(
+        &mut tabs,
+        1,
+        "apply_edits",
+        &serde_json::json!({
+            "ops": [{ "op": "rename", "target": screen_a.to_string(), "name": "Swapped Edit" }],
+        }),
+    )
+    .unwrap();
+    assert!(tabs[0].preview.is_some());
+    assert_ne!(
+        tabs[0].tile_doc(),
+        swapped_tile_doc,
+        "surviving edit with active prototype swaps must invalidate the hashed tile doc id"
+    );
+
+    // 5. Navigating via preview_go when doc.instance advanced without a State change must still
+    // refresh preview.drawn.0.
+    assert!(tabs[0].preview_go(None));
+    assert_eq!(tabs[0].tile_doc(), tabs[0].doc.instance);
+    {
+        let tab = &mut tabs[0];
+        let doc_mut = Arc::make_mut(&mut tab.doc);
+        execute_edit_ops(
+            doc_mut,
+            &mut tab.history,
+            &[EditOp::Rename {
+                target: screen_b,
+                name: "Direct Bump".into(),
+            }],
+            Some("Direct rename"),
+            None,
+            false,
+        )
+        .unwrap();
+    }
+    let bumped_instance = tabs[0].doc.instance;
+    assert_ne!(tabs[0].tile_doc(), bumped_instance);
+    assert!(tabs[0].preview_go(Some(Step::Navigate(screen_b))));
+    assert_eq!(
+        tabs[0].tile_doc(),
+        bumped_instance,
+        "preview_go must refresh preview.drawn.0 when doc.instance changed with equal State"
+    );
+
+    // 6. Outside preview, paste_from_figma still selects the first pasted root.
+    tabs[0].stop_preview();
+    let res = crate::editor::handle_wasm_mutation(
+        &mut tabs,
+        1,
+        "paste_from_figma",
+        &serde_json::json!({
+            "html": paste_html,
+            "parentId": first_page.to_string(),
+        }),
+    )
+    .unwrap();
+    let pasted = res.structured.unwrap()["pastedRootIds"][0]
+        .as_str()
+        .unwrap()
+        .parse::<Guid>()
+        .unwrap();
+    assert_eq!(tabs[0].selection, Some(pasted));
+}
+
+#[test]
+fn swapping_instance_clears_dangling_inner_text_select() {
+    use figstudio_fig::resolve::{InstancePath, resolve_path};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let path = crate::ui_tests::fixture("structure.fig");
+    let doc = Arc::new(Document::open(&path).unwrap());
+    let page = doc.pages[0];
+    let mut tab = Tab::new(1, path, doc, None, Duration::ZERO);
+
+    let make_frame = |tab: &mut Tab, x: f64| {
+        crate::editor::apply_tab_ops(
+            tab,
+            &[shape("FRAME", page, x, 500.0, 160.0, 80.0)],
+            None,
+            None,
+        )
+        .unwrap()[0]
+    };
+    let make_text = |tab: &mut Tab, parent: Guid, chars: &str| {
+        crate::editor::apply_tab_ops(
+            tab,
+            &[EditOp::CreateText {
+                id: None,
+                parent,
+                x: 8.0,
+                y: 8.0,
+                characters: chars.into(),
+                font_family: "Inter".into(),
+                font_style: "Regular".into(),
+                font_size: 16.0,
+                fill_hex: "#000000".into(),
+            }],
+            None,
+            None,
+        )
+        .unwrap()[0]
+    };
+
+    // Component 1: TEXT child `text_1` defines `shared_key`.
+    let frame_1 = make_frame(&mut tab, 0.0);
+    let text_1 = make_text(&mut tab, frame_1, "First label");
+    crate::editor::apply_tab_ops(
+        &mut tab,
+        &[EditOp::CreateComponent { frame: frame_1 }],
+        None,
+        None,
+    )
+    .unwrap();
+    let sym_1 = frame_1;
+    let shared_key = tab.doc.node(text_1).unwrap().override_key();
+
+    // Component 2: TEXT child `text_2` shares `shared_key`.
+    let frame_2 = make_frame(&mut tab, 220.0);
+    let text_2 = make_text(&mut tab, frame_2, "Second label");
+    crate::editor::apply_tab_ops(
+        &mut tab,
+        &[EditOp::CreateComponent { frame: frame_2 }],
+        None,
+        None,
+    )
+    .unwrap();
+    let sym_2 = frame_2;
+
+    // Component 3: RECTANGLE child `rect_3` shares `shared_key`.
+    let frame_3 = make_frame(&mut tab, 440.0);
+    let rect_3 = crate::editor::apply_tab_ops(
+        &mut tab,
+        &[shape("RECTANGLE", frame_3, 8.0, 8.0, 40.0, 20.0)],
+        None,
+        None,
+    )
+    .unwrap()[0];
+    crate::editor::apply_tab_ops(
+        &mut tab,
+        &[EditOp::CreateComponent { frame: frame_3 }],
+        None,
+        None,
+    )
+    .unwrap();
+    let sym_3 = frame_3;
+
+    // Give text_2 and rect_3 the same overrideKey as text_1 so `[inst, shared_key]` stays
+    // resolvable across swaps (modeling Figma variant layers that reuse an override key).
+    {
+        let doc_mut = Arc::make_mut(&mut tab.doc);
+        let mut nodes = doc_mut.nodes.clone();
+        for n in &mut nodes {
+            if n.id == text_2 || n.id == rect_3 {
+                n.data.set("overrideKey", shared_key.to_val());
+            }
+        }
+        doc_mut.set_nodes(nodes).unwrap();
+    }
+
+    let inst = crate::editor::apply_tab_ops(
+        &mut tab,
+        &[EditOp::InstantiateComponent {
+            symbol: sym_1,
+            parent: page,
+            x: 0.0,
+            y: 700.0,
+        }],
+        None,
+        None,
+    )
+    .unwrap()[0];
+    let inner_path = InstancePath::new(vec![inst, shared_key]).unwrap();
+    assert_eq!(resolve_path(&tab.doc, &inner_path).unwrap().node, text_1);
+
+    // 1. Swapping sym_1 -> sym_2 keeps inner_path resolvable (to text_2 != text_1), so the
+    // stale text_select targeting text_1 must be cleared.
+    tab.select(Some(inst));
+    tab.set_inner(Some(inner_path.clone()));
+    tab.text_select = Some(crate::text_select::Selection {
+        node: text_1,
+        anchor: 0,
+        head: 5,
+    });
+    crate::editor::apply_tab_ops(
+        &mut tab,
+        &[EditOp::SwapInstance {
+            instance: inst,
+            symbol: sym_2,
+        }],
+        Some("Swap to text variant"),
+        None,
+    )
+    .unwrap();
+    assert_eq!(resolve_path(&tab.doc, &inner_path).unwrap().node, text_2);
+    assert_eq!(tab.inner.as_ref(), Some(&inner_path));
+    assert!(
+        tab.text_select.is_none(),
+        "text_select targeting old variant's text_1 must clear when inner resolves to text_2"
+    );
+
+    // 2. Swapping sym_2 -> sym_3 keeps inner_path resolvable (to RECTANGLE rect_3), so
+    // text_select targeting text_2 must be cleared.
+    tab.text_select = Some(crate::text_select::Selection {
+        node: text_2,
+        anchor: 0,
+        head: 4,
+    });
+    crate::editor::apply_tab_ops(
+        &mut tab,
+        &[EditOp::SwapInstance {
+            instance: inst,
+            symbol: sym_3,
+        }],
+        Some("Swap to rectangle variant"),
+        None,
+    )
+    .unwrap();
+    assert_eq!(resolve_path(&tab.doc, &inner_path).unwrap().node, rect_3);
+    assert_eq!(tab.inner.as_ref(), Some(&inner_path));
+    assert!(
+        tab.text_select.is_none(),
+        "text_select must clear when inner resolves to non-TEXT node rect_3"
+    );
+
+    // 3. Negative control: an unrelated edit while inner still resolves to text_1 keeps
+    // text_select intact.
+    crate::editor::apply_tab_ops(
+        &mut tab,
+        &[EditOp::SwapInstance {
+            instance: inst,
+            symbol: sym_1,
+        }],
+        None,
+        None,
+    )
+    .unwrap();
+    let active_ts = crate::text_select::Selection {
+        node: text_1,
+        anchor: 1,
+        head: 5,
+    };
+    tab.set_inner(Some(inner_path.clone()));
+    tab.text_select = Some(active_ts);
+    crate::editor::apply_tab_ops(
+        &mut tab,
+        &[EditOp::Rename {
+            target: sym_3,
+            name: "Unrelated Rename".into(),
+        }],
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(tab.inner.as_ref(), Some(&inner_path));
+    assert_eq!(tab.text_select, Some(active_ts));
+
+    // 4. Mismatched outer selection (selection != inner.instance()) clears inner and text_select.
+    tab.selection = Some(sym_3);
+    tab.reconcile_page();
+    assert!(tab.inner.is_none());
+    assert!(tab.text_select.is_none());
+}
+
+#[test]
+fn reparenting_nodes_to_another_page_clears_selection_hover_and_fit_node() {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let path = crate::ui_tests::fixture("structure.fig");
+    let doc = Arc::new(Document::open(&path).unwrap());
+    let page_1 = doc.pages[0];
+    let mut tab = Tab::new(1, path, doc, None, Duration::ZERO);
+
+    let page_2 = crate::editor::apply_tab_ops(
+        &mut tab,
+        &[EditOp::CreatePage {
+            id: None,
+            name: "Second Page".into(),
+        }],
+        Some("Create second page"),
+        None,
+    )
+    .unwrap()[0];
+    let container = crate::editor::apply_tab_ops(
+        &mut tab,
+        &[shape("FRAME", page_1, 20.0, 20.0, 200.0, 200.0)],
+        None,
+        None,
+    )
+    .unwrap()[0];
+    let rect = crate::editor::apply_tab_ops(
+        &mut tab,
+        &[shape("RECTANGLE", page_1, 40.0, 40.0, 60.0, 40.0)],
+        None,
+        None,
+    )
+    .unwrap()[0];
+    let sibling = crate::editor::apply_tab_ops(
+        &mut tab,
+        &[shape("RECTANGLE", page_1, 140.0, 40.0, 60.0, 40.0)],
+        None,
+        None,
+    )
+    .unwrap()[0];
+
+    // 1. Reparenting `rect` onto `page_2` while `tab.page == page_1` must clear selection,
+    // fit_node, and reveal while keeping same-page `hover` on `sibling`.
+    tab.select(Some(rect));
+    tab.hover = Some(sibling);
+    tab.fit_node = Some(rect);
+    crate::editor::apply_tab_ops(
+        &mut tab,
+        &[EditOp::Reparent {
+            target: rect,
+            new_parent: page_2,
+            index: None,
+        }],
+        Some("Move rect to page 2"),
+        None,
+    )
+    .unwrap();
+    assert_eq!(tab.page, page_1);
+    assert!(
+        tab.selection.is_none(),
+        "reparenting selection to another page must clear selection"
+    );
+    assert!(
+        tab.fit_node.is_none(),
+        "reparenting non-preview fit_node to another page must clear fit_node"
+    );
+    assert!(
+        tab.reveal.is_none(),
+        "reparenting reveal target to another page must clear reveal"
+    );
+    assert_eq!(tab.hover, Some(sibling));
+
+    // 2. Reparenting the hovered node onto `page_2` clears `hover`.
+    crate::editor::apply_tab_ops(
+        &mut tab,
+        &[EditOp::Reparent {
+            target: sibling,
+            new_parent: page_2,
+            index: None,
+        }],
+        Some("Move sibling to page 2"),
+        None,
+    )
+    .unwrap();
+    assert!(
+        tab.hover.is_none(),
+        "reparenting hovered node to another page must clear hover"
+    );
+
+    // 3. Negative control: reparenting within the SAME page keeps selection, hover, and fit_node.
+    let child = crate::editor::apply_tab_ops(
+        &mut tab,
+        &[shape("RECTANGLE", page_1, 250.0, 40.0, 50.0, 50.0)],
+        None,
+        None,
+    )
+    .unwrap()[0];
+    tab.select(Some(child));
+    tab.hover = Some(child);
+    tab.fit_node = Some(child);
+    crate::editor::apply_tab_ops(
+        &mut tab,
+        &[EditOp::Reparent {
+            target: child,
+            new_parent: container,
+            index: None,
+        }],
+        Some("Reparent within page 1"),
+        None,
+    )
+    .unwrap();
+    assert_eq!(tab.selection, Some(child));
+    assert_eq!(tab.hover, Some(child));
+    assert_eq!(tab.fit_node, Some(child));
+}
+
+#[test]
+fn deleting_earlier_preview_history_screen_prunes_history_for_back_and_restart() {
+    use figstudio_render::prototype::Step;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let path = crate::ui_tests::fixture("structure.fig");
+    let doc = Arc::new(Document::open(&path).unwrap());
+    let first_page = doc.pages[0];
+    let mut tab = Tab::new(1, path, doc, None, Duration::ZERO);
+
+    let screen_a = crate::editor::apply_tab_ops(
+        &mut tab,
+        &[shape("FRAME", first_page, 100.0, 600.0, 320.0, 240.0)],
+        None,
+        None,
+    )
+    .unwrap()[0];
+    let screen_b = crate::editor::apply_tab_ops(
+        &mut tab,
+        &[shape("FRAME", first_page, 500.0, 600.0, 320.0, 240.0)],
+        None,
+        None,
+    )
+    .unwrap()[0];
+    let screen_c = crate::editor::apply_tab_ops(
+        &mut tab,
+        &[shape("FRAME", first_page, 900.0, 600.0, 320.0, 240.0)],
+        None,
+        None,
+    )
+    .unwrap()[0];
+
+    // Start on screen_a, navigate to screen_b (`history = [screen_a, screen_b]`).
+    tab.select(Some(screen_a));
+    assert!(tab.start_preview(false));
+    assert!(tab.preview_go(Some(Step::Navigate(screen_b))));
+    assert!(tab.preview.as_ref().unwrap().player.can_go_back());
+
+    // 1. Delete earlier screen_a while screen_b survives: history must prune screen_a so Back
+    // and Restart cannot jump onto the deleted screen.
+    crate::editor::apply_tab_ops(
+        &mut tab,
+        &[EditOp::DeleteNode { target: screen_a }],
+        Some("Delete earlier screen"),
+        None,
+    )
+    .unwrap();
+    assert!(tab.preview.is_some());
+    assert_eq!(tab.preview.as_ref().unwrap().player.screen(), screen_b);
+    assert!(
+        !tab.preview.as_ref().unwrap().player.can_go_back(),
+        "deleting the only earlier screen must remove it from preview history"
+    );
+    assert!(!tab.preview_go(Some(Step::Back)));
+    assert_eq!(tab.preview.as_ref().unwrap().player.screen(), screen_b);
+    assert!(!tab.preview_go(None));
+    assert_eq!(
+        tab.preview.as_ref().unwrap().player.screen(),
+        screen_b,
+        "Restart must not jump to a deleted earlier screen"
+    );
+
+    // 2. Navigate screen_b -> screen_c, then delete active screen_c while screen_b survives:
+    // preview falls back to surviving screen_b and refreshes fit_node and tile_doc.
+    assert!(tab.preview_go(Some(Step::Navigate(screen_c))));
+    assert_eq!(tab.preview.as_ref().unwrap().player.screen(), screen_c);
+    crate::editor::apply_tab_ops(
+        &mut tab,
+        &[EditOp::DeleteNode { target: screen_c }],
+        Some("Delete active screen with surviving history"),
+        None,
+    )
+    .unwrap();
+    assert!(tab.preview.is_some());
+    assert_eq!(tab.preview.as_ref().unwrap().player.screen(), screen_b);
+    assert_eq!(tab.fit_node, Some(screen_b));
+    assert_eq!(tab.tile_doc(), tab.doc.instance);
+
+    // 3. Deleting the last surviving screen stops preview cleanly.
+    crate::editor::apply_tab_ops(
+        &mut tab,
+        &[EditOp::DeleteNode { target: screen_b }],
+        Some("Delete last remaining screen"),
+        None,
+    )
+    .unwrap();
+    assert!(tab.preview.is_none());
+}

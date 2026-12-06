@@ -106,6 +106,7 @@ fn execute_tab_mutation(tab: &mut Tab, cmd: TabMutation) -> Result<Value, String
                 figstudio_fig::edit::execute_import_image(doc_mut, &mut tab.history, bytes)
                     .map_err(|e| e.to_string())?;
             tab.sync_unsaved();
+            tab.reconcile_page();
             Ok(json!({
                 "sha1Hex": hash,
                 "revision": tab.doc.revision,
@@ -124,7 +125,10 @@ fn execute_tab_mutation(tab: &mut Tab, cmd: TabMutation) -> Result<Value, String
                     .map_err(|e| e.to_string())?;
             tab.sync_unsaved();
             tab.motion_preview = None;
-            if let Some(&first) = roots.first() {
+            tab.reconcile_page();
+            if tab.preview.is_none()
+                && let Some(&first) = roots.first()
+            {
                 tab.select(Some(first));
             }
             Ok(json!({

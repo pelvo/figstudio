@@ -164,6 +164,12 @@ fn area_rect(area: &prototype::Area) -> egui::Rect {
 /// Seconds without scrolling before Preview reads the moved links again.
 const SCROLL_SETTLE: f64 = 0.15;
 
+fn doc_has_valid_page(doc: &Document, page: Guid) -> bool {
+    doc.pages.contains(&page)
+        || doc.internal_pages.contains(&page)
+        || (doc.pages.is_empty() && doc.internal_pages.is_empty() && doc.root == Some(page))
+}
+
 /// The document number for tiles of `doc` drawn with prototype `state`: the document's own
 /// for no state, else one per state, so going back to a state reuses its tiles.
 fn state_doc(doc: u64, state: &prototype::State) -> u64 {
@@ -382,11 +388,11 @@ impl Tab {
     }
 
     fn is_valid_page(&self, page: Guid) -> bool {
-        self.doc.pages.contains(&page)
-            || self.doc.internal_pages.contains(&page)
-            || (self.doc.pages.is_empty()
-                && self.doc.internal_pages.is_empty()
-                && self.doc.root == Some(page))
+        doc_has_valid_page(&self.doc, page)
+    }
+
+    fn is_off_page(&self, id: Guid) -> bool {
+        self.doc.node(id).is_none() || self.doc.page_of(id).is_some_and(|p| p != self.page)
     }
 
     fn fallback_page(&self) -> Guid {
@@ -400,19 +406,38 @@ impl Tab {
     }
 
     /// Reselects the [`Tab::new`] fallback page when `self.page` no longer exists in `self.doc`,
-    /// stops Prototype Preview if its screen or saved canvas page disappeared, and clears any
-    /// deleted selection, text selection, hover, reveal or fit targets.
+    /// prunes deleted screens from Prototype Preview history (stopping Preview if empty or its
+    /// saved canvas page disappeared, or refreshing its drawn tile doc and links if it survives),
+    /// and clears any deleted or off-page selection, inner/text selection, hover, reveal or fit
+    /// targets.
     pub fn reconcile_page(&mut self) {
-        if let Some(preview) = self.preview.as_ref() {
-            let screen = preview.player.screen();
-            let screen_page = self.doc.page_of(screen);
-            let screen_valid = self.doc.node(screen).is_some()
-                && screen_page.is_some_and(|p| self.is_valid_page(p));
-            let canvas_valid = self.is_valid_page(preview.canvas.0);
-            if !screen_valid || !canvas_valid {
+        if let Some(preview) = self.preview.as_mut() {
+            let doc = &self.doc;
+            let canvas_valid = doc_has_valid_page(doc, preview.canvas.0);
+            let before = preview.player.screen();
+            let kept = canvas_valid
+                && preview.player.retain_screens(|screen| {
+                    doc.node(screen).is_some()
+                        && doc
+                            .page_of(screen)
+                            .is_some_and(|page| doc_has_valid_page(doc, page))
+                });
+            if !kept {
                 self.stop_preview();
             } else {
-                if let Some(page) = screen_page
+                let screen = preview.player.screen();
+                let state = preview.player.state().clone();
+                let want = state_doc(doc.instance, &state);
+                if *preview.drawn.1 != state {
+                    preview.drawn = (want, Arc::new(state));
+                } else if preview.drawn.0 != want {
+                    preview.drawn.0 = want;
+                }
+                if screen != before {
+                    preview.missed = None;
+                    preview.stale_since = None;
+                    self.show_screen(screen);
+                } else if let Some(page) = self.doc.page_of(screen)
                     && page != self.page
                 {
                     self.page = page;
@@ -425,31 +450,41 @@ impl Tab {
             self.set_page(fallback);
         }
         if let Some(sel) = self.selection
-            && self.doc.node(sel).is_none()
+            && self.is_off_page(sel)
         {
             self.select(None);
         }
-        if let Some(path) = &self.inner
-            && !self.pick_cache.with(&self.doc, |_, definitions| {
-                figstudio_fig::resolve::resolve_path_with(&self.doc, definitions, path).is_ok()
-            })
-        {
+        let resolved_inner = self.inner.as_ref().and_then(|path| {
+            (self.selection == Some(path.instance()))
+                .then(|| {
+                    self.pick_cache.with(&self.doc, |_, definitions| {
+                        figstudio_fig::resolve::resolve_path_with(&self.doc, definitions, path)
+                            .ok()
+                            .map(|r| r.node)
+                    })
+                })
+                .flatten()
+        });
+        if self.inner.is_some() && resolved_inner.is_none() {
             self.set_inner(None);
         }
+        let text_target = resolved_inner.or(self.selection);
         if let Some(ts) = self.text_select
-            && (self.selection.is_none()
-                || (self.inner.is_none() && self.selection != Some(ts.node))
+            && (text_target != Some(ts.node)
                 || self.doc.node(ts.node).is_none_or(|n| n.kind != "TEXT"))
         {
             self.text_select = None;
         }
-        if self.hover.is_some_and(|id| self.doc.node(id).is_none()) {
+        if self.hover.is_some_and(|id| self.is_off_page(id)) {
             self.hover = None;
         }
-        if self.fit_node.is_some_and(|id| self.doc.node(id).is_none()) {
+        if self.fit_node.is_some_and(|id| {
+            self.doc.node(id).is_none()
+                || (self.preview.is_none() && self.doc.page_of(id).is_some_and(|p| p != self.page))
+        }) {
             self.fit_node = None;
         }
-        if self.reveal.is_some_and(|id| self.doc.node(id).is_none()) {
+        if self.reveal.is_some_and(|id| self.is_off_page(id)) {
             self.reveal = None;
         }
     }
@@ -612,8 +647,11 @@ impl Tab {
         }
         let screen = preview.player.screen();
         let state = preview.player.state().clone();
+        let want = state_doc(self.doc.instance, &state);
         if *preview.drawn.1 != state {
-            preview.drawn = (state_doc(self.doc.instance, &state), Arc::new(state));
+            preview.drawn = (want, Arc::new(state));
+        } else if preview.drawn.0 != want {
+            preview.drawn.0 = want;
         }
         if screen != before {
             self.show_screen(screen);

@@ -932,3 +932,78 @@ fn base_plus_shifted_content_plus_pinned_layers_equals_the_full_scrolled_picture
         "the base alone has no content"
     );
 }
+
+#[test]
+fn retain_screens_prunes_history_dedups_consecutive_and_resets_dropped_active_screen() {
+    use figstudio_render::kurbo::Vec2;
+    use prototype::Pointer;
+
+    let (a, b, c) = (id(101), id(102), id(103));
+    let mut player = Player::new(a);
+    assert!(player.go(Step::Navigate(b)));
+    assert!(player.go(Step::Navigate(a)));
+    assert!(player.go(Step::Navigate(c)));
+
+    // Dropping `b` from `[a, b, a, c]` collapses `[a, a, c]` to `[a, c]`.
+    assert!(player.retain_screens(|s| s != b));
+    assert_eq!(player.screen(), c);
+    assert!(player.can_go_back());
+    assert!(player.go(Step::Back));
+    assert_eq!(player.screen(), a);
+    assert!(
+        !player.can_go_back(),
+        "consecutive duplicate entries created by pruning must be collapsed"
+    );
+
+    // Dropping an earlier screen keeps the active screen's scroll state; dropping the active
+    // screen falls back to the surviving earlier screen, clears per-screen scroll/hover state,
+    // and resets the delay clock.
+    let doc = scroll_doc();
+    let scroll_screen = Screen::read(&mut Renderer::new(), &doc, id(30));
+    let delayed = {
+        let mut i = interaction("AFTER_TIMEOUT", &swap_to(id(21)));
+        if let Val::Arr(items) = &mut i {
+            items[0]
+                .get_mut("event")
+                .unwrap()
+                .set("transitionTimeout", Val::Float(0.5));
+        }
+        i
+    };
+    let delay_doc = button(delayed, Val::Arr(vec![]));
+    let delay_screen = Screen::read(&mut Renderer::new(), &delay_doc, id(30));
+
+    let mut player = Player::new(a);
+    assert!(player.go(Step::Navigate(b)));
+    assert!(player.go(Step::Navigate(id(30))));
+    assert!(player.pointer(
+        &scroll_screen,
+        Pointer::Scroll(Point::new(10.0, 20.0), Vec2::new(0.0, 25.0)),
+        2.0,
+    ));
+    assert_eq!(player.state().scrolls.get(&vec![id(32)]), Some(&(0, 25)));
+
+    // Prune `a` while active screen `30` survives: scroll state stays intact.
+    assert!(player.retain_screens(|s| s != a));
+    assert_eq!(player.screen(), id(30));
+    assert_eq!(player.state().scrolls.get(&vec![id(32)]), Some(&(0, 25)));
+    assert_eq!(player.next_due(&delay_screen), Some(0.5));
+
+    // Prune active screen `30` while `b` survives: falls back to `b`, clears scrolls, resets since.
+    assert!(player.retain_screens(|s| s != id(30)));
+    assert_eq!(player.screen(), b);
+    assert!(!player.can_go_back());
+    assert!(
+        player.state().scrolls.is_empty(),
+        "dropping the active screen must clear per-screen scroll offsets"
+    );
+    assert_eq!(
+        player.next_due(&delay_screen),
+        Some(2.5),
+        "dropping the active screen must reset the delay clock to `now`"
+    );
+
+    // Pruning every remaining screen returns false while keeping `screen()` panic-free.
+    assert!(!player.retain_screens(|_| false));
+    assert_eq!(player.screen(), b);
+}

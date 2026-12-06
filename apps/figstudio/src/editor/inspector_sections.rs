@@ -80,8 +80,7 @@ pub(super) fn autolayout_text_and_component_controls(
                         &[EditOp::SetAutoLayout {
                             target: sel,
                             mode: mode.into(),
-                            spacing: (enabling && orig_stack_gap.is_none())
-                                .then_some(orig_gap.unwrap_or(8.0)),
+                            spacing: (enabling && orig_stack_gap.is_none()).then_some(gap),
                             counter_spacing: None,
                             padding: (enabling && !has_any_padding).then_some([pv, ph, pv, ph]),
                             primary_sizing: (enabling
