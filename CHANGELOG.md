@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.0](https://github.com/pelvo/figstudio/compare/v0.4.0...v0.5.0) (2026-12-07)
+
+
+### Features
+
+* **edit:** implement full Figma editing engine, GUI editor, and MCP suite ([#89](https://github.com/pelvo/figstudio/issues/89)) ([#90](https://github.com/pelvo/figstudio/issues/90)) ([b6dcd62](https://github.com/pelvo/figstudio/commit/b6dcd62d2c8b037b2dbccec8679cef782f2215b6))
+
 ## [0.4.0](https://github.com/pelvo/figstudio/compare/v0.3.0...v0.4.0) (2026-11-12)
 
 
