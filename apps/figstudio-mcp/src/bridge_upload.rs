@@ -8,8 +8,8 @@ use std::{
 };
 use tokio::io::AsyncWriteExt;
 
-/// Polling cadence while a closed session waits for in-flight [`Document`] handles to drop.
-const REAP_INTERVAL: Duration = Duration::from_millis(25);
+/// Polling cadence shared by the WebSocket maintenance tick and retired-session reaper.
+pub(crate) const REAP_INTERVAL: Duration = Duration::from_millis(100);
 
 struct Upload {
     tab: u64,

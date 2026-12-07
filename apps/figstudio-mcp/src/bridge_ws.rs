@@ -1,6 +1,6 @@
 use crate::{
     bridge::Bridge,
-    bridge_upload::Session,
+    bridge_upload::{REAP_INTERVAL, Session},
     live::{Command, REVEAL_TIMEOUT, Snapshot},
 };
 use axum::{
@@ -130,7 +130,8 @@ async fn session(mut socket: WebSocket, bridge: Arc<Bridge>) {
     }
     let mut pending: HashMap<u64, Pending> = HashMap::new();
     let mut next_id = 0;
-    let mut tick = tokio::time::interval(std::time::Duration::from_millis(100));
+    let mut tick = tokio::time::interval(REAP_INTERVAL);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
             _ = cancel.cancelled() => { let _ = bounded(&mut socket, Message::Close(None)).await; break; }

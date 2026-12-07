@@ -82,11 +82,13 @@ fn decoration_style_approximated(data: &Val, ov: Option<&Val>, tokens: &Tokens) 
     field.and_then(Val::as_str).is_some_and(|s| s != "SOLID")
 }
 
-fn style_override_map(data: &Val) -> HashMap<u32, &Val> {
-    let table = data
-        .path(&["textData", "styleOverrideTable"])
+fn style_override_table(data: &Val) -> &[Val] {
+    data.path(&["textData", "styleOverrideTable"])
         .map(Val::items)
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+fn style_override_map(table: &[Val]) -> HashMap<u32, &Val> {
     let mut map = HashMap::with_capacity(table.len());
     for entry in table {
         if let Some(sid) = entry.get("styleID").and_then(Val::as_u32)
@@ -98,14 +100,14 @@ fn style_override_map(data: &Val) -> HashMap<u32, &Val> {
     map
 }
 
-fn style_override_entry(data: &Val, style_id: u32) -> Option<&Val> {
+fn lookup_style_override<'a>(
+    overrides: Option<&HashMap<u32, &'a Val>>,
+    style_id: u32,
+) -> Option<&'a Val> {
     if style_id == 0 {
         return None;
     }
-    data.path(&["textData", "styleOverrideTable"])?
-        .items()
-        .iter()
-        .find(|e| e.get("styleID").and_then(Val::as_u32) == Some(style_id))
+    overrides?.get(&style_id).copied()
 }
 
 #[derive(Debug, Default)]
@@ -154,10 +156,12 @@ fn decoratable_scalars(text: &str) -> Vec<bool> {
 
 /// Active decorated style IDs on visible characters of `data`, plus whether any active visible
 /// style carries an unknown `textDecoration` variant.
-fn requested_decorations(
-    data: &Val,
+fn requested_decorations<'a>(
+    data: &'a Val,
     visible: &[Val],
     is_truncated: bool,
+    style_table: &'a [Val],
+    overrides: Option<&HashMap<u32, &'a Val>>,
     tokens: &Tokens,
 ) -> RequestedDecorations {
     let mut out = RequestedDecorations::default();
@@ -166,25 +170,28 @@ fn requested_decorations(
         return out;
     }
     let node_dec = decoration_from_scope(data, tokens).unwrap_or(TextDecoration::None);
-    let table = data
-        .path(&["textData", "styleOverrideTable"])
-        .map(Val::items)
-        .unwrap_or_default();
     let char_ids = data
         .path(&["textData", "characterStyleIDs"])
         .map(Val::items)
         .unwrap_or_default();
-    if table.is_empty() || char_ids.is_empty() || text.is_empty() {
+    if style_table.is_empty() || char_ids.is_empty() || text.is_empty() {
         record_requested_style(&mut out, data, 0, None, tokens);
         return out;
     }
-    let any_table_dec = table.iter().any(|entry| {
+    let any_table_dec = style_table.iter().any(|entry| {
         decoration_from_scope(entry, tokens).is_some_and(|d| d != TextDecoration::None)
     });
     if node_dec == TextDecoration::None && !any_table_dec {
         return out;
     }
-    let overrides = style_override_map(data);
+    let owned_overrides;
+    let overrides = match overrides {
+        Some(map) => Some(map),
+        None => {
+            owned_overrides = style_override_map(style_table);
+            Some(&owned_overrides)
+        }
+    };
     if is_truncated {
         let scalar_to_utf16 = scalar_to_utf16_map(text);
         let decoratable = decoratable_scalars(text);
@@ -197,7 +204,7 @@ fn requested_decorations(
             {
                 continue;
             }
-            let ov = (sid != 0).then(|| overrides.get(&sid).copied()).flatten();
+            let ov = lookup_style_override(overrides, sid);
             record_requested_style(&mut out, data, sid, ov, tokens);
         }
         return out;
@@ -208,9 +215,7 @@ fn requested_decorations(
         for ch in trimmed.chars() {
             let style_id = char_ids.get(utf16_idx).and_then(Val::as_u32).unwrap_or(0);
             utf16_idx += ch.len_utf16();
-            let ov = (style_id != 0)
-                .then(|| overrides.get(&style_id).copied())
-                .flatten();
+            let ov = lookup_style_override(overrides, style_id);
             record_requested_style(&mut out, data, style_id, ov, tokens);
         }
         let trailing_ws = &line[trimmed.len()..];
@@ -391,12 +396,11 @@ pub(crate) fn stored(data: &Val, blobs: &[Vec<u8>], tokens: &Tokens) -> TextPath
         .path(&["derivedTextData", "decorations"])
         .map(Val::items)
         .unwrap_or_default();
+    let style_table = style_override_table(data);
     // Map per-glyph run style IDs whenever any text style override replaces fill paints
     // (directly or via a fill style reference); plain text without run fill overrides keeps
     // zero per-glyph overhead.
-    let needs_glyph_styles = data
-        .path(&["textData", "styleOverrideTable"])
-        .is_some_and(|t| t.items().iter().any(has_run_fill_override));
+    let needs_glyph_styles = style_table.iter().any(has_run_fill_override);
     let char_ids = if needs_glyph_styles {
         data.path(&["textData", "characterStyleIDs"])
             .map(Val::items)
@@ -453,12 +457,14 @@ pub(crate) fn stored(data: &Val, blobs: &[Vec<u8>], tokens: &Tokens) -> TextPath
         return out;
     }
 
+    let overrides = (!style_table.is_empty() && !stored_decs.is_empty())
+        .then(|| style_override_map(style_table));
     let mut drawn_styles = HashSet::new();
     let mut bad_styles = HashSet::new();
     if !stored_decs.is_empty() {
         for dec in stored_decs {
             let style = dec.get("styleID").and_then(Val::as_u32).unwrap_or(0);
-            let ov = style_override_entry(data, style);
+            let ov = lookup_style_override(overrides.as_ref(), style);
             let style_key = if ov.is_some() { style } else { 0 };
             let rects = dec.get("rects").map(Val::items).unwrap_or_default();
             if rects.is_empty() {
@@ -501,7 +507,14 @@ pub(crate) fn stored(data: &Val, blobs: &[Vec<u8>], tokens: &Tokens) -> TextPath
             }
         }
     }
-    let requested = requested_decorations(data, glyphs, is_truncated, tokens);
+    let requested = requested_decorations(
+        data,
+        glyphs,
+        is_truncated,
+        style_table,
+        overrides.as_ref(),
+        tokens,
+    );
     if requested.has_unsupported
         || requested
             .styles
@@ -568,7 +581,7 @@ mod system {
     use super::{
         DecorationSpan, LineMetricsEm, TextDecoration, TextPaths, decoration_from_scope,
         decoration_rect, decoration_style_approximated, effective_decoration,
-        has_run_fill_override, style_override_map,
+        has_run_fill_override, lookup_style_override, style_override_map, style_override_table,
     };
     use crate::geom::GeomPath;
 
@@ -896,7 +909,7 @@ mod system {
                 .path(&["textData", "characterStyleIDs"])
                 .map(Val::items)
                 .unwrap_or_default();
-            let override_map = style_override_map(data);
+            let override_map = style_override_map(style_override_table(data));
             let node_dec = decoration_from_scope(data, tokens).unwrap_or(TextDecoration::None);
             let has_decorations = node_dec != TextDecoration::None
                 || override_map.values().any(|ov| {
@@ -963,9 +976,7 @@ mod system {
                     last_break = None;
                     continue;
                 }
-                let ov = (style_id != 0)
-                    .then(|| override_map.get(&style_id).copied())
-                    .flatten();
+                let ov = lookup_style_override(Some(&override_map), style_id);
                 let decoration = if has_decorations {
                     let dec = effective_decoration(data, ov, tokens);
                     if dec == TextDecoration::Unsupported {
@@ -1100,9 +1111,7 @@ mod system {
                         let x0 = dx + p.x;
                         let x1 = dx + last.x + last.advance
                             - if next_decorated { 0.0 } else { last.spacing };
-                        let ov = (p.style_id != 0)
-                            .then(|| override_map.get(&p.style_id).copied())
-                            .flatten();
+                        let ov = lookup_style_override(Some(&override_map), p.style_id);
                         if decoration_style_approximated(data, ov, tokens) {
                             out.decoration_approximated = true;
                         }
@@ -1231,14 +1240,14 @@ mod run_fill_style_tests {
 
     use super::{SystemFonts, stored};
 
-    fn obj(fields: &[(&str, Val)]) -> Val {
+    pub(super) fn obj(fields: &[(&str, Val)]) -> Val {
         Val::Obj(fields.iter().fold(Obj::new(), |mut o, (k, v)| {
             o.insert(k, v.clone());
             o
         }))
     }
 
-    fn square_blob() -> Vec<u8> {
+    pub(super) fn square_blob() -> Vec<u8> {
         let mut cmds = Vec::new();
         for (cmd, x, y) in [
             (1u8, 0.0f32, 0.0f32),
@@ -1351,5 +1360,261 @@ mod run_fill_style_tests {
             vec![0, 1, 2],
             "fallback glyphs must keep run style IDs for styleIdForFill and inheritFillStyleID"
         );
+    }
+}
+
+#[cfg(test)]
+mod style_override_tests {
+    use std::collections::HashMap;
+
+    use figstudio_fig::{Val, tokens::Tokens};
+
+    use super::{
+        lookup_style_override,
+        run_fill_style_tests::{obj, square_blob},
+        stored, style_override_map, style_override_table,
+    };
+
+    fn dec_group(style_id: i64, x: f64) -> Val {
+        obj(&[
+            ("styleID", Val::Int(style_id)),
+            (
+                "rects",
+                Val::Arr(vec![obj(&[
+                    ("x", Val::Float(x)),
+                    ("y", Val::Float(22.0)),
+                    ("w", Val::Float(16.0)),
+                    ("h", Val::Float(2.0)),
+                ])]),
+            ),
+        ])
+    }
+
+    fn stored_text_node(overrides: Vec<Val>, stored_decs: Option<Vec<Val>>) -> Val {
+        let glyphs = Val::Arr(vec![
+            obj(&[
+                ("commandsBlob", Val::Int(0)),
+                ("fontSize", Val::Float(20.0)),
+                (
+                    "position",
+                    obj(&[("x", Val::Float(0.0)), ("y", Val::Float(20.0))]),
+                ),
+                ("firstCharacter", Val::Int(0)),
+            ]),
+            obj(&[
+                ("commandsBlob", Val::Int(0)),
+                ("fontSize", Val::Float(20.0)),
+                (
+                    "position",
+                    obj(&[("x", Val::Float(24.0)), ("y", Val::Float(20.0))]),
+                ),
+                ("firstCharacter", Val::Int(1)),
+            ]),
+            obj(&[
+                ("commandsBlob", Val::Int(0)),
+                ("fontSize", Val::Float(20.0)),
+                (
+                    "position",
+                    obj(&[("x", Val::Float(48.0)), ("y", Val::Float(20.0))]),
+                ),
+                ("firstCharacter", Val::Int(2)),
+            ]),
+        ]);
+        let derived = match stored_decs {
+            Some(decs) => obj(&[("glyphs", glyphs), ("decorations", Val::Arr(decs))]),
+            None => obj(&[("glyphs", glyphs)]),
+        };
+        obj(&[
+            (
+                "size",
+                obj(&[("x", Val::Float(100.0)), ("y", Val::Float(40.0))]),
+            ),
+            ("fontSize", Val::Float(20.0)),
+            (
+                "textData",
+                obj(&[
+                    ("characters", Val::Str("ABC".into())),
+                    (
+                        "characterStyleIDs",
+                        Val::Arr(vec![Val::Int(0), Val::Int(1), Val::Int(2)]),
+                    ),
+                    ("styleOverrideTable", Val::Arr(overrides)),
+                ]),
+            ),
+            ("derivedTextData", derived),
+        ])
+    }
+
+    #[test]
+    fn style_override_map_and_lookup_keep_first_entry_and_ignore_zero() {
+        assert!(style_override_table(&obj(&[])).is_empty());
+
+        let data = obj(&[(
+            "textData",
+            obj(&[(
+                "styleOverrideTable",
+                Val::Arr(vec![
+                    obj(&[
+                        ("styleID", Val::Int(0)),
+                        ("textDecoration", Val::Enum("UNDERLINE")),
+                    ]),
+                    obj(&[("textDecoration", Val::Enum("UNDERLINE"))]),
+                    obj(&[
+                        ("styleID", Val::Int(1)),
+                        ("textDecoration", Val::Enum("UNDERLINE")),
+                        ("textDecorationStyle", Val::Enum("SOLID")),
+                    ]),
+                    obj(&[
+                        ("styleID", Val::Int(1)),
+                        ("textDecoration", Val::Enum("STRIKETHROUGH")),
+                        ("textDecorationStyle", Val::Enum("WAVY")),
+                    ]),
+                    obj(&[
+                        ("styleID", Val::Int(2)),
+                        ("textDecoration", Val::Enum("STRIKETHROUGH")),
+                    ]),
+                ]),
+            )]),
+        )]);
+
+        let table = style_override_table(&data);
+        assert_eq!(table.len(), 5);
+        let overrides = style_override_map(table);
+        assert_eq!(overrides.len(), 2);
+        assert!(!overrides.contains_key(&0));
+        assert!(lookup_style_override(None, 1).is_none());
+        assert!(lookup_style_override(Some(&overrides), 0).is_none());
+        assert!(lookup_style_override(Some(&overrides), 99).is_none());
+
+        // Even if a map somehow holds key 0, lookup_style_override must still return None.
+        let mut with_zero = HashMap::new();
+        with_zero.insert(0, &table[0]);
+        assert!(lookup_style_override(Some(&with_zero), 0).is_none());
+
+        let first = lookup_style_override(Some(&overrides), 1).expect("style 1 present");
+        assert_eq!(
+            first.get("textDecoration").and_then(Val::as_str),
+            Some("UNDERLINE")
+        );
+        assert_eq!(
+            first.get("textDecorationStyle").and_then(Val::as_str),
+            Some("SOLID")
+        );
+        let second = lookup_style_override(Some(&overrides), 2).expect("style 2 present");
+        assert_eq!(
+            second.get("textDecoration").and_then(Val::as_str),
+            Some("STRIKETHROUGH")
+        );
+    }
+
+    #[test]
+    fn stored_multi_style_decorations_handle_present_partial_and_missing_stored_decs() {
+        let blobs = [square_blob()];
+        let tokens = Tokens::default();
+
+        // Duplicate styleID 1 (SOLID first, WAVY second) + ignored styleID 0 (WAVY) + styleID 2.
+        let solid_first_overrides = vec![
+            obj(&[
+                ("styleID", Val::Int(0)),
+                ("textDecoration", Val::Enum("UNDERLINE")),
+                ("textDecorationStyle", Val::Enum("WAVY")),
+            ]),
+            obj(&[
+                ("styleID", Val::Int(1)),
+                ("textDecoration", Val::Enum("UNDERLINE")),
+                ("textDecorationStyle", Val::Enum("SOLID")),
+            ]),
+            obj(&[
+                ("styleID", Val::Int(1)),
+                ("textDecoration", Val::Enum("UNDERLINE")),
+                ("textDecorationStyle", Val::Enum("WAVY")),
+            ]),
+            obj(&[
+                ("styleID", Val::Int(2)),
+                ("textDecoration", Val::Enum("STRIKETHROUGH")),
+                ("textDecorationStyle", Val::Enum("SOLID")),
+            ]),
+        ];
+
+        // 1. Both stored decoration groups present: first entry wins (SOLID), style 0 ignored.
+        let present = stored_text_node(
+            solid_first_overrides.clone(),
+            Some(vec![dec_group(1, 24.0), dec_group(2, 48.0)]),
+        );
+        let present_paths = stored(&present, &blobs, &tokens);
+        let present_styles: Vec<u32> = present_paths.decorations.iter().map(|d| d.style).collect();
+        assert_eq!(present_styles, vec![1, 2]);
+        assert!(
+            !present_paths.decoration_approximated,
+            "first-entry-wins SOLID style 1 and SOLID style 2 with ignored style 0 must not approximate"
+        );
+
+        // 2. Duplicate order flipped (WAVY first, SOLID second): first entry wins -> approximated.
+        let wavy_first = stored_text_node(
+            vec![
+                obj(&[
+                    ("styleID", Val::Int(1)),
+                    ("textDecoration", Val::Enum("UNDERLINE")),
+                    ("textDecorationStyle", Val::Enum("WAVY")),
+                ]),
+                obj(&[
+                    ("styleID", Val::Int(1)),
+                    ("textDecoration", Val::Enum("UNDERLINE")),
+                    ("textDecorationStyle", Val::Enum("SOLID")),
+                ]),
+                obj(&[
+                    ("styleID", Val::Int(2)),
+                    ("textDecoration", Val::Enum("STRIKETHROUGH")),
+                    ("textDecorationStyle", Val::Enum("SOLID")),
+                ]),
+            ],
+            Some(vec![dec_group(1, 24.0), dec_group(2, 48.0)]),
+        );
+        let wavy_paths = stored(&wavy_first, &blobs, &tokens);
+        assert_eq!(wavy_paths.decorations.len(), 2);
+        assert!(
+            wavy_paths.decoration_approximated,
+            "first-entry-wins WAVY style 1 must set decoration_approximated"
+        );
+
+        // 3. Partial stored_decs (only style 1 present, style 2 missing): approximated.
+        let partial = stored_text_node(
+            solid_first_overrides.clone(),
+            Some(vec![dec_group(1, 24.0)]),
+        );
+        let partial_paths = stored(&partial, &blobs, &tokens);
+        assert_eq!(
+            partial_paths
+                .decorations
+                .iter()
+                .map(|d| d.style)
+                .collect::<Vec<_>>(),
+            vec![1]
+        );
+        assert!(
+            partial_paths.decoration_approximated,
+            "missing stored decoration for active style 2 must set decoration_approximated"
+        );
+
+        // 4. Missing stored_decs entirely: requested_decorations lazily builds overrides map.
+        let missing_decs = stored_text_node(solid_first_overrides, None);
+        let missing_paths = stored(&missing_decs, &blobs, &tokens);
+        assert!(missing_paths.decorations.is_empty());
+        assert!(
+            missing_paths.decoration_approximated,
+            "missing derivedTextData.decorations with decorated overrides must set decoration_approximated"
+        );
+
+        // 5. Missing stored_decs with non-decoration overrides: stays exact (not approximated).
+        let plain_overrides = stored_text_node(
+            vec![obj(&[
+                ("styleID", Val::Int(1)),
+                ("fontSize", Val::Float(24.0)),
+            ])],
+            None,
+        );
+        let plain_paths = stored(&plain_overrides, &blobs, &tokens);
+        assert!(plain_paths.decorations.is_empty());
+        assert!(!plain_paths.decoration_approximated);
     }
 }
