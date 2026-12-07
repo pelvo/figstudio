@@ -325,14 +325,6 @@ pub fn network_to_styled_fill_paths(net: &VectorNetwork) -> Vec<VectorFillPath> 
     out
 }
 
-/// Converts [`VectorNetwork`] regions into `(PathCmds, even_odd)` outlines for `fillGeometry`.
-pub fn network_to_fill_paths(net: &VectorNetwork) -> Vec<(Vec<PathCmd>, bool)> {
-    network_to_styled_fill_paths(net)
-        .into_iter()
-        .map(|p| (p.cmds, p.even_odd))
-        .collect()
-}
-
 /// Computes exact axis-aligned bounds `(min_x, min_y, max_x, max_y)` of `net`, including cubic
 /// Bezier extrema of curved segments.
 pub fn network_bounds(net: &VectorNetwork) -> Option<(f64, f64, f64, f64)> {
@@ -464,23 +456,6 @@ pub struct BooleanPath {
 struct FlattenedPart {
     rings: Vec<Vec<Pt>>,
     even_odd: bool,
-}
-
-/// Computes a 2D boolean combination (`UNION`, `SUBTRACT`, `INTERSECT`, `EXCLUDE`) of two
-/// closed `NONZERO`-wound path command streams, returning `NONZERO`-wound boundary loops
-/// (outer contours positive signed area, holes negative signed area).
-pub fn boolean_combine(op: BooleanOp, path_a: &[PathCmd], path_b: &[PathCmd]) -> Vec<PathCmd> {
-    boolean_combine_paths(
-        op,
-        &[BooleanPath {
-            cmds: path_a.to_vec(),
-            even_odd: false,
-        }],
-        &[BooleanPath {
-            cmds: path_b.to_vec(),
-            even_odd: false,
-        }],
-    )
 }
 
 /// Computes a 2D boolean combination of two multi-path, winding-rule-aware shapes, returning
@@ -988,6 +963,46 @@ mod tests {
         );
     }
 
+    fn contour_signed_areas(cmds: &[PathCmd]) -> Vec<f64> {
+        let ring_area = |ring: &[(f64, f64)]| -> f64 {
+            let mut sum = 0.0;
+            for i in 0..ring.len() {
+                let (x0, y0) = ring[i];
+                let (x1, y1) = ring[(i + 1) % ring.len()];
+                sum += x0 * y1 - x1 * y0;
+            }
+            sum * 0.5
+        };
+        let mut areas = Vec::new();
+        let mut cur: Vec<(f64, f64)> = Vec::new();
+        for &cmd in cmds {
+            match cmd {
+                PathCmd::MoveTo(x, y) => {
+                    if cur.len() >= 3 {
+                        areas.push(ring_area(&cur));
+                    }
+                    cur.clear();
+                    cur.push((f64::from(x), f64::from(y)));
+                }
+                PathCmd::LineTo(x, y)
+                | PathCmd::QuadTo(_, _, x, y)
+                | PathCmd::CubicTo(_, _, _, _, x, y) => {
+                    cur.push((f64::from(x), f64::from(y)));
+                }
+                PathCmd::Close => {
+                    if cur.len() >= 3 {
+                        areas.push(ring_area(&cur));
+                    }
+                    cur.clear();
+                }
+            }
+        }
+        if cur.len() >= 3 {
+            areas.push(ring_area(&cur));
+        }
+        areas
+    }
+
     #[test]
     fn boolean_union_subtract_intersect_produce_closed_loops() {
         let a = rounded_rect_commands(100.0, 100.0, [0.0; 4], 0.0);
@@ -1001,16 +1016,63 @@ mod tests {
                 _ => {}
             }
         }
-        for op in [
-            BooleanOp::Union,
-            BooleanOp::Subtract,
-            BooleanOp::Intersect,
-            BooleanOp::Exclude,
+        let pa = [BooleanPath {
+            cmds: a,
+            even_odd: false,
+        }];
+        let pb = [BooleanPath {
+            cmds: b,
+            even_odd: false,
+        }];
+
+        assert_eq!(
+            BooleanOp::from_figma_name("EXCLUDE"),
+            Some(BooleanOp::Exclude)
+        );
+        assert_eq!(BooleanOp::from_figma_name("XOR"), Some(BooleanOp::Exclude));
+        assert_eq!(BooleanOp::from_figma_name("UNKNOWN"), None);
+
+        for (op, expected_area, expected_loops) in [
+            (BooleanOp::Union, 17_500.0, 1usize),
+            (BooleanOp::Subtract, 7_500.0, 1),
+            (BooleanOp::Intersect, 2_500.0, 1),
+            (BooleanOp::Exclude, 15_000.0, 2),
         ] {
             assert_eq!(BooleanOp::from_figma_name(op.figma_name()), Some(op));
-            let res = boolean_combine(op, &a, &b);
-            assert!(!res.is_empty(), "{op:?} produced empty output");
+            let res = boolean_combine_paths(op, &pa, &pb);
             assert_eq!(res.last(), Some(&PathCmd::Close));
+            let areas = contour_signed_areas(&res);
+            assert_eq!(areas.len(), expected_loops, "{op:?} loop count: {areas:?}");
+            assert!(
+                areas.iter().all(|&area| area > 0.0),
+                "{op:?} outer contours must have positive signed area: {areas:?}"
+            );
+            let signed_sum: f64 = areas.iter().sum();
+            let unsigned_sum: f64 = areas.iter().map(|area| area.abs()).sum();
+            assert!(
+                (signed_sum - expected_area).abs() < 1e-2
+                    && (unsigned_sum - expected_area).abs() < 1e-2,
+                "{op:?} area mismatch: expected {expected_area}, got signed={signed_sum} unsigned={unsigned_sum} ({areas:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn decode_rejects_huge_region_count_without_allocating() {
+        for counts in [
+            [u32::MAX, 0, 0],
+            [0, u32::MAX, 0],
+            [0, 0, u32::MAX],
+            [u32::MAX, u32::MAX, u32::MAX],
+        ] {
+            let mut blob = Vec::with_capacity(12);
+            for count in counts {
+                blob.extend_from_slice(&count.to_le_bytes());
+            }
+            assert!(
+                decode_vector_network(&blob).is_none(),
+                "12-byte blob with header counts {counts:?} must fail cleanly"
+            );
         }
     }
 }

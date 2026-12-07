@@ -43,17 +43,10 @@ struct Padding {
 /// width/height under their parents' allocation.
 const MAX_WRAP_LAYOUT_PASSES: usize = 8;
 
-/// Computes Auto-Layout updates across `doc` (scoped to the highest stack ancestor of
-/// `scope_root` when `Some`, or across all pages when `None`).
-pub fn compute_auto_layout(doc: &Document, scope_root: Option<Guid>) -> Vec<LayoutUpdate> {
-    compute_auto_layout_inner(doc, scope_root, None, false).unwrap_or_default()
-}
-
 fn compute_auto_layout_inner(
     doc: &Document,
     scope_root: Option<Guid>,
     touched: Option<&[Guid]>,
-    strict_baseline: bool,
 ) -> Result<Vec<LayoutUpdate>, FigError> {
     let mut sizes: HashMap<Guid, (f64, f64)> = HashMap::new();
     let mut positions: HashMap<Guid, (f64, f64)> = HashMap::new();
@@ -185,11 +178,9 @@ fn compute_auto_layout_inner(
                 }
             }
         }
-        if strict_baseline {
-            for &id in &preorder {
-                if !opaque_grids.contains(&id) {
-                    validate_baseline_support(doc, id, &sizes)?;
-                }
+        for &id in &preorder {
+            if !opaque_grids.contains(&id) {
+                validate_baseline_support(doc, id, &sizes)?;
             }
         }
         touched_order.extend(pass_touched);
@@ -219,17 +210,6 @@ fn compute_auto_layout_inner(
     Ok(out)
 }
 
-/// Appends minimal Auto-Layout `NodePatch`es onto `txn` for `doc` and returns how many nodes
-/// they move or resize. Unsupported layouts leave `txn` unchanged and return zero.
-/// Use [`try_append_auto_layout_patches`] to receive the error.
-pub fn append_auto_layout_patches(
-    doc: &Document,
-    scope_root: Option<Guid>,
-    txn: &mut Txn,
-) -> usize {
-    try_append_auto_layout_patches(doc, scope_root, txn).unwrap_or_default()
-}
-
 /// Fallible Auto-Layout patch builder: fails closed atomically (leaving `txn` untouched) if
 /// Auto-Layout computes a size change on a `BOOLEAN_OPERATION` child whose derived geometry
 /// cannot yet be rescaled, encounters an unsupported `BASELINE` alignment (non-horizontal
@@ -251,7 +231,7 @@ pub(crate) fn try_append_auto_layout_patches_for_touched(
     touched: Option<&[Guid]>,
     txn: &mut Txn,
 ) -> Result<usize, FigError> {
-    let updates = compute_auto_layout_inner(doc, scope_root, touched, true)?;
+    let updates = compute_auto_layout_inner(doc, scope_root, touched)?;
     for u in &updates {
         if u.pos_changed {
             require_finite_f32(u.x, "auto-layout x")?;

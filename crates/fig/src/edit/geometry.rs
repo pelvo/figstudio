@@ -1164,248 +1164,79 @@ mod tests {
         );
     }
 
+    fn assert_cmds_finite(cmds: &[PathCmd], label: &str) {
+        assert!(!cmds.is_empty(), "{label}: empty command stream");
+        assert_eq!(
+            cmds.last(),
+            Some(&PathCmd::Close),
+            "{label}: expected closed path"
+        );
+        for &cmd in cmds {
+            let finite = match cmd {
+                PathCmd::MoveTo(x, y) | PathCmd::LineTo(x, y) => x.is_finite() && y.is_finite(),
+                PathCmd::QuadTo(cx, cy, x, y) => {
+                    cx.is_finite() && cy.is_finite() && x.is_finite() && y.is_finite()
+                }
+                PathCmd::CubicTo(c1x, c1y, c2x, c2y, x, y) => {
+                    c1x.is_finite()
+                        && c1y.is_finite()
+                        && c2x.is_finite()
+                        && c2y.is_finite()
+                        && x.is_finite()
+                        && y.is_finite()
+                }
+                PathCmd::Close => true,
+            };
+            assert!(finite, "{label}: non-finite command {cmd:?}");
+        }
+    }
+
     #[test]
-    fn instance_derived_geometry_contract_across_edits_autolayout_and_explicit_patches() {
-        use crate::edit::{EditOp, History, execute_edit_ops};
-
-        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tests/fixtures/structure.fig");
-        let mut doc = Document::open(path).unwrap();
-        let page = doc.pages[0];
-        let mut history = History::new(30);
-
-        let master = execute_edit_ops(
-            &mut doc,
-            &mut history,
-            &[EditOp::CreateShape {
-                id: None,
-                kind: "FRAME".into(),
-                parent: page,
-                name: Some("Card".into()),
-                x: 0.0,
-                y: 0.0,
-                width: 80.0,
-                height: 40.0,
-                corner_radius: 0.0,
-                fill_hex: Some("#FF0000".into()),
-                count: None,
-                star_inner_scale: None,
-            }],
-            None,
-            None,
-            false,
-        )
-        .unwrap()
-        .0
-        .created_ids[0];
-        execute_edit_ops(
-            &mut doc,
-            &mut history,
-            &[EditOp::CreateComponent { frame: master }],
-            None,
-            None,
-            false,
-        )
-        .unwrap();
-        let inst = execute_edit_ops(
-            &mut doc,
-            &mut history,
-            &[EditOp::InstantiateComponent {
-                symbol: master,
-                parent: page,
-                x: 0.0,
-                y: 0.0,
-            }],
-            None,
-            None,
-            false,
-        )
-        .unwrap()
-        .0
-        .created_ids[0];
-
-        let seed_geom = |doc: &mut Document, id: Guid| -> usize {
-            let mut t = Txn::new("seed prebaked instance fillGeometry + strokeGeometry");
-            let blob = doc.blobs.len();
-            t.add_blobs
-                .push(encode_path_commands(&rounded_rect_commands(
-                    80.0, 40.0, [0.0; 4], 0.0,
-                )));
-            t.set_field(
-                id,
-                "fillGeometry",
-                Val::Arr(vec![make_path_entry(blob, false)]),
+    fn non_finite_arc_sweep_and_huge_polygon_count_stay_bounded() {
+        for (label, start, end, inner) in [
+            ("NaN end", 0.0, f32::NAN, 0.0),
+            ("NaN start", f32::NAN, 1.0, 0.0),
+            ("+inf end", 0.0, f32::INFINITY, 0.0),
+            ("-inf start", f32::NEG_INFINITY, 0.0, 0.0),
+            ("-inf..+inf", f32::NEG_INFINITY, f32::INFINITY, 0.0),
+            ("huge finite +1e5", 0.0, 1.0e5, 0.0),
+            ("huge finite -1e5", 0.0, -1.0e5, 0.0),
+            ("NaN inner_radius", 0.0, TAU, f32::NAN),
+            ("+inf inner_radius", 0.0, TAU, f32::INFINITY),
+            ("-inf inner_radius", 0.0, TAU, f32::NEG_INFINITY),
+            ("negative inner_radius", 0.0, TAU, -1.0),
+            ("oversized inner_radius", 0.0, TAU, 2.0),
+        ] {
+            let cmds = ellipse_commands(100.0, 100.0, start, end, inner);
+            assert!(
+                cmds.len() <= 200,
+                "{label}: arc cmds len was {}",
+                cmds.len()
             );
-            t.set_field(
-                id,
-                "strokeGeometry",
-                Val::Arr(vec![make_path_entry(blob, true)]),
-            );
-            doc.apply_txn(&t).unwrap();
-            blob
-        };
+            assert_cmds_finite(&cmds, label);
+        }
 
-        // Non-shape edit preserves pre-baked fillGeometry.
-        seed_geom(&mut doc, inst);
-        execute_edit_ops(
-            &mut doc,
-            &mut history,
-            &[EditOp::SetSolidFill {
-                target: inst,
-                hex: Some("#00FF00".into()),
-            }],
-            None,
-            None,
-            false,
-        )
-        .unwrap();
-        assert!(
-            doc.node(inst).unwrap().data.get("fillGeometry").is_some(),
-            "fill-color edit needlessly dropped INSTANCE fillGeometry"
-        );
+        // Inner radius bounds: negative clamps to solid (1 contour), >1 clamps to 0.999 donut (2 contours).
+        let closes = |cmds: &[PathCmd]| cmds.iter().filter(|c| matches!(c, PathCmd::Close)).count();
+        assert_eq!(closes(&ellipse_commands(100.0, 100.0, 0.0, TAU, -1.0)), 1);
+        assert_eq!(closes(&ellipse_commands(100.0, 100.0, 0.0, TAU, 0.5)), 2);
+        assert_eq!(closes(&ellipse_commands(100.0, 100.0, 0.0, TAU, 2.0)), 2);
 
-        // Manual Resize drops stale fillGeometry and strokeGeometry.
-        execute_edit_ops(
-            &mut doc,
-            &mut history,
-            &[EditOp::Resize {
-                target: inst,
-                width: 140.0,
-                height: 40.0,
-            }],
-            None,
-            None,
-            false,
-        )
-        .unwrap();
-        assert!(doc.node(inst).unwrap().data.get("fillGeometry").is_none());
-        assert!(doc.node(inst).unwrap().data.get("strokeGeometry").is_none());
+        // Polygon/star count is capped at 512 points (floored at 3); non-finite inner_scale falls back cleanly.
+        let star = polygon_or_star_commands(100.0, 100.0, 50_000, Some(0.5));
+        assert_eq!(star.len(), 512 * 2 + 1);
+        assert_cmds_finite(&star, "capped star");
 
-        // SetCornerRadii drops stale fillGeometry and strokeGeometry.
-        seed_geom(&mut doc, inst);
-        execute_edit_ops(
-            &mut doc,
-            &mut history,
-            &[EditOp::SetCornerRadii {
-                target: inst,
-                radii: [12.0, 8.0, 12.0, 8.0],
-                smoothing: None,
-            }],
-            None,
-            None,
-            false,
-        )
-        .unwrap();
-        assert!(doc.node(inst).unwrap().data.get("fillGeometry").is_none());
-        assert!(doc.node(inst).unwrap().data.get("strokeGeometry").is_none());
+        let polygon = polygon_or_star_commands(100.0, 100.0, 50_000, None);
+        assert_eq!(polygon.len(), 512 + 1);
+        assert_cmds_finite(&polygon, "capped polygon");
 
-        // PatchRaw changing size + cornerRadius WITHOUT fillGeometry drops stale fillGeometry.
-        seed_geom(&mut doc, inst);
-        let drop_op: EditOp = serde_json::from_value(serde_json::json!({
-            "op": "patch_raw",
-            "target": inst.to_string(),
-            "set": {
-                "size": { "x": 160.0, "y": 50.0 },
-                "cornerRadius": 6.0
-            }
-        }))
-        .unwrap();
-        execute_edit_ops(&mut doc, &mut history, &[drop_op], None, None, false).unwrap();
-        assert!(doc.node(inst).unwrap().data.get("fillGeometry").is_none());
+        let min_poly = polygon_or_star_commands(100.0, 100.0, 1, None);
+        assert_eq!(min_poly.len(), 3 + 1);
+        assert_cmds_finite(&min_poly, "min polygon");
 
-        // PatchRaw supplying explicit authoritative fillGeometry (and strokeGeometry) preserves it.
-        let seeded_blob = seed_geom(&mut doc, inst);
-        let auth_op: EditOp = serde_json::from_value(serde_json::json!({
-            "op": "patch_raw",
-            "target": inst.to_string(),
-            "set": {
-                "size": { "x": 200.0, "y": 60.0 },
-                "cornerRadius": 20.0,
-                "fillGeometry": [{
-                    "windingRule": "NONZERO",
-                    "commandsBlob": seeded_blob,
-                    "styleID": 0
-                }],
-                "strokeGeometry": [{
-                    "windingRule": "ODD",
-                    "commandsBlob": seeded_blob,
-                    "styleID": 0
-                }]
-            }
-        }))
-        .unwrap();
-        execute_edit_ops(&mut doc, &mut history, &[auth_op], None, None, false).unwrap();
-        let data = &doc.node(inst).unwrap().data;
-        assert_eq!(
-            data.get("fillGeometry").unwrap().items()[0]
-                .get("commandsBlob")
-                .and_then(Val::as_u32),
-            Some(seeded_blob as u32),
-            "PatchRaw explicit authoritative fillGeometry was overwritten or dropped"
-        );
-        assert_eq!(
-            data.get("strokeGeometry").unwrap().items()[0]
-                .get("commandsBlob")
-                .and_then(Val::as_u32),
-            Some(seeded_blob as u32),
-            "PatchRaw explicit authoritative strokeGeometry was overwritten or dropped"
-        );
-
-        // Direct apply_auto_layout_to_doc stretch also drops stale INSTANCE fillGeometry via shared owner.
-        let stack = execute_edit_ops(
-            &mut doc,
-            &mut history,
-            &[EditOp::CreateShape {
-                id: None,
-                kind: "FRAME".into(),
-                parent: page,
-                name: Some("AL".into()),
-                x: 0.0,
-                y: 100.0,
-                width: 220.0,
-                height: 60.0,
-                corner_radius: 0.0,
-                fill_hex: None,
-                count: None,
-                star_inner_scale: None,
-            }],
-            None,
-            None,
-            false,
-        )
-        .unwrap()
-        .0
-        .created_ids[0];
-        let al_inst = execute_edit_ops(
-            &mut doc,
-            &mut history,
-            &[EditOp::InstantiateComponent {
-                symbol: master,
-                parent: stack,
-                x: 0.0,
-                y: 0.0,
-            }],
-            None,
-            None,
-            false,
-        )
-        .unwrap()
-        .0
-        .created_ids[0];
-        seed_geom(&mut doc, al_inst);
-        let mut prep = Txn::new("direct autolayout setup");
-        prep.set_field(stack, "stackMode", Val::Enum(intern("HORIZONTAL")));
-        prep.set_field(al_inst, "stackChildPrimaryGrow", Val::Float(1.0));
-        doc.apply_txn(&prep).unwrap();
-        crate::edit::autolayout::apply_auto_layout_to_doc(&mut doc, Some(stack)).unwrap();
-        let stretched = &doc.node(al_inst).unwrap().data;
-        assert_eq!(
-            stretched.path(&["size", "x"]).and_then(Val::as_f32),
-            Some(220.0)
-        );
-        assert!(
-            stretched.get("fillGeometry").is_none(),
-            "direct apply_auto_layout_to_doc left stale INSTANCE fillGeometry"
-        );
+        let nan_star = polygon_or_star_commands(100.0, 100.0, 5, Some(f32::NAN));
+        assert_eq!(nan_star.len(), 5 * 2 + 1);
+        assert_cmds_finite(&nan_star, "NaN inner_scale star");
     }
 }

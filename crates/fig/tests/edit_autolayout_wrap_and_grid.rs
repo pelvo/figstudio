@@ -4,28 +4,85 @@
 mod common;
 
 use common::{
-    assert_atomic_err_contains as assert_atomic_err, assert_pair_near, create_shape, fixture,
+    apply_field, assert_atomic_err_contains as assert_atomic_err, assert_pair_near, create_shape,
     open_doc, pos_of, run_ops, size_of,
 };
-use figstudio_fig::edit::autolayout::{apply_auto_layout_to_doc, compute_auto_layout};
-use figstudio_fig::edit::{EditOp, History, Txn};
+use figstudio_fig::edit::autolayout::{apply_auto_layout_to_doc, try_append_auto_layout_patches};
+use figstudio_fig::edit::{EditOp, Txn};
 use figstudio_fig::{Document, Guid, Obj, Val, intern};
 
 fn rotation_deg_of(doc: &Document, id: Guid) -> f64 {
-    let n = doc.node(id).unwrap();
+    let data = &doc.node(id).unwrap().data;
     let m00 = f64::from(
-        n.data
-            .path(&["transform", "m00"])
+        data.path(&["transform", "m00"])
             .and_then(Val::as_f32)
             .unwrap(),
     );
     let m10 = f64::from(
-        n.data
-            .path(&["transform", "m10"])
+        data.path(&["transform", "m10"])
             .and_then(Val::as_f32)
             .unwrap(),
     );
     m10.atan2(m00).to_degrees()
+}
+
+fn al_op(
+    target: Guid,
+    mode: &str,
+    sizing: (&str, &str),
+    spacing: f64,
+    counter_spacing: Option<f64>,
+    padding: [f64; 4],
+    wrap: Option<bool>,
+) -> EditOp {
+    EditOp::SetAutoLayout {
+        target,
+        mode: mode.into(),
+        spacing: Some(spacing),
+        counter_spacing,
+        padding: Some(padding),
+        primary_sizing: Some(sizing.0.into()),
+        counter_sizing: Some(sizing.1.into()),
+        primary_align: None,
+        counter_align: None,
+        wrap,
+    }
+}
+
+fn wrap_al(
+    target: Guid,
+    mode: &str,
+    sizing: (&str, &str),
+    spacing: f64,
+    counter_spacing: f64,
+    padding: [f64; 4],
+) -> EditOp {
+    al_op(
+        target,
+        mode,
+        sizing,
+        spacing,
+        Some(counter_spacing),
+        padding,
+        Some(true),
+    )
+}
+
+fn child_op(
+    target: Guid,
+    primary_fill: Option<bool>,
+    counter_stretch: Option<bool>,
+    positioning: Option<&str>,
+    max_size: Option<[f64; 2]>,
+) -> EditOp {
+    EditOp::SetAutoLayoutChild {
+        target,
+        primary_fill,
+        counter_stretch,
+        positioning: positioning.map(str::to_owned),
+        min_size: None,
+        max_size,
+    }
 }
 
 fn explicit_grid_cols(c1: Guid, c2: Guid) -> Val {
@@ -44,18 +101,49 @@ fn explicit_grid_cols(c1: Guid, c2: Guid) -> Val {
     )]))
 }
 
-fn seed_fixed_explicit_grid(doc: &mut Document, grid: Guid, cell: Guid, c1: Guid, c2: Guid) {
+fn explicit_grid_sizing(c1: Guid, c2: Guid) -> Val {
+    let track = |id: Guid, kind: &str, val: f64| {
+        let bound = Val::Obj(Obj::from([
+            ("type", Val::Enum(intern(kind))),
+            ("value", Val::Float(val)),
+        ]));
+        Val::Obj(Obj::from([
+            ("id", id.to_val()),
+            (
+                "trackSize",
+                Val::Obj(Obj::from([
+                    ("minSizing", bound.clone()),
+                    ("maxSizing", bound),
+                ])),
+            ),
+        ]))
+    };
+    Val::Obj(Obj::from([(
+        "entries",
+        Val::Arr(vec![track(c1, "FIXED", 120.0), track(c2, "FLEX", 1.0)]),
+    )]))
+}
+
+fn seed_fixed_explicit_grid(
+    doc: &mut Document,
+    grid: Guid,
+    cell: Guid,
+    c1: Guid,
+    c2: Guid,
+    with_sizing: bool,
+) {
     let mut seed = Txn::new("seed fixed explicit grid");
-    seed.modify(
-        grid,
-        Obj::from([
-            ("stackMode", Val::Enum(intern("GRID"))),
-            ("stackPrimarySizing", Val::Enum(intern("FIXED"))),
-            ("stackCounterSizing", Val::Enum(intern("FIXED"))),
-            ("gridColumns", explicit_grid_cols(c1, c2)),
-        ]),
-        Vec::new(),
-    );
+    let mut fields = Obj::from([
+        ("stackMode", Val::Enum(intern("GRID"))),
+        ("stackPrimarySizing", Val::Enum(intern("FIXED"))),
+        ("stackCounterSizing", Val::Enum(intern("FIXED"))),
+        ("gridColumns", explicit_grid_cols(c1, c2)),
+    ]);
+    if with_sizing {
+        fields.insert("gridColumnGap", Val::Float(20.0));
+        fields.insert("gridColumnsSizing", explicit_grid_sizing(c1, c2));
+    }
+    seed.modify(grid, fields, Vec::new());
     seed.set_field(cell, "gridColumnAnchor", c2.to_val());
     doc.apply_txn(&seed).unwrap();
 }
@@ -77,18 +165,14 @@ fn empty_wrap_counter_hug_containers_converge_across_variants() {
     run_ops(
         &mut doc,
         &mut history,
-        &[EditOp::SetAutoLayout {
-            target: empty_h,
-            mode: "HORIZONTAL".into(),
-            spacing: Some(8.0),
-            counter_spacing: Some(6.0),
-            padding: Some([10.0, 12.0, 14.0, 16.0]),
-            primary_sizing: Some("FIXED".into()),
-            counter_sizing: Some("HUG".into()),
-            primary_align: None,
-            counter_align: None,
-            wrap: Some(true),
-        }],
+        &[wrap_al(
+            empty_h,
+            "HORIZONTAL",
+            ("FIXED", "HUG"),
+            8.0,
+            6.0,
+            [10.0, 12.0, 14.0, 16.0],
+        )],
     );
     assert_pair_near(
         size_of(&doc, empty_h),
@@ -104,8 +188,8 @@ fn empty_wrap_counter_hug_containers_converge_across_variants() {
         page,
         [240.0, 0.0, 180.0, 150.0],
     );
-    let mut seed_min = Txn::new("seed minSize on empty vertical wrap");
-    seed_min.set_field(
+    apply_field(
+        &mut doc,
         empty_v,
         "minSize",
         Val::Obj(Obj::from([(
@@ -116,22 +200,17 @@ fn empty_wrap_counter_hug_containers_converge_across_variants() {
             ])),
         )])),
     );
-    doc.apply_txn(&seed_min).unwrap();
     run_ops(
         &mut doc,
         &mut history,
-        &[EditOp::SetAutoLayout {
-            target: empty_v,
-            mode: "VERTICAL".into(),
-            spacing: Some(8.0),
-            counter_spacing: Some(8.0),
-            padding: Some([5.0, 10.0, 5.0, 10.0]),
-            primary_sizing: Some("FIXED".into()),
-            counter_sizing: Some("HUG".into()),
-            primary_align: None,
-            counter_align: None,
-            wrap: Some(true),
-        }],
+        &[wrap_al(
+            empty_v,
+            "VERTICAL",
+            ("FIXED", "HUG"),
+            8.0,
+            8.0,
+            [5.0, 10.0, 5.0, 10.0],
+        )],
     );
     assert_pair_near(
         size_of(&doc, empty_v),
@@ -139,7 +218,7 @@ fn empty_wrap_counter_hug_containers_converge_across_variants() {
         "empty vertical WRAP+HUG honors minSize.x",
     );
 
-    // 3. Zero-width empty HORIZONTAL WRAP+HUG container and `compute_auto_layout` direct call.
+    // 3. Zero-width empty HORIZONTAL WRAP+HUG with RESIZE_TO_FIT_WITH_IMPLICIT_SIZE.
     let zero_w = create_shape(
         &mut doc,
         &mut history,
@@ -164,12 +243,11 @@ fn empty_wrap_counter_hug_containers_converge_across_variants() {
         Vec::new(),
     );
     doc.apply_txn(&seed_zero).unwrap();
-    let updates = compute_auto_layout(&doc, Some(zero_w));
-    assert!(
-        updates
-            .iter()
-            .any(|u| u.id == zero_w && (u.height - 20.0).abs() < 1e-3),
-        "compute_auto_layout must not drop updates for empty zero-width WRAP+HUG: {updates:?}"
+    let mut probe = Txn::new("probe zero-width wrap");
+    assert_eq!(
+        try_append_auto_layout_patches(&doc, Some(zero_w), &mut probe).unwrap(),
+        1,
+        "try_append_auto_layout_patches must emit an update for empty zero-width WRAP+HUG"
     );
     apply_auto_layout_to_doc(&mut doc, Some(zero_w)).unwrap();
     assert_pair_near(size_of(&doc, zero_w), (0.0, 20.0), "zero-width empty wrap");
@@ -193,38 +271,9 @@ fn empty_wrap_counter_hug_containers_converge_across_variants() {
         &mut doc,
         &mut history,
         &[
-            EditOp::SetAutoLayout {
-                target: outer,
-                mode: "HORIZONTAL".into(),
-                spacing: Some(8.0),
-                counter_spacing: Some(8.0),
-                padding: Some([10.0, 10.0, 10.0, 10.0]),
-                primary_sizing: Some("FIXED".into()),
-                counter_sizing: Some("HUG".into()),
-                primary_align: None,
-                counter_align: None,
-                wrap: Some(true),
-            },
-            EditOp::SetAutoLayout {
-                target: inner,
-                mode: "HORIZONTAL".into(),
-                spacing: Some(4.0),
-                counter_spacing: Some(4.0),
-                padding: Some([6.0, 6.0, 6.0, 6.0]),
-                primary_sizing: Some("FIXED".into()),
-                counter_sizing: Some("HUG".into()),
-                primary_align: None,
-                counter_align: None,
-                wrap: Some(true),
-            },
-            EditOp::SetAutoLayoutChild {
-                target: inner,
-                primary_fill: Some(true),
-                counter_stretch: None,
-                positioning: None,
-                min_size: None,
-                max_size: None,
-            },
+            wrap_al(outer, "HORIZONTAL", ("FIXED", "HUG"), 8.0, 8.0, [10.0; 4]),
+            wrap_al(inner, "HORIZONTAL", ("FIXED", "HUG"), 4.0, 4.0, [6.0; 4]),
+            child_op(inner, Some(true), None, None, None),
         ],
     );
     assert_pair_near(
@@ -240,12 +289,11 @@ fn empty_wrap_counter_hug_containers_converge_across_variants() {
 }
 
 /// All-hidden children, all-`ABSOLUTE` children, and deleting the last flow child of a `WRAP` +
-/// counter-`HUG` container must all converge cleanly, propagate constraints to `ABSOLUTE`
-/// children, and undo cleanly.
+/// counter-`HUG` container must converge cleanly, propagate constraints to `ABSOLUTE` children,
+/// and undo cleanly.
 #[test]
 fn wrap_counter_hug_with_hidden_absolute_or_deleted_last_child_converges() {
     let (mut doc, page, mut history) = open_doc("stacks_wrap.fig");
-
     let wrap = create_shape(
         &mut doc,
         &mut history,
@@ -271,30 +319,10 @@ fn wrap_counter_hug_with_hidden_absolute_or_deleted_last_child_converges() {
         &mut doc,
         &mut history,
         &[
-            EditOp::SetAutoLayout {
-                target: wrap,
-                mode: "HORIZONTAL".into(),
-                spacing: Some(8.0),
-                counter_spacing: Some(8.0),
-                padding: Some([10.0, 10.0, 10.0, 10.0]),
-                primary_sizing: Some("FIXED".into()),
-                counter_sizing: Some("HUG".into()),
-                primary_align: None,
-                counter_align: None,
-                wrap: Some(true),
-            },
-            EditOp::SetAutoLayoutChild {
-                target: abs_badge,
-                primary_fill: None,
-                counter_stretch: None,
-                positioning: Some("ABSOLUTE".into()),
-                min_size: None,
-                max_size: None,
-            },
+            wrap_al(wrap, "HORIZONTAL", ("FIXED", "HUG"), 8.0, 8.0, [10.0; 4]),
+            child_op(abs_badge, None, None, Some("ABSOLUTE"), None),
         ],
     );
-    // Position `abs_badge` at the bottom of the solved height-70 wrap container (y = 50), then
-    // anchor it to MAX so collapsing `wrap` from 70 -> 20 shifts it by -50 to y = 0.
     run_ops(
         &mut doc,
         &mut history,
@@ -312,7 +340,6 @@ fn wrap_counter_hug_with_hidden_absolute_or_deleted_last_child_converges() {
             },
         ],
     );
-    // With `flow` (h=50) + top/bottom pad (20), wrap height is 70; badge sits at y=50 (bottom-aligned).
     assert_pair_near(size_of(&doc, wrap), (200.0, 70.0), "wrap with flow child");
     assert_pair_near(
         pos_of(&doc, abs_badge),
@@ -320,311 +347,144 @@ fn wrap_counter_hug_with_hidden_absolute_or_deleted_last_child_converges() {
         "badge before collapse",
     );
 
-    // 1. Hide the sole flow child -> remaining children are hidden + ABSOLUTE -> collapses to 20.
-    run_ops(
-        &mut doc,
-        &mut history,
-        &[EditOp::SetLayerProps {
-            target: flow,
-            visible: Some(false),
-            locked: None,
-            opacity: None,
-            blend_mode: None,
-            clip_content: None,
-        }],
-    );
-    assert_pair_near(
-        size_of(&doc, wrap),
-        (200.0, 20.0),
-        "all-hidden/absolute WRAP+HUG collapses to padding",
-    );
+    let set_vis = |visible: bool| EditOp::SetLayerProps {
+        target: flow,
+        visible: Some(visible),
+        locked: None,
+        opacity: None,
+        blend_mode: None,
+        clip_content: None,
+    };
+
+    // 1. Hide sole flow child -> collapses to padding (20) and shifts MAX badge to y=0; unhide restores.
+    run_ops(&mut doc, &mut history, &[set_vis(false)]);
+    assert_pair_near(size_of(&doc, wrap), (200.0, 20.0), "hidden WRAP+HUG");
     assert_pair_near(
         pos_of(&doc, abs_badge),
         (180.0, 0.0),
-        "MAX-constrained ABSOLUTE child tracks wrap height collapse",
+        "MAX-constrained ABSOLUTE child tracks wrap collapse",
     );
-
-    // Unhide restores height 70.
-    run_ops(
-        &mut doc,
-        &mut history,
-        &[EditOp::SetLayerProps {
-            target: flow,
-            visible: Some(true),
-            locked: None,
-            opacity: None,
-            blend_mode: None,
-            clip_content: None,
-        }],
-    );
+    run_ops(&mut doc, &mut history, &[set_vis(true)]);
     assert_pair_near(size_of(&doc, wrap), (200.0, 70.0), "wrap after unhide");
 
-    // 2. Switch sole flow child to ABSOLUTE -> all children are ABSOLUTE -> collapses to 20.
+    // 2. Switch sole flow child to ABSOLUTE -> collapses to 20; undo restores 70.
     run_ops(
         &mut doc,
         &mut history,
-        &[EditOp::SetAutoLayoutChild {
-            target: flow,
-            primary_fill: None,
-            counter_stretch: None,
-            positioning: Some("ABSOLUTE".into()),
-            min_size: None,
-            max_size: None,
-        }],
+        &[child_op(flow, None, None, Some("ABSOLUTE"), None)],
     );
-    assert_pair_near(
-        size_of(&doc, wrap),
-        (200.0, 20.0),
-        "all-ABSOLUTE WRAP+HUG collapses to padding",
-    );
-
-    // Undo back to flow positioning, then delete the last flow child.
+    assert_pair_near(size_of(&doc, wrap), (200.0, 20.0), "all-ABSOLUTE WRAP+HUG");
     history.undo(&mut doc).unwrap();
     assert_pair_near(size_of(&doc, wrap), (200.0, 70.0), "wrap after undo");
 
-    // 3. Delete the sole flow child -> succeeds and collapses height to 20.
+    // 3. Delete sole flow child -> collapses to 20; undo restores child and height 70.
     run_ops(
         &mut doc,
         &mut history,
         &[EditOp::DeleteNode { target: flow }],
     );
     assert!(doc.node(flow).is_none());
-    assert_pair_near(
-        size_of(&doc, wrap),
-        (200.0, 20.0),
-        "deleting last flow child of WRAP+HUG succeeds and collapses height",
-    );
+    assert_pair_near(size_of(&doc, wrap), (200.0, 20.0), "deleted-last WRAP+HUG");
     history.undo(&mut doc).unwrap();
     assert!(doc.node(flow).is_some());
     assert_pair_near(size_of(&doc, wrap), (200.0, 70.0), "undo restores child");
 }
 
-/// `EditOp::Move` and `EditOp::Rotate` on a `FIXED`-size explicit `GRID` frame (on a `CANVAS`,
-/// inside an `ABSOLUTE` wrapper, or directly as an `ABSOLUTE` child of an outer stack) must
-/// succeed and preserve the explicit grid's internal cell positions, while moving/rotating a child
-/// INSIDE the explicit grid still rejects atomically.
+/// Moving, rotating, or renaming inside an explicit `GRID` (with explicit tracks, sizing, and
+/// cell anchors) succeeds while preserving interior cell positions, whereas layout edits inside
+/// the grid or direct `apply_auto_layout_to_doc` reject atomically.
 #[test]
-fn moving_and_rotating_explicit_grid_frame_succeeds_while_interior_rejects() {
+fn explicit_grid_frame_allows_move_rotate_and_cell_rename_while_rejecting_interior_layout_edits() {
     let (mut doc, page, mut history) = open_doc("stacks_wrap.fig");
-
-    // Case A: explicit GRID frame directly on CANVAS.
-    let canvas_grid = create_shape(
+    let grid = create_shape(
         &mut doc,
         &mut history,
         "FRAME",
         page,
         [10.0, 20.0, 300.0, 120.0],
     );
-    let canvas_cell = create_shape(
+    let cell = create_shape(
         &mut doc,
         &mut history,
         "RECTANGLE",
-        canvas_grid,
+        grid,
         [140.0, 0.0, 80.0, 40.0],
     );
-    seed_fixed_explicit_grid(
-        &mut doc,
-        canvas_grid,
-        canvas_cell,
-        Guid(991, 1),
-        Guid(991, 2),
-    );
+    seed_fixed_explicit_grid(&mut doc, grid, cell, Guid(991, 1), Guid(991, 2), true);
 
     run_ops(
         &mut doc,
         &mut history,
         &[EditOp::Move {
-            target: canvas_grid,
+            target: grid,
             x: 80.0,
             y: 95.0,
             relative: false,
         }],
     );
+    assert_pair_near(pos_of(&doc, grid), (80.0, 95.0), "explicit grid moved");
     assert_pair_near(
-        pos_of(&doc, canvas_grid),
-        (80.0, 95.0),
-        "canvas explicit grid moved",
-    );
-    assert_pair_near(
-        pos_of(&doc, canvas_cell),
+        pos_of(&doc, cell),
         (140.0, 0.0),
-        "canvas explicit grid interior preserved on Move",
+        "explicit grid interior preserved on Move",
     );
 
     run_ops(
         &mut doc,
         &mut history,
         &[EditOp::Rotate {
-            target: canvas_grid,
+            target: grid,
             degrees: 30.0,
         }],
     );
-    assert!(
-        (rotation_deg_of(&doc, canvas_grid) - 30.0).abs() < 1e-2,
-        "canvas explicit grid rotated, got {}",
-        rotation_deg_of(&doc, canvas_grid)
-    );
+    assert!((rotation_deg_of(&doc, grid) - 30.0).abs() < 1e-2);
     assert_pair_near(
-        pos_of(&doc, canvas_cell),
+        pos_of(&doc, cell),
         (140.0, 0.0),
-        "canvas explicit grid interior preserved on Rotate",
+        "explicit grid interior preserved on Rotate",
     );
 
-    // Moving or rotating a child INSIDE the explicit grid must still reject atomically.
-    assert_atomic_err(
-        &mut doc,
-        &mut history,
-        &[EditOp::Move {
-            target: canvas_cell,
+    // Interior Move, Rotate, Resize, and direct Auto-Layout solve must all fail closed.
+    for bad in [
+        EditOp::Move {
+            target: cell,
             x: 10.0,
             y: 10.0,
             relative: false,
-        }],
-        "GRID",
-    );
-    assert_atomic_err(
-        &mut doc,
-        &mut history,
-        &[EditOp::Rotate {
-            target: canvas_cell,
+        },
+        EditOp::Rotate {
+            target: cell,
             degrees: 15.0,
-        }],
-        "GRID",
-    );
+        },
+        EditOp::Resize {
+            target: cell,
+            width: 90.0,
+            height: 40.0,
+        },
+    ] {
+        assert_atomic_err(&mut doc, &mut history, &[bad], "GRID");
+    }
+    assert_eq!(pos_of(&doc, cell), (140.0, 0.0));
+    assert_eq!(size_of(&doc, cell), (80.0, 40.0));
 
-    // Case B: explicit GRID frame inside an ABSOLUTE wrapper under an outer Auto-Layout stack.
-    let shell = create_shape(
-        &mut doc,
-        &mut history,
-        "FRAME",
-        page,
-        [0.0, 300.0, 400.0, 300.0],
-    );
-    run_ops(
-        &mut doc,
-        &mut history,
-        &[EditOp::SetAutoLayout {
-            target: shell,
-            mode: "VERTICAL".into(),
-            spacing: Some(10.0),
-            counter_spacing: None,
-            padding: Some([12.0, 12.0, 12.0, 12.0]),
-            primary_sizing: Some("FIXED".into()),
-            counter_sizing: Some("FIXED".into()),
-            primary_align: None,
-            counter_align: None,
-            wrap: None,
-        }],
-    );
-    let flow_child = create_shape(
-        &mut doc,
-        &mut history,
-        "RECTANGLE",
-        shell,
-        [0.0, 0.0, 100.0, 40.0],
-    );
-    let abs_wrap = create_shape(
-        &mut doc,
-        &mut history,
-        "FRAME",
-        shell,
-        [150.0, 10.0, 220.0, 160.0],
-    );
-    let nested_grid = create_shape(
-        &mut doc,
-        &mut history,
-        "FRAME",
-        abs_wrap,
-        [10.0, 10.0, 180.0, 100.0],
-    );
-    let nested_cell = create_shape(
-        &mut doc,
-        &mut history,
-        "RECTANGLE",
-        nested_grid,
-        [95.0, 0.0, 60.0, 30.0],
-    );
-    run_ops(
-        &mut doc,
-        &mut history,
-        &[EditOp::SetAutoLayoutChild {
-            target: abs_wrap,
-            primary_fill: None,
-            counter_stretch: None,
-            positioning: Some("ABSOLUTE".into()),
-            min_size: None,
-            max_size: None,
-        }],
-    );
-    seed_fixed_explicit_grid(
-        &mut doc,
-        nested_grid,
-        nested_cell,
-        Guid(992, 1),
-        Guid(992, 2),
-    );
+    assert!(apply_auto_layout_to_doc(&mut doc, Some(grid)).is_err());
+    assert_eq!(pos_of(&doc, cell), (140.0, 0.0));
 
+    // Non-layout edits (Rename) on an anchored interior cell still succeed cleanly.
     run_ops(
         &mut doc,
         &mut history,
-        &[EditOp::Move {
-            target: nested_grid,
-            x: 25.0,
-            y: 35.0,
-            relative: false,
+        &[EditOp::Rename {
+            target: cell,
+            name: "AnchoredCell".into(),
         }],
     );
-    assert_pair_near(
-        pos_of(&doc, nested_grid),
-        (25.0, 35.0),
-        "explicit grid inside ABSOLUTE wrapper moved",
-    );
-    assert_pair_near(
-        pos_of(&doc, nested_cell),
-        (95.0, 0.0),
-        "nested explicit grid interior preserved on Move",
-    );
-
-    run_ops(
-        &mut doc,
-        &mut history,
-        &[EditOp::Rotate {
-            target: nested_grid,
-            degrees: 45.0,
-        }],
-    );
-    assert!(
-        (rotation_deg_of(&doc, nested_grid) - 45.0).abs() < 1e-2,
-        "explicit grid inside ABSOLUTE wrapper rotated, got {}",
-        rotation_deg_of(&doc, nested_grid)
-    );
-    assert_pair_near(
-        pos_of(&doc, nested_cell),
-        (95.0, 0.0),
-        "nested explicit grid interior preserved on Rotate",
-    );
-
-    // Moving or rotating a normal flow child under `shell` still re-solves `shell` (snapping it).
-    let expected_flow_pos = pos_of(&doc, flow_child);
-    run_ops(
-        &mut doc,
-        &mut history,
-        &[EditOp::Move {
-            target: flow_child,
-            x: 250.0,
-            y: 250.0,
-            relative: false,
-        }],
-    );
-    assert_pair_near(
-        pos_of(&doc, flow_child),
-        expected_flow_pos,
-        "moving flow child still re-solves Auto-Layout parent",
-    );
+    assert_eq!(doc.node(cell).unwrap().name, "AnchoredCell");
+    assert_eq!(pos_of(&doc, cell), (140.0, 0.0));
 }
 
-/// Comment 4735444171: mutually dependent nested WRAP frames that still change allocations on
-/// the final pass must be rejected atomically instead of committing inconsistent geometry.
+/// Mutually dependent nested WRAP frames that still oscillate on the final pass must reject
+/// atomically instead of committing inconsistent geometry.
 #[test]
 fn autolayout_rejects_nonconvergent_nested_wrap_solve() {
     let (mut doc, page, mut history) = open_doc("structure.fig");
@@ -642,21 +502,21 @@ fn autolayout_rejects_nonconvergent_nested_wrap_solve() {
         outer,
         [0.0, 0.0, 50.0, 100.0],
     );
-    let _a = create_shape(
+    create_shape(
         &mut doc,
         &mut history,
         "RECTANGLE",
         inner,
         [0.0, 0.0, 50.0, 50.0],
     );
-    let _b = create_shape(
+    create_shape(
         &mut doc,
         &mut history,
         "RECTANGLE",
         inner,
         [0.0, 0.0, 50.0, 50.0],
     );
-    let _sib = create_shape(
+    create_shape(
         &mut doc,
         &mut history,
         "RECTANGLE",
@@ -664,55 +524,22 @@ fn autolayout_rejects_nonconvergent_nested_wrap_solve() {
         [0.0, 0.0, 50.0, 50.0],
     );
 
-    // Inner is VERTICAL WRAP (FIXED height, HUG width) with two 50x50 children, stretched inside
-    // outer HORIZONTAL WRAP (FIXED width=100, HUG height) next to a 50x50 sibling:
-    // - at inner height=50, inner wraps into 2 cols (width=100) -> outer wraps inner onto its own
-    //   line where only STRETCH exists -> line height=100 -> inner gets stretched to height=100;
-    // - at inner height=100, inner fits in 1 col (width=50) -> fits next to 50x50 sibling on 1
-    //   line -> line height=50 (non-stretch sibling) -> inner gets stretched back to height=50!
+    // Inner VERTICAL WRAP (FIXED height, HUG width) stretched inside outer HORIZONTAL WRAP
+    // oscillates between 2 columns (height=50 -> stretched to 100) and 1 column (height=100 -> 50).
     assert_atomic_err(
         &mut doc,
         &mut history,
         &[
-            EditOp::SetAutoLayout {
-                target: inner,
-                mode: "VERTICAL".into(),
-                spacing: Some(0.0),
-                counter_spacing: Some(0.0),
-                padding: Some([0.0, 0.0, 0.0, 0.0]),
-                primary_sizing: Some("FIXED".into()),
-                counter_sizing: Some("HUG".into()),
-                primary_align: Some("MIN".into()),
-                counter_align: Some("MIN".into()),
-                wrap: Some(true),
-            },
-            EditOp::SetAutoLayoutChild {
-                target: inner,
-                primary_fill: Some(false),
-                counter_stretch: Some(true),
-                positioning: None,
-                min_size: None,
-                max_size: None,
-            },
-            EditOp::SetAutoLayout {
-                target: outer,
-                mode: "HORIZONTAL".into(),
-                spacing: Some(0.0),
-                counter_spacing: Some(0.0),
-                padding: Some([0.0, 0.0, 0.0, 0.0]),
-                primary_sizing: Some("FIXED".into()),
-                counter_sizing: Some("HUG".into()),
-                primary_align: Some("MIN".into()),
-                counter_align: Some("MIN".into()),
-                wrap: Some(true),
-            },
+            wrap_al(inner, "VERTICAL", ("FIXED", "HUG"), 0.0, 0.0, [0.0; 4]),
+            child_op(inner, Some(false), Some(true), None, None),
+            wrap_al(outer, "HORIZONTAL", ("FIXED", "HUG"), 0.0, 0.0, [0.0; 4]),
         ],
         "did not converge",
     );
 }
 
-/// Comment 4735444197: explicit `FIXED` on `stackPrimarySizing` / `stackCounterSizing` must take
-/// precedence over legacy `stackWidth` / `stackHeight` HUG fields.
+/// Explicit `FIXED` on `stackPrimarySizing`/`stackCounterSizing` overrides still-present legacy
+/// `stackWidth`/`stackHeight` HUG fields.
 #[test]
 fn autolayout_explicit_fixed_overrides_legacy_hug_fields() {
     let (mut doc, page, mut history) = open_doc("structure.fig");
@@ -723,7 +550,7 @@ fn autolayout_explicit_fixed_overrides_legacy_hug_fields() {
         page,
         [0.0, 0.0, 200.0, 100.0],
     );
-    let _child = create_shape(
+    create_shape(
         &mut doc,
         &mut history,
         "RECTANGLE",
@@ -731,18 +558,20 @@ fn autolayout_explicit_fixed_overrides_legacy_hug_fields() {
         [0.0, 0.0, 40.0, 30.0],
     );
 
-    // Seed legacy HUG fields without modern sizing fields; solving with modern fields absent must
-    // still honor the legacy HUG fields.
     let mut seed = Txn::new("seed legacy stackWidth/stackHeight");
-    seed.set_field(frame, "stackMode", Val::Enum(intern("HORIZONTAL")));
-    seed.set_field(frame, "stackWidth", Val::Enum(intern("RESIZE_TO_FIT")));
-    seed.set_field(frame, "stackHeight", Val::Enum(intern("RESIZE_TO_FIT")));
+    seed.modify(
+        frame,
+        Obj::from([
+            ("stackMode", Val::Enum(intern("HORIZONTAL"))),
+            ("stackWidth", Val::Enum(intern("RESIZE_TO_FIT"))),
+            ("stackHeight", Val::Enum(intern("RESIZE_TO_FIT"))),
+        ]),
+        Vec::new(),
+    );
     doc.apply_txn(&seed).unwrap();
-    figstudio_fig::edit::autolayout::apply_auto_layout_to_doc(&mut doc, Some(frame)).unwrap();
+    apply_auto_layout_to_doc(&mut doc, Some(frame)).unwrap();
     assert_eq!(size_of(&doc, frame), (40.0, 30.0));
 
-    // Resize back to 200x100 and set explicit FIXED on both axes: modern FIXED takes precedence
-    // over the still-present legacy HUG fields.
     run_ops(
         &mut doc,
         &mut history,
@@ -752,136 +581,68 @@ fn autolayout_explicit_fixed_overrides_legacy_hug_fields() {
                 width: 200.0,
                 height: 100.0,
             },
-            EditOp::SetAutoLayout {
-                target: frame,
-                mode: "HORIZONTAL".into(),
-                spacing: Some(0.0),
-                counter_spacing: None,
-                padding: Some([0.0, 0.0, 0.0, 0.0]),
-                primary_sizing: Some("FIXED".into()),
-                counter_sizing: Some("FIXED".into()),
-                primary_align: Some("MIN".into()),
-                counter_align: Some("MIN".into()),
-                wrap: None,
-            },
+            al_op(
+                frame,
+                "HORIZONTAL",
+                ("FIXED", "FIXED"),
+                0.0,
+                None,
+                [0.0; 4],
+                None,
+            ),
         ],
     );
     assert_eq!(size_of(&doc, frame), (200.0, 100.0));
 }
 
-/// Comment 4735444199: a horizontal HUG/HUG WRAP frame whose primary extent is clamped by
-/// `maxSize` must wrap and remeasure its HUG counter extent at the clamped primary extent.
+/// A HUG/HUG WRAP frame whose primary extent is clamped by `maxSize` must wrap and remeasure its
+/// HUG counter extent at the clamped primary extent (both horizontal and vertical).
 #[test]
 fn autolayout_wrapped_hug_remeasures_counter_after_primary_clamp() {
     let (mut doc, page, mut history) = open_doc("structure.fig");
-    let frame = create_shape(
-        &mut doc,
-        &mut history,
-        "FRAME",
-        page,
-        [0.0, 0.0, 200.0, 200.0],
-    );
-    let c1 = create_shape(
-        &mut doc,
-        &mut history,
-        "RECTANGLE",
-        frame,
-        [0.0, 0.0, 60.0, 20.0],
-    );
-    let c2 = create_shape(
-        &mut doc,
-        &mut history,
-        "RECTANGLE",
-        frame,
-        [0.0, 0.0, 60.0, 20.0],
-    );
-
-    run_ops(
-        &mut doc,
-        &mut history,
-        &[
-            EditOp::SetAutoLayoutChild {
-                target: frame,
-                primary_fill: None,
-                counter_stretch: None,
-                positioning: None,
-                min_size: None,
-                max_size: Some([80.0, 1000.0]),
-            },
-            EditOp::SetAutoLayout {
-                target: frame,
-                mode: "HORIZONTAL".into(),
-                spacing: Some(0.0),
-                counter_spacing: Some(0.0),
-                padding: Some([0.0, 0.0, 0.0, 0.0]),
-                primary_sizing: Some("HUG".into()),
-                counter_sizing: Some("HUG".into()),
-                primary_align: Some("MIN".into()),
-                counter_align: Some("MIN".into()),
-                wrap: Some(true),
-            },
-        ],
-    );
-
-    assert_eq!(size_of(&doc, frame), (80.0, 40.0));
-    assert_eq!(pos_of(&doc, c1), (0.0, 0.0));
-    assert_eq!(pos_of(&doc, c2), (0.0, 20.0));
-
-    // Mirror case: vertical HUG/HUG WRAP clamped by maxSize.y wraps into two columns.
-    let vframe = create_shape(
-        &mut doc,
-        &mut history,
-        "FRAME",
-        page,
-        [200.0, 0.0, 200.0, 200.0],
-    );
-    let v1 = create_shape(
-        &mut doc,
-        &mut history,
-        "RECTANGLE",
-        vframe,
-        [0.0, 0.0, 20.0, 60.0],
-    );
-    let v2 = create_shape(
-        &mut doc,
-        &mut history,
-        "RECTANGLE",
-        vframe,
-        [0.0, 0.0, 20.0, 60.0],
-    );
-    run_ops(
-        &mut doc,
-        &mut history,
-        &[
-            EditOp::SetAutoLayoutChild {
-                target: vframe,
-                primary_fill: None,
-                counter_stretch: None,
-                positioning: None,
-                min_size: None,
-                max_size: Some([1000.0, 80.0]),
-            },
-            EditOp::SetAutoLayout {
-                target: vframe,
-                mode: "VERTICAL".into(),
-                spacing: Some(0.0),
-                counter_spacing: Some(0.0),
-                padding: Some([0.0, 0.0, 0.0, 0.0]),
-                primary_sizing: Some("HUG".into()),
-                counter_sizing: Some("HUG".into()),
-                primary_align: Some("MIN".into()),
-                counter_align: Some("MIN".into()),
-                wrap: Some(true),
-            },
-        ],
-    );
-    assert_eq!(size_of(&doc, vframe), (40.0, 80.0));
-    assert_eq!(pos_of(&doc, v1), (0.0, 0.0));
-    assert_eq!(pos_of(&doc, v2), (20.0, 0.0));
+    for (mode, origin_x, child_sz, max_sz, expected_frame, expected_c2_pos) in [
+        (
+            "HORIZONTAL",
+            0.0,
+            [0.0, 0.0, 60.0, 20.0],
+            [80.0, 1000.0],
+            (80.0, 40.0),
+            (0.0, 20.0),
+        ),
+        (
+            "VERTICAL",
+            200.0,
+            [0.0, 0.0, 20.0, 60.0],
+            [1000.0, 80.0],
+            (40.0, 80.0),
+            (20.0, 0.0),
+        ),
+    ] {
+        let frame = create_shape(
+            &mut doc,
+            &mut history,
+            "FRAME",
+            page,
+            [origin_x, 0.0, 200.0, 200.0],
+        );
+        let c1 = create_shape(&mut doc, &mut history, "RECTANGLE", frame, child_sz);
+        let c2 = create_shape(&mut doc, &mut history, "RECTANGLE", frame, child_sz);
+        run_ops(
+            &mut doc,
+            &mut history,
+            &[
+                child_op(frame, None, None, None, Some(max_sz)),
+                wrap_al(frame, mode, ("HUG", "HUG"), 0.0, 0.0, [0.0; 4]),
+            ],
+        );
+        assert_eq!(size_of(&doc, frame), expected_frame);
+        assert_eq!(pos_of(&doc, c1), (0.0, 0.0));
+        assert_eq!(pos_of(&doc, c2), expected_c2_pos);
+    }
 }
 
-/// Comment 4735444202: a WRAP container whose padding consumes all primary width (`avail_p == 0`)
-/// must keep wrapping children onto separate lines instead of collapsing them onto one line.
+/// A WRAP container whose padding consumes all primary width (`avail_p == 0`) keeps wrapping
+/// children onto separate lines.
 #[test]
 fn autolayout_wrap_keeps_splitting_when_padding_consumes_width() {
     let (mut doc, page, mut history) = open_doc("structure.fig");
@@ -910,24 +671,20 @@ fn autolayout_wrap_keeps_splitting_when_padding_consumes_width() {
     run_ops(
         &mut doc,
         &mut history,
-        &[EditOp::SetAutoLayout {
-            target: frame,
-            mode: "HORIZONTAL".into(),
-            spacing: Some(0.0),
-            counter_spacing: Some(0.0),
-            padding: Some([0.0, 20.0, 0.0, 20.0]),
-            primary_sizing: Some("FIXED".into()),
-            counter_sizing: Some("HUG".into()),
-            primary_align: Some("MIN".into()),
-            counter_align: Some("MIN".into()),
-            wrap: Some(true),
-        }],
+        &[wrap_al(
+            frame,
+            "HORIZONTAL",
+            ("FIXED", "HUG"),
+            0.0,
+            0.0,
+            [0.0, 20.0, 0.0, 20.0],
+        )],
     );
     assert_eq!(size_of(&doc, frame), (41.0, 40.0));
     assert_eq!(pos_of(&doc, c1), (20.0, 0.0));
     assert_eq!(pos_of(&doc, c2), (20.0, 20.0));
 
-    // Shrinking width from 41 to 40 leaves avail_p == 0; height must stay 40 and c2 stays on line 2.
+    // Shrinking width from 41 to 40 leaves avail_p == 0; c2 stays on line 2.
     run_ops(
         &mut doc,
         &mut history,
@@ -942,13 +699,11 @@ fn autolayout_wrap_keeps_splitting_when_padding_consumes_width() {
     assert_eq!(pos_of(&doc, c2), (20.0, 20.0));
 }
 
-/// Comment 4735444208: deleting the last child of a HUG/HUG GRID collapses it to padding so the
-/// parent stack reclaims the freed space.
+/// Deleting the last child of a HUG/HUG GRID collapses it to padding so its parent stack reclaims
+/// the freed space.
 #[test]
 fn autolayout_empty_hug_grid_releases_space_in_parent() {
-    let mut doc = Document::open(fixture("stacks_wrap.fig")).unwrap();
-    let page = doc.pages[0];
-    let mut history = History::new(32);
+    let (mut doc, page, mut history) = open_doc("stacks_wrap.fig");
     let parent = create_shape(
         &mut doc,
         &mut history,
@@ -982,30 +737,16 @@ fn autolayout_empty_hug_grid_releases_space_in_parent() {
         &mut doc,
         &mut history,
         &[
-            EditOp::SetAutoLayout {
-                target: grid,
-                mode: "GRID".into(),
-                spacing: Some(0.0),
-                counter_spacing: None,
-                padding: Some([5.0, 5.0, 5.0, 5.0]),
-                primary_sizing: Some("HUG".into()),
-                counter_sizing: Some("HUG".into()),
-                primary_align: None,
-                counter_align: None,
-                wrap: None,
-            },
-            EditOp::SetAutoLayout {
-                target: parent,
-                mode: "HORIZONTAL".into(),
-                spacing: Some(0.0),
-                counter_spacing: None,
-                padding: Some([0.0, 0.0, 0.0, 0.0]),
-                primary_sizing: Some("HUG".into()),
-                counter_sizing: Some("HUG".into()),
-                primary_align: Some("MIN".into()),
-                counter_align: Some("MIN".into()),
-                wrap: None,
-            },
+            al_op(grid, "GRID", ("HUG", "HUG"), 0.0, None, [5.0; 4], None),
+            al_op(
+                parent,
+                "HORIZONTAL",
+                ("HUG", "HUG"),
+                0.0,
+                None,
+                [0.0; 4],
+                None,
+            ),
         ],
     );
     assert_eq!(size_of(&doc, grid), (70.0, 50.0));
@@ -1021,146 +762,11 @@ fn autolayout_empty_hug_grid_releases_space_in_parent() {
     assert_eq!(size_of(&doc, parent), (30.0, 20.0));
 }
 
-/// Comment 4749259896: editing a child inside a GRID frame that carries explicit grid anchors or
-/// track definitions/sizing must not silently reposition the child into layer-order column 1.
-#[test]
-fn autolayout_grid_with_explicit_anchors_or_tracks_rejects_atomically() {
-    let (mut doc, page, mut history) = open_doc("stacks_wrap.fig");
-    let grid = create_shape(
-        &mut doc,
-        &mut history,
-        "FRAME",
-        page,
-        [0.0, 0.0, 300.0, 120.0],
-    );
-    let cell = create_shape(
-        &mut doc,
-        &mut history,
-        "RECTANGLE",
-        grid,
-        [140.0, 0.0, 80.0, 40.0],
-    );
-
-    let col1 = Guid(920, 1);
-    let col2 = Guid(920, 2);
-    let mut seed = Txn::new("seed explicit grid tracks and child anchor");
-    seed.set_field(grid, "stackMode", Val::Enum(intern("GRID")));
-    seed.set_field(grid, "gridColumnGap", Val::Float(20.0));
-    seed.set_field(
-        grid,
-        "gridColumns",
-        Val::Obj(Obj::from([(
-            "entries",
-            Val::Arr(vec![
-                Val::Obj(Obj::from([
-                    ("id", col1.to_val()),
-                    ("position", Val::Str("!".into())),
-                ])),
-                Val::Obj(Obj::from([
-                    ("id", col2.to_val()),
-                    ("position", Val::Str("\"".into())),
-                ])),
-            ]),
-        )])),
-    );
-    seed.set_field(
-        grid,
-        "gridColumnsSizing",
-        Val::Obj(Obj::from([(
-            "entries",
-            Val::Arr(vec![
-                Val::Obj(Obj::from([
-                    ("id", col1.to_val()),
-                    (
-                        "trackSize",
-                        Val::Obj(Obj::from([
-                            (
-                                "minSizing",
-                                Val::Obj(Obj::from([
-                                    ("type", Val::Enum(intern("FIXED"))),
-                                    ("value", Val::Float(120.0)),
-                                ])),
-                            ),
-                            (
-                                "maxSizing",
-                                Val::Obj(Obj::from([
-                                    ("type", Val::Enum(intern("FIXED"))),
-                                    ("value", Val::Float(120.0)),
-                                ])),
-                            ),
-                        ])),
-                    ),
-                ])),
-                Val::Obj(Obj::from([
-                    ("id", col2.to_val()),
-                    (
-                        "trackSize",
-                        Val::Obj(Obj::from([
-                            (
-                                "minSizing",
-                                Val::Obj(Obj::from([
-                                    ("type", Val::Enum(intern("FLEX"))),
-                                    ("value", Val::Float(1.0)),
-                                ])),
-                            ),
-                            (
-                                "maxSizing",
-                                Val::Obj(Obj::from([
-                                    ("type", Val::Enum(intern("FLEX"))),
-                                    ("value", Val::Float(1.0)),
-                                ])),
-                            ),
-                        ])),
-                    ),
-                ])),
-            ]),
-        )])),
-    );
-    seed.set_field(cell, "gridColumnAnchor", col2.to_val());
-    doc.apply_txn(&seed).unwrap();
-
-    // Resizing `cell` schedules its GRID parent for layout; it must fail atomically rather than
-    // moving `cell` from column 2 (x=140) to column 1 (x=0).
-    assert_atomic_err(
-        &mut doc,
-        &mut history,
-        &[EditOp::Resize {
-            target: cell,
-            width: 90.0,
-            height: 40.0,
-        }],
-        "GRID",
-    );
-    assert_eq!(pos_of(&doc, cell), (140.0, 0.0));
-    assert_eq!(size_of(&doc, cell), (80.0, 40.0));
-
-    // Direct apply_auto_layout_to_doc must reject the same grid too.
-    assert!(apply_auto_layout_to_doc(&mut doc, Some(grid)).is_err());
-    assert_eq!(pos_of(&doc, cell), (140.0, 0.0));
-
-    // Non-layout edits (like Rename) inside that explicit grid still succeed.
-    run_ops(
-        &mut doc,
-        &mut history,
-        &[EditOp::Rename {
-            target: cell,
-            name: "AnchoredCell".into(),
-        }],
-    );
-    assert_eq!(doc.node(cell).unwrap().name, "AnchoredCell");
-    assert_eq!(pos_of(&doc, cell), (140.0, 0.0));
-}
-
-/// F10: a `WRAP` + `HUG` container whose allocated width shifts by `<= 1e-3` across a row-split
+/// A `WRAP` + `HUG` container whose allocated width shifts by `<= 1e-3` across a row-split
 /// boundary must converge on the same row partition for both HUG measurement and child placement.
 #[test]
 fn autolayout_wrap_hug_converges_on_same_row_partition_across_sub_epsilon_width_shift() {
     let (mut doc, page, mut history) = open_doc("stacks_wrap.fig");
-
-    // Outer HORIZONTAL FIXED frame of width 199.9994 (no padding) with one FILL wrapped child
-    // whose initial width is 200.0 (difference 0.0006 <= 1e-3). Two 100.00025-wide items sum to
-    // 200.0005, which fits on 1 row at width 200.0 (200.0005 <= 200.001) but splits into 2 rows
-    // at allocated width 199.9994 (200.0005 > 200.0004).
     let outer = create_shape(
         &mut doc,
         &mut history,
@@ -1222,22 +828,18 @@ fn autolayout_wrap_hug_converges_on_same_row_partition_across_sub_epsilon_width_
     let (_, y1) = pos_of(&doc, item1);
     let (_, y2) = pos_of(&doc, item2);
     let (_, wrap_h) = size_of(&doc, wrap_box);
-    assert!(
-        y2 > y1 + 30.0,
-        "expected item2 to wrap onto row 2 (y1={y1}, y2={y2})"
-    );
+    assert!(y2 > y1 + 30.0, "expected item2 on row 2 (y1={y1}, y2={y2})");
     assert!(
         (wrap_h - 90.0).abs() < 1e-2,
-        "wrapped HUG height must match 2 rows (40 + 10 + 40 = 90), got {wrap_h}"
+        "wrapped HUG height must match 2 rows (90), got {wrap_h}"
     );
 }
 
-/// F11: `SetAutoLayout` in `GRID` mode must write `gridColumnGap` and `gridRowGap` so the grid
-/// solver applies visible spacing.
+/// `SetAutoLayout` in `GRID` mode writes `gridColumnGap` and `gridRowGap` so the grid solver
+/// applies visible spacing.
 #[test]
 fn set_auto_layout_grid_mode_applies_column_and_row_gaps() {
     let (mut doc, page, mut history) = open_doc("stacks_wrap.fig");
-
     let grid = create_shape(
         &mut doc,
         &mut history,
@@ -1245,66 +847,44 @@ fn set_auto_layout_grid_mode_applies_column_and_row_gaps() {
         page,
         [0.0, 0.0, 200.0, 200.0],
     );
-    let c0 = create_shape(
-        &mut doc,
-        &mut history,
-        "RECTANGLE",
-        grid,
-        [0.0, 0.0, 40.0, 30.0],
-    );
-    let c1 = create_shape(
-        &mut doc,
-        &mut history,
-        "RECTANGLE",
-        grid,
-        [0.0, 0.0, 40.0, 30.0],
-    );
-    let c2 = create_shape(
-        &mut doc,
-        &mut history,
-        "RECTANGLE",
-        grid,
-        [0.0, 0.0, 40.0, 30.0],
-    );
-    let c3 = create_shape(
-        &mut doc,
-        &mut history,
-        "RECTANGLE",
-        grid,
-        [0.0, 0.0, 40.0, 30.0],
-    );
+    let cells: Vec<Guid> = (0..4)
+        .map(|_| {
+            create_shape(
+                &mut doc,
+                &mut history,
+                "RECTANGLE",
+                grid,
+                [0.0, 0.0, 40.0, 30.0],
+            )
+        })
+        .collect();
 
     run_ops(
         &mut doc,
         &mut history,
-        &[EditOp::SetAutoLayout {
-            target: grid,
-            mode: "GRID".into(),
-            spacing: Some(16.0),
-            counter_spacing: Some(12.0),
-            padding: Some([0.0, 0.0, 0.0, 0.0]),
-            primary_sizing: Some("HUG".into()),
-            counter_sizing: Some("HUG".into()),
-            primary_align: None,
-            counter_align: None,
-            wrap: None,
-        }],
+        &[al_op(
+            grid,
+            "GRID",
+            ("HUG", "HUG"),
+            16.0,
+            Some(12.0),
+            [0.0; 4],
+            None,
+        )],
     );
-
-    assert_eq!(pos_of(&doc, c0), (0.0, 0.0));
-    assert_eq!(pos_of(&doc, c1), (56.0, 0.0));
-    assert_eq!(pos_of(&doc, c2), (0.0, 42.0));
-    assert_eq!(pos_of(&doc, c3), (56.0, 42.0));
+    assert_eq!(pos_of(&doc, cells[0]), (0.0, 0.0));
+    assert_eq!(pos_of(&doc, cells[1]), (56.0, 0.0));
+    assert_eq!(pos_of(&doc, cells[2]), (0.0, 42.0));
+    assert_eq!(pos_of(&doc, cells[3]), (56.0, 42.0));
     assert_eq!(size_of(&doc, grid), (96.0, 72.0));
 }
 
-/// F13: an untouched `FIXED`-size explicit `GRID` (whether a flow sibling or under an `ABSOLUTE`
-/// sibling) must not block normal sibling edits under a shared Auto-Layout ancestor, while edits
-/// that touch the grid's interior or resize the grid still reject atomically.
+/// An untouched `FIXED`-size explicit `GRID` (as a flow sibling or under an `ABSOLUTE` wrapper)
+/// must not block unrelated sibling layout edits or `Move`/`Rotate` on the wrapped grid, while
+/// stretching the explicit grid on parent resize still rejects atomically.
 #[test]
 fn explicit_grid_sibling_does_not_block_unrelated_layout_edits() {
     let (mut doc, page, mut history) = open_doc("stacks_wrap.fig");
-
     let shell = create_shape(
         &mut doc,
         &mut history,
@@ -1315,18 +895,15 @@ fn explicit_grid_sibling_does_not_block_unrelated_layout_edits() {
     run_ops(
         &mut doc,
         &mut history,
-        &[EditOp::SetAutoLayout {
-            target: shell,
-            mode: "VERTICAL".into(),
-            spacing: Some(10.0),
-            counter_spacing: None,
-            padding: Some([0.0, 0.0, 0.0, 0.0]),
-            primary_sizing: Some("HUG".into()),
-            counter_sizing: Some("FIXED".into()),
-            primary_align: None,
-            counter_align: None,
-            wrap: None,
-        }],
+        &[al_op(
+            shell,
+            "VERTICAL",
+            ("HUG", "FIXED"),
+            10.0,
+            None,
+            [0.0; 4],
+            None,
+        )],
     );
 
     let header = create_shape(
@@ -1350,7 +927,6 @@ fn explicit_grid_sibling_does_not_block_unrelated_layout_edits() {
         grid,
         [140.0, 0.0, 80.0, 40.0],
     );
-
     let abs_wrap = create_shape(
         &mut doc,
         &mut history,
@@ -1363,7 +939,7 @@ fn explicit_grid_sibling_does_not_block_unrelated_layout_edits() {
         &mut history,
         "FRAME",
         abs_wrap,
-        [0.0, 0.0, 120.0, 80.0],
+        [10.0, 10.0, 120.0, 80.0],
     );
     let abs_cell = create_shape(
         &mut doc,
@@ -1373,51 +949,23 @@ fn explicit_grid_sibling_does_not_block_unrelated_layout_edits() {
         [60.0, 0.0, 50.0, 30.0],
     );
 
-    let col1 = Guid(983, 1);
-    let col2 = Guid(983, 2);
-    let make_cols = || {
-        Val::Obj(Obj::from([(
-            "entries",
-            Val::Arr(vec![
-                Val::Obj(Obj::from([
-                    ("id", col1.to_val()),
-                    ("position", Val::Str("!".into())),
-                ])),
-                Val::Obj(Obj::from([
-                    ("id", col2.to_val()),
-                    ("position", Val::Str("\"".into())),
-                ])),
-            ]),
-        )]))
-    };
-    let mut seed = Txn::new("seed fixed explicit grids");
-    seed.modify(
-        grid,
-        Obj::from([
-            ("stackMode", Val::Enum(intern("GRID"))),
-            ("stackPrimarySizing", Val::Enum(intern("FIXED"))),
-            ("stackCounterSizing", Val::Enum(intern("FIXED"))),
-            ("gridColumns", make_cols()),
-        ]),
-        Vec::new(),
+    seed_fixed_explicit_grid(&mut doc, grid, cell, Guid(983, 1), Guid(983, 2), false);
+    apply_field(
+        &mut doc,
+        abs_wrap,
+        "stackPositioning",
+        Val::Enum(intern("ABSOLUTE")),
     );
-    seed.set_field(cell, "gridColumnAnchor", col2.to_val());
-    seed.set_field(abs_wrap, "stackPositioning", Val::Enum(intern("ABSOLUTE")));
-    seed.modify(
+    seed_fixed_explicit_grid(
+        &mut doc,
         abs_grid,
-        Obj::from([
-            ("stackMode", Val::Enum(intern("GRID"))),
-            ("stackPrimarySizing", Val::Enum(intern("FIXED"))),
-            ("stackCounterSizing", Val::Enum(intern("FIXED"))),
-            ("gridColumns", make_cols()),
-        ]),
-        Vec::new(),
+        abs_cell,
+        Guid(992, 1),
+        Guid(992, 2),
+        false,
     );
-    seed.set_field(abs_cell, "gridColumnAnchor", col2.to_val());
-    doc.apply_txn(&seed).unwrap();
 
-    // Resizing `header` repositions `grid` vertically without changing either grid's size or
-    // touching their interiors -> must succeed and preserve imported cell positions.
+    // Resizing flow sibling repositions flow grid vertically while preserving both grid interiors.
     run_ops(
         &mut doc,
         &mut history,
@@ -1431,24 +979,68 @@ fn explicit_grid_sibling_does_not_block_unrelated_layout_edits() {
     assert_eq!(pos_of(&doc, cell), (140.0, 0.0));
     assert_eq!(pos_of(&doc, abs_cell), (60.0, 0.0));
 
-    // Editing a child INSIDE `grid` must still reject atomically.
-    assert_atomic_err(
+    // Move and Rotate on explicit grid inside ABSOLUTE wrapper succeed and preserve interior cells.
+    run_ops(
         &mut doc,
         &mut history,
-        &[EditOp::Resize {
-            target: cell,
-            width: 90.0,
-            height: 40.0,
+        &[EditOp::Move {
+            target: abs_grid,
+            x: 25.0,
+            y: 35.0,
+            relative: false,
         }],
-        "GRID",
     );
-    assert_eq!(pos_of(&doc, cell), (140.0, 0.0));
+    assert_pair_near(
+        pos_of(&doc, abs_grid),
+        (25.0, 35.0),
+        "abs explicit grid moved",
+    );
+    assert_pair_near(
+        pos_of(&doc, abs_cell),
+        (60.0, 0.0),
+        "abs explicit grid interior preserved on Move",
+    );
 
-    // If `grid` is stretched by `shell` (so solving `shell` would resize `grid`), resizing
-    // `shell` must still reject atomically rather than silently resizing an explicit grid.
-    let mut stretch_grid = Txn::new("mark grid counter stretch");
-    stretch_grid.set_field(grid, "stackChildAlignSelf", Val::Enum(intern("STRETCH")));
-    doc.apply_txn(&stretch_grid).unwrap();
+    run_ops(
+        &mut doc,
+        &mut history,
+        &[EditOp::Rotate {
+            target: abs_grid,
+            degrees: 45.0,
+        }],
+    );
+    assert!((rotation_deg_of(&doc, abs_grid) - 45.0).abs() < 1e-2);
+    assert_pair_near(
+        pos_of(&doc, abs_cell),
+        (60.0, 0.0),
+        "abs explicit grid interior preserved on Rotate",
+    );
+
+    // Moving a normal flow child under `shell` still re-solves `shell` (snapping both x and y).
+    let expected_header_pos = pos_of(&doc, header);
+    run_ops(
+        &mut doc,
+        &mut history,
+        &[EditOp::Move {
+            target: header,
+            x: 250.0,
+            y: 250.0,
+            relative: false,
+        }],
+    );
+    assert_pair_near(
+        pos_of(&doc, header),
+        expected_header_pos,
+        "moving flow child snaps back to Auto-Layout position",
+    );
+
+    // Stretching the explicit flow grid on parent resize rejects atomically.
+    apply_field(
+        &mut doc,
+        grid,
+        "stackChildAlignSelf",
+        Val::Enum(intern("STRETCH")),
+    );
     assert_atomic_err(
         &mut doc,
         &mut history,
