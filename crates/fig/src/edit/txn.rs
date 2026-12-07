@@ -560,6 +560,7 @@ impl Document {
                     })?;
                     hierarchy_touched.insert(*id);
                     parent_touched.insert(*id);
+                    type_touched.insert(*id);
                     match at_index {
                         Some(pos) if *pos <= staged_nodes.len() => {
                             staged_nodes.insert(*pos, node);
@@ -832,6 +833,7 @@ fn check_page_hierarchy(
     let is_indexed_root =
         |n: &Node| Some(n.id) == indexed_root && n.kind == "DOCUMENT" && n.parent.is_none();
     let mut reachable = HashSet::new();
+    let mut check_type_touched_children = false;
     for &id in touched {
         let Some(&idx) = index.get(&id) else {
             continue;
@@ -876,6 +878,9 @@ fn check_page_hierarchy(
                         "node {id}: CANVAS page must be parented directly under the indexed DOCUMENT root"
                     )));
                 }
+                if type_touched.contains(&id) {
+                    check_type_touched_children = true;
+                }
             }
             other => {
                 if parent_kind == Some("DOCUMENT") {
@@ -883,14 +888,8 @@ fn check_page_hierarchy(
                         "node {id}: {other} cannot be parented directly under DOCUMENT"
                     )));
                 }
-                if type_touched.contains(&id)
-                    && cannot_draw_structural_children(other)
-                    && let Some(bad_child) = nodes.iter().find(|c| c.parent == Some(id))
-                {
-                    return Err(FigError::malformed(format!(
-                        "node {id}: {other} node cannot have child {}",
-                        bad_child.id
-                    )));
+                if type_touched.contains(&id) {
+                    check_type_touched_children = true;
                 }
                 if parent_touched.contains(&id) {
                     // Cycles have already been rejected. Check shared ancestors once per batch.
@@ -922,6 +921,43 @@ fn check_page_hierarchy(
                         ancestor = parent;
                     }
                 }
+            }
+        }
+    }
+    // Validate surviving children of created or retyped non-DOCUMENT nodes in one O(N) pass so
+    // `Delete(P) + Create(P, ...)` and `Create(X, ...)` adopting pre-existing dangling orphans
+    // cannot attach children to non-container kinds or leave CANVAS/DOCUMENT under a non-DOCUMENT.
+    if check_type_touched_children {
+        for child in nodes {
+            let Some(pid) = child.parent else {
+                continue;
+            };
+            if !type_touched.contains(&pid) {
+                continue;
+            }
+            let Some(parent) = index.get(&pid).and_then(|&pi| nodes.get(pi)) else {
+                continue;
+            };
+            if parent.kind == "DOCUMENT" {
+                continue;
+            }
+            if cannot_draw_structural_children(&parent.kind) {
+                return Err(FigError::malformed(format!(
+                    "node {pid}: {} node cannot have child {}",
+                    parent.kind, child.id
+                )));
+            }
+            if child.kind == "DOCUMENT" {
+                return Err(FigError::malformed(format!(
+                    "node {}: DOCUMENT root cannot have a parent",
+                    child.id
+                )));
+            }
+            if child.kind == "CANVAS" {
+                return Err(FigError::malformed(format!(
+                    "node {}: CANVAS page must be parented directly under the indexed DOCUMENT root",
+                    child.id
+                )));
             }
         }
     }
@@ -1442,5 +1478,216 @@ mod tests {
         set.insert("type", Val::Enum(intern("DOCUMENT")));
         retype_to_doc.modify(frame_id, set, vec!["parentIndex".into()]);
         assert_txn_err_atomic(&mut doc, &retype_to_doc, "more than one DOCUMENT root");
+    }
+
+    #[test]
+    fn delete_and_recreate_parent_rejects_non_container_kinds_and_allows_frame() {
+        let (mut doc, page) = open_fixture();
+        let parent_id = Guid(955, 1);
+        let child_id = Guid(955, 2);
+
+        let mut setup = Txn::new("seed frame parent with surviving child");
+        setup.create_node(
+            parent_id,
+            make_node_data(parent_id, Some(page), "FRAME", "Parent", "!"),
+        );
+        setup.create_node(
+            child_id,
+            make_node_data(child_id, Some(parent_id), "RECTANGLE", "Child", "!"),
+        );
+        doc.apply_txn(&setup).unwrap();
+
+        // Recreating a parent that still has a surviving child as any kind that cannot draw
+        // structural children must fail atomically and leave the document unchanged.
+        for bad_kind in ["TEXT", "INSTANCE", "CONNECTOR"] {
+            let mut txn = Txn::new(format!("delete and recreate parent as {bad_kind}"));
+            txn.delete_node(parent_id);
+            txn.create_node(
+                parent_id,
+                make_node_data(parent_id, Some(page), bad_kind, "RebornBad", "!"),
+            );
+            assert_txn_err_atomic(
+                &mut doc,
+                &txn,
+                &format!("{bad_kind} node cannot have child"),
+            );
+            assert_eq!(doc.node(parent_id).unwrap().kind, "FRAME");
+            assert_eq!(doc.node(parent_id).unwrap().name, "Parent");
+            assert_eq!(doc.node(child_id).unwrap().parent, Some(parent_id));
+            assert_eq!(doc.children(parent_id), &[child_id]);
+        }
+
+        // Recreating the same parent ID as FRAME still succeeds and preserves the surviving child.
+        let mut recreate_frame = Txn::new("delete and recreate parent as FRAME");
+        recreate_frame.delete_node(parent_id);
+        recreate_frame.create_node(
+            parent_id,
+            make_node_data(parent_id, Some(page), "FRAME", "ParentReborn", "!"),
+        );
+        doc.apply_txn(&recreate_frame).unwrap();
+        assert_eq!(doc.node(parent_id).unwrap().kind, "FRAME");
+        assert_eq!(doc.node(parent_id).unwrap().name, "ParentReborn");
+        assert_eq!(doc.node(child_id).unwrap().parent, Some(parent_id));
+        assert_eq!(doc.children(parent_id), &[child_id]);
+    }
+
+    #[test]
+    fn create_node_rejects_adopting_dangling_orphan_under_invalid_parent_kind() {
+        let (mut doc, page) = open_fixture();
+        let root = doc.root.expect("fixture has DOCUMENT root");
+        let missing_for_rect = Guid(956, 1);
+        let orphan_rect = Guid(956, 2);
+        let missing_for_canvas = Guid(956, 3);
+        let orphan_canvas = Guid(956, 4);
+        let extra_doc = Guid(956, 5);
+        let extra_canvas = Guid(956, 6);
+        let missing_for_doc = Guid(956, 7);
+        let orphan_doc = Guid(956, 8);
+
+        // Seed pre-existing detached/malformed nodes pointing to missing parents (and a
+        // non-indexed extra DOCUMENT with a CANVAS child), as imported files can contain.
+        let mut nodes = doc.nodes.clone();
+        nodes.push(
+            Node::from_data(make_node_data(
+                orphan_rect,
+                Some(missing_for_rect),
+                "RECTANGLE",
+                "DanglingRect",
+                "!",
+            ))
+            .unwrap(),
+        );
+        nodes.push(
+            Node::from_data(make_node_data(
+                orphan_canvas,
+                Some(missing_for_canvas),
+                "CANVAS",
+                "DanglingCanvas",
+                "!",
+            ))
+            .unwrap(),
+        );
+        nodes.push(
+            Node::from_data(make_node_data(extra_doc, None, "DOCUMENT", "ExtraDoc", "")).unwrap(),
+        );
+        nodes.push(
+            Node::from_data(make_node_data(
+                extra_canvas,
+                Some(extra_doc),
+                "CANVAS",
+                "ExtraCanvas",
+                "!",
+            ))
+            .unwrap(),
+        );
+        nodes.push(
+            Node::from_data(make_node_data(
+                orphan_doc,
+                Some(missing_for_doc),
+                "DOCUMENT",
+                "DanglingDoc",
+                "!",
+            ))
+            .unwrap(),
+        );
+        doc.set_nodes(nodes).unwrap();
+
+        // 1. Creating TEXT/INSTANCE/CONNECTOR at an ID referenced by a pre-existing detached node
+        //    must fail atomically so the node cannot adopt structural children.
+        for bad_kind in ["TEXT", "INSTANCE", "CONNECTOR"] {
+            let mut txn = Txn::new(format!("create {bad_kind} adopting dangling rect"));
+            txn.create_node(
+                missing_for_rect,
+                make_node_data(missing_for_rect, Some(page), bad_kind, "Adopter", "!"),
+            );
+            assert_txn_err_atomic(
+                &mut doc,
+                &txn,
+                &format!("{bad_kind} node cannot have child"),
+            );
+            assert!(doc.node(missing_for_rect).is_none());
+            assert_eq!(
+                doc.node(orphan_rect).unwrap().parent,
+                Some(missing_for_rect)
+            );
+        }
+
+        // Creating a FRAME at that ID is valid and adopts the detached rectangle onto the page.
+        let mut adopt_frame = Txn::new("create FRAME adopting dangling rect");
+        adopt_frame.create_node(
+            missing_for_rect,
+            make_node_data(missing_for_rect, Some(page), "FRAME", "ValidAdopter", "!"),
+        );
+        doc.apply_txn(&adopt_frame).unwrap();
+        assert_eq!(doc.node(missing_for_rect).unwrap().kind, "FRAME");
+        assert_eq!(doc.children(missing_for_rect), &[orphan_rect]);
+        assert_eq!(doc.page_of(orphan_rect), Some(page));
+
+        // 2. Creating a non-DOCUMENT node at an ID referenced by a detached CANVAS (as FRAME or
+        //    CANVAS), or deleting a non-indexed DOCUMENT and recreating it as FRAME while its
+        //    CANVAS child survives, must fail atomically.
+        let mut adopt_canvas_as_frame = Txn::new("create FRAME adopting dangling CANVAS");
+        adopt_canvas_as_frame.create_node(
+            missing_for_canvas,
+            make_node_data(
+                missing_for_canvas,
+                Some(page),
+                "FRAME",
+                "BadCanvasParent",
+                "\"",
+            ),
+        );
+        assert_txn_err_atomic(
+            &mut doc,
+            &adopt_canvas_as_frame,
+            "CANVAS page must be parented directly under the indexed DOCUMENT root",
+        );
+        assert!(doc.node(missing_for_canvas).is_none());
+
+        let mut adopt_canvas_as_canvas = Txn::new("create CANVAS adopting dangling CANVAS");
+        adopt_canvas_as_canvas.create_node(
+            missing_for_canvas,
+            make_node_data(
+                missing_for_canvas,
+                Some(root),
+                "CANVAS",
+                "NestedCanvasParent",
+                "~",
+            ),
+        );
+        assert_txn_err_atomic(
+            &mut doc,
+            &adopt_canvas_as_canvas,
+            "CANVAS page must be parented directly under the indexed DOCUMENT root",
+        );
+        assert!(doc.node(missing_for_canvas).is_none());
+
+        let mut replace_extra_doc = Txn::new("delete extra DOCUMENT and recreate as FRAME");
+        replace_extra_doc.delete_node(extra_doc);
+        replace_extra_doc.create_node(
+            extra_doc,
+            make_node_data(extra_doc, Some(page), "FRAME", "DemotedDoc", "#"),
+        );
+        assert_txn_err_atomic(
+            &mut doc,
+            &replace_extra_doc,
+            "CANVAS page must be parented directly under the indexed DOCUMENT root",
+        );
+        assert_eq!(doc.node(extra_doc).unwrap().kind, "DOCUMENT");
+        assert_eq!(doc.node(extra_canvas).unwrap().parent, Some(extra_doc));
+
+        // 3. Creating a non-DOCUMENT node at an ID referenced by a detached DOCUMENT child must
+        //    fail atomically.
+        let mut adopt_doc_as_frame = Txn::new("create FRAME adopting dangling DOCUMENT");
+        adopt_doc_as_frame.create_node(
+            missing_for_doc,
+            make_node_data(missing_for_doc, Some(page), "FRAME", "BadDocParent", "$"),
+        );
+        assert_txn_err_atomic(
+            &mut doc,
+            &adopt_doc_as_frame,
+            "DOCUMENT root cannot have a parent",
+        );
+        assert!(doc.node(missing_for_doc).is_none());
     }
 }
