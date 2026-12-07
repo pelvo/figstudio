@@ -32,9 +32,37 @@ pub fn run_ops(doc: &mut Document, history: &mut History, ops: &[EditOp]) -> Vec
     report.created_ids
 }
 
-pub fn render_page_rgba(doc: &Document, page: Guid, w: u16, h: u16) -> Vec<u8> {
+pub fn create_shape(
+    doc: &mut Document,
+    history: &mut History,
+    kind: &str,
+    parent: Guid,
+    [x, y, width, height]: [f64; 4],
+    fill_hex: Option<&str>,
+) -> Guid {
+    run_ops(
+        doc,
+        history,
+        &[EditOp::CreateShape {
+            id: None,
+            kind: kind.into(),
+            parent,
+            name: None,
+            x,
+            y,
+            width,
+            height,
+            corner_radius: 0.0,
+            fill_hex: fill_hex.map(str::to_owned),
+            count: None,
+            star_inner_scale: None,
+        }],
+    )[0]
+}
+
+pub fn render_page(doc: &Document, page: Guid, w: u16, h: u16) -> figstudio_render::Frame {
     let mut renderer = Renderer::new();
-    let frame = renderer.render(
+    renderer.render(
         doc,
         page,
         &Viewport {
@@ -43,8 +71,14 @@ pub fn render_page_rgba(doc: &Document, page: Guid, w: u16, h: u16) -> Vec<u8> {
             transform: Affine::IDENTITY,
             background: None,
         },
-    );
-    frame.pixmap.data_as_u8_slice().to_vec()
+    )
+}
+
+pub fn render_page_rgba(doc: &Document, page: Guid, w: u16, h: u16) -> Vec<u8> {
+    render_page(doc, page, w, h)
+        .pixmap
+        .data_as_u8_slice()
+        .to_vec()
 }
 
 pub fn pixel_at(px: &[u8], w: usize, x: usize, y: usize) -> [u8; 4] {
