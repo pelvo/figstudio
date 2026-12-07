@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use figstudio_fig::archive;
 use figstudio_fig::clipboard::paste_kiwi_into;
 use figstudio_fig::edit::fractional::between as fractional_between;
+use figstudio_fig::edit::vector_net::BooleanOp;
 use figstudio_fig::edit::{EditOp, History, Txn, execute_edit_ops};
 use figstudio_fig::resolve::{InstancePath, resolve_instance, resolve_path};
 use figstudio_fig::{Document, FigError, Guid, Node, Obj, Val, intern};
@@ -592,7 +593,8 @@ pub fn apply_field(doc: &mut Document, target: Guid, field: &str, val: Val) {
 }
 
 pub fn resolved_text_at(doc: &Document, path: &[Guid]) -> Option<String> {
-    let resolved = resolve_path(doc, &InstancePath(path.to_vec()))?;
+    let ip = InstancePath::new(path.to_vec())?;
+    let resolved = resolve_path(doc, &ip).ok()?;
     resolved
         .data
         .path(&["textData", "characters"])
@@ -635,12 +637,9 @@ pub fn auto_layout_op(target: Guid, mode: &str, spacing: f64, padding: f64, hug:
     EditOp::SetAutoLayout {
         target,
         mode: mode.into(),
-        spacing,
+        spacing: Some(spacing),
         counter_spacing: None,
-        padding_top: padding,
-        padding_right: padding,
-        padding_bottom: padding,
-        padding_left: padding,
+        padding: Some([padding; 4]),
         primary_sizing: Some(sizing.into()),
         counter_sizing: Some(sizing.into()),
         primary_align: None,
@@ -667,9 +666,9 @@ pub fn create_union(
         doc,
         history,
         &[EditOp::BooleanCombine {
-            id: None,
-            operation: "UNION".into(),
-            operands: vec![a, b],
+            operation: BooleanOp::Union,
+            a,
+            b,
             name: None,
         }],
     )[0]
