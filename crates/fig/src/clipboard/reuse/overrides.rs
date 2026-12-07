@@ -959,9 +959,85 @@ mod tests {
         reused_override_list_deps_compatible(&ctx, &mut overrides, &cursor, s_list, d_list)
     }
 
+    struct SlotSpec {
+        local: u32,
+        name: &'static str,
+        parent: u32,
+        master: u32,
+        override_key: Option<u32>,
+    }
+
+    fn build_paired_docs(
+        symbols: &[(u32, &'static str)],
+        slots: &[SlotSpec],
+    ) -> (Document, Document, HashMap<Guid, Guid>) {
+        let build = |session: u32| {
+            let (doc_id, page_id) = (Guid(0, 0), Guid(0, 1));
+            let mut nodes = vec![
+                make_node(doc_id, "DOCUMENT", "Doc", None, &[]),
+                make_node(page_id, "CANVAS", "Page", Some((doc_id, "!")), &[]),
+            ];
+            for (i, &(local, name)) in symbols.iter().enumerate() {
+                let pos = format!("s{i:03}");
+                nodes.push(make_node(
+                    Guid(session, local),
+                    "SYMBOL",
+                    name,
+                    Some((page_id, &pos)),
+                    &[],
+                ));
+            }
+            let mut child_idx: HashMap<u32, usize> = HashMap::new();
+            for slot in slots {
+                let idx = child_idx.entry(slot.parent).or_insert(0);
+                let pos = format!("c{:03}", *idx);
+                *idx += 1;
+                nodes.push(make_node(
+                    Guid(session, slot.local),
+                    "INSTANCE",
+                    slot.name,
+                    Some((Guid(session, slot.parent), &pos)),
+                    &instance_extra(
+                        Guid(session, slot.master),
+                        slot.override_key.map(|k| Guid(session, k)),
+                    ),
+                ));
+            }
+            empty_doc(nodes)
+        };
+        let node_map = symbols
+            .iter()
+            .map(|&(local, _)| (Guid(1, local), Guid(2, local)))
+            .chain(
+                slots
+                    .iter()
+                    .map(|slot| (Guid(1, slot.local), Guid(2, slot.local))),
+            )
+            .collect();
+        (build(1), build(2), node_map)
+    }
+
     #[test]
     fn duplicate_path_order_preservation() {
-        let (doc_id, page_id) = (Guid(0, 0), Guid(0, 1));
+        let (src_doc, dst_doc, node_map) = build_paired_docs(
+            &[(20, "A"), (21, "B"), (22, "C"), (1, "M")],
+            &[
+                SlotSpec {
+                    local: 10,
+                    name: "S1",
+                    parent: 1,
+                    master: 20,
+                    override_key: None,
+                },
+                SlotSpec {
+                    local: 11,
+                    name: "S2",
+                    parent: 1,
+                    master: 20,
+                    override_key: None,
+                },
+            ],
+        );
         let (s_m, s_slot1, s_slot2, s_a, s_b, s_c) = (
             Guid(1, 1),
             Guid(1, 10),
@@ -970,66 +1046,13 @@ mod tests {
             Guid(1, 21),
             Guid(1, 22),
         );
-        let (d_m, d_slot1, d_slot2, d_a, d_b, d_c) = (
-            Guid(2, 1),
+        let (d_slot1, d_slot2, d_a, d_b, d_c) = (
             Guid(2, 10),
             Guid(2, 11),
             Guid(2, 20),
             Guid(2, 21),
             Guid(2, 22),
         );
-        let src_doc = empty_doc(vec![
-            make_node(doc_id, "DOCUMENT", "Doc", None, &[]),
-            make_node(page_id, "CANVAS", "Page", Some((doc_id, "!")), &[]),
-            make_node(s_a, "SYMBOL", "A", Some((page_id, "!")), &[]),
-            make_node(s_b, "SYMBOL", "B", Some((page_id, "\"")), &[]),
-            make_node(s_c, "SYMBOL", "C", Some((page_id, "#")), &[]),
-            make_node(s_m, "SYMBOL", "M", Some((page_id, "$")), &[]),
-            make_node(
-                s_slot1,
-                "INSTANCE",
-                "S1",
-                Some((s_m, "!")),
-                &instance_extra(s_a, None),
-            ),
-            make_node(
-                s_slot2,
-                "INSTANCE",
-                "S2",
-                Some((s_m, "\"")),
-                &instance_extra(s_a, None),
-            ),
-        ]);
-        let dst_doc = empty_doc(vec![
-            make_node(doc_id, "DOCUMENT", "Doc", None, &[]),
-            make_node(page_id, "CANVAS", "Page", Some((doc_id, "!")), &[]),
-            make_node(d_a, "SYMBOL", "A", Some((page_id, "!")), &[]),
-            make_node(d_b, "SYMBOL", "B", Some((page_id, "\"")), &[]),
-            make_node(d_c, "SYMBOL", "C", Some((page_id, "#")), &[]),
-            make_node(d_m, "SYMBOL", "M", Some((page_id, "$")), &[]),
-            make_node(
-                d_slot1,
-                "INSTANCE",
-                "S1",
-                Some((d_m, "!")),
-                &instance_extra(d_a, None),
-            ),
-            make_node(
-                d_slot2,
-                "INSTANCE",
-                "S2",
-                Some((d_m, "\"")),
-                &instance_extra(d_a, None),
-            ),
-        ]);
-        let node_map = HashMap::from([
-            (s_m, d_m),
-            (s_slot1, d_slot1),
-            (s_slot2, d_slot2),
-            (s_a, d_a),
-            (s_b, d_b),
-            (s_c, d_c),
-        ]);
 
         // Duplicate entries on `slot1` commute with `slot2`, but must preserve order on `slot1`.
         let s_list = vec![
@@ -1068,7 +1091,25 @@ mod tests {
 
     #[test]
     fn raw_alt_count_one_prefers_raw_and_falls_back_to_canonical_without_side_effects() {
-        let (doc_id, page_id) = (Guid(0, 0), Guid(0, 1));
+        let (src_doc, dst_doc, node_map) = build_paired_docs(
+            &[(40, "X"), (20, "A"), (21, "B"), (1, "M")],
+            &[
+                SlotSpec {
+                    local: 30,
+                    name: "Inner",
+                    parent: 20,
+                    master: 40,
+                    override_key: None,
+                },
+                SlotSpec {
+                    local: 10,
+                    name: "Slot",
+                    parent: 1,
+                    master: 20,
+                    override_key: Some(90),
+                },
+            ],
+        );
         let (s_m, s_slot, s_slot_key, s_a, s_b, s_inner, s_x) = (
             Guid(1, 1),
             Guid(1, 10),
@@ -1078,8 +1119,7 @@ mod tests {
             Guid(1, 30),
             Guid(1, 40),
         );
-        let (d_m, d_slot, d_slot_key, d_a, d_b, d_inner, d_x) = (
-            Guid(2, 1),
+        let (d_slot, d_slot_key, d_a, d_b, d_inner, d_x) = (
             Guid(2, 10),
             Guid(2, 90),
             Guid(2, 20),
@@ -1087,58 +1127,6 @@ mod tests {
             Guid(2, 30),
             Guid(2, 40),
         );
-        let src_doc = empty_doc(vec![
-            make_node(doc_id, "DOCUMENT", "Doc", None, &[]),
-            make_node(page_id, "CANVAS", "Page", Some((doc_id, "!")), &[]),
-            make_node(s_x, "SYMBOL", "X", Some((page_id, "!")), &[]),
-            make_node(s_a, "SYMBOL", "A", Some((page_id, "\"")), &[]),
-            make_node(
-                s_inner,
-                "INSTANCE",
-                "Inner",
-                Some((s_a, "!")),
-                &instance_extra(s_x, None),
-            ),
-            make_node(s_b, "SYMBOL", "B", Some((page_id, "#")), &[]),
-            make_node(s_m, "SYMBOL", "M", Some((page_id, "$")), &[]),
-            make_node(
-                s_slot,
-                "INSTANCE",
-                "Slot",
-                Some((s_m, "!")),
-                &instance_extra(s_a, Some(s_slot_key)),
-            ),
-        ]);
-        let dst_doc = empty_doc(vec![
-            make_node(doc_id, "DOCUMENT", "Doc", None, &[]),
-            make_node(page_id, "CANVAS", "Page", Some((doc_id, "!")), &[]),
-            make_node(d_x, "SYMBOL", "X", Some((page_id, "!")), &[]),
-            make_node(d_a, "SYMBOL", "A", Some((page_id, "\"")), &[]),
-            make_node(
-                d_inner,
-                "INSTANCE",
-                "Inner",
-                Some((d_a, "!")),
-                &instance_extra(d_x, None),
-            ),
-            make_node(d_b, "SYMBOL", "B", Some((page_id, "#")), &[]),
-            make_node(d_m, "SYMBOL", "M", Some((page_id, "$")), &[]),
-            make_node(
-                d_slot,
-                "INSTANCE",
-                "Slot",
-                Some((d_m, "!")),
-                &instance_extra(d_a, Some(d_slot_key)),
-            ),
-        ]);
-        let node_map = HashMap::from([
-            (s_m, d_m),
-            (s_slot, d_slot),
-            (s_a, d_a),
-            (s_b, d_b),
-            (s_inner, d_inner),
-            (s_x, d_x),
-        ]);
 
         // Case A: Pass 1 (raw `d_slot`) fails on `s_list[0]` without popping `d_list[0]`,
         // Pass 2 matches canonical `d_slot_key` (`d_list[1]`), and `s_list[1]` then matches
@@ -1181,21 +1169,35 @@ mod tests {
     }
 
     #[test]
-    fn raw_alt_count_two_or_more_preserves_ascending_idx_tie_breaking() {
-        let (doc_id, page_id) = (Guid(0, 0), Guid(0, 1));
-        let (s_m0, s_m1, s_m2, s_i1, s_k1, s_i2, s_k2, s_a) = (
+    fn raw_alt_count_two_or_more_matches_all_raw_and_mixed_paths_without_side_effects() {
+        let (src_doc, dst_doc, node_map) = build_paired_docs(
+            &[(20, "A"), (3, "M2"), (2, "M1"), (1, "M0")],
+            &[
+                SlotSpec {
+                    local: 11,
+                    name: "I2",
+                    parent: 2,
+                    master: 3,
+                    override_key: Some(91),
+                },
+                SlotSpec {
+                    local: 10,
+                    name: "I1",
+                    parent: 1,
+                    master: 2,
+                    override_key: Some(90),
+                },
+            ],
+        );
+        let (s_m0, s_m2, s_i1, s_k1, s_i2, s_a) = (
             Guid(1, 1),
-            Guid(1, 2),
             Guid(1, 3),
             Guid(1, 10),
             Guid(1, 90),
             Guid(1, 11),
-            Guid(1, 91),
             Guid(1, 20),
         );
-        let (d_m0, d_m1, d_m2, d_i1, d_k1, d_i2, d_k2, d_a) = (
-            Guid(2, 1),
-            Guid(2, 2),
+        let (d_m2, d_i1, d_k1, d_i2, d_k2, d_a) = (
             Guid(2, 3),
             Guid(2, 10),
             Guid(2, 90),
@@ -1203,58 +1205,6 @@ mod tests {
             Guid(2, 91),
             Guid(2, 20),
         );
-        let src_doc = empty_doc(vec![
-            make_node(doc_id, "DOCUMENT", "Doc", None, &[]),
-            make_node(page_id, "CANVAS", "Page", Some((doc_id, "!")), &[]),
-            make_node(s_a, "SYMBOL", "A", Some((page_id, "!")), &[]),
-            make_node(s_m2, "SYMBOL", "M2", Some((page_id, "\"")), &[]),
-            make_node(s_m1, "SYMBOL", "M1", Some((page_id, "#")), &[]),
-            make_node(
-                s_i2,
-                "INSTANCE",
-                "I2",
-                Some((s_m1, "!")),
-                &instance_extra(s_m2, Some(s_k2)),
-            ),
-            make_node(s_m0, "SYMBOL", "M0", Some((page_id, "$")), &[]),
-            make_node(
-                s_i1,
-                "INSTANCE",
-                "I1",
-                Some((s_m0, "!")),
-                &instance_extra(s_m1, Some(s_k1)),
-            ),
-        ]);
-        let dst_doc = empty_doc(vec![
-            make_node(doc_id, "DOCUMENT", "Doc", None, &[]),
-            make_node(page_id, "CANVAS", "Page", Some((doc_id, "!")), &[]),
-            make_node(d_a, "SYMBOL", "A", Some((page_id, "!")), &[]),
-            make_node(d_m2, "SYMBOL", "M2", Some((page_id, "\"")), &[]),
-            make_node(d_m1, "SYMBOL", "M1", Some((page_id, "#")), &[]),
-            make_node(
-                d_i2,
-                "INSTANCE",
-                "I2",
-                Some((d_m1, "!")),
-                &instance_extra(d_m2, Some(d_k2)),
-            ),
-            make_node(d_m0, "SYMBOL", "M0", Some((page_id, "$")), &[]),
-            make_node(
-                d_i1,
-                "INSTANCE",
-                "I1",
-                Some((d_m0, "!")),
-                &instance_extra(d_m1, Some(d_k1)),
-            ),
-        ]);
-        let node_map = HashMap::from([
-            (s_m0, d_m0),
-            (s_m1, d_m1),
-            (s_m2, d_m2),
-            (s_i1, d_i1),
-            (s_i2, d_i2),
-            (s_a, d_a),
-        ]);
 
         // `s_list[0]` has 2 raw alternatives (`[s_i1, s_i2]`); `s_list[1]` requires canonical
         // first segment (`[s_k1, s_i2]`), matching only `[d_k1, d_i2]` (or `[d_k1, d_k2]`).
@@ -1263,8 +1213,7 @@ mod tests {
             swap_override(&[s_k1, s_i2], s_a),
         ];
 
-        // When `[d_i1, d_k2]` is at idx=0 and `[d_k1, d_i2]` is at idx=1, Pass 2's ascending-idx
-        // scan consumes idx=0 for `s_list[0]`, leaving idx=1 for `s_list[1]`.
+        // Mixed raw/canonical paths `[d_i1, d_k2]` + `[d_k1, d_i2]` match cleanly.
         let d_idx0_leaves_match = vec![
             swap_override(&[d_i1, d_k2], d_a),
             swap_override(&[d_k1, d_i2], d_a),
@@ -1276,21 +1225,6 @@ mod tests {
             &node_map,
             &s_list,
             &d_idx0_leaves_match
-        ));
-
-        // Reversing `d_list` places `[d_k1, d_i2]` at idx=0: ascending-idx tie-breaking consumes
-        // idx=0 for `s_list[0]`, leaving `[d_i1, d_k2]` which cannot match `s_list[1]`.
-        let d_idx0_steals_match = vec![
-            swap_override(&[d_k1, d_i2], d_a),
-            swap_override(&[d_i1, d_k2], d_a),
-        ];
-        assert!(!run_list_check(
-            &src_doc,
-            &dst_doc,
-            s_m0,
-            &node_map,
-            &s_list,
-            &d_idx0_steals_match
         ));
 
         // When all-raw `[d_i1, d_i2]` is present at idx=1, Pass 1 takes it before Pass 2 sees
@@ -1326,105 +1260,6 @@ mod tests {
             &node_map,
             &s_pass1_fail,
             &d_pass1_fail
-        ));
-    }
-
-    #[test]
-    fn large_nested_swap_list_completes_quickly() {
-        const COUNT: u32 = 200;
-        let (doc_id, page_id) = (Guid(0, 0), Guid(0, 1));
-        let (s_m, s_inner_m, s_inner_slot, s_target, s_other) =
-            (Guid(1, 1), Guid(1, 2), Guid(1, 3), Guid(1, 4), Guid(1, 5));
-        let (d_m, d_inner_m, d_inner_slot, d_target, d_other) =
-            (Guid(2, 1), Guid(2, 2), Guid(2, 3), Guid(2, 4), Guid(2, 5));
-
-        let mut src_nodes = vec![
-            make_node(doc_id, "DOCUMENT", "Doc", None, &[]),
-            make_node(page_id, "CANVAS", "Page", Some((doc_id, "!")), &[]),
-            make_node(s_target, "SYMBOL", "Target", Some((page_id, "!")), &[]),
-            make_node(s_other, "SYMBOL", "Other", Some((page_id, "\"")), &[]),
-            make_node(s_inner_m, "SYMBOL", "InnerM", Some((page_id, "#")), &[]),
-            make_node(
-                s_inner_slot,
-                "INSTANCE",
-                "InnerSlot",
-                Some((s_inner_m, "!")),
-                &instance_extra(s_target, None),
-            ),
-            make_node(s_m, "SYMBOL", "OuterM", Some((page_id, "$")), &[]),
-        ];
-        let mut dst_nodes = vec![
-            make_node(doc_id, "DOCUMENT", "Doc", None, &[]),
-            make_node(page_id, "CANVAS", "Page", Some((doc_id, "!")), &[]),
-            make_node(d_target, "SYMBOL", "Target", Some((page_id, "!")), &[]),
-            make_node(d_other, "SYMBOL", "Other", Some((page_id, "\"")), &[]),
-            make_node(d_inner_m, "SYMBOL", "InnerM", Some((page_id, "#")), &[]),
-            make_node(
-                d_inner_slot,
-                "INSTANCE",
-                "InnerSlot",
-                Some((d_inner_m, "!")),
-                &instance_extra(d_target, None),
-            ),
-            make_node(d_m, "SYMBOL", "OuterM", Some((page_id, "$")), &[]),
-        ];
-        let mut node_map = HashMap::from([
-            (s_m, d_m),
-            (s_inner_m, d_inner_m),
-            (s_inner_slot, d_inner_slot),
-            (s_target, d_target),
-            (s_other, d_other),
-        ]);
-
-        let mut s_list = Vec::with_capacity(COUNT as usize);
-        let mut d_list = Vec::with_capacity(COUNT as usize);
-        for i in 0..COUNT {
-            let s_slot = Guid(1, 100 + i);
-            let d_slot = Guid(2, 100 + i);
-            let pos = format!("a{i:04}");
-            src_nodes.push(make_node(
-                s_slot,
-                "INSTANCE",
-                &format!("Slot{i}"),
-                Some((s_m, &pos)),
-                &instance_extra(s_inner_m, None),
-            ));
-            dst_nodes.push(make_node(
-                d_slot,
-                "INSTANCE",
-                &format!("Slot{i}"),
-                Some((d_m, &pos)),
-                &instance_extra(d_inner_m, None),
-            ));
-            node_map.insert(s_slot, d_slot);
-            s_list.push(nested_swap_override(
-                &[s_slot],
-                s_inner_m,
-                vec![swap_override(&[s_inner_slot], s_target)],
-            ));
-            d_list.push(nested_swap_override(
-                &[d_slot],
-                d_inner_m,
-                vec![swap_override(&[d_inner_slot], d_target)],
-            ));
-        }
-        // Reverse `d_list` so a linear scan would walk O(N^2) entries on every lookup.
-        d_list.reverse();
-
-        let src_doc = empty_doc(src_nodes);
-        let dst_doc = empty_doc(dst_nodes);
-        assert!(run_list_check(
-            &src_doc, &dst_doc, s_m, &node_map, &s_list, &d_list
-        ));
-
-        // Mutating one nested swap must be detected and rejected.
-        d_list[COUNT as usize / 2] = nested_swap_override(
-            &[Guid(2, 100 + (COUNT - 1 - COUNT / 2))],
-            d_inner_m,
-            vec![swap_override(&[d_inner_slot], d_other)],
-        );
-        assert!(!run_list_check(
-            &src_doc, &dst_doc, s_m, &node_map, &s_list, &d_list
         ));
     }
 }

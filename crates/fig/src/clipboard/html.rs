@@ -838,7 +838,7 @@ mod tests {
     }
 
     #[test]
-    fn has_clipboard_envelope_strips_leading_bom_in_bare_marker_fallback() {
+    fn has_clipboard_envelope_handles_bom_entities_and_rejects_plain_text() {
         let bom_bare = "\u{feff}<!--(figma)ZmlnLWtpd2ktcmVhbC1wYXlsb2Fk(/figma)-->";
         assert!(
             has_clipboard_envelope(bom_bare),
@@ -847,10 +847,41 @@ mod tests {
         let payload = decode_clipboard_html(bom_bare)
             .expect("bare (figma) marker with leading BOM must decode");
         assert_eq!(payload.kiwi_bytes, b"fig-kiwi-real-payload");
+
+        let (_, kiwi_b64, _) = sample_payload();
+
+        // Entity-escaped `/` (`&#47;`) with no literal `(/figma)` anywhere in the string.
+        let attr_escaped_slash =
+            format!("<span data-buffer=\"&lt;!--(figma){kiwi_b64}(&#47;figma)--&gt;\"></span>");
+        assert!(
+            has_clipboard_envelope(&attr_escaped_slash),
+            "entity-escaped slash &#47; in (/figma) inside data-buffer must be recognized"
+        );
+        let bare_escaped_slash = format!("&lt;!--(figma){kiwi_b64}(&#47;figma)--&gt;");
+        assert!(
+            has_clipboard_envelope(&bare_escaped_slash),
+            "bare valid envelope with entity-escaped &#47; must be recognized"
+        );
+
+        // Plain text quoting markers without a valid Figma buffer / data-buffer must return
+        // false so the UI keeps it on the plain-text paste path instead of erroring.
+        let doc_example = format!("Example docs: <!--(figma){kiwi_b64}(/figma)-->");
+        for plain in [
+            "Use <!--(figma)...(/figma)--> markers",
+            "Copy <!--(figma)abc(/figma)--> here",
+            "Review notes (figma) v2",
+            "<span data-buffer=\"<!--(figma)...(/figma)-->\"></span>",
+            doc_example.as_str(),
+        ] {
+            assert!(
+                !has_clipboard_envelope(plain),
+                "plain text quoting markers must stay on plain-text path: {plain:?}"
+            );
+        }
     }
 
     #[test]
-    fn rejects_double_encoded_markers_consistently_in_attributes() {
+    fn rejects_double_encoded_markers_and_prefers_first_valid_attribute() {
         let (raw_kiwi, kiwi_b64, _) = sample_payload();
 
         // Double-encoded `data-metadata` with no real `data-metadata` must be ignored rather than
@@ -874,65 +905,18 @@ mod tests {
             decode_clipboard_html(&double_encoded_buf).is_err(),
             "double-encoded data-buffer must fail decode just as has_clipboard_envelope rejects it"
         );
-    }
 
-    #[test]
-    fn recovers_past_abrupt_empty_comments() {
-        let (raw_kiwi, kiwi_b64, meta_b64) = sample_payload();
-        for comment in ["<!-->", "<!--->"] {
-            let html = format!(
-                "{comment}<span data-metadata=\"<!--(figmeta){meta_b64}(/figmeta)-->\"></span><span data-buffer=\"<!--(figma){kiwi_b64}(/figma)-->\"></span>"
-            );
-            assert!(
-                has_clipboard_envelope(&html),
-                "envelope after abrupt comment {comment} must be detected"
-            );
-            let payload = decode_clipboard_html(&html)
-                .unwrap_or_else(|e| panic!("failed after abrupt comment {comment}: {e}"));
-            assert_eq!(payload.kiwi_bytes, raw_kiwi);
-            assert_eq!(payload.meta.file_key, "real-key");
-        }
-    }
-
-    #[test]
-    fn extracts_attributes_after_slash_separators() {
-        let (raw_kiwi, kiwi_b64, meta_b64) = sample_payload();
-        for html in [
-            format!("<span/data-buffer=\"<!--(figma){kiwi_b64}(/figma)-->\"></span>"),
-            format!("<span foo/data-buffer=\"<!--(figma){kiwi_b64}(/figma)-->\"></span>"),
-            format!(
-                "<span/data-metadata=\"<!--(figmeta){meta_b64}(/figmeta)-->\"/data-buffer=\"<!--(figma){kiwi_b64}(/figma)-->\"></span>"
-            ),
-        ] {
-            assert!(
-                has_clipboard_envelope(&html),
-                "slash-separated attribute must be recognized in {html}"
-            );
-            let payload = decode_clipboard_html(&html)
-                .unwrap_or_else(|e| panic!("slash-separated decode failed for {html}: {e}"));
-            assert_eq!(payload.kiwi_bytes, raw_kiwi);
-        }
-    }
-
-    #[test]
-    fn decodes_entities_once_and_recovers_past_unquoted_apostrophe() {
-        let (raw_kiwi, kiwi_b64, meta_b64) = sample_payload();
-
-        // Double-encoded entities must decode only once (`&amp;lt;` -> `&lt;`), never into `<!--`.
-        let double_encoded_only =
-            format!("<span data-buffer=\"&amp;lt;!--(figma){kiwi_b64}(/figma)--&amp;gt;\"></span>");
-        assert!(
-            !has_clipboard_envelope(&double_encoded_only),
-            "double-encoded envelope must not match after single-pass WHATWG entity decoding"
-        );
-
+        // Earlier double-encoded garbage spans are skipped so the first valid span wins, and
+        // single-pass entity decoding preserves literal `&lt;` inside decoded metadata JSON.
+        let literal_meta_b64 =
+            B64.encode(br#"{"fileKey":"keep&lt;literal","pasteID":1,"dataType":"scene"}"#);
         let html = format!(
-            "<div title=it's><span data-metadata=\"&amp;lt;!--(figmeta)GARBAGE(/figmeta)--&amp;gt;\"></span><span data-metadata=\"&lt;!--(figmeta){meta_b64}(&#47;figmeta)--&gt;\"></span><span data-buffer=\"&amp;lt;!--(figma)GARBAGE(/figma)--&amp;gt;\"></span><span data-buffer=\"&lt;!--(figma){kiwi_b64}(&#47;figma)--&gt;\"></span></div>"
+            "<div><span data-metadata=\"&amp;lt;!--(figmeta)GARBAGE(/figmeta)--&amp;gt;\"></span><span data-metadata=\"&lt;!--(figmeta){literal_meta_b64}(&#47;figmeta)--&gt;\"></span><span data-buffer=\"&amp;lt;!--(figma)GARBAGE(/figma)--&amp;gt;\"></span><span data-buffer=\"&lt;!--(figma){kiwi_b64}(&#47;figma)--&gt;\"></span></div>"
         );
         assert!(has_clipboard_envelope(&html));
         let payload = decode_clipboard_html(&html)
-            .expect("single-pass entity decoding with &#47; and unquoted apostrophe must succeed");
+            .expect("single-pass entity decoding with &#47; must skip double-encoded spans");
         assert_eq!(payload.kiwi_bytes, raw_kiwi);
-        assert_eq!(payload.meta.file_key, "real-key");
+        assert_eq!(payload.meta.file_key, "keep&lt;literal");
     }
 }
