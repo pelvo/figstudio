@@ -495,8 +495,14 @@ impl Entry {
     }
 
     /// Decompresses the entry's data (`compressed_size` bytes from [`Entry::data_start`]),
-    /// verifying compressed size, strict deflate framing (exact range consumption and final EOB),
-    /// uncompressed size, and CRC32 against the central directory.
+    /// verifying compressed size, strict RFC 1951 deflate framing, uncompressed size, and CRC32
+    /// against the central directory.
+    ///
+    /// Unlike eager [`crate::Document::open`] (`zip::ZipArchive`), lazy decoding requires deflated
+    /// streams to terminate at `Status::StreamEnd` with no trailing bytes within the declared
+    /// `compressed_size` (paired with [`read_entries`]'s EOCD-to-central-directory entry-count
+    /// parity check) to guarantee round-trip parity with lazy saving
+    /// ([`crate::Document::write_lazy_archive`] and [`crate::lazy_save::EntryVerifier`]).
     pub fn decode(&self, data: Vec<u8>) -> Result<Vec<u8>, FigError> {
         if data.len() as u64 != self.compressed_size {
             return err(format!(

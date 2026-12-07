@@ -246,6 +246,13 @@ impl Document {
     /// [`Document::lazy_images`] and read when needed. Only the central directory, the canvas,
     /// `meta.json` and the thumbnail are read, so files of any size open in little memory.
     /// A bare canvas file (not an archive) is read whole.
+    ///
+    /// Unlike eager [`Document::open`] (which reads via `zip::ZipArchive`), lazy archive loading
+    /// enforces strict ZIP and deflate framing: the EOCD declared entry count must match the
+    /// central directory record count, and deflated entries decoded via [`archive::Entry::decode`]
+    /// must reach RFC 1951 `Status::StreamEnd` with no trailing bytes within their declared
+    /// `compressed_size`. This guarantees round-trip parity with lazy saving
+    /// ([`Document::write_lazy_archive`] and [`crate::lazy_save::EntryVerifier`]).
     #[tracing::instrument(level = "debug", skip_all, fields(len = tracing::field::Empty))]
     pub fn open_lazy(path: impl AsRef<Path>) -> Result<Document, FigError> {
         use std::io::{Seek, SeekFrom};
