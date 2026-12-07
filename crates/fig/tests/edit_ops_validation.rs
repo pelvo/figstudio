@@ -224,12 +224,13 @@ fn guid_allocator_never_collides_at_u32_max_session_boundary() {
             vec![Guid(u32::MAX, 1), Guid(u32::MAX, u32::MAX)],
             Some(Guid(EDIT_SESSION_BASE, 1)),
         ),
-        // Seeds EDIT_SESSION_BASE at u32::MAX plus the first slot in the rolled-over session,
-        // exercising `reserve()` rollover and `occupied` skip in `next_guid()`.
+        // Seeds the first slot in the rolled-over session *before* EDIT_SESSION_BASE at u32::MAX,
+        // so `reserve()` records `(EDIT_SESSION_BASE + 1, 1)` in `occupied`, rolls over to it on
+        // `(EDIT_SESSION_BASE, u32::MAX)`, and `next_guid()` genuinely skips the occupied slot.
         (
             vec![
-                Guid(EDIT_SESSION_BASE, u32::MAX),
                 Guid(EDIT_SESSION_BASE + 1, 1),
+                Guid(EDIT_SESSION_BASE, u32::MAX),
                 Guid(u32::MAX, u32::MAX),
             ],
             Some(Guid(EDIT_SESSION_BASE + 1, 2)),

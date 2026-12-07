@@ -1583,6 +1583,11 @@ fn boolean_autolayout_vector_resize_and_creation_compatibility() {
     cc.run(&[set_vis(hid_a, false)]);
     let bool_s = cc.run(&[comb(BooleanOp::Subtract, hid_a, vis_b)])[0];
     let before_s = cc.sz(bool_s);
+    assert!(
+        (cc.pos(bool_s).0 - 50.0).abs() < 1e-3,
+        "Subtract(hidden, visible) must sit at visible operand x=50, got {:?}",
+        cc.pos(bool_s)
+    );
     cc.run(&[EditOp::Move {
         target: vis_b,
         x: 1.0,
@@ -1591,6 +1596,11 @@ fn boolean_autolayout_vector_resize_and_creation_compatibility() {
     }]);
     let after_s = cc.sz(bool_s);
     assert!((before_s.0 - after_s.0).abs() < 1e-3 && (before_s.0 - 20.0).abs() < 1e-3);
+    assert!(
+        (cc.pos(bool_s).0 - 51.0).abs() < 1e-3,
+        "Subtract(hidden, visible) must track moved visible operand x=51, got {:?}",
+        cc.pos(bool_s)
+    );
 }
 
 #[test]

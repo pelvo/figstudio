@@ -465,7 +465,7 @@ pub fn inherited_prop_def(
     Val::Obj(obj)
 }
 
-pub fn solid_color_val(r: f64, g: f64, b: f64) -> Val {
+fn solid_color_val(r: f64, g: f64, b: f64) -> Val {
     Val::Obj(Obj::from([
         ("r", Val::Float(r)),
         ("g", Val::Float(g)),
@@ -720,20 +720,6 @@ impl SynthDoc {
         self
     }
 
-    pub fn node_at(
-        &mut self,
-        id: Guid,
-        kind: &str,
-        name: &str,
-        parent: Guid,
-        pos: &str,
-        extra: &[(&str, Val)],
-    ) -> &mut Self {
-        self.nodes
-            .push(node_val(id, kind, name, Some((parent, pos)), extra));
-        self
-    }
-
     pub fn symbol(
         &mut self,
         id: Guid,
@@ -799,23 +785,6 @@ impl SynthDoc {
         fields.push(("symbolData", symbol_data(sym, overrides)));
         fields.extend_from_slice(extra);
         self.node(id, "INSTANCE", name, parent, &fields)
-    }
-
-    pub fn style(
-        &mut self,
-        id: Guid,
-        name: &str,
-        style_type: &str,
-        key: Option<&str>,
-        extra: &[(&str, Val)],
-    ) -> &mut Self {
-        let mut fields: Vec<(&str, Val)> = Vec::with_capacity(extra.len() + 2);
-        fields.push(("styleType", Val::Enum(intern(style_type))));
-        if let Some(k) = key {
-            fields.push(("key", Val::Str(k.into())));
-        }
-        fields.extend_from_slice(extra);
-        self.node(id, "STYLE", name, self.page(), &fields)
     }
 
     pub fn var_collection(
