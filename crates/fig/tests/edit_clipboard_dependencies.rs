@@ -1,4 +1,4 @@
-//! Round-11 PR #90 clipboard regressions covering all 8 root causes:
+//! Integration tests for clipboard dependency export, reuse, and HTML envelope parsing:
 //! 1. `select_reused_dependencies` / `map_dep_guid` tracks visible scene nodes in `src_doc`.
 //! 2. Master-scoped `guidPath` remapping on paste (no flat `override_keys` collisions) and
 //!    injective `used_d_nodes` in `select_reused_dependencies::pick_next`.
@@ -16,134 +16,26 @@
 //!    text, and `has_clipboard_envelope` decodes `&#47;` entities while rejecting plain text
 //!    quoting markers without a valid Figma buffer payload.
 
+mod common;
+
 use std::collections::HashSet;
-use std::path::PathBuf;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
+use common::{
+    create_shape, create_text, fixture, guid_path, node_val, open_doc, override_paths,
+    resolved_texts, run_ops, swap_prop_assignment as swap_prop_assign, swap_prop_def,
+    swap_prop_ref, symbol_of, text_data, text_prop_assignment as text_prop_assign, text_prop_def,
+};
 use figstudio_fig::clipboard::{
     FigMeta, decode_clipboard_html, encode_clipboard_html, encode_subset_kiwi,
     has_clipboard_envelope, paste_kiwi_into,
 };
 use figstudio_fig::edit::instances::ComponentPropVal;
-use figstudio_fig::edit::{EditOp, History, Txn, execute_edit_ops, execute_paste_html};
-use figstudio_fig::resolve::{InstancePath, resolve_instance, resolve_path};
+use figstudio_fig::edit::{EditOp, History, Txn, execute_paste_html};
+use figstudio_fig::resolve::{InstancePath, resolve_path};
 use figstudio_fig::tokens::{Tokens, Value};
 use figstudio_fig::{Document, Guid, Node, Obj, Val, intern};
-
-fn fixture(name: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/fixtures")
-        .join(name)
-}
-
-fn open_doc(name: &str) -> (Document, Guid, History) {
-    let doc = Document::open(fixture(name)).unwrap();
-    let page = doc.pages[0];
-    (doc, page, History::new(64))
-}
-
-fn run_ops(doc: &mut Document, history: &mut History, ops: &[EditOp]) -> Vec<Guid> {
-    let (report, _) = execute_edit_ops(doc, history, ops, Some("test"), None, false).unwrap();
-    assert!(report.applied);
-    report.created_ids
-}
-
-fn create_shape(
-    doc: &mut Document,
-    history: &mut History,
-    kind: &str,
-    parent: Guid,
-    rect: [f64; 4],
-) -> Guid {
-    run_ops(
-        doc,
-        history,
-        &[EditOp::CreateShape {
-            id: None,
-            kind: kind.into(),
-            parent,
-            name: None,
-            x: rect[0],
-            y: rect[1],
-            width: rect[2],
-            height: rect[3],
-            fill_hex: Some("#ffffff".into()),
-            corner_radius: 0.0,
-            count: None,
-            star_inner_scale: None,
-        }],
-    )[0]
-}
-
-fn create_text(doc: &mut Document, history: &mut History, parent: Guid, chars: &str) -> Guid {
-    run_ops(
-        doc,
-        history,
-        &[EditOp::CreateText {
-            id: None,
-            parent,
-            x: 0.0,
-            y: 0.0,
-            characters: chars.into(),
-            font_family: "Inter".into(),
-            font_style: "Regular".into(),
-            font_size: 14.0,
-            fill_hex: "#111827".into(),
-        }],
-    )[0]
-}
-
-fn node_val(
-    id: Guid,
-    kind: &str,
-    name: &str,
-    parent: Option<(Guid, &str)>,
-    extra: &[(&str, Val)],
-) -> Val {
-    let mut obj = Obj::new();
-    obj.insert("guid", id.to_val());
-    obj.insert("type", Val::Enum(intern(kind)));
-    obj.insert("name", Val::Str(name.into()));
-    obj.insert("phase", Val::Enum(intern("CREATED")));
-    obj.insert("visible", Val::Bool(true));
-    if let Some((p, pos)) = parent {
-        obj.insert(
-            "parentIndex",
-            Val::Obj(Obj::from([
-                ("guid", p.to_val()),
-                ("position", Val::Str(pos.into())),
-            ])),
-        );
-    }
-    for (k, v) in extra {
-        obj.insert(k, v.clone());
-    }
-    Val::Obj(obj)
-}
-
-fn text_data(s: &str) -> Val {
-    Val::Obj(Obj::from([("characters", Val::Str(s.into()))]))
-}
-
-fn guid_path(guids: &[Guid]) -> Val {
-    Val::Obj(Obj::from([(
-        "guids",
-        Val::Arr(guids.iter().map(|g| g.to_val()).collect()),
-    )]))
-}
-
-fn swap_prop_def(def_id: Guid, name: &str, default_sym: Guid) -> Val {
-    Val::Obj(Obj::from([
-        ("id", def_id.to_val()),
-        ("name", Val::Str(name.into())),
-        ("type", Val::Enum(intern("INSTANCE_SWAP"))),
-        (
-            "initialValue",
-            Val::Obj(Obj::from([("guidValue", default_sym.to_val())])),
-        ),
-    ]))
-}
 
 fn inherited_prop_def(def_id: Guid, name: &str, parent_def_id: Guid) -> Val {
     Val::Obj(Obj::from([
@@ -152,58 +44,6 @@ fn inherited_prop_def(def_id: Guid, name: &str, parent_def_id: Guid) -> Val {
         ("type", Val::Enum(intern("INSTANCE_SWAP"))),
         ("parentPropDefId", parent_def_id.to_val()),
     ]))
-}
-
-fn swap_prop_ref(def_id: Guid) -> Val {
-    Val::Arr(vec![Val::Obj(Obj::from([
-        ("defID", def_id.to_val()),
-        (
-            "componentPropNodeField",
-            Val::Enum(intern("OVERRIDDEN_SYMBOL_ID")),
-        ),
-    ]))])
-}
-
-fn symbol_of(doc: &Document, instance: Guid) -> Guid {
-    doc.node(instance)
-        .unwrap()
-        .data
-        .path(&["symbolData", "symbolID"])
-        .and_then(Val::as_guid)
-        .unwrap()
-}
-
-fn resolved_texts(doc: &Document, instance: Guid) -> Vec<String> {
-    let walk = resolve_instance(doc, instance).unwrap();
-    walk.nodes
-        .iter()
-        .filter(|r| r.data.text("type") == Some("TEXT"))
-        .filter_map(|r| {
-            r.data
-                .path(&["textData", "characters"])
-                .and_then(Val::as_str)
-                .map(str::to_owned)
-        })
-        .collect()
-}
-
-fn override_paths(doc: &Document, instance: Guid, field: &[&str]) -> Vec<Vec<Guid>> {
-    doc.node(instance)
-        .unwrap()
-        .data
-        .path(field)
-        .map(Val::items)
-        .unwrap_or_default()
-        .iter()
-        .map(|e| {
-            e.path(&["guidPath", "guids"])
-                .map(Val::items)
-                .unwrap_or_default()
-                .iter()
-                .filter_map(Val::as_guid)
-                .collect()
-        })
-        .collect()
 }
 
 fn solid_color_val(r: f64, g: f64, b: f64) -> Val {
@@ -2539,18 +2379,6 @@ fn make_color_var_node(
     node_val(var_id, "VARIABLE", name, Some(parent), &fields)
 }
 
-fn text_prop_def(def_id: Guid, name: &str, default_text: &str) -> Val {
-    Val::Obj(Obj::from([
-        ("id", def_id.to_val()),
-        ("name", Val::Str(name.into())),
-        ("type", Val::Enum(intern("TEXT"))),
-        (
-            "initialValue",
-            Val::Obj(Obj::from([("textValue", text_data(default_text))])),
-        ),
-    ]))
-}
-
 fn bool_prop_def(def_id: Guid, name: &str, default_visible: bool) -> Val {
     Val::Obj(Obj::from([
         ("id", def_id.to_val()),
@@ -2570,27 +2398,10 @@ fn prop_ref_entry(def_id: Guid, field: &str) -> Val {
     ]))
 }
 
-fn text_prop_assign(def_id: Guid, chars: &str) -> Val {
-    Val::Obj(Obj::from([
-        ("defID", def_id.to_val()),
-        (
-            "value",
-            Val::Obj(Obj::from([("textValue", text_data(chars))])),
-        ),
-    ]))
-}
-
 fn bool_prop_assign(def_id: Guid, b: bool) -> Val {
     Val::Obj(Obj::from([
         ("defID", def_id.to_val()),
         ("value", Val::Obj(Obj::from([("boolValue", Val::Bool(b))]))),
-    ]))
-}
-
-fn swap_prop_assign(def_id: Guid, sym: Guid) -> Val {
-    Val::Obj(Obj::from([
-        ("defID", def_id.to_val()),
-        ("value", Val::Obj(Obj::from([("guidValue", sym.to_val())]))),
     ]))
 }
 

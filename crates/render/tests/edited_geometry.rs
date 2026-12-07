@@ -1,7 +1,12 @@
-//! Render and hit-test regressions for PR #90 boolean bounds/transforms and strokeGeometry invalidation.
+//! Render and hit-test regressions for edited boolean bounds, transforms, vector networks,
+//! and `strokeGeometry` invalidation.
+
+#[path = "common/edit.rs"]
+mod edit_common;
 
 use std::path::PathBuf;
 
+use edit_common::{empty_page_doc, pixel_at as pixel};
 use figstudio_fig::edit::geometry::{encode_path_commands, make_path_entry, rounded_rect_commands};
 use figstudio_fig::edit::styles_vars::hex_paint;
 use figstudio_fig::edit::vector_net::{
@@ -12,35 +17,9 @@ use figstudio_fig::{Document, Guid, Obj, Val, intern};
 use figstudio_render::kurbo::{Affine, Point};
 use figstudio_render::{Renderer, Viewport, hit_test, node_bounds};
 
-fn empty_page_doc() -> (Document, Guid, History) {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/structure.fig");
-    let mut doc = Document::open(path).unwrap();
-    let mut history = History::new(30);
-    let page = execute_edit_ops(
-        &mut doc,
-        &mut history,
-        &[EditOp::CreatePage {
-            id: None,
-            name: "Geom".into(),
-        }],
-        None,
-        None,
-        false,
-    )
-    .unwrap()
-    .0
-    .created_ids[0];
-    (doc, page, history)
-}
-
-fn pixel(px: &[u8], w: usize, x: usize, y: usize) -> [u8; 4] {
-    let i = (y * w + x) * 4;
-    [px[i], px[i + 1], px[i + 2], px[i + 3]]
-}
-
 #[test]
 fn boolean_combine_off_origin_rotated_operands_renders_and_hits_at_actual_bounds() {
-    let (mut doc, page, mut history) = empty_page_doc();
+    let (mut doc, page, mut history) = empty_page_doc("Geom");
 
     // Operand A: 80x20 red rect at (400, 80), rotated 90 deg -> occupies [380..400, 80..160].
     let a = execute_edit_ops(
@@ -215,7 +194,7 @@ fn boolean_combine_off_origin_rotated_operands_renders_and_hits_at_actual_bounds
 
 #[test]
 fn resized_and_restroked_shape_with_stored_stroke_geometry_renders_new_stroke() {
-    let (mut doc, page, mut history) = empty_page_doc();
+    let (mut doc, page, mut history) = empty_page_doc("Geom");
 
     let style_id = execute_edit_ops(
         &mut doc,
@@ -487,7 +466,7 @@ fn seed_solid_rect_stroke_geom(doc: &mut Document, target: Guid, w: f32, h: f32,
 
 #[test]
 fn derived_stroke_invalidation_renders_updated_text_patch_raw_hidden_stroke_and_bind_style() {
-    let (mut doc, page, mut history) = empty_page_doc();
+    let (mut doc, page, mut history) = empty_page_doc("Geom");
 
     // 1. Stroked TEXT node with stale strokeGeometry: after SetText to "", stale stroke band must not render.
     let text_id = execute_edit_ops(
@@ -735,7 +714,7 @@ fn derived_stroke_invalidation_renders_updated_text_patch_raw_hidden_stroke_and_
 
 #[test]
 fn boolean_combine_holes_curves_rotated_parent_and_collinear_seams_render_accurately() {
-    let (mut doc, page, mut history) = empty_page_doc();
+    let (mut doc, page, mut history) = empty_page_doc("Geom");
 
     // 1. Hollow ring Subtract(100x100, 40x40) combined with a third shape via Union and Subtract:
     // center of hole at (50, 50) must stay transparent!
@@ -890,7 +869,7 @@ fn boolean_combine_holes_curves_rotated_parent_and_collinear_seams_render_accura
     );
 
     // 2. Donut ELLIPSE (innerRadius=0.5) unioned with a side rect keeps center transparent.
-    let (mut doc_d, page_d, mut hist_d) = empty_page_doc();
+    let (mut doc_d, page_d, mut hist_d) = empty_page_doc("Geom");
     let (drep, _) = execute_edit_ops(
         &mut doc_d,
         &mut hist_d,
@@ -987,7 +966,7 @@ fn boolean_combine_holes_curves_rotated_parent_and_collinear_seams_render_accura
 
     // 3. Curved ELLIPSE + 35-deg rotated STAR inside a 30-deg rotated FRAME, plus VECTOR
     // with normalizedSize and no fillGeometry.
-    let (mut doc_c, page_c, mut hist_c) = empty_page_doc();
+    let (mut doc_c, page_c, mut hist_c) = empty_page_doc("Geom");
     let frame = execute_edit_ops(
         &mut doc_c,
         &mut hist_c,
@@ -1138,7 +1117,7 @@ fn boolean_combine_holes_curves_rotated_parent_and_collinear_seams_render_accura
         (BooleanOp::Intersect, false, true, false, false),
         (BooleanOp::Exclude, true, false, true, false),
     ] {
-        let (mut doc_s, page_s, mut hist_s) = empty_page_doc();
+        let (mut doc_s, page_s, mut hist_s) = empty_page_doc("Geom");
         let (srep, _) = execute_edit_ops(
             &mut doc_s,
             &mut hist_s,
@@ -1224,7 +1203,7 @@ fn boolean_combine_holes_curves_rotated_parent_and_collinear_seams_render_accura
 
     // 5. Diagonal Exclude (XOR) with pinch vertices at (70, 40) and (40, 70):
     // A=[10..70, 10..70], B=[40..100, 40..100] -> overlap [40..70, 40..70] must be transparent.
-    let (mut doc_x, page_x, mut hist_x) = empty_page_doc();
+    let (mut doc_x, page_x, mut hist_x) = empty_page_doc("Geom");
     let (xrep, _) = execute_edit_ops(
         &mut doc_x,
         &mut hist_x,
@@ -1755,7 +1734,7 @@ fn set_vector_network_updates_cull_bounds_and_renders_region_style_overrides() {
 
 #[test]
 fn boolean_operand_edits_update_rendered_pixels_bounds_and_nested_ancestry() {
-    let (mut doc, page, mut hist) = empty_page_doc();
+    let (mut doc, page, mut hist) = empty_page_doc("Geom");
     let exec = |d: &mut Document, h: &mut History, ops: &[EditOp]| -> Vec<Guid> {
         execute_edit_ops(d, h, ops, None, None, false)
             .unwrap()

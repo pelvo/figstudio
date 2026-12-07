@@ -1,8 +1,11 @@
-//! Regression tests for PR #90 geometry, vector, boolean, raw enum, and GUID allocation fixes.
+//! Integration tests for geometry, vector networks, boolean operations, derived cache
+//! invalidation, raw enum coercion, and explicit GUID allocation.
+
+mod common;
 
 use std::collections::HashSet;
-use std::path::PathBuf;
 
+use common::{assert_atomic_err_contains, fixture, open_doc_with_new_page, run_ops};
 use figstudio_fig::edit::geometry::{
     PathCmd, decode_path_commands, encode_path_commands, make_path_entry, rounded_rect_commands,
 };
@@ -13,12 +16,6 @@ use figstudio_fig::edit::vector_net::{
 };
 use figstudio_fig::edit::{EditOp, GuidAlloc, History, Txn, execute_edit_ops};
 use figstudio_fig::{Document, Guid, Obj, Val, intern};
-
-fn fixture(name: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/fixtures")
-        .join(name)
-}
 
 fn rect_op(id: Option<Guid>, parent: Guid, x: f64, y: f64, w: f64, h: f64) -> EditOp {
     EditOp::CreateShape {
@@ -2423,45 +2420,14 @@ struct BoolCtx {
 
 impl BoolCtx {
     fn new() -> Self {
-        let mut d = Document::open(fixture("structure.fig")).unwrap();
-        let mut h = History::new(50);
-        let p = execute_edit_ops(
-            &mut d,
-            &mut h,
-            &[EditOp::CreatePage {
-                id: None,
-                name: "BoolV2".into(),
-            }],
-            None,
-            None,
-            false,
-        )
-        .unwrap()
-        .0
-        .created_ids[0];
+        let (d, p, h) = open_doc_with_new_page("structure.fig", "BoolV2");
         Self { d, h, p }
     }
     fn run(&mut self, ops: &[EditOp]) -> Vec<Guid> {
-        execute_edit_ops(&mut self.d, &mut self.h, ops, None, None, false)
-            .unwrap()
-            .0
-            .created_ids
-    }
-    fn err(&mut self, ops: &[EditOp]) -> String {
-        execute_edit_ops(&mut self.d, &mut self.h, ops, None, None, false)
-            .unwrap_err()
-            .to_string()
+        run_ops(&mut self.d, &mut self.h, ops)
     }
     fn atomic_err(&mut self, ops: &[EditOp], needle: &str) {
-        let snap = self.d.to_bytes().unwrap();
-        let meta = (self.d.blobs.len(), self.d.revision, self.h.undo_len());
-        let err = self.err(ops);
-        assert!(err.contains(needle), "expected {needle:?} in {err:?}");
-        assert_eq!(
-            (self.d.blobs.len(), self.d.revision, self.h.undo_len()),
-            meta
-        );
-        assert_eq!(self.d.to_bytes().unwrap(), snap);
+        assert_atomic_err_contains(&mut self.d, &mut self.h, ops, needle);
     }
     fn sz(&self, id: Guid) -> (f32, f32) {
         let v = &self.d.node(id).unwrap().data;
@@ -2537,20 +2503,7 @@ fn comb(operation: BooleanOp, a: Guid, b: Guid) -> EditOp {
     }
 }
 fn shape_op(kind: &str, parent: Guid, x: f64, y: f64, w: f64, h: f64) -> EditOp {
-    EditOp::CreateShape {
-        id: None,
-        kind: kind.into(),
-        parent,
-        name: None,
-        x,
-        y,
-        width: w,
-        height: h,
-        corner_radius: 0.0,
-        fill_hex: Some("#FF0000".into()),
-        count: None,
-        star_inner_scale: None,
-    }
+    common::shape_op(kind, parent, None, [x, y, w, h], Some("#FF0000"))
 }
 fn raw_op(target: Guid, set: serde_json::Value) -> EditOp {
     let j = serde_json::json!({ "op": "patch_raw", "target": target.to_string(), "set": set });

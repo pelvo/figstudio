@@ -1,17 +1,12 @@
 //! Isolated integration test verifying that rejected enum strings and `PatchRaw` keys
 //! never consume the process-wide schema identifier interning budget.
 
-use std::path::PathBuf;
+mod common;
 
+use common::fixture;
 use figstudio_fig::Document;
 use figstudio_fig::edit::text_runs::TextStyleRunPatch;
 use figstudio_fig::edit::{EditOp, History, execute_edit_ops};
-
-fn fixture(name: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/fixtures")
-        .join(name)
-}
 
 #[test]
 fn rejected_enum_and_patch_raw_edits_do_not_exhaust_schema_interner_budget() {

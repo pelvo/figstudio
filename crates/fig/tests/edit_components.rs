@@ -1,69 +1,25 @@
-//! Regression tests for the component, instance and clipboard-master findings of PR #90:
+//! Integration tests for components, instances, and clipboard masters:
 //! instance text formatting, reused clipboard masters, `InstantiateComponent`, invalid fill
-//! hex, `DetachInstance` and `ResetInstanceOverride`.
+//! hex, `DetachInstance`, `ResetInstanceOverride`, and HUG auto-layout instances.
 
-use std::path::PathBuf;
+mod common;
 
+use common::{
+    fixture, node_val, open_fixture, run_ops as run, set_chars, shape_op, size_of as node_size,
+    symbol_of, text_op as text, try_run_ops as try_run,
+};
 use figstudio_fig::clipboard::encode_clipboard_html;
 use figstudio_fig::edit::fractional;
 use figstudio_fig::edit::text_runs::TextStyleRunPatch;
-use figstudio_fig::edit::{EditOp, History, Txn, execute_edit_ops, execute_paste_html};
+use figstudio_fig::edit::{EditOp, History, Txn, execute_paste_html};
 use figstudio_fig::{Document, Guid, Obj, Val, intern};
 
-fn fixture(name: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/fixtures")
-        .join(name)
-}
-
 fn open() -> (Document, History) {
-    (
-        Document::open(fixture("structure.fig")).unwrap(),
-        History::new(50),
-    )
-}
-
-fn try_run(
-    doc: &mut Document,
-    history: &mut History,
-    ops: &[EditOp],
-) -> Result<Vec<Guid>, figstudio_fig::FigError> {
-    execute_edit_ops(doc, history, ops, None, None, false).map(|r| r.0.created_ids)
-}
-
-fn run(doc: &mut Document, history: &mut History, ops: &[EditOp]) -> Vec<Guid> {
-    try_run(doc, history, ops).unwrap()
+    open_fixture("structure.fig")
 }
 
 fn frame(parent: Guid, w: f64, h: f64) -> EditOp {
-    EditOp::CreateShape {
-        id: None,
-        kind: "FRAME".into(),
-        parent,
-        name: None,
-        x: 0.0,
-        y: 0.0,
-        width: w,
-        height: h,
-        corner_radius: 0.0,
-        fill_hex: None,
-        count: None,
-        star_inner_scale: None,
-    }
-}
-
-fn text(parent: Guid, x: f64, y: f64, characters: &str) -> EditOp {
-    EditOp::CreateText {
-        id: None,
-        parent,
-        x,
-        y,
-        characters: characters.into(),
-        font_family: "Inter".into(),
-        font_style: "Regular".into(),
-        font_size: 12.0,
-        fill_hex: "#111111".into(),
-    }
+    shape_op("FRAME", parent, None, [0.0, 0.0, w, h], None)
 }
 
 fn bold(start: usize, end: usize, target: Guid) -> EditOp {
@@ -119,21 +75,6 @@ fn styled_component(doc: &mut Document, history: &mut History) -> (Guid, Guid, G
         }],
     )[0];
     (master, label, instance)
-}
-
-fn set_chars(doc: &mut Document, history: &mut History, instance: Guid, path: &[Guid], c: &str) {
-    run(
-        doc,
-        history,
-        &[EditOp::SetInstanceOverride {
-            instance,
-            override_path: path.to_vec(),
-            characters: Some(c.into()),
-            visible: None,
-            fill_hex: None,
-            opacity: None,
-        }],
-    );
 }
 
 #[test]
@@ -511,15 +452,6 @@ fn keyed_master_html() -> String {
     encode_clipboard_html(&src, &[instance], 1, None, None).unwrap()
 }
 
-fn symbol_of(doc: &Document, instance: Guid) -> Guid {
-    doc.node(instance)
-        .unwrap()
-        .data
-        .path(&["symbolData", "symbolID"])
-        .and_then(Val::as_guid)
-        .unwrap()
-}
-
 /// The names of the layers an instance's first override entry reaches, outermost first.
 fn override_target_name(doc: &Document, instance: Guid) -> Option<String> {
     let entry = override_entries(doc, instance).into_iter().next()?;
@@ -683,33 +615,6 @@ fn pasting_a_payload_without_a_visible_page_does_not_paste_its_masters_twice() {
 }
 
 // ---- follow-up: non-default clipboard guids, multi-version keys, ambiguous overrideKey --
-
-fn node_val(
-    id: Guid,
-    kind: &str,
-    name: &str,
-    parent: Option<(Guid, &str)>,
-    extra: &[(&str, Val)],
-) -> Val {
-    let mut obj = Obj::new();
-    obj.insert("guid", id.to_val());
-    obj.insert("type", Val::Enum(intern(kind)));
-    obj.insert("name", Val::Str(name.into()));
-    obj.insert("phase", Val::Enum(intern("CREATED")));
-    if let Some((p, pos)) = parent {
-        obj.insert(
-            "parentIndex",
-            Val::Obj(Obj::from([
-                ("guid", p.to_val()),
-                ("position", Val::Str(pos.into())),
-            ])),
-        );
-    }
-    for (k, v) in extra {
-        obj.insert(k, v.clone());
-    }
-    Val::Obj(obj)
-}
 
 #[test]
 fn copying_from_a_document_using_guids_0_0_to_0_2_preserves_the_copied_tree_and_master() {
@@ -1081,14 +986,6 @@ fn a_master_with_unique_override_keys_still_reuses_after_layer_rename() {
 }
 
 // ---- findings 1-2: HUG Auto Layout on instances, detach semantics, top-level swap ------
-
-fn node_size(doc: &Document, id: Guid) -> (f64, f64) {
-    let data = &doc.node(id).unwrap().data;
-    (
-        f64::from(data.path(&["size", "x"]).and_then(Val::as_f32).unwrap()),
-        f64::from(data.path(&["size", "y"]).and_then(Val::as_f32).unwrap()),
-    )
-}
 
 fn solid_rgb(data: &Val) -> Option<(f32, f32, f32)> {
     let c = data.get("fillPaints")?.items().first()?.get("color")?;

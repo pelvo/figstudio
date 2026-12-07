@@ -1,5 +1,5 @@
-//! Regression tests for PR #90 Round 11 component, instance, resolver, transaction, and geometry
-//! fixes:
+//! Integration tests for component properties, detach cache sanitization, variant switching,
+//! coalesced image undo, path resolution, and decoration text-layout invalidation:
 //! 1. `set_component_prop_assignment` clears stale `derivedSymbolData`.
 //! 2. `detach_instance` drops/rebuilds stale `derivedTextData`, `derivedTextData.decorations`,
 //!    `fillGeometry`, and `strokeGeometry` on overridden or uniformly scaled descendants.
@@ -17,8 +17,13 @@
 //! 8. `TEXT_LAYOUT_INPUTS` invalidates `derivedTextData` on `textDecorationThickness`,
 //!    `textUnderlineOffset`, `textDecorationStyle`, and `textDecorationSkipInk` patches.
 
-use std::path::PathBuf;
+mod common;
 
+use common::{
+    assert_atomic_err_contains as assert_atomic_err, create_named_shape as create_shape,
+    create_named_text as create_text, guid_path, open_doc_with_new_page, prop_def, prop_ref,
+    resolved_texts, run_ops,
+};
 use figstudio_fig::edit::geometry::{
     PathCmd, decode_path_commands, encode_path_commands, make_path_entry, rounded_rect_commands,
 };
@@ -26,139 +31,12 @@ use figstudio_fig::edit::instances::ComponentPropVal;
 use figstudio_fig::edit::vector_net::{
     VectorNetwork, VectorRegion, VectorSegment, VectorVertex, try_encode_vector_network,
 };
-use figstudio_fig::edit::{EditOp, History, Txn, execute_edit_ops};
+use figstudio_fig::edit::{EditOp, History, Txn};
 use figstudio_fig::resolve::{InstancePath, resolve_instance, resolve_path, tree_path};
 use figstudio_fig::{Document, Guid, Obj, Val, intern};
 
-fn fixture(name: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("../../tests/fixtures/{name}"))
-}
-
 fn open_doc(name: &str) -> (Document, Guid, History) {
-    let mut doc = Document::open(fixture(name)).unwrap();
-    let mut history = History::new(64);
-    let page = execute_edit_ops(
-        &mut doc,
-        &mut history,
-        &[EditOp::CreatePage {
-            id: None,
-            name: "Round11".into(),
-        }],
-        None,
-        None,
-        false,
-    )
-    .unwrap()
-    .0
-    .created_ids[0];
-    (doc, page, history)
-}
-
-fn run_ops(doc: &mut Document, history: &mut History, ops: &[EditOp]) -> Vec<Guid> {
-    execute_edit_ops(doc, history, ops, None, None, false)
-        .unwrap()
-        .0
-        .created_ids
-}
-
-fn create_shape(
-    doc: &mut Document,
-    history: &mut History,
-    kind: &str,
-    parent: Guid,
-    name: Option<&str>,
-    rect: [f64; 4],
-) -> Guid {
-    run_ops(
-        doc,
-        history,
-        &[EditOp::CreateShape {
-            id: None,
-            kind: kind.into(),
-            parent,
-            name: name.map(str::to_owned),
-            x: rect[0],
-            y: rect[1],
-            width: rect[2],
-            height: rect[3],
-            fill_hex: Some("#cccccc".into()),
-            corner_radius: 0.0,
-            count: None,
-            star_inner_scale: None,
-        }],
-    )[0]
-}
-
-fn create_text(
-    doc: &mut Document,
-    history: &mut History,
-    parent: Guid,
-    name: &str,
-    chars: &str,
-) -> Guid {
-    let id = run_ops(
-        doc,
-        history,
-        &[EditOp::CreateText {
-            id: None,
-            parent,
-            x: 0.0,
-            y: 0.0,
-            characters: chars.into(),
-            font_family: "Inter".into(),
-            font_style: "Regular".into(),
-            font_size: 14.0,
-            fill_hex: "#111827".into(),
-        }],
-    )[0];
-    run_ops(
-        doc,
-        history,
-        &[EditOp::Rename {
-            target: id,
-            name: name.into(),
-        }],
-    );
-    id
-}
-
-fn assert_atomic_err(doc: &mut Document, history: &mut History, ops: &[EditOp], needle: &str) {
-    let before_rev = doc.revision;
-    let before_nodes = doc.nodes.len();
-    let before_undo = history.undo_len();
-    let err = execute_edit_ops(doc, history, ops, Some("bad"), None, false)
-        .expect_err("expected operation to fail atomically");
-    let msg = err.to_string();
-    assert!(
-        msg.contains(needle),
-        "expected error containing {needle:?}, got {msg:?}"
-    );
-    assert_eq!(doc.revision, before_rev);
-    assert_eq!(doc.nodes.len(), before_nodes);
-    assert_eq!(history.undo_len(), before_undo);
-}
-
-fn prop_def(def_id: Guid, name: &str, kind: &str, initial_val: Obj) -> Val {
-    Val::Obj(Obj::from([
-        ("id", def_id.to_val()),
-        ("name", Val::Str(name.into())),
-        ("type", Val::Enum(intern(kind))),
-        ("initialValue", Val::Obj(initial_val)),
-    ]))
-}
-
-fn prop_ref(def_id: Guid, field: &str) -> Val {
-    Val::Arr(vec![Val::Obj(Obj::from([
-        ("defID", def_id.to_val()),
-        ("componentPropNodeField", Val::Enum(intern(field))),
-    ]))])
-}
-
-fn guid_path(guids: &[Guid]) -> Val {
-    Val::Obj(Obj::from([(
-        "guids",
-        Val::Arr(guids.iter().map(|g| g.to_val()).collect()),
-    )]))
+    open_doc_with_new_page(name, "Round11")
 }
 
 fn sample_derived_text_data(blob_idx: usize, with_decorations: bool) -> Val {
@@ -222,21 +100,6 @@ fn max_coord(cmds: &[PathCmd]) -> (f32, f32) {
         }
     }
     (mx, my)
-}
-
-fn resolved_texts(doc: &Document, inst: Guid) -> Vec<String> {
-    resolve_instance(doc, inst)
-        .unwrap()
-        .nodes
-        .iter()
-        .filter(|r| r.data.text("type") == Some("TEXT"))
-        .filter_map(|r| {
-            r.data
-                .path(&["textData", "characters"])
-                .and_then(Val::as_str)
-                .map(str::to_owned)
-        })
-        .collect()
 }
 
 /// Item 1: `set_component_prop_assignment` must unset stale `derivedSymbolData` so updated

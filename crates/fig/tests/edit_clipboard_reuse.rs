@@ -1,84 +1,21 @@
-//! Regression tests for clipboard master reuse identity, parent-scoped subtree matching,
+//! Integration tests for clipboard master reuse identity, parent-scoped subtree matching,
 //! conservative handling of ambiguous siblings, and domain-separated node-reference vs
-//! override-path remapping (Finding 4).
+//! override-path remapping.
 
-use std::path::PathBuf;
+mod common;
 
+use common::{
+    fixture, guid_path, node_val, open_fixture as open, override_paths, run_ops as run, set_chars,
+    shape_op, swap_prop_def as prop_swap_def, swap_prop_ref as prop_swap_ref, symbol_of, text_data,
+    text_op as text_layer,
+};
 use figstudio_fig::clipboard::{encode_clipboard_html, encode_subset_kiwi, paste_kiwi_into};
-use figstudio_fig::edit::{EditOp, History, Txn, execute_edit_ops, execute_paste_html};
+use figstudio_fig::edit::{EditOp, History, Txn, execute_paste_html};
 use figstudio_fig::resolve::{InstancePath, resolve_instance, resolve_path};
 use figstudio_fig::{Document, Guid, Node, Obj, Val, intern};
 
-fn fixture(name: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/fixtures")
-        .join(name)
-}
-
-fn open(name: &str) -> (Document, History) {
-    (Document::open(fixture(name)).unwrap(), History::new(50))
-}
-
-fn run(doc: &mut Document, history: &mut History, ops: &[EditOp]) -> Vec<Guid> {
-    execute_edit_ops(doc, history, ops, None, None, false)
-        .unwrap()
-        .0
-        .created_ids
-}
-
 fn shape(kind: &str, parent: Guid, name: &str, x: f64, y: f64, w: f64, h: f64) -> EditOp {
-    EditOp::CreateShape {
-        id: None,
-        kind: kind.into(),
-        parent,
-        name: Some(name.into()),
-        x,
-        y,
-        width: w,
-        height: h,
-        corner_radius: 0.0,
-        fill_hex: None,
-        count: None,
-        star_inner_scale: None,
-    }
-}
-
-fn text_layer(parent: Guid, x: f64, y: f64, characters: &str) -> EditOp {
-    EditOp::CreateText {
-        id: None,
-        parent,
-        x,
-        y,
-        characters: characters.into(),
-        font_family: "Inter".into(),
-        font_style: "Regular".into(),
-        font_size: 12.0,
-        fill_hex: "#111111".into(),
-    }
-}
-
-fn symbol_of(doc: &Document, instance: Guid) -> Guid {
-    doc.node(instance)
-        .unwrap()
-        .data
-        .path(&["symbolData", "symbolID"])
-        .and_then(Val::as_guid)
-        .unwrap()
-}
-
-fn set_chars(doc: &mut Document, history: &mut History, instance: Guid, path: &[Guid], s: &str) {
-    run(
-        doc,
-        history,
-        &[EditOp::SetInstanceOverride {
-            instance,
-            override_path: path.to_vec(),
-            characters: Some(s.into()),
-            visible: None,
-            fill_hex: None,
-            opacity: None,
-        }],
-    );
+    shape_op(kind, parent, Some(name), [x, y, w, h], None)
 }
 
 fn swap_child_order(doc: &mut Document, parent: Guid, a: Guid, b: Guid) {
@@ -111,64 +48,6 @@ fn shift_guids(doc: &mut Document, history: &mut History, page: Guid) {
         })
         .collect();
     run(doc, history, &ops);
-}
-
-fn node_val(
-    id: Guid,
-    kind: &str,
-    name: &str,
-    parent: Option<(Guid, &str)>,
-    extra: &[(&str, Val)],
-) -> Val {
-    let mut obj = Obj::new();
-    obj.insert("guid", id.to_val());
-    obj.insert("type", Val::Enum(intern(kind)));
-    obj.insert("name", Val::Str(name.into()));
-    obj.insert("phase", Val::Enum(intern("CREATED")));
-    obj.insert("visible", Val::Bool(true));
-    if let Some((p, pos)) = parent {
-        obj.insert(
-            "parentIndex",
-            Val::Obj(Obj::from([
-                ("guid", p.to_val()),
-                ("position", Val::Str(pos.into())),
-            ])),
-        );
-    }
-    for (k, v) in extra {
-        obj.insert(k, v.clone());
-    }
-    Val::Obj(obj)
-}
-
-fn text_data(s: &str) -> Val {
-    Val::Obj(Obj::from([("characters", Val::Str(s.into()))]))
-}
-
-fn guid_path(guids: &[Guid]) -> Val {
-    Val::Obj(Obj::from([(
-        "guids",
-        Val::Arr(guids.iter().map(|g| g.to_val()).collect()),
-    )]))
-}
-
-fn override_paths(doc: &Document, instance: Guid, field: &[&str]) -> Vec<Vec<Guid>> {
-    doc.node(instance)
-        .unwrap()
-        .data
-        .path(field)
-        .map(Val::items)
-        .unwrap_or_default()
-        .iter()
-        .map(|e| {
-            e.path(&["guidPath", "guids"])
-                .map(Val::items)
-                .unwrap_or_default()
-                .iter()
-                .filter_map(Val::as_guid)
-                .collect()
-        })
-        .collect()
 }
 
 // ---- 4.1: same-document duplicate identity survives Kiwi serialization ------------------
@@ -1439,7 +1318,7 @@ fn explicit_override_key_is_not_shadowed_by_a_copied_scene_node_with_the_same_gu
     );
 }
 
-// ---- Nested clipboard swap path matching (PR #90 blocker) -------------------------------
+// ---- Nested clipboard swap path matching -----------------------------------------------
 
 fn resolved_text_at(doc: &Document, path: &[Guid]) -> String {
     let resolved = resolve_path(doc, &InstancePath::new(path.to_vec()).unwrap()).unwrap();
@@ -1479,28 +1358,6 @@ fn swap_ov(path: &[Guid], target: Guid) -> Val {
         ("guidPath", guid_path(path)),
         ("overriddenSymbolID", target.to_val()),
     ]))
-}
-
-fn prop_swap_def(def_id: Guid, name: &str, default_sym: Guid) -> Val {
-    Val::Obj(Obj::from([
-        ("id", def_id.to_val()),
-        ("name", Val::Str(name.into())),
-        ("type", Val::Enum(intern("INSTANCE_SWAP"))),
-        (
-            "initialValue",
-            Val::Obj(Obj::from([("guidValue", default_sym.to_val())])),
-        ),
-    ]))
-}
-
-fn prop_swap_ref(def_id: Guid) -> Val {
-    Val::Arr(vec![Val::Obj(Obj::from([
-        ("defID", def_id.to_val()),
-        (
-            "componentPropNodeField",
-            Val::Enum(intern("OVERRIDDEN_SYMBOL_ID")),
-        ),
-    ]))])
 }
 
 fn prop_swap_ov(path: &[Guid], def_id: Guid, target: Guid) -> Val {

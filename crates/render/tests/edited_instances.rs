@@ -1,65 +1,17 @@
-//! Render regressions for PR #90 Findings 1-2: instance visual inheritance through resize,
-//! corner radii, Auto Layout stretch, top-level swap, and detach.
+//! Render regressions for edited component instances: visual inheritance through resize,
+//! corner radii, Auto-Layout stretch, top-level swap, and detach.
 
-use std::path::PathBuf;
+#[path = "common/edit.rs"]
+mod edit_common;
 
+use edit_common::{empty_page_doc, pixel_at as pixel, render_page_rgba as render, run_ops as run};
 use figstudio_fig::edit::geometry::{encode_path_commands, make_path_entry, rounded_rect_commands};
-use figstudio_fig::edit::{EditOp, History, Txn, execute_edit_ops};
+use figstudio_fig::edit::{EditOp, Txn};
 use figstudio_fig::{Document, Guid, Val};
-use figstudio_render::kurbo::Affine;
-use figstudio_render::{Renderer, Viewport};
-
-fn empty_page_doc() -> (Document, Guid, History) {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/structure.fig");
-    let mut doc = Document::open(path).unwrap();
-    let mut history = History::new(30);
-    let page = execute_edit_ops(
-        &mut doc,
-        &mut history,
-        &[EditOp::CreatePage {
-            id: None,
-            name: "Components".into(),
-        }],
-        None,
-        None,
-        false,
-    )
-    .unwrap()
-    .0
-    .created_ids[0];
-    (doc, page, history)
-}
-
-fn run(doc: &mut Document, history: &mut History, ops: &[EditOp]) -> Vec<Guid> {
-    execute_edit_ops(doc, history, ops, None, None, false)
-        .unwrap()
-        .0
-        .created_ids
-}
-
-fn render(doc: &Document, page: Guid, w: u16, h: u16) -> Vec<u8> {
-    let mut renderer = Renderer::new();
-    let frame = renderer.render(
-        doc,
-        page,
-        &Viewport {
-            width: w,
-            height: h,
-            transform: Affine::IDENTITY,
-            background: None,
-        },
-    );
-    frame.pixmap.data_as_u8_slice().to_vec()
-}
-
-fn pixel(px: &[u8], w: usize, x: usize, y: usize) -> [u8; 4] {
-    let i = (y * w + x) * 4;
-    [px[i], px[i + 1], px[i + 2], px[i + 3]]
-}
 
 #[test]
 fn resized_and_rounded_instance_renders_updated_fill_and_inside_stroke() {
-    let (mut doc, page, mut history) = empty_page_doc();
+    let (mut doc, page, mut history) = empty_page_doc("Components");
 
     // Place the master off-viewport so only the instance renders at (0, 0).
     let master = run(
@@ -141,7 +93,7 @@ fn resized_and_rounded_instance_renders_updated_fill_and_inside_stroke() {
 
 #[test]
 fn auto_layout_stretched_instance_renders_at_stretched_width() {
-    let (mut doc, page, mut history) = empty_page_doc();
+    let (mut doc, page, mut history) = empty_page_doc("Components");
 
     let master = run(
         &mut doc,
@@ -257,7 +209,7 @@ fn auto_layout_stretched_instance_renders_at_stretched_width() {
 
 #[test]
 fn swapped_top_level_instance_renders_new_master_fill_and_corners_before_and_after_detach() {
-    let (mut doc, page, mut history) = empty_page_doc();
+    let (mut doc, page, mut history) = empty_page_doc("Components");
 
     let master_a = run(
         &mut doc,
@@ -355,7 +307,7 @@ fn swapped_top_level_instance_renders_new_master_fill_and_corners_before_and_aft
 
 #[test]
 fn imported_instance_with_prebaked_fill_geometry_updates_footprint_on_resize_and_corner_radii() {
-    let (mut doc, page, mut history) = empty_page_doc();
+    let (mut doc, page, mut history) = empty_page_doc("Components");
 
     // Create a component master off-viewport, instantiate it, and seed pre-baked 100x40 sharp
     // `fillGeometry` (matching an imported Figma `.fig` INSTANCE).
