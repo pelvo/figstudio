@@ -1,20 +1,72 @@
 //! The unsaved-edits question is modal: nothing else acts while it is up, and an update
 //! restart (which quits) asks it too.
 
+use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
 use figstudio_fig::Guid;
 
 use crate::menu::Action;
-use crate::unsaved::Pending;
+use crate::unsaved::{DestinationIdentity, HandleSaveDecision, Pending, SaveOutcome, SaveSnapshot};
 
 /// The fixture with one edit, so its tab has unsaved edits.
-fn edited() -> egui_kittest::Harness<'static, crate::App> {
+fn edited() -> Harness<'static, crate::App> {
     let mut h = crate::ui_tests::harness();
     let ctx = egui::Context::default();
     h.state_mut().tabs[0].select(Some(Guid(1, 25)));
     h.state_mut().apply(Action::DuplicateSelection, &ctx);
     assert!(h.state().tabs[0].dirty_unsaved);
     h
+}
+
+/// Compact 540x380 window with sidebars hidden and one unsaved edit.
+fn compact_edited() -> Harness<'static, crate::App> {
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(540.0, 380.0))
+        .build_eframe(|cc| {
+            let mut app =
+                crate::App::new(cc, vec![crate::ui_tests::fixture(crate::ui_tests::FIXTURE)]);
+            app.show_left = false;
+            app.show_right = false;
+            app
+        });
+    crate::ui_tests::wait(&mut h, &mut Vec::new(), "the file to load", |a| {
+        a.tabs
+            .first()
+            .is_some_and(|t| t.canvas_rect.is_some() && !t.fit_pending)
+    });
+    let ctx = h.ctx.clone();
+    h.state_mut().tabs[0].select(Some(Guid(1, 25)));
+    h.state_mut().apply(Action::DuplicateSelection, &ctx);
+    assert!(h.state().tabs[0].dirty_unsaved);
+    h
+}
+
+fn click_point(h: &mut Harness<'_, crate::App>, pt: egui::Pos2) {
+    h.event(egui::Event::PointerMoved(pt));
+    h.step();
+    crate::ui_tests::press(h, pt, egui::PointerButton::Primary, true);
+    h.step();
+    crate::ui_tests::press(h, pt, egui::PointerButton::Primary, false);
+    h.run_steps(2);
+}
+
+/// Opens and cancels the unsaved modal once so `"unsaved-edits"` is already in egui's order list.
+fn prime_unsaved_modal(h: &mut Harness<'_, crate::App>, ctx: &egui::Context) {
+    h.state_mut().apply(Action::CloseTab, ctx);
+    h.run_steps(2);
+    h.get_by_label("Cancel").click();
+    h.run_steps(2);
+    assert_eq!(h.state().unsaved, None);
+}
+
+fn find_action(items: &[crate::menu::Item], action: Action) -> Option<&crate::menu::Item> {
+    items.iter().find_map(|item| {
+        if item.action == Some(action) {
+            Some(item)
+        } else {
+            find_action(&item.children, action)
+        }
+    })
 }
 
 #[test]
@@ -62,32 +114,6 @@ fn escape_cancels_the_question_and_goes_no_further() {
         selection,
         "the Escape that cancels must not also clear the selection"
     );
-}
-
-#[test]
-fn an_update_restart_asks_about_unsaved_edits_before_scheduling_the_restart() {
-    let mut h = edited();
-    let ctx = egui::Context::default();
-    h.state_mut().update_ask(
-        crate::update_view::Ask::Restart("/nonexistent/figstudio.app".into()),
-        &ctx,
-    );
-    assert_eq!(h.state().unsaved, Some(Pending::Quit));
-    h.run_steps(2);
-    h.get_by_label("Cancel").click();
-    h.run_steps(2);
-    assert_eq!(h.state().unsaved, None);
-    assert!(!h.state().quit_confirmed);
-}
-
-fn find_action(items: &[crate::menu::Item], action: Action) -> Option<&crate::menu::Item> {
-    items.iter().find_map(|item| {
-        if item.action == Some(action) {
-            Some(item)
-        } else {
-            find_action(&item.children, action)
-        }
-    })
 }
 
 #[test]
@@ -193,145 +219,87 @@ fn restart_from_update_notes_closes_notes_so_cancel_is_clickable() {
 }
 
 #[test]
-fn unsaved_modal_stays_above_command_bar_and_quit_button_is_clickable() {
-    let mut h = edited();
-    let ctx = h.ctx.clone();
-    // Show and cancel the unsaved modal once first (so its layer already exists in egui's
-    // order list, as after cancelling a prior close), then open Command Bar and Quit.
-    h.state_mut().apply(Action::CloseTab, &ctx);
-    h.run_steps(2);
-    h.get_by_label("Cancel").click();
-    h.run_steps(2);
-    assert_eq!(h.state().unsaved, None);
-
-    h.state_mut().apply(Action::CommandBar, &ctx);
-    h.run_steps(3);
-    assert!(h.state().command.is_open());
-
-    h.state_mut().apply(Action::Quit, &ctx);
-    h.run_steps(3);
-    assert_eq!(h.state().unsaved, Some(Pending::Quit));
-
-    let quit_btn = h.get_by_label("Quit without saving").rect().center();
-    let bar_rect = h
-        .ctx
-        .memory(|m| m.area_rect(egui::Id::new("command-bar")))
-        .expect("command bar is laid out");
-    assert!(
-        bar_rect.contains(quit_btn),
-        "test setup must overlap command bar ({bar_rect:?}) and Quit button ({quit_btn:?})"
-    );
-    h.event(egui::Event::PointerMoved(quit_btn));
-    h.step();
-    crate::ui_tests::press(&h, quit_btn, egui::PointerButton::Primary, true);
-    h.step();
-    crate::ui_tests::press(&h, quit_btn, egui::PointerButton::Primary, false);
-    h.run_steps(2);
-    assert!(
-        h.state().quit_confirmed,
-        "unsaved-edits Quit button must be clickable above an open Command Bar"
-    );
-    assert_eq!(h.state().unsaved, None);
-}
-
-#[test]
-fn unsaved_modal_stays_above_space_popover_and_quit_button_is_clickable() {
-    let mut h = egui_kittest::Harness::builder()
-        .with_size(egui::vec2(540.0, 380.0))
-        .build_eframe(|cc| {
-            let mut app =
-                crate::App::new(cc, vec![crate::ui_tests::fixture(crate::ui_tests::FIXTURE)]);
-            app.show_left = false;
-            app.show_right = false;
-            app
-        });
-    crate::ui_tests::wait(&mut h, &mut Vec::new(), "the file to load", |a| {
-        a.tabs
-            .first()
-            .is_some_and(|t| t.canvas_rect.is_some() && !t.fit_pending)
-    });
-    let ctx = h.ctx.clone();
-    h.state_mut().tabs[0].select(Some(Guid(1, 25)));
-    h.state_mut().apply(Action::DuplicateSelection, &ctx);
-    assert!(h.state().tabs[0].dirty_unsaved);
-
-    // Show and cancel the unsaved modal once first, then open a fresh Space Popover and Quit.
-    h.state_mut().apply(Action::CloseTab, &ctx);
-    h.run_steps(2);
-    h.get_by_label("Cancel").click();
-    h.run_steps(2);
-    assert_eq!(h.state().unsaved, None);
-
-    h.state_mut().apply(Action::SpaceColour, &ctx);
-    h.run_steps(3);
-    assert!(h.state().space_editing.is_some());
-
-    h.state_mut().apply(Action::Quit, &ctx);
-    h.run_steps(3);
-    assert_eq!(h.state().unsaved, Some(Pending::Quit));
-
-    let quit_btn = h.get_by_label("Quit without saving").rect().center();
-    h.event(egui::Event::PointerMoved(quit_btn));
-    h.step();
-    crate::ui_tests::press(&h, quit_btn, egui::PointerButton::Primary, true);
-    h.step();
-    crate::ui_tests::press(&h, quit_btn, egui::PointerButton::Primary, false);
-    h.run_steps(2);
-    assert!(
-        h.state().quit_confirmed,
-        "unsaved-edits Quit button must be clickable above an open Space Popover"
-    );
-    assert_eq!(h.state().unsaved, None);
-}
-
-#[test]
-fn unsaved_modal_blocks_peek_sidebar_background_text_edit_and_welcome_keys() {
-    // 1. peek_sidebar triggered at the left edge must not cover or block unsaved-edits.
-    {
-        let mut h = egui_kittest::Harness::builder()
-            .with_size(egui::vec2(540.0, 380.0))
-            .build_eframe(|cc| {
-                let mut app =
-                    crate::App::new(cc, vec![crate::ui_tests::fixture(crate::ui_tests::FIXTURE)]);
-                app.show_left = false;
-                app.show_right = false;
-                app
-            });
-        crate::ui_tests::wait(&mut h, &mut Vec::new(), "the file to load", |a| {
-            a.tabs
-                .first()
-                .is_some_and(|t| t.canvas_rect.is_some() && !t.fit_pending)
-        });
-        let ctx = h.ctx.clone();
-        h.state_mut().tabs[0].select(Some(Guid(1, 25)));
-        h.state_mut().apply(Action::DuplicateSelection, &ctx);
-        // Open and cancel once first so unsaved-edits is already in egui's order list.
-        h.state_mut().apply(Action::CloseTab, &ctx);
-        h.run_steps(2);
-        h.get_by_label("Cancel").click();
-        h.run_steps(2);
-
-        h.state_mut().apply(Action::Quit, &ctx);
-        h.run_steps(2);
-        // Move pointer to left edge to trigger peek_sidebar while unsaved-edits is open,
-        // then immediately click Cancel where peek_sidebar overlaps it.
-        h.event(egui::Event::PointerMoved(egui::pos2(2.0, 180.0)));
-        h.step();
-        let cancel_pt = h.get_by_label("Cancel").rect().center();
-        h.event(egui::Event::PointerMoved(cancel_pt));
-        h.step();
-        crate::ui_tests::press(&h, cancel_pt, egui::PointerButton::Primary, true);
-        h.step();
-        crate::ui_tests::press(&h, cancel_pt, egui::PointerButton::Primary, false);
-        h.run_steps(2);
-        assert_eq!(
-            h.state().unsaved,
-            None,
-            "peek_sidebar must not intercept Cancel clicks on unsaved-edits"
-        );
+fn unsaved_modal_stays_above_foreground_overlays_and_buttons_are_clickable() {
+    enum Overlay {
+        CommandBar,
+        SpacePopover,
+        PeekSidebar,
     }
 
-    // 2. Previously focused Edit Layer TextEdit must not accept typing on the first frame
+    for overlay in [
+        Overlay::CommandBar,
+        Overlay::SpacePopover,
+        Overlay::PeekSidebar,
+    ] {
+        let mut h = match overlay {
+            Overlay::CommandBar => edited(),
+            Overlay::SpacePopover | Overlay::PeekSidebar => compact_edited(),
+        };
+        let ctx = h.ctx.clone();
+        prime_unsaved_modal(&mut h, &ctx);
+
+        match overlay {
+            Overlay::CommandBar => {
+                h.state_mut().apply(Action::CommandBar, &ctx);
+                h.run_steps(3);
+                assert!(h.state().command.is_open());
+                h.state_mut().apply(Action::Quit, &ctx);
+                h.run_steps(3);
+                assert_eq!(h.state().unsaved, Some(Pending::Quit));
+
+                let quit_btn = h.get_by_label("Quit without saving").rect().center();
+                let bar_rect = h
+                    .ctx
+                    .memory(|m| m.area_rect(egui::Id::new("command-bar")))
+                    .expect("command bar is laid out");
+                assert!(
+                    bar_rect.contains(quit_btn),
+                    "test setup must overlap command bar ({bar_rect:?}) and Quit button ({quit_btn:?})"
+                );
+                click_point(&mut h, quit_btn);
+                assert!(
+                    h.state().quit_confirmed,
+                    "unsaved-edits Quit button must be clickable above an open Command Bar"
+                );
+                assert_eq!(h.state().unsaved, None);
+            }
+            Overlay::SpacePopover => {
+                h.state_mut().apply(Action::SpaceColour, &ctx);
+                h.run_steps(3);
+                assert!(h.state().space_editing.is_some());
+                h.state_mut().apply(Action::Quit, &ctx);
+                h.run_steps(3);
+                assert_eq!(h.state().unsaved, Some(Pending::Quit));
+
+                let quit_btn = h.get_by_label("Quit without saving").rect().center();
+                click_point(&mut h, quit_btn);
+                assert!(
+                    h.state().quit_confirmed,
+                    "unsaved-edits Quit button must be clickable above an open Space Popover"
+                );
+                assert_eq!(h.state().unsaved, None);
+            }
+            Overlay::PeekSidebar => {
+                h.state_mut().apply(Action::Quit, &ctx);
+                h.run_steps(2);
+                // Move pointer to left edge to trigger peek_sidebar while unsaved-edits is open.
+                h.event(egui::Event::PointerMoved(egui::pos2(2.0, 180.0)));
+                h.step();
+                let cancel_pt = h.get_by_label("Cancel").rect().center();
+                click_point(&mut h, cancel_pt);
+                assert_eq!(
+                    h.state().unsaved,
+                    None,
+                    "peek_sidebar must not intercept Cancel clicks on unsaved-edits"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn unsaved_modal_blocks_background_text_edit_and_welcome_keys() {
+    // 1. Previously focused Edit Layer TextEdit must not accept typing on the first frame
     // or subsequent frames while unsaved-edits is up.
     {
         let mut h = crate::ui_tests::harness();
@@ -361,7 +329,7 @@ fn unsaved_modal_blocks_peek_sidebar_background_text_edit_and_welcome_keys() {
         assert_eq!(h.state().tabs[0].doc.revision, rev_before);
     }
 
-    // 3. Welcome tour keys (ArrowRight / Enter) must not advance behind unsaved-edits.
+    // 2. Welcome tour keys (ArrowRight / Enter) must not advance behind unsaved-edits.
     {
         let mut h = edited();
         let ctx = h.ctx.clone();
@@ -387,10 +355,17 @@ fn unsaved_modal_blocks_peek_sidebar_background_text_edit_and_welcome_keys() {
     }
 }
 
+fn start_save(h: &mut Harness<'_, crate::App>, close_after: bool) -> (SaveSnapshot, u64) {
+    let snap = SaveSnapshot::of(&h.state().tabs[0]);
+    let save_id = h
+        .state_mut()
+        .begin_async_save_copy(snap, close_after)
+        .expect("starts async save");
+    (snap, save_id)
+}
+
 #[test]
 fn async_save_copy_completion_handles_success_cancel_failure_and_keeps_normal_save_dirty() {
-    use crate::unsaved::{SaveOutcome, SaveSnapshot};
-
     // Normal Save a copy stays a copy across both Saved (picker) and Downloaded (Blob fallback).
     for outcome in [
         SaveOutcome::Saved("copy.fig".into()),
@@ -398,34 +373,18 @@ fn async_save_copy_completion_handles_success_cancel_failure_and_keeps_normal_sa
     ] {
         let mut h = edited();
         let ctx = h.ctx.clone();
-        let snap = SaveSnapshot::of(&h.state().tabs[0]);
-        let save_id = h
-            .state_mut()
-            .begin_async_save_copy(snap, false)
-            .expect("starts normal async save");
+        let (_, save_id) = start_save(&mut h, false);
         h.state_mut()
             .complete_async_save_copy(&ctx, save_id, outcome);
-        assert_eq!(
-            h.state().tabs.len(),
-            1,
-            "normal Save a copy must not close the tab"
-        );
-        assert!(
-            h.state().tabs[0].dirty_unsaved,
-            "normal Save a copy must keep the tab unsaved"
-        );
+        assert_eq!(h.state().tabs.len(), 1, "normal Save must not close tab");
+        assert!(h.state().tabs[0].dirty_unsaved, "normal Save keeps unsaved");
         assert!(!h.state().toasts.iter().any(|t| t.error));
     }
 
     // Cancelled and failed close-triggered saves keep the tab open and unsaved.
     let mut h = edited();
     let ctx = h.ctx.clone();
-    let snap = SaveSnapshot::of(&h.state().tabs[0]);
-
-    let cancel_id = h
-        .state_mut()
-        .begin_async_save_copy(snap, true)
-        .expect("starts close-triggered save");
+    let (snap, cancel_id) = start_save(&mut h, true);
     // A mismatched/stale save id must be ignored without clearing the active save.
     h.state_mut().complete_async_save_copy(
         &ctx,
@@ -461,35 +420,23 @@ fn async_save_copy_completion_handles_success_cancel_failure_and_keeps_normal_sa
     {
         let mut h = edited();
         let ctx = h.ctx.clone();
-        let snap = SaveSnapshot::of(&h.state().tabs[0]);
-        let save_id = h
-            .state_mut()
-            .begin_async_save_copy(snap, true)
-            .expect("starts close-triggered save");
+        let (_, save_id) = start_save(&mut h, true);
         h.state_mut().complete_async_save_copy(
             &ctx,
             save_id,
             SaveOutcome::Saved("close-copy.fig".into()),
         );
-        assert!(
-            h.state().tabs.is_empty(),
-            "confirmed close-save must close the tab"
-        );
+        assert!(h.state().tabs.is_empty(), "confirmed close-save closes tab");
         assert!(!h.state().any_unsaved());
     }
 
-    // An unconfirmed browser download (`Downloaded`) must keep the dirty tab open and retain its
-    // edited document content instead of discarding it on close.
+    // Unconfirmed browser download (`Downloaded`) keeps dirty tab open and retains edits.
     {
         let mut h = edited();
         let ctx = h.ctx.clone();
-        let snap = SaveSnapshot::of(&h.state().tabs[0]);
         let edited_nodes = h.state().tabs[0].doc.nodes.len();
         let edited_rev = h.state().tabs[0].doc.revision;
-        let save_id = h
-            .state_mut()
-            .begin_async_save_copy(snap, true)
-            .expect("starts close-triggered download");
+        let (_, save_id) = start_save(&mut h, true);
         h.state_mut().complete_async_save_copy(
             &ctx,
             save_id,
@@ -515,15 +462,9 @@ fn async_save_copy_completion_handles_success_cancel_failure_and_keeps_normal_sa
 
 #[test]
 fn concurrent_edit_during_in_flight_save_never_discards_newer_edits() {
-    use crate::unsaved::{SaveOutcome, SaveSnapshot};
-
     let mut h = edited();
     let ctx = h.ctx.clone();
-    let snap_before = SaveSnapshot::of(&h.state().tabs[0]);
-    let save_id = h
-        .state_mut()
-        .begin_async_save_copy(snap_before, true)
-        .expect("starts close-triggered save");
+    let (snap_before, save_id) = start_save(&mut h, true);
 
     // Make a concurrent edit while the save is still in flight.
     h.state_mut().apply(Action::DuplicateSelection, &ctx);
@@ -547,29 +488,24 @@ fn concurrent_edit_during_in_flight_save_never_discards_newer_edits() {
 
 #[test]
 fn save_in_flight_close_merges_matching_intent_and_rejects_stale_or_discarded_tab() {
-    use crate::unsaved::{SaveOutcome, SaveSnapshot};
+    let close_and_click = |h: &mut Harness<'_, crate::App>, ctx: &egui::Context, button: &str| {
+        h.state_mut().apply(Action::CloseTab, ctx);
+        h.run_steps(2);
+        h.get_by_label(button).click();
+        h.run_steps(2);
+    };
 
-    // 1. Normal Save a copy in flight for S1 -> user clicks Close -> "Save a copy…" on S1 ->
-    //    close intent merges onto the matching save and closes the tab on completion.
+    // 1. Normal Save in flight for S1 -> Close -> "Save a copy…" merges close intent onto S1.
     {
         let mut h = edited();
         let ctx = h.ctx.clone();
-        let snap = SaveSnapshot::of(&h.state().tabs[0]);
-        let save_id = h
-            .state_mut()
-            .begin_async_save_copy(snap, false)
-            .expect("normal save in flight");
-
-        h.state_mut().apply(Action::CloseTab, &ctx);
-        h.run_steps(2);
-        h.get_by_label("Save a copy…").click();
-        h.run_steps(2);
+        let (_, save_id) = start_save(&mut h, false);
+        close_and_click(&mut h, &ctx, "Save a copy…");
         assert_eq!(h.state().tabs.len(), 1, "tab waits until save succeeds");
         assert!(
             !h.state().toasts.iter().any(|t| t.error),
             "matching in-flight save must not error when close asks to save a copy"
         );
-
         h.state_mut().complete_async_save_copy(
             &ctx,
             save_id,
@@ -581,21 +517,15 @@ fn save_in_flight_close_merges_matching_intent_and_rejects_stale_or_discarded_ta
         );
     }
 
-    // 2. Close-triggered save in flight -> normal SaveCopy must NOT suppress close intent;
-    //    a duplicate Close modal left open is cleared when the confirmed save closes the tab.
+    // 2. Close-triggered save in flight -> normal SaveCopy keeps close intent; confirmed close
+    // clears duplicate pending modal.
     {
         let mut h = edited();
         let ctx = h.ctx.clone();
-        let snap = SaveSnapshot::of(&h.state().tabs[0]);
-        let save_id = h
-            .state_mut()
-            .begin_async_save_copy(snap, true)
-            .expect("close-triggered save in flight");
-
+        let (snap, save_id) = start_save(&mut h, true);
         h.state_mut().apply(Action::SaveCopy, &ctx);
         h.state_mut().apply(Action::CloseTab, &ctx);
         assert_eq!(h.state().unsaved, Some(Pending::Tab(snap.tab)));
-
         h.state_mut().complete_async_save_copy(
             &ctx,
             save_id,
@@ -612,23 +542,13 @@ fn save_in_flight_close_merges_matching_intent_and_rejects_stale_or_discarded_ta
         );
     }
 
-    // 2b. Normal save in flight upgraded by Close -> "Save a copy…" that falls back to an
-    //     unconfirmed download keeps the dirty tab open and preserves edits.
+    // 2b. Upgraded normal save completing as Downloaded keeps dirty tab open and preserves edits.
     {
         let mut h = edited();
         let ctx = h.ctx.clone();
-        let snap = SaveSnapshot::of(&h.state().tabs[0]);
         let edited_nodes = h.state().tabs[0].doc.nodes.len();
-        let save_id = h
-            .state_mut()
-            .begin_async_save_copy(snap, false)
-            .expect("normal save in flight");
-
-        h.state_mut().apply(Action::CloseTab, &ctx);
-        h.run_steps(2);
-        h.get_by_label("Save a copy…").click();
-        h.run_steps(2);
-
+        let (_, save_id) = start_save(&mut h, false);
+        close_and_click(&mut h, &ctx, "Save a copy…");
         h.state_mut().complete_async_save_copy(
             &ctx,
             save_id,
@@ -643,24 +563,15 @@ fn save_in_flight_close_merges_matching_intent_and_rejects_stale_or_discarded_ta
         assert_eq!(h.state().tabs[0].doc.nodes.len(), edited_nodes);
     }
 
-    // 3. Normal save in flight for S1 -> user edits to S2 -> Close -> "Save a copy…" rejects
-    //    as busy and completing the stale S1 save keeps S2 open.
+    // 3. Normal save in flight for S1 -> edit to S2 -> Close -> "Save a copy…" rejects as busy
+    // and completing stale S1 keeps S2 open.
     {
         let mut h = edited();
         let ctx = h.ctx.clone();
-        let snap_s1 = SaveSnapshot::of(&h.state().tabs[0]);
-        let save_id = h
-            .state_mut()
-            .begin_async_save_copy(snap_s1, false)
-            .expect("normal save S1 in flight");
-
+        let (_, save_id) = start_save(&mut h, false);
         h.state_mut().apply(Action::DuplicateSelection, &ctx);
         let nodes_s2 = h.state().tabs[0].doc.nodes.len();
-
-        h.state_mut().apply(Action::CloseTab, &ctx);
-        h.run_steps(2);
-        h.get_by_label("Save a copy…").click();
-        h.run_steps(2);
+        close_and_click(&mut h, &ctx, "Save a copy…");
         assert!(
             h.state()
                 .toasts
@@ -668,7 +579,6 @@ fn save_in_flight_close_merges_matching_intent_and_rejects_stale_or_discarded_ta
                 .any(|t| t.error && t.text.contains("already running")),
             "close-save on newer state while an older save runs must report busy"
         );
-
         h.state_mut().complete_async_save_copy(
             &ctx,
             save_id,
@@ -679,8 +589,7 @@ fn save_in_flight_close_merges_matching_intent_and_rejects_stale_or_discarded_ta
         assert!(h.state().tabs[0].dirty_unsaved);
     }
 
-    // 4. Discarding a tab while its close-save is in flight closes only that tab; when the
-    //    in-flight save finishes later, another open tab stays untouched.
+    // 4. Discarding a tab while its close-save is in flight leaves other open tabs untouched.
     {
         let mut h = edited();
         let ctx = h.ctx.clone();
@@ -697,19 +606,10 @@ fn save_in_flight_close_merges_matching_intent_and_rejects_stale_or_discarded_ta
         h.state_mut().tabs.push(tab2);
         h.state_mut().active = 0;
 
-        let snap0 = SaveSnapshot::of(&h.state().tabs[0]);
-        let save_id = h
-            .state_mut()
-            .begin_async_save_copy(snap0, true)
-            .expect("close-save on tab 0");
-
-        h.state_mut().apply(Action::CloseTab, &ctx);
-        h.run_steps(2);
-        h.get_by_label("Discard edits").click();
-        h.run_steps(2);
+        let (_, save_id) = start_save(&mut h, true);
+        close_and_click(&mut h, &ctx, "Discard edits");
         assert_eq!(h.state().tabs.len(), 1);
         assert_eq!(h.state().tabs[0].id, tab2_id);
-
         h.state_mut().complete_async_save_copy(
             &ctx,
             save_id,
@@ -722,8 +622,6 @@ fn save_in_flight_close_merges_matching_intent_and_rejects_stale_or_discarded_ta
 
 #[test]
 fn browser_destination_identity_fails_closed_for_same_and_unknown() {
-    use crate::unsaved::{DestinationIdentity, HandleSaveDecision};
-
     for (tag, expected_id, expected_decision) in [
         (
             Some("same"),

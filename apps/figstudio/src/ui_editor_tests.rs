@@ -5,7 +5,7 @@ use egui::{Event, PointerButton, Pos2, pos2, vec2};
 use egui_kittest::kittest::Queryable;
 use figstudio_fig::Guid;
 use figstudio_fig::edit::EditOp;
-use figstudio_render::kurbo::Point;
+use figstudio_render::kurbo::{Point, Vec2};
 use figstudio_render::{absolute_transform, geom};
 
 use super::*;
@@ -29,18 +29,60 @@ fn node_page_point(h: &Harness<'_, App>, id: Guid, local: Point) -> Point {
     absolute_transform(&tab.doc, id) * local
 }
 
+fn pointer_move(h: &mut Harness<'_, App>, pos: Pos2) {
+    h.event(Event::PointerMoved(pos));
+    h.step();
+}
+
+fn pointer_down(h: &mut Harness<'_, App>, pos: Pos2) {
+    pointer_move(h, pos);
+    press(h, pos, PointerButton::Primary, true);
+    h.step();
+}
+
+fn pointer_up(h: &mut Harness<'_, App>, pos: Pos2) {
+    press(h, pos, PointerButton::Primary, false);
+    h.run_steps(2);
+}
+
 fn drag_frames(h: &mut Harness<'_, App>, from: Pos2, to: Pos2) {
-    h.event(Event::PointerMoved(from));
-    h.step();
-    press(h, from, PointerButton::Primary, true);
-    h.step();
+    pointer_down(h, from);
     for i in 1..=3 {
-        let p = from + (to - from) * (i as f32 / 3.0);
-        h.event(Event::PointerMoved(p));
-        h.step();
+        pointer_move(h, from + (to - from) * (i as f32 / 3.0));
     }
     press(h, to, PointerButton::Primary, false);
     h.step();
+}
+
+fn make_shape(
+    h: &mut Harness<'_, App>,
+    kind: &str,
+    parent: Guid,
+    x: f64,
+    y: f64,
+    w: f64,
+    h_dim: f64,
+) -> Guid {
+    crate::editor::apply_tab_ops(
+        &mut h.state_mut().tabs[0],
+        &[EditOp::CreateShape {
+            id: None,
+            kind: kind.into(),
+            parent,
+            name: None,
+            x,
+            y,
+            width: w,
+            height: h_dim,
+            corner_radius: 0.0,
+            fill_hex: None,
+            count: None,
+            star_inner_scale: None,
+        }],
+        Some("Create shape"),
+        None,
+    )
+    .unwrap()[0]
 }
 
 #[test]
@@ -69,27 +111,7 @@ fn rotated_layer_resize_drags_oriented_edge_handle_and_keeps_opposite_edge() {
     ] {
         let mut h = harness_fixture(FIXTURE, 1.0 / 60.0);
         let page = h.state().tabs[0].page;
-        let ids = crate::editor::apply_tab_ops(
-            &mut h.state_mut().tabs[0],
-            &[EditOp::CreateShape {
-                id: None,
-                kind: "RECTANGLE".into(),
-                parent: page,
-                name: None,
-                x: 200.0,
-                y: 200.0,
-                width: w,
-                height: h_dim,
-                corner_radius: 0.0,
-                fill_hex: None,
-                count: None,
-                star_inner_scale: None,
-            }],
-            Some("Create rotated rect"),
-            None,
-        )
-        .unwrap();
-        let rect_id = ids[0];
+        let rect_id = make_shape(&mut h, "RECTANGLE", page, 200.0, 200.0, w, h_dim);
         crate::editor::apply_tab_ops(
             &mut h.state_mut().tabs[0],
             &[EditOp::Rotate {
@@ -146,33 +168,6 @@ fn rotated_layer_resize_drags_oriented_edge_handle_and_keeps_opposite_edge() {
 }
 
 #[test]
-fn clicking_tool_pill_with_creation_tool_switches_tool_without_creating_shape() {
-    let mut h = harness_fixture(FIXTURE, 1.0 / 60.0);
-    let ctx = h.ctx.clone();
-    h.state_mut()
-        .apply(Action::SelectTool(Tool::Rectangle), &ctx);
-    h.run_steps(3);
-    let nodes_before = h.state().tabs[0].doc.nodes.len();
-    assert!(!h.state().tabs[0].dirty_unsaved);
-
-    let select_btn = h.get_by_label("Select tool").rect().center();
-    h.event(Event::PointerMoved(select_btn));
-    h.step();
-    press(&h, select_btn, PointerButton::Primary, true);
-    h.step();
-    assert!(
-        h.state().tabs[0].edit_drag.is_none(),
-        "pressing Select on the tool pill must not start CanvasDrag::Create"
-    );
-    press(&h, select_btn, PointerButton::Primary, false);
-    h.run_steps(2);
-
-    assert_eq!(h.state().tool, Tool::Select);
-    assert_eq!(h.state().tabs[0].doc.nodes.len(), nodes_before);
-    assert!(!h.state().tabs[0].dirty_unsaved);
-}
-
-#[test]
 fn clicking_and_dragging_inside_settings_and_command_bar_does_not_edit_canvas() {
     let mut h = harness_fixture(FIXTURE, 1.0 / 60.0);
     let ctx = h.ctx.clone();
@@ -217,20 +212,14 @@ fn dragging_selected_layer_moves_it_without_leaving_a_stuck_marquee() {
     let mid = start + vec2(20.0, 10.0);
     let end = start + vec2(40.0, 20.0);
 
-    h.event(Event::PointerMoved(start));
-    h.step();
-    press(&h, start, PointerButton::Primary, true);
-    h.step();
-    h.event(Event::PointerMoved(mid));
-    h.step();
+    pointer_down(&mut h, start);
+    pointer_move(&mut h, mid);
     assert!(
         h.state().tabs[0].marquee.rect().is_none(),
         "dragging a selected layer must not populate tab.marquee.rect mid-drag"
     );
-    h.event(Event::PointerMoved(end));
-    h.step();
-    press(&h, end, PointerButton::Primary, false);
-    h.run_steps(2);
+    pointer_move(&mut h, end);
+    pointer_up(&mut h, end);
 
     let after_pos = node_page_point(&h, NODE, Point::ZERO);
     assert!(
@@ -254,12 +243,8 @@ fn clicking_outer_half_of_resize_handle_keeps_layer_selected() {
     // Inside the 10x10 handle hit rect centered on SE, strictly outside the node onto empty canvas.
     let outer_handle = se + vec2(3.0, 3.0);
 
-    h.event(Event::PointerMoved(outer_handle));
-    h.step();
-    press(&h, outer_handle, PointerButton::Primary, true);
-    h.step();
-    press(&h, outer_handle, PointerButton::Primary, false);
-    h.run_steps(2);
+    pointer_down(&mut h, outer_handle);
+    pointer_up(&mut h, outer_handle);
 
     assert_eq!(
         h.state().tabs[0].selection,
@@ -293,14 +278,29 @@ fn invalid_inspector_fill_hex_surfaces_an_error_toast() {
 }
 
 #[test]
-fn dragging_from_canvas_pills_and_status_pill_does_not_leak_to_canvas() {
+fn canvas_pills_do_not_leak_clicks_or_drags_to_canvas() {
     let mut h = harness_fixture(FIXTURE, 1.0 / 60.0);
     let ctx = h.ctx.clone();
     let pan_before = h.state().tabs[0].view.pan;
     let nodes_before = h.state().tabs[0].doc.nodes.len();
 
-    // 1. With Select tool, pressing on tool_pill and dragging > 6 pt must not start a marquee.
+    // 1. With Rectangle creation tool, clicking Select on tool_pill switches tool without creating.
+    h.state_mut()
+        .apply(Action::SelectTool(Tool::Rectangle), &ctx);
+    h.run_steps(3);
+    assert!(!h.state().tabs[0].dirty_unsaved);
     let select_btn = h.get_by_label("Select tool").rect().center();
+    pointer_down(&mut h, select_btn);
+    assert!(
+        h.state().tabs[0].edit_drag.is_none(),
+        "pressing Select on the tool pill must not start CanvasDrag::Create"
+    );
+    pointer_up(&mut h, select_btn);
+    assert_eq!(h.state().tool, Tool::Select);
+    assert_eq!(h.state().tabs[0].doc.nodes.len(), nodes_before);
+    assert!(!h.state().tabs[0].dirty_unsaved);
+
+    // 2. With Select tool, pressing on tool_pill and dragging > 6 pt must not start a marquee.
     drag_frames(&mut h, select_btn, select_btn + vec2(24.0, -24.0));
     assert!(
         h.state().tabs[0].marquee.rect().is_none(),
@@ -308,7 +308,7 @@ fn dragging_from_canvas_pills_and_status_pill_does_not_leak_to_canvas() {
     );
     assert_eq!(h.state().tabs[0].view.pan, pan_before);
 
-    // 2. With Rectangle creation tool, clicking/dragging on status_pill must not create a shape.
+    // 3. With Rectangle creation tool, clicking/dragging on status_pill must not create a shape.
     let status_pt = h.get_by_label_contains("layers drawn").rect().center();
     h.state_mut()
         .apply(Action::SelectTool(Tool::Rectangle), &ctx);
@@ -322,7 +322,7 @@ fn dragging_from_canvas_pills_and_status_pill_does_not_leak_to_canvas() {
     assert!(h.state().tabs[0].edit_drag.is_none());
     assert!(!h.state().tabs[0].dirty_unsaved);
 
-    // 3. With Select tool, dragging from status_pill must not start a marquee.
+    // 4. With Select tool, dragging from status_pill must not start a marquee.
     h.state_mut().apply(Action::SelectTool(Tool::Select), &ctx);
     h.run_steps(2);
     drag_frames(&mut h, status_pt, status_pt + vec2(30.0, -20.0));
@@ -347,7 +347,6 @@ fn open_link_window_preserves_nonmodal_canvas_drag_and_modal_activation_blocks_s
         .ctx
         .memory(|m| m.area_rect(egui::Id::new("open-figma-link")))
         .expect("Open Figma link window laid out");
-    // Pan NODE away from the floating window if it happens to overlap.
     let mut start = centre_of(&h, NODE);
     if link_rect.contains(start) {
         h.state_mut().tabs[0].view.pan += vec2(0.0, 220.0);
@@ -411,17 +410,12 @@ fn escape_cancels_active_create_move_and_resize_drags_without_clearing_selection
     h.run_steps(2);
     let c0 = canvas_rect.left_top() + vec2(60.0, 60.0);
     let c1 = c0 + vec2(80.0, 50.0);
-    h.event(Event::PointerMoved(c0));
-    h.step();
-    press(&h, c0, PointerButton::Primary, true);
-    h.step();
-    h.event(Event::PointerMoved(c1));
-    h.step();
+    pointer_down(&mut h, c0);
+    pointer_move(&mut h, c1);
     assert!(h.state().tabs[0].edit_drag.is_some());
     h.key_press(egui::Key::Escape);
     h.step();
-    press(&h, c1 + vec2(20.0, 20.0), PointerButton::Primary, false);
-    h.run_steps(2);
+    pointer_up(&mut h, c1 + vec2(20.0, 20.0));
     assert_eq!(
         h.state().tabs[0].doc.nodes.len(),
         nodes_before,
@@ -436,20 +430,14 @@ fn escape_cancels_active_create_move_and_resize_drags_without_clearing_selection
     h.run_steps(3);
     let orig_pos = node_page_point(&h, NODE, Point::ZERO);
     let start = centre_of(&h, NODE);
-    h.event(Event::PointerMoved(start));
-    h.step();
-    press(&h, start, PointerButton::Primary, true);
-    h.step();
-    h.event(Event::PointerMoved(start + vec2(30.0, 15.0)));
-    h.step();
+    pointer_down(&mut h, start);
+    pointer_move(&mut h, start + vec2(30.0, 15.0));
     assert!((node_page_point(&h, NODE, Point::ZERO) - orig_pos).hypot() > 5.0);
     h.key_press(egui::Key::Escape);
     h.step();
     // Moving further while button stays held must not keep mutating the layer.
-    h.event(Event::PointerMoved(start + vec2(70.0, 40.0)));
-    h.step();
-    press(&h, start + vec2(70.0, 40.0), PointerButton::Primary, false);
-    h.run_steps(2);
+    pointer_move(&mut h, start + vec2(70.0, 40.0));
+    pointer_up(&mut h, start + vec2(70.0, 40.0));
     assert!(
         (node_page_point(&h, NODE, Point::ZERO) - orig_pos).hypot() < 1e-3,
         "Escape mid-Move must revert the layer to its pre-drag coordinates"
@@ -466,20 +454,14 @@ fn escape_cancels_active_create_move_and_resize_drags_without_clearing_selection
     // 3. Escape mid-Resize reverts size, preserves selection, and keeps undo clean.
     let (orig_w, orig_h) = geom::size(&h.state().tabs[0].doc.node(NODE).unwrap().data);
     let se = node_local_screen(&h, NODE, Point::new(orig_w, orig_h));
-    h.event(Event::PointerMoved(se));
-    h.step();
-    press(&h, se, PointerButton::Primary, true);
-    h.step();
-    h.event(Event::PointerMoved(se + vec2(30.0, 20.0)));
-    h.step();
+    pointer_down(&mut h, se);
+    pointer_move(&mut h, se + vec2(30.0, 20.0));
     let (mid_w, _) = geom::size(&h.state().tabs[0].doc.node(NODE).unwrap().data);
     assert!((mid_w - orig_w).abs() > 5.0);
     h.key_press(egui::Key::Escape);
     h.step();
-    h.event(Event::PointerMoved(se + vec2(60.0, 40.0)));
-    h.step();
-    press(&h, se + vec2(60.0, 40.0), PointerButton::Primary, false);
-    h.run_steps(2);
+    pointer_move(&mut h, se + vec2(60.0, 40.0));
+    pointer_up(&mut h, se + vec2(60.0, 40.0));
     let (after_w, after_h) = geom::size(&h.state().tabs[0].doc.node(NODE).unwrap().data);
     assert!(
         (after_w - orig_w).abs() < 1e-3 && (after_h - orig_h).abs() < 1e-3,
@@ -505,10 +487,7 @@ fn two_frame_move_and_resize_drags_apply_final_release_position() {
         let origin = tab.canvas_rect.unwrap().min;
         tab.view.to_page(origin, end) - tab.view.to_page(origin, start)
     };
-    h.event(Event::PointerMoved(start));
-    h.step();
-    press(&h, start, PointerButton::Primary, true);
-    h.step();
+    pointer_down(&mut h, start);
     h.input_mut().events.push(Event::PointerMoved(end));
     h.input_mut().events.push(Event::PointerButton {
         pos: end,
@@ -535,10 +514,7 @@ fn two_frame_move_and_resize_drags_apply_final_release_position() {
         let origin = tab.canvas_rect.unwrap().min;
         tab.view.to_page(origin, se_end) - tab.view.to_page(origin, se)
     };
-    h.event(Event::PointerMoved(se));
-    h.step();
-    press(&h, se, PointerButton::Primary, true);
-    h.step();
+    pointer_down(&mut h, se);
     h.input_mut().events.push(Event::PointerMoved(se_end));
     h.input_mut().events.push(Event::PointerButton {
         pos: se_end,
@@ -566,12 +542,8 @@ fn interrupting_move_drag_with_space_or_tool_switch_seals_history_and_stops_drag
 
     // Drag NODE, then hold Space mid-drag to interrupt with panning.
     let start = centre_of(&h, NODE);
-    h.event(Event::PointerMoved(start));
-    h.step();
-    press(&h, start, PointerButton::Primary, true);
-    h.step();
-    h.event(Event::PointerMoved(start + vec2(20.0, 0.0)));
-    h.step();
+    pointer_down(&mut h, start);
+    pointer_move(&mut h, start + vec2(20.0, 0.0));
     assert_eq!(h.state().tabs[0].history.undo_len(), 1);
     h.input_mut().events.push(Event::Key {
         key: egui::Key::Space,
@@ -592,8 +564,7 @@ fn interrupting_move_drag_with_space_or_tool_switch_seals_history_and_stops_drag
         repeat: false,
         modifiers: egui::Modifiers::NONE,
     });
-    press(&h, start + vec2(20.0, 0.0), PointerButton::Primary, false);
-    h.run_steps(2);
+    pointer_up(&mut h, start + vec2(20.0, 0.0));
 
     // A second drag must create a second distinct undo entry.
     let start2 = centre_of(&h, NODE);
@@ -606,12 +577,8 @@ fn interrupting_move_drag_with_space_or_tool_switch_seals_history_and_stops_drag
 
     // Now interrupt a Move drag with a tool switch to Hand, then back to Select.
     let start3 = centre_of(&h, NODE);
-    h.event(Event::PointerMoved(start3));
-    h.step();
-    press(&h, start3, PointerButton::Primary, true);
-    h.step();
-    h.event(Event::PointerMoved(start3 + vec2(20.0, 0.0)));
-    h.step();
+    pointer_down(&mut h, start3);
+    pointer_move(&mut h, start3 + vec2(20.0, 0.0));
     assert_eq!(h.state().tabs[0].history.undo_len(), 3);
     h.state_mut().apply(Action::SelectTool(Tool::Hand), &ctx);
     h.step();
@@ -620,8 +587,7 @@ fn interrupting_move_drag_with_space_or_tool_switch_seals_history_and_stops_drag
         "switching to Hand mid-drag must clear active edit_drag"
     );
     h.state_mut().apply(Action::SelectTool(Tool::Select), &ctx);
-    press(&h, start3 + vec2(20.0, 0.0), PointerButton::Primary, false);
-    h.run_steps(2);
+    pointer_up(&mut h, start3 + vec2(20.0, 0.0));
 
     let start4 = centre_of(&h, NODE);
     drag_frames(&mut h, start4, start4 + vec2(20.0, 0.0));
@@ -645,13 +611,8 @@ fn escape_after_interleaved_mcp_mutation_does_not_undo_mcp_edit() {
     // 1. Wasm relay ApplyEdits arrives mid-Move; Escape must not undo it and drag must end.
     let orig_pos = node_page_point(&h, NODE, Point::ZERO);
     let start = centre_of(&h, NODE);
-    let moved_pt = start + vec2(30.0, 15.0);
-    h.event(Event::PointerMoved(start));
-    h.step();
-    press(&h, start, PointerButton::Primary, true);
-    h.step();
-    h.event(Event::PointerMoved(moved_pt));
-    h.step();
+    pointer_down(&mut h, start);
+    pointer_move(&mut h, start + vec2(30.0, 15.0));
     let pos_after_drag_step = node_page_point(&h, NODE, Point::ZERO);
     assert!((pos_after_drag_step - orig_pos).hypot() > 5.0);
     assert!(h.state().tabs[0].edit_drag.is_some());
@@ -681,10 +642,8 @@ fn escape_after_interleaved_mcp_mutation_does_not_undo_mcp_edit() {
         "mcp-renamed-wasm",
         "Escape must not undo an acknowledged MCP mutation"
     );
-    h.event(Event::PointerMoved(start + vec2(80.0, 40.0)));
-    h.step();
-    press(&h, start + vec2(80.0, 40.0), PointerButton::Primary, false);
-    h.run_steps(2);
+    pointer_move(&mut h, start + vec2(80.0, 40.0));
+    pointer_up(&mut h, start + vec2(80.0, 40.0));
     assert!(
         (node_page_point(&h, NODE, Point::ZERO) - pos_after_drag_step).hypot() < 1e-3,
         "drag must not continue mutating NODE after external MCP commit ended it"
@@ -700,12 +659,8 @@ fn escape_after_interleaved_mcp_mutation_does_not_undo_mcp_edit() {
         h.run_steps(2);
         let (orig_w, orig_h) = geom::size(&h.state().tabs[0].doc.node(NODE).unwrap().data);
         let se = node_local_screen(&h, NODE, Point::new(orig_w, orig_h));
-        h.event(Event::PointerMoved(se));
-        h.step();
-        press(&h, se, PointerButton::Primary, true);
-        h.step();
-        h.event(Event::PointerMoved(se + vec2(24.0, 16.0)));
-        h.step();
+        pointer_down(&mut h, se);
+        pointer_move(&mut h, se + vec2(24.0, 16.0));
         let size_after_step = geom::size(&h.state().tabs[0].doc.node(NODE).unwrap().data);
         assert!((size_after_step.0 - orig_w).abs() > 5.0);
         assert!(h.state().tabs[0].edit_drag.is_some());
@@ -735,10 +690,8 @@ fn escape_after_interleaved_mcp_mutation_does_not_undo_mcp_edit() {
             "mcp-renamed-live",
             "Escape must not undo an acknowledged LiveMutation"
         );
-        h.event(Event::PointerMoved(se + vec2(60.0, 40.0)));
-        h.step();
-        press(&h, se + vec2(60.0, 40.0), PointerButton::Primary, false);
-        h.run_steps(2);
+        pointer_move(&mut h, se + vec2(60.0, 40.0));
+        pointer_up(&mut h, se + vec2(60.0, 40.0));
         let size_after_release = geom::size(&h.state().tabs[0].doc.node(NODE).unwrap().data);
         assert!(
             (size_after_release.0 - size_after_step.0).abs() < 1e-3
@@ -758,67 +711,46 @@ fn remote_read_only_and_rejected_calls_preserve_drag_while_undo_redo_end_it() {
     // Start Move drag past threshold.
     let orig_pos = node_page_point(&h, NODE, Point::ZERO);
     let start = centre_of(&h, NODE);
-    h.event(Event::PointerMoved(start));
-    h.step();
-    press(&h, start, PointerButton::Primary, true);
-    h.step();
-    h.event(Event::PointerMoved(start + vec2(25.0, 15.0)));
-    h.step();
+    pointer_down(&mut h, start);
+    pointer_move(&mut h, start + vec2(25.0, 15.0));
     assert!(h.state().tabs[0].edit_drag.is_some());
     assert_eq!(h.state().tabs[0].history.undo_len(), 1);
 
     // Read-only and rejected remote calls must preserve the active drag.
-    crate::editor::handle_wasm_mutation(
-        &mut h.state_mut().tabs,
-        tab_id,
-        "get_history",
-        &serde_json::json!({}),
-    )
-    .expect("get_history ok");
-    crate::editor::handle_wasm_mutation(
-        &mut h.state_mut().tabs,
-        tab_id,
+    let call_ok = |h: &mut Harness<'_, App>, tool: &str, args: serde_json::Value| {
+        crate::editor::handle_wasm_mutation(&mut h.state_mut().tabs, tab_id, tool, &args)
+            .unwrap_or_else(|e| panic!("{tool} failed: {e}"));
+    };
+    call_ok(&mut h, "get_history", serde_json::json!({}));
+    call_ok(
+        &mut h,
         "apply_edits",
-        &serde_json::json!({
+        serde_json::json!({
             "ops": [{"op": "rename", "target": "1:25", "name": "dry-run"}],
             "dryRun": true
         }),
-    )
-    .expect("dryRun ok");
-    crate::editor::handle_wasm_mutation(
-        &mut h.state_mut().tabs,
-        tab_id,
-        "apply_edits",
-        &serde_json::json!({"ops": []}),
-    )
-    .expect("empty ops ok");
-    assert!(
-        crate::editor::handle_wasm_mutation(
-            &mut h.state_mut().tabs,
-            tab_id,
+    );
+    call_ok(&mut h, "apply_edits", serde_json::json!({"ops": []}));
+    for (tool, args) in [
+        (
             "apply_edits",
-            &serde_json::json!({"ops": [{"op": "rename", "target": "999:999", "name": "bad"}]}),
-        )
-        .is_err()
-    );
-    assert!(
-        crate::editor::handle_wasm_mutation(
-            &mut h.state_mut().tabs,
-            tab_id,
+            serde_json::json!({"ops": [{"op": "rename", "target": "999:999", "name": "bad"}]}),
+        ),
+        (
             "import_image",
-            &serde_json::json!({"dataBase64": "not-valid-image"}),
-        )
-        .is_err()
-    );
-    assert!(
-        crate::editor::handle_wasm_mutation(
-            &mut h.state_mut().tabs,
-            tab_id,
+            serde_json::json!({"dataBase64": "not-valid-image"}),
+        ),
+        (
             "paste_from_figma",
-            &serde_json::json!({"html": "not-figma-html"}),
-        )
-        .is_err()
-    );
+            serde_json::json!({"html": "not-figma-html"}),
+        ),
+    ] {
+        assert!(
+            crate::editor::handle_wasm_mutation(&mut h.state_mut().tabs, tab_id, tool, &args)
+                .is_err(),
+            "{tool} should be rejected"
+        );
+    }
     #[cfg(feature = "mcp")]
     {
         use figstudio_mcp::live::LiveMutation;
@@ -844,69 +776,39 @@ fn remote_read_only_and_rejected_calls_preserve_drag_while_undo_redo_end_it() {
     // Escape still cancels the preserved drag cleanly.
     h.key_press(egui::Key::Escape);
     h.step();
-    press(&h, start + vec2(25.0, 15.0), PointerButton::Primary, false);
-    h.run_steps(2);
+    pointer_up(&mut h, start + vec2(25.0, 15.0));
     assert!((node_page_point(&h, NODE, Point::ZERO) - orig_pos).hypot() < 1e-3);
     assert_eq!(h.state().tabs[0].history.undo_len(), 0);
 
     // Remote Undo mid-drag ends the drag so subsequent pointer moves do not re-apply it.
     let start2 = centre_of(&h, NODE);
-    h.event(Event::PointerMoved(start2));
-    h.step();
-    press(&h, start2, PointerButton::Primary, true);
-    h.step();
-    h.event(Event::PointerMoved(start2 + vec2(30.0, 0.0)));
-    h.step();
+    pointer_down(&mut h, start2);
+    pointer_move(&mut h, start2 + vec2(30.0, 0.0));
     assert_eq!(h.state().tabs[0].history.undo_len(), 1);
-    crate::editor::handle_wasm_mutation(
-        &mut h.state_mut().tabs,
-        tab_id,
-        "undo",
-        &serde_json::json!({}),
-    )
-    .expect("undo mid-drag ok");
+    call_ok(&mut h, "undo", serde_json::json!({}));
     assert!(h.state().tabs[0].edit_drag.is_none());
     assert_eq!(h.state().tabs[0].history.undo_len(), 0);
     assert_eq!(h.state().tabs[0].history.redo_len(), 1);
-    h.event(Event::PointerMoved(start2 + vec2(60.0, 0.0)));
-    h.step();
-    press(&h, start2 + vec2(60.0, 0.0), PointerButton::Primary, false);
-    h.run_steps(2);
+    pointer_move(&mut h, start2 + vec2(60.0, 0.0));
+    pointer_up(&mut h, start2 + vec2(60.0, 0.0));
     assert!((node_page_point(&h, NODE, Point::ZERO) - orig_pos).hypot() < 1e-3);
 
     // Start a press (moved == false) while redo is available: empty Undo keeps drag, Redo ends it.
     let start3 = centre_of(&h, NODE);
-    h.event(Event::PointerMoved(start3));
-    h.step();
-    press(&h, start3, PointerButton::Primary, true);
-    h.step();
+    pointer_down(&mut h, start3);
     assert!(h.state().tabs[0].edit_drag.is_some());
-    crate::editor::handle_wasm_mutation(
-        &mut h.state_mut().tabs,
-        tab_id,
-        "undo",
-        &serde_json::json!({}),
-    )
-    .expect("no-op undo ok");
+    call_ok(&mut h, "undo", serde_json::json!({}));
     assert!(
         h.state().tabs[0].edit_drag.is_some(),
         "empty undo stack is a no-op and must not clear drag"
     );
-    crate::editor::handle_wasm_mutation(
-        &mut h.state_mut().tabs,
-        tab_id,
-        "redo",
-        &serde_json::json!({}),
-    )
-    .expect("redo mid-drag ok");
+    call_ok(&mut h, "redo", serde_json::json!({}));
     assert!(
         h.state().tabs[0].edit_drag.is_none(),
         "committed redo must end active drag"
     );
-    h.event(Event::PointerMoved(start3 + vec2(50.0, 20.0)));
-    h.step();
-    press(&h, start3 + vec2(50.0, 20.0), PointerButton::Primary, false);
-    h.run_steps(2);
+    pointer_move(&mut h, start3 + vec2(50.0, 20.0));
+    pointer_up(&mut h, start3 + vec2(50.0, 20.0));
     assert_eq!(h.state().tabs[0].history.undo_len(), 1);
     assert_eq!(h.state().tabs[0].history.redo_len(), 0);
 }
@@ -922,12 +824,8 @@ fn stationary_resize_and_move_drags_do_not_commit_or_grow_blobs() {
     let (orig_w, orig_h) = geom::size(&h.state().tabs[0].doc.node(NODE).unwrap().data);
     let se = node_local_screen(&h, NODE, Point::new(orig_w, orig_h));
     let se_drag = se + vec2(24.0, 16.0);
-    h.event(Event::PointerMoved(se));
-    h.step();
-    press(&h, se, PointerButton::Primary, true);
-    h.step();
-    h.event(Event::PointerMoved(se_drag));
-    h.step();
+    pointer_down(&mut h, se);
+    pointer_move(&mut h, se_drag);
 
     let blobs_1 = h.state().tabs[0].doc.blobs.len();
     let rev_1 = h.state().tabs[0].doc.revision;
@@ -937,15 +835,11 @@ fn stationary_resize_and_move_drags_do_not_commit_or_grow_blobs() {
     assert!((w_1 - orig_w).abs() > 5.0 && (h_1 - orig_h).abs() > 5.0);
 
     for _ in 0..10 {
-        h.event(Event::PointerMoved(se_drag));
-        h.step();
+        pointer_move(&mut h, se_drag);
     }
-    h.event(Event::PointerMoved(se_drag + vec2(0.05, -0.05)));
-    h.step();
-    h.event(Event::PointerMoved(se_drag));
-    h.step();
-    press(&h, se_drag, PointerButton::Primary, false);
-    h.run_steps(2);
+    pointer_move(&mut h, se_drag + vec2(0.05, -0.05));
+    pointer_move(&mut h, se_drag);
+    pointer_up(&mut h, se_drag);
 
     assert_eq!(
         h.state().tabs[0].doc.blobs.len(),
@@ -961,16 +855,10 @@ fn stationary_resize_and_move_drags_do_not_commit_or_grow_blobs() {
 
     // Dragging out and then back to the pre-drag size within one gesture still restores it.
     let se2 = node_local_screen(&h, NODE, Point::new(w_1, h_1));
-    h.event(Event::PointerMoved(se2));
-    h.step();
-    press(&h, se2, PointerButton::Primary, true);
-    h.step();
-    h.event(Event::PointerMoved(se2 + vec2(20.0, 10.0)));
-    h.step();
-    h.event(Event::PointerMoved(se2));
-    h.step();
-    press(&h, se2, PointerButton::Primary, false);
-    h.run_steps(2);
+    pointer_down(&mut h, se2);
+    pointer_move(&mut h, se2 + vec2(20.0, 10.0));
+    pointer_move(&mut h, se2);
+    pointer_up(&mut h, se2);
     let (w_back, h_back) = geom::size(&h.state().tabs[0].doc.node(NODE).unwrap().data);
     assert!(
         (w_back - w_1).abs() <= 1.0 && (h_back - h_1).abs() <= 1.0,
@@ -981,144 +869,30 @@ fn stationary_resize_and_move_drags_do_not_commit_or_grow_blobs() {
     let before_move = node_page_point(&h, NODE, Point::ZERO);
     let m_start = centre_of(&h, NODE);
     let m_drag = m_start + vec2(20.0, 10.0);
-    h.event(Event::PointerMoved(m_start));
-    h.step();
-    press(&h, m_start, PointerButton::Primary, true);
-    h.step();
-    h.event(Event::PointerMoved(m_drag));
-    h.step();
+    pointer_down(&mut h, m_start);
+    pointer_move(&mut h, m_drag);
     let rev_move = h.state().tabs[0].doc.revision;
     assert!((node_page_point(&h, NODE, Point::ZERO) - before_move).hypot() > 5.0);
     for _ in 0..6 {
-        h.event(Event::PointerMoved(m_drag));
-        h.step();
+        pointer_move(&mut h, m_drag);
     }
-    press(&h, m_drag, PointerButton::Primary, false);
-    h.run_steps(2);
+    pointer_up(&mut h, m_drag);
     assert_eq!(
         h.state().tabs[0].doc.revision,
         rev_move,
         "stationary move frames and release must not bump revision"
     );
-
-    // 3. Rotated (45 deg) resize: stationary ticks after real resize do not grow blobs,
-    // and opposite edge stays anchored.
-    let page = h.state().tabs[0].page;
-    let rot_id = crate::editor::apply_tab_ops(
-        &mut h.state_mut().tabs[0],
-        &[EditOp::CreateShape {
-            id: None,
-            kind: "RECTANGLE".into(),
-            parent: page,
-            name: None,
-            x: 200.0,
-            y: 200.0,
-            width: 100.0,
-            height: 40.0,
-            corner_radius: 0.0,
-            fill_hex: None,
-            count: None,
-            star_inner_scale: None,
-        }],
-        Some("Create rect"),
-        None,
-    )
-    .unwrap()[0];
-    crate::editor::apply_tab_ops(
-        &mut h.state_mut().tabs[0],
-        &[EditOp::Rotate {
-            target: rot_id,
-            degrees: 45.0,
-        }],
-        Some("Rotate 45"),
-        None,
-    )
-    .unwrap();
-    h.state_mut().tabs[0].select(Some(rot_id));
-    h.state_mut().tabs[0].fit_node = Some(rot_id);
-    h.run_steps(4);
-
-    let kept_before = node_page_point(&h, rot_id, Point::new(0.0, 20.0));
-    let e_handle = node_local_screen(&h, rot_id, Point::new(100.0, 20.0));
-    let e_target = node_local_screen(&h, rot_id, Point::new(124.0, 20.0));
-    h.event(Event::PointerMoved(e_handle));
-    h.step();
-    press(&h, e_handle, PointerButton::Primary, true);
-    h.step();
-    h.event(Event::PointerMoved(e_target));
-    h.step();
-    let rot_blobs = h.state().tabs[0].doc.blobs.len();
-    let rot_rev = h.state().tabs[0].doc.revision;
-    for _ in 0..6 {
-        h.event(Event::PointerMoved(e_target));
-        h.step();
-    }
-    press(&h, e_target, PointerButton::Primary, false);
-    h.run_steps(2);
-    assert_eq!(h.state().tabs[0].doc.blobs.len(), rot_blobs);
-    assert_eq!(h.state().tabs[0].doc.revision, rot_rev);
-    let kept_after = node_page_point(&h, rot_id, Point::new(0.0, 20.0));
-    assert!((kept_after - kept_before).hypot() <= 2.0);
 }
 
 #[test]
 fn multi_tick_boolean_operand_move_and_resize_follow_pointer_in_page_space() {
     use figstudio_fig::edit::vector_net::BooleanOp;
 
-    fn make_rect(
-        h: &mut Harness<'_, App>,
-        parent: Guid,
-        x: f64,
-        y: f64,
-        w: f64,
-        h_dim: f64,
-    ) -> Guid {
-        crate::editor::apply_tab_ops(
-            &mut h.state_mut().tabs[0],
-            &[EditOp::CreateShape {
-                id: None,
-                kind: "RECTANGLE".into(),
-                parent,
-                name: None,
-                x,
-                y,
-                width: w,
-                height: h_dim,
-                corner_radius: 0.0,
-                fill_hex: None,
-                count: None,
-                star_inner_scale: None,
-            }],
-            Some("Create rect"),
-            None,
-        )
-        .unwrap()[0]
-    }
-
-    for parent_deg in [None, Some(90.0_f64)] {
+    for parent_deg in [None, Some(90.0_f64), Some(45.0_f64)] {
         let mut h = harness_fixture(FIXTURE, 1.0 / 60.0);
         let page = h.state().tabs[0].page;
         let container = if let Some(deg) = parent_deg {
-            let frame = crate::editor::apply_tab_ops(
-                &mut h.state_mut().tabs[0],
-                &[EditOp::CreateShape {
-                    id: None,
-                    kind: "FRAME".into(),
-                    parent: page,
-                    name: None,
-                    x: 400.0,
-                    y: 400.0,
-                    width: 240.0,
-                    height: 240.0,
-                    corner_radius: 0.0,
-                    fill_hex: None,
-                    count: None,
-                    star_inner_scale: None,
-                }],
-                Some("Create frame"),
-                None,
-            )
-            .unwrap()[0];
+            let frame = make_shape(&mut h, "FRAME", page, 400.0, 400.0, 240.0, 240.0);
             crate::editor::apply_tab_ops(
                 &mut h.state_mut().tabs[0],
                 &[EditOp::Rotate {
@@ -1134,8 +908,8 @@ fn multi_tick_boolean_operand_move_and_resize_follow_pointer_in_page_space() {
             page
         };
 
-        let rect_a = make_rect(&mut h, container, 100.0, 100.0, 40.0, 40.0);
-        let rect_b = make_rect(&mut h, container, 120.0, 100.0, 40.0, 40.0);
+        let rect_a = make_shape(&mut h, "RECTANGLE", container, 100.0, 100.0, 40.0, 40.0);
+        let rect_b = make_shape(&mut h, "RECTANGLE", container, 120.0, 100.0, 40.0, 40.0);
         let bool_id = crate::editor::apply_tab_ops(
             &mut h.state_mut().tabs[0],
             &[EditOp::BooleanCombine {
@@ -1160,32 +934,34 @@ fn multi_tick_boolean_operand_move_and_resize_follow_pointer_in_page_space() {
         // Unit direction along rect_a's local -X axis in page/screen space (zoom == 1.0).
         let west_unit = node_page_point(&h, rect_a, Point::ZERO)
             - node_page_point(&h, rect_a, Point::new(1.0, 0.0));
-        let step_vec = vec2((west_unit.x * 10.0) as f32, (west_unit.y * 10.0) as f32);
+        let resize_step = vec2((west_unit.x * 10.0) as f32, (west_unit.y * 10.0) as f32);
+        // Move rounds page deltas to integers; at 45° use an integer page vector (-10, 0).
+        let move_delta = if parent_deg == Some(45.0) {
+            Vec2::new(-10.0, 0.0)
+        } else {
+            west_unit * 10.0
+        };
+        let move_step = vec2(move_delta.x as f32, move_delta.y as f32);
 
         // 1. Multi-tick Move of the leftmost boolean operand: no overshoot, stationary no-op, 1 undo step.
         let undo_before_move = h.state().tabs[0].history.undo_len();
         let origin_before = node_page_point(&h, rect_a, Point::ZERO);
         let start_move = node_local_screen(&h, rect_a, Point::new(20.0, 20.0));
-        h.event(Event::PointerMoved(start_move));
-        h.step();
-        press(&h, start_move, PointerButton::Primary, true);
-        h.step();
+        pointer_down(&mut h, start_move);
 
-        let move_t1 = start_move + step_vec;
-        h.event(Event::PointerMoved(move_t1));
-        h.step();
+        let move_t1 = start_move + move_step;
+        pointer_move(&mut h, move_t1);
         let origin_t1 = node_page_point(&h, rect_a, Point::ZERO);
-        let want_t1 = origin_before + west_unit * 10.0;
+        let want_t1 = origin_before + move_delta;
         assert!(
             (origin_t1 - want_t1).hypot() < 1e-2,
             "rot={parent_deg:?} move tick1: expected {want_t1:?}, got {origin_t1:?}"
         );
 
-        let move_t2 = start_move + step_vec * 2.0;
-        h.event(Event::PointerMoved(move_t2));
-        h.step();
+        let move_t2 = start_move + move_step * 2.0;
+        pointer_move(&mut h, move_t2);
         let origin_t2 = node_page_point(&h, rect_a, Point::ZERO);
-        let want_t2 = origin_before + west_unit * 20.0;
+        let want_t2 = origin_before + move_delta * 2.0;
         assert!(
             (origin_t2 - want_t2).hypot() < 1e-2,
             "rot={parent_deg:?} move tick2: expected {want_t2:?}, got {origin_t2:?}"
@@ -1194,15 +970,11 @@ fn multi_tick_boolean_operand_move_and_resize_follow_pointer_in_page_space() {
         let rev_move_t2 = h.state().tabs[0].doc.revision;
         let blobs_move_t2 = h.state().tabs[0].doc.blobs.len();
         for _ in 0..3 {
-            h.event(Event::PointerMoved(move_t2));
-            h.step();
+            pointer_move(&mut h, move_t2);
         }
-        h.event(Event::PointerMoved(move_t2 + vec2(0.05, -0.05)));
-        h.step();
-        h.event(Event::PointerMoved(move_t2));
-        h.step();
-        press(&h, move_t2, PointerButton::Primary, false);
-        h.run_steps(2);
+        pointer_move(&mut h, move_t2 + vec2(0.05, -0.05));
+        pointer_move(&mut h, move_t2);
+        pointer_up(&mut h, move_t2);
         assert_eq!(h.state().tabs[0].doc.revision, rev_move_t2);
         assert_eq!(h.state().tabs[0].doc.blobs.len(), blobs_move_t2);
         assert_eq!(h.state().tabs[0].history.undo_len(), undo_before_move + 1);
@@ -1218,14 +990,10 @@ fn multi_tick_boolean_operand_move_and_resize_follow_pointer_in_page_space() {
         let west_before = node_page_point(&h, rect_a, Point::new(0.0, 20.0));
         let east_before = node_page_point(&h, rect_a, Point::new(40.0, 20.0));
         let start_w = node_local_screen(&h, rect_a, Point::new(0.0, 20.0));
-        h.event(Event::PointerMoved(start_w));
-        h.step();
-        press(&h, start_w, PointerButton::Primary, true);
-        h.step();
+        pointer_down(&mut h, start_w);
 
-        let resize_t1 = start_w + step_vec;
-        h.event(Event::PointerMoved(resize_t1));
-        h.step();
+        let resize_t1 = start_w + resize_step;
+        pointer_move(&mut h, resize_t1);
         let (w1, _) = geom::size(&h.state().tabs[0].doc.node(rect_a).unwrap().data);
         let west_t1 = node_page_point(&h, rect_a, Point::new(0.0, 20.0));
         let east_t1 = node_page_point(&h, rect_a, Point::new(w1, 20.0));
@@ -1236,9 +1004,8 @@ fn multi_tick_boolean_operand_move_and_resize_follow_pointer_in_page_space() {
             "rot={parent_deg:?} resize tick1: w={w1}, west={west_t1:?}, east={east_t1:?} (want east={east_before:?})"
         );
 
-        let resize_t2 = start_w + step_vec * 2.0;
-        h.event(Event::PointerMoved(resize_t2));
-        h.step();
+        let resize_t2 = start_w + resize_step * 2.0;
+        pointer_move(&mut h, resize_t2);
         let (w2, _) = geom::size(&h.state().tabs[0].doc.node(rect_a).unwrap().data);
         let west_t2 = node_page_point(&h, rect_a, Point::new(0.0, 20.0));
         let east_t2 = node_page_point(&h, rect_a, Point::new(w2, 20.0));
@@ -1252,15 +1019,11 @@ fn multi_tick_boolean_operand_move_and_resize_follow_pointer_in_page_space() {
         let rev_resize_t2 = h.state().tabs[0].doc.revision;
         let blobs_resize_t2 = h.state().tabs[0].doc.blobs.len();
         for _ in 0..3 {
-            h.event(Event::PointerMoved(resize_t2));
-            h.step();
+            pointer_move(&mut h, resize_t2);
         }
-        h.event(Event::PointerMoved(resize_t2 + vec2(0.05, -0.05)));
-        h.step();
-        h.event(Event::PointerMoved(resize_t2));
-        h.step();
-        press(&h, resize_t2, PointerButton::Primary, false);
-        h.run_steps(2);
+        pointer_move(&mut h, resize_t2 + vec2(0.05, -0.05));
+        pointer_move(&mut h, resize_t2);
+        pointer_up(&mut h, resize_t2);
         assert_eq!(h.state().tabs[0].doc.revision, rev_resize_t2);
         assert_eq!(h.state().tabs[0].doc.blobs.len(), blobs_resize_t2);
         assert_eq!(h.state().tabs[0].history.undo_len(), undo_before_resize + 1);

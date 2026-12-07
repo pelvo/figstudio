@@ -624,7 +624,7 @@ fn step_edit_drag(
             }
             tab.marquee.clear();
             let (sx, sy, nw, nh) =
-                resized_local_box(*orig_abs, *handle, (*orig_w, *orig_h), dx, dy, true);
+                resized_local_box(*orig_abs, *handle, (*orig_w, *orig_h), dx, dy);
             let prev = last_applied.unwrap_or((0.0, 0.0, *orig_w, *orig_h));
             let changed = (sx - prev.0).abs() > 1e-6
                 || (sy - prev.1).abs() > 1e-6
@@ -770,88 +770,33 @@ fn moved_to_from_page(
     )
 }
 
-#[cfg(test)]
-pub(super) fn moved_to(
-    doc: &Document,
-    target: Guid,
-    orig_x: f64,
-    orig_y: f64,
-    dx: f64,
-    dy: f64,
-) -> (f64, f64) {
-    let orig_origin_page = absolute_transform(doc, target) * Point::ZERO;
-    moved_to_from_page(doc, target, orig_origin_page, (orig_x, orig_y), dx, dy)
-}
-
 fn resized_local_box(
     orig_abs: Affine,
     handle: Handle,
     (orig_w, orig_h): (f64, f64),
     dx: f64,
     dy: f64,
-    snap_size: bool,
 ) -> (f64, f64, f64, f64) {
     let (lx, ly) = vector_in_affine(orig_abs, dx, dy);
-    let snap = |v: f64| if snap_size { v.round() } else { v };
     let (mut nw, mut nh) = (orig_w, orig_h);
     let (mut sx, mut sy) = (0.0, 0.0);
     match handle {
-        Handle::E | Handle::NE | Handle::SE => nw = snap(orig_w + lx).max(1.0),
+        Handle::E | Handle::NE | Handle::SE => nw = (orig_w + lx).round().max(1.0),
         Handle::W | Handle::NW | Handle::SW => {
-            nw = snap(orig_w - lx).max(1.0);
+            nw = (orig_w - lx).round().max(1.0);
             sx = orig_w - nw;
         }
         _ => {}
     }
     match handle {
-        Handle::S | Handle::SE | Handle::SW => nh = snap(orig_h + ly).max(1.0),
+        Handle::S | Handle::SE | Handle::SW => nh = (orig_h + ly).round().max(1.0),
         Handle::N | Handle::NW | Handle::NE => {
-            nh = snap(orig_h - ly).max(1.0);
+            nh = (orig_h - ly).round().max(1.0);
             sy = orig_h - nh;
         }
         _ => {}
     }
     (sx, sy, nw, nh)
-}
-
-/// The translation and size after dragging `handle` by page vector `(dx, dy)`, from `orig`
-/// `(x, y, w, h)`. The delta is measured along the layer's own axes, and a left or top handle
-/// moves the translation along those axes so the opposite edge stays put.
-#[cfg(test)]
-pub(super) fn resized_to(
-    doc: &Document,
-    target: Guid,
-    handle: Handle,
-    orig: (f64, f64, f64, f64),
-    dx: f64,
-    dy: f64,
-) -> (f64, f64, f64, f64) {
-    resized_with(doc, target, handle, orig, dx, dy, false)
-}
-
-#[cfg(test)]
-fn resized_with(
-    doc: &Document,
-    target: Guid,
-    handle: Handle,
-    orig: (f64, f64, f64, f64),
-    dx: f64,
-    dy: f64,
-    snap_size: bool,
-) -> (f64, f64, f64, f64) {
-    let (_, _, orig_w, orig_h) = orig;
-    let orig_abs = absolute_transform(doc, target);
-    let orig_local = doc
-        .node(target)
-        .map_or(Affine::IDENTITY, |n| geom::affine(n.data.get("transform")));
-    let (sx, sy, nw, nh) = resized_local_box(orig_abs, handle, (orig_w, orig_h), dx, dy, snap_size);
-    let (nx, ny) = page_point_to_parent_local(
-        doc,
-        target,
-        orig_abs * Point::new(sx, sy),
-        orig_local * Point::new(sx, sy),
-    );
-    (nx, ny, nw, nh)
 }
 
 #[cfg(test)]

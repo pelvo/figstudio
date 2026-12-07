@@ -454,38 +454,73 @@ fn px(frame: &figstudio_render::Frame, x: usize, y: usize) -> [u8; 4] {
         .unwrap()
 }
 
+fn styled_text(
+    blob: Option<i64>,
+    chars: &str,
+    char_ids: &[i64],
+    overrides: Vec<Val>,
+    decs: Vec<Val>,
+) -> Node {
+    let mut text = node(2, 1, "TEXT");
+    text.data.set("size", size(80.0, 40.0));
+    text.data.set("fontSize", Val::Float(20.0));
+    text.data.set("fillPaints", paint(0.0, 0.0, 0.0));
+    let mut td = obj(&[("characters", Val::Str(chars.into()))]);
+    if !char_ids.is_empty() {
+        td.set(
+            "characterStyleIDs",
+            Val::Arr(char_ids.iter().copied().map(Val::Int).collect()),
+        );
+        td.set("styleOverrideTable", Val::Arr(overrides));
+    }
+    text.data.set("textData", td);
+    if let Some(blob) = blob {
+        let glyphs = (0..chars.len())
+            .map(|i| square_glyph(blob, (i as f64) * 24.0, i as i64))
+            .collect();
+        let mut derived = obj(&[("glyphs", Val::Arr(glyphs))]);
+        if !decs.is_empty() {
+            derived.set("decorations", Val::Arr(decs));
+        }
+        text.data.set("derivedTextData", derived);
+    }
+    text
+}
+
+fn text_doc(
+    mode: Option<u32>,
+    with_tokens: bool,
+    build_nodes: impl FnOnce(i64) -> Vec<Node>,
+) -> Document {
+    let mut doc = document(vec![node(1, 0, "CANVAS")]);
+    let blob = push_square_blob(&mut doc);
+    let canvas = node(1, 0, "CANVAS");
+    let canvas = mode.map_or(canvas.clone(), |m| in_mode(canvas, m));
+    let mut nodes = vec![canvas];
+    nodes.extend(build_nodes(blob));
+    if with_tokens {
+        nodes.extend(tokens());
+    }
+    doc.set_nodes(nodes).unwrap();
+    doc
+}
+
+fn dec_group(style_id: i64, x: f64) -> Val {
+    obj(&[
+        ("styleID", Val::Int(style_id)),
+        ("rects", Val::Arr(vec![dec_rect(x, 26.0, 16.0, 8.0)])),
+    ])
+}
+
 #[test]
 fn text_decoration_fill_paints_resolve_bound_color_variables_and_count_unresolved() {
     let build_doc = |mode: Option<u32>, dec_paints: Val| {
-        let mut doc = build(vec![node(1, 0, "CANVAS")]);
-        let blob = push_square_blob(&mut doc);
-        let canvas = node(1, 0, "CANVAS");
-        let canvas = mode.map_or(canvas.clone(), |m| in_mode(canvas, m));
-        let mut text = node(2, 1, "TEXT");
-        text.data.set("size", size(80.0, 40.0));
-        text.data.set("fontSize", Val::Float(20.0));
-        text.data.set("fillPaints", paint(0.0, 0.0, 0.0));
-        text.data.set("textDecoration", Val::Enum("UNDERLINE"));
-        text.data.set("textDecorationFillPaints", dec_paints);
-        text.data
-            .set("textData", obj(&[("characters", Val::Str("A".into()))]));
-        text.data.set(
-            "derivedTextData",
-            obj(&[
-                ("glyphs", Val::Arr(vec![square_glyph(blob, 0.0, 0)])),
-                (
-                    "decorations",
-                    Val::Arr(vec![obj(&[
-                        ("styleID", Val::Int(0)),
-                        ("rects", Val::Arr(vec![dec_rect(0.0, 26.0, 16.0, 8.0)])),
-                    ])]),
-                ),
-            ]),
-        );
-        let mut nodes = vec![canvas, text];
-        nodes.extend(tokens());
-        doc.set_nodes(nodes).unwrap();
-        doc
+        text_doc(mode, true, |blob| {
+            let mut text = styled_text(Some(blob), "A", &[], vec![], vec![dec_group(0, 0.0)]);
+            text.data.set("textDecoration", Val::Enum("UNDERLINE"));
+            text.data.set("textDecorationFillPaints", dec_paints);
+            vec![text]
+        })
     };
 
     // Active mode resolution on node-level textDecorationFillPaints (stale cached white).
@@ -525,69 +560,33 @@ fn text_decoration_fill_paints_resolve_bound_color_variables_and_count_unresolve
 #[test]
 fn text_style_override_table_resolves_variables_and_counts_unresolved() {
     let build_doc = |mode: Option<u32>, run1_var: u32, run2_var: u32, cached: (f64, f64, f64)| {
-        let mut doc = build(vec![node(1, 0, "CANVAS")]);
-        let blob = push_square_blob(&mut doc);
-        let canvas = node(1, 0, "CANVAS");
-        let canvas = mode.map_or(canvas.clone(), |m| in_mode(canvas, m));
-        let mut text = node(2, 1, "TEXT");
-        text.data.set("size", size(80.0, 40.0));
-        text.data.set("fontSize", Val::Float(20.0));
-        text.data.set("fillPaints", paint(0.0, 0.0, 0.0));
-        text.data.set("textDecoration", Val::Enum("NONE"));
-        text.data.set(
-            "textData",
-            obj(&[
-                ("characters", Val::Str("ABC".into())),
-                (
-                    "characterStyleIDs",
-                    Val::Arr(vec![Val::Int(0), Val::Int(1), Val::Int(2)]),
-                ),
-                (
-                    "styleOverrideTable",
-                    Val::Arr(vec![
-                        obj(&[
-                            ("styleID", Val::Int(1)),
-                            (
-                                "fillPaints",
-                                bound_paint(cached.0, cached.1, cached.2, run1_var),
-                            ),
-                        ]),
-                        obj(&[
-                            ("styleID", Val::Int(2)),
-                            ("textDecoration", Val::Enum("UNDERLINE")),
-                            (
-                                "textDecorationFillPaints",
-                                bound_paint(cached.0, cached.1, cached.2, run2_var),
-                            ),
-                        ]),
+        text_doc(mode, true, |blob| {
+            let mut text = styled_text(
+                Some(blob),
+                "ABC",
+                &[0, 1, 2],
+                vec![
+                    obj(&[
+                        ("styleID", Val::Int(1)),
+                        (
+                            "fillPaints",
+                            bound_paint(cached.0, cached.1, cached.2, run1_var),
+                        ),
                     ]),
-                ),
-            ]),
-        );
-        text.data.set(
-            "derivedTextData",
-            obj(&[
-                (
-                    "glyphs",
-                    Val::Arr(vec![
-                        square_glyph(blob, 0.0, 0),
-                        square_glyph(blob, 24.0, 1),
-                        square_glyph(blob, 48.0, 2),
-                    ]),
-                ),
-                (
-                    "decorations",
-                    Val::Arr(vec![obj(&[
+                    obj(&[
                         ("styleID", Val::Int(2)),
-                        ("rects", Val::Arr(vec![dec_rect(48.0, 26.0, 16.0, 8.0)])),
-                    ])]),
-                ),
-            ]),
-        );
-        let mut nodes = vec![canvas, text];
-        nodes.extend(tokens());
-        doc.set_nodes(nodes).unwrap();
-        doc
+                        ("textDecoration", Val::Enum("UNDERLINE")),
+                        (
+                            "textDecorationFillPaints",
+                            bound_paint(cached.0, cached.1, cached.2, run2_var),
+                        ),
+                    ]),
+                ],
+                vec![dec_group(2, 48.0)],
+            );
+            text.data.set("textDecoration", Val::Enum("NONE"));
+            vec![text]
+        })
     };
 
     // Active mode resolution on run fillPaints and run textDecorationFillPaints.
@@ -632,32 +631,22 @@ fn text_style_override_table_resolves_variables_and_counts_unresolved() {
     );
 
     // Fallback system-font layout without derivedTextData also resolves run colorVar in active mode.
-    let mut fallback_text = node(2, 1, "TEXT");
-    fallback_text.data.set("size", size(80.0, 40.0));
+    let mut fallback_text = styled_text(
+        None,
+        "MM",
+        &[0, 1],
+        vec![obj(&[
+            ("styleID", Val::Int(1)),
+            ("fillPaints", bound_paint(1.0, 1.0, 1.0, VARIABLE)),
+        ])],
+        vec![],
+    );
     fallback_text.data.set("fontSize", Val::Float(28.0));
     fallback_text.data.set(
         "fontName",
         obj(&[
             ("family", Val::Str("Hack".into())),
             ("style", Val::Str("Regular".into())),
-        ]),
-    );
-    fallback_text.data.set("fillPaints", paint(0.0, 0.0, 0.0));
-    fallback_text.data.set(
-        "textData",
-        obj(&[
-            ("characters", Val::Str("MM".into())),
-            (
-                "characterStyleIDs",
-                Val::Arr(vec![Val::Int(0), Val::Int(1)]),
-            ),
-            (
-                "styleOverrideTable",
-                Val::Arr(vec![obj(&[
-                    ("styleID", Val::Int(1)),
-                    ("fillPaints", bound_paint(1.0, 1.0, 1.0, VARIABLE)),
-                ])]),
-            ),
         ]),
     );
     let fallback_doc = build(vec![in_mode(node(1, 0, "CANVAS"), 302), fallback_text]);
@@ -681,83 +670,50 @@ fn text_style_override_table_resolves_variables_and_counts_unresolved() {
 #[test]
 fn text_style_override_table_resolves_fill_styles_and_legacy_inherit_fill_style_id() {
     // Part 1: Document with NO colorVar at all — pure styleIdForFill and legacy inheritFillStyleID.
-    let mut doc = document(vec![node(1, 0, "CANVAS")]);
-    let blob = push_square_blob(&mut doc);
-    let mut text = node(2, 1, "TEXT");
-    text.data.set("size", size(80.0, 40.0));
-    text.data.set("fontSize", Val::Float(20.0));
-    text.data.set("fillPaints", paint(0.0, 0.0, 0.0));
-    text.data
-        .set("textDecorationFillPaints", paint(1.0, 0.0, 0.0));
-    text.data.set(
-        "textData",
-        obj(&[
-            ("characters", Val::Str("ABC".into())),
-            (
-                "characterStyleIDs",
-                Val::Arr(vec![Val::Int(0), Val::Int(1), Val::Int(2)]),
-            ),
-            (
-                "styleOverrideTable",
-                Val::Arr(vec![
-                    // Run 1: modern styleIdForFill with NO cached fillPaints field at all, plus
-                    // explicit empty textDecorationFillPaints so its underline inherits style 50.
-                    obj(&[
-                        ("styleID", Val::Int(1)),
-                        ("styleIdForFill", obj(&[("guid", id(50).to_val())])),
-                        ("textDecoration", Val::Enum("UNDERLINE")),
-                        ("textDecorationFillPaints", Val::Arr(vec![])),
-                    ]),
-                    // Run 2: legacy inheritFillStyleID (bare Guid) overriding stale cached red.
-                    obj(&[
-                        ("styleID", Val::Int(2)),
-                        ("inheritFillStyleID", id(51).to_val()),
-                        ("fillPaints", paint(1.0, 0.0, 0.0)),
-                    ]),
-                ]),
-            ),
-        ]),
-    );
-    text.data.set(
-        "derivedTextData",
-        obj(&[
-            (
-                "glyphs",
-                Val::Arr(vec![
-                    square_glyph(blob, 0.0, 0),
-                    square_glyph(blob, 24.0, 1),
-                    square_glyph(blob, 48.0, 2),
-                ]),
-            ),
-            (
-                "decorations",
-                Val::Arr(vec![obj(&[
+    let doc = text_doc(None, false, |blob| {
+        let mut text = styled_text(
+            Some(blob),
+            "ABC",
+            &[0, 1, 2],
+            vec![
+                // Run 1: modern styleIdForFill with NO cached fillPaints field at all, plus
+                // explicit empty textDecorationFillPaints so its underline inherits style 50.
+                obj(&[
                     ("styleID", Val::Int(1)),
-                    ("rects", Val::Arr(vec![dec_rect(24.0, 26.0, 16.0, 8.0)])),
-                ])]),
-            ),
-        ]),
-    );
-    // Detached modern styleIdForFill alongside legacy inheritFillStyleID must keep cached red.
-    let mut detached = node(3, 1, "RECTANGLE");
-    detached.data.set("size", size(16.0, 16.0));
-    detached
-        .data
-        .set("transform", obj(&[("m12", Val::Float(44.0))]));
-    detached.data.set("fillPaints", paint(1.0, 0.0, 0.0));
-    detached.data.set(
-        "styleIdForFill",
-        obj(&[("guid", Guid(u32::MAX, u32::MAX).to_val())]),
-    );
-    detached.data.set("inheritFillStyleID", id(51).to_val());
-    doc.set_nodes(vec![
-        node(1, 0, "CANVAS"),
-        text,
-        detached,
-        fill_style(50, paint(0.0, 1.0, 0.0)),
-        fill_style(51, paint(0.0, 0.0, 1.0)),
-    ])
-    .unwrap();
+                    ("styleIdForFill", obj(&[("guid", id(50).to_val())])),
+                    ("textDecoration", Val::Enum("UNDERLINE")),
+                    ("textDecorationFillPaints", Val::Arr(vec![])),
+                ]),
+                // Run 2: legacy inheritFillStyleID (bare Guid) overriding stale cached red.
+                obj(&[
+                    ("styleID", Val::Int(2)),
+                    ("inheritFillStyleID", id(51).to_val()),
+                    ("fillPaints", paint(1.0, 0.0, 0.0)),
+                ]),
+            ],
+            vec![dec_group(1, 24.0)],
+        );
+        text.data
+            .set("textDecorationFillPaints", paint(1.0, 0.0, 0.0));
+        // Detached modern styleIdForFill alongside legacy inheritFillStyleID must keep cached red.
+        let mut detached = node(3, 1, "RECTANGLE");
+        detached.data.set("size", size(16.0, 16.0));
+        detached
+            .data
+            .set("transform", obj(&[("m12", Val::Float(44.0))]));
+        detached.data.set("fillPaints", paint(1.0, 0.0, 0.0));
+        detached.data.set(
+            "styleIdForFill",
+            obj(&[("guid", Guid(u32::MAX, u32::MAX).to_val())]),
+        );
+        detached.data.set("inheritFillStyleID", id(51).to_val());
+        vec![
+            text,
+            detached,
+            fill_style(50, paint(0.0, 1.0, 0.0)),
+            fill_style(51, paint(0.0, 0.0, 1.0)),
+        ]
+    });
 
     let styled_frame = render_frame(&doc, 1);
     assert_eq!(px(&styled_frame, 8, 12), BLACK, "run 0 stays black");
@@ -801,54 +757,29 @@ fn text_style_override_table_resolves_fill_styles_and_legacy_inherit_fill_style_
 
     // Part 3: Run styleIdForFill pointing to a FILL style whose own paint has a bound colorVar
     // (both resolved in active mode and unresolved counted in Stats).
-    let mut var_style_doc = build(vec![node(1, 0, "CANVAS")]);
-    let vblob = push_square_blob(&mut var_style_doc);
-    let mut vtext = node(2, 1, "TEXT");
-    vtext.data.set("size", size(80.0, 40.0));
-    vtext.data.set("fontSize", Val::Float(20.0));
-    vtext.data.set("fillPaints", paint(0.0, 0.0, 0.0));
-    vtext.data.set(
-        "textData",
-        obj(&[
-            ("characters", Val::Str("ABC".into())),
-            (
-                "characterStyleIDs",
-                Val::Arr(vec![Val::Int(0), Val::Int(1), Val::Int(2)]),
-            ),
-            (
-                "styleOverrideTable",
-                Val::Arr(vec![
-                    obj(&[
-                        ("styleID", Val::Int(1)),
-                        ("styleIdForFill", obj(&[("guid", id(52).to_val())])),
-                    ]),
-                    obj(&[
-                        ("styleID", Val::Int(2)),
-                        ("inheritFillStyleID", id(53).to_val()),
-                    ]),
+    let var_style_doc = text_doc(Some(302), true, |vblob| {
+        let vtext = styled_text(
+            Some(vblob),
+            "ABC",
+            &[0, 1, 2],
+            vec![
+                obj(&[
+                    ("styleID", Val::Int(1)),
+                    ("styleIdForFill", obj(&[("guid", id(52).to_val())])),
                 ]),
-            ),
-        ]),
-    );
-    vtext.data.set(
-        "derivedTextData",
-        obj(&[(
-            "glyphs",
-            Val::Arr(vec![
-                square_glyph(vblob, 0.0, 0),
-                square_glyph(vblob, 24.0, 1),
-                square_glyph(vblob, 48.0, 2),
-            ]),
-        )]),
-    );
-    let mut vnodes = vec![
-        in_mode(node(1, 0, "CANVAS"), 302),
-        vtext,
-        fill_style(52, bound_paint(1.0, 1.0, 1.0, VARIABLE)),
-        fill_style(53, bound_paint(1.0, 0.0, 0.0, 999)),
-    ];
-    vnodes.extend(tokens());
-    var_style_doc.set_nodes(vnodes).unwrap();
+                obj(&[
+                    ("styleID", Val::Int(2)),
+                    ("inheritFillStyleID", id(53).to_val()),
+                ]),
+            ],
+            vec![],
+        );
+        vec![
+            vtext,
+            fill_style(52, bound_paint(1.0, 1.0, 1.0, VARIABLE)),
+            fill_style(53, bound_paint(1.0, 0.0, 0.0, 999)),
+        ]
+    });
 
     let vframe = render_frame(&var_style_doc, 1);
     assert_eq!(

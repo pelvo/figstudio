@@ -8,7 +8,7 @@ use std::sync::Arc;
 use common::*;
 use figstudio_fig::edit::Txn;
 use figstudio_fig::edit::text_runs::{TextStyleRunPatch, apply_text_range_style, commit_text_data};
-use figstudio_fig::{Document, Guid, Val};
+use figstudio_fig::{Document, Guid, Node, Val};
 use figstudio_render::color::AlphaColor;
 use figstudio_render::kurbo::Affine;
 use figstudio_render::{Renderer, Viewport, node_bounds};
@@ -48,6 +48,43 @@ fn dec_rect(x: f64, y: f64, w: f64, h: f64) -> Val {
     ])
 }
 
+fn dec_group(style_id: i64, rects: Vec<Val>) -> Val {
+    obj(&[("styleID", Val::Int(style_id)), ("rects", Val::Arr(rects))])
+}
+
+fn bar_group(style_id: i64, x: f64, y: f64, w: f64, h: f64) -> Val {
+    dec_group(style_id, vec![dec_rect(x, y, w, h)])
+}
+
+fn ov(style_id: i64, dec: &'static str) -> Val {
+    obj(&[
+        ("styleID", Val::Int(style_id)),
+        ("textDecoration", Val::Enum(dec)),
+    ])
+}
+
+fn ov_styled(style_id: i64, dec: &'static str, style: &'static str) -> Val {
+    obj(&[
+        ("styleID", Val::Int(style_id)),
+        ("textDecoration", Val::Enum(dec)),
+        ("textDecorationStyle", Val::Enum(style)),
+    ])
+}
+
+fn text_style_node(n: u32, dec: &'static str) -> Node {
+    let mut s = node(n, 0, "STYLE");
+    s.data.set("styleType", Val::Enum("TEXT"));
+    s.data.set("textDecoration", Val::Enum(dec));
+    s
+}
+
+fn hidden_symbol(n: u32, w: f64, h: f64) -> Node {
+    let mut s = node(n, 1, "SYMBOL");
+    s.data.set("size", size(w, h));
+    s.data.set("visible", Val::Bool(false));
+    s
+}
+
 /// Thin vertical pillar outline in em units (`x: 0.0..0.2`, `y: 0.0..0.8`, y-up) so the
 /// horizontal gap between consecutive glyphs has no glyph ink.
 fn push_pillar_blob(doc: &mut Document) -> i64 {
@@ -68,14 +105,28 @@ fn push_pillar_blob(doc: &mut Document) -> i64 {
     idx
 }
 
-fn pillar_glyph(blob: i64, x: f64, y: f64, font_size: f64, first_char: i64, advance: f64) -> Val {
-    obj(&[
-        ("commandsBlob", Val::Int(blob)),
-        ("fontSize", Val::Float(font_size)),
-        ("position", size(x, y)),
-        ("firstCharacter", Val::Int(first_char)),
-        ("advance", Val::Float(advance)),
-    ])
+fn pillar_glyphs(
+    blob: i64,
+    font_size: f64,
+    baseline: f64,
+    advance: f64,
+    specs: &[(f64, Option<i64>)],
+) -> Vec<Val> {
+    specs
+        .iter()
+        .map(|&(x, fc)| {
+            let mut g = obj(&[
+                ("commandsBlob", Val::Int(blob)),
+                ("fontSize", Val::Float(font_size)),
+                ("position", size(x, baseline)),
+                ("advance", Val::Float(advance)),
+            ]);
+            if let Some(first_char) = fc {
+                g.set("firstCharacter", Val::Int(first_char));
+            }
+            g
+        })
+        .collect()
 }
 
 fn hack_font_name() -> Val {
@@ -89,6 +140,92 @@ fn fallback_renderer() -> Renderer {
     let mut r = Renderer::new();
     r.add_font_data(Arc::new(epaint_default_fonts::HACK_REGULAR.to_vec()), 0);
     r
+}
+
+fn vp(width: u16, height: u16) -> Viewport {
+    Viewport {
+        width,
+        height,
+        transform: Affine::IDENTITY,
+        background: None,
+    }
+}
+
+struct TextBuilder(Node);
+
+impl TextBuilder {
+    fn new(n: u32, parent: u32, w: f64, h: f64, font_size: f64) -> Self {
+        let mut t = node(n, parent, "TEXT");
+        t.data.set("size", size(w, h));
+        t.data.set("fontSize", Val::Float(font_size));
+        Self(t)
+    }
+    fn at_y(mut self, y: f64) -> Self {
+        self.0.data.set("transform", obj(&[("m12", Val::Float(y))]));
+        self
+    }
+    fn fill(mut self, paints: Val) -> Self {
+        self.0.data.set("fillPaints", paints);
+        self
+    }
+    fn dec(mut self, dec: &'static str) -> Self {
+        self.0.data.set("textDecoration", Val::Enum(dec));
+        self
+    }
+    fn dec_style(mut self, style: &'static str) -> Self {
+        self.0.data.set("textDecorationStyle", Val::Enum(style));
+        self
+    }
+    fn dec_fill(mut self, paints: Val) -> Self {
+        self.0.data.set("textDecorationFillPaints", paints);
+        self
+    }
+    fn hack(mut self) -> Self {
+        self.0.data.set("fontName", hack_font_name());
+        self
+    }
+    fn text_style(mut self, style_ref: Val) -> Self {
+        self.0.data.set("styleIdForText", style_ref);
+        self
+    }
+    fn chars(mut self, chars: &str) -> Self {
+        self.0
+            .data
+            .set("textData", obj(&[("characters", Val::Str(chars.into()))]));
+        self
+    }
+    fn runs(mut self, chars: &str, char_ids: &[i64], overrides: Vec<Val>) -> Self {
+        self.0.data.set(
+            "textData",
+            obj(&[
+                ("characters", Val::Str(chars.into())),
+                (
+                    "characterStyleIDs",
+                    Val::Arr(char_ids.iter().copied().map(Val::Int).collect()),
+                ),
+                ("styleOverrideTable", Val::Arr(overrides)),
+            ]),
+        );
+        self
+    }
+    fn derived(mut self, glyphs: Vec<Val>, decs: Option<Vec<Val>>, trunc: Option<i64>) -> Self {
+        let mut d = obj(&[("glyphs", Val::Arr(glyphs))]);
+        if let Some(decs) = decs {
+            d.set("decorations", Val::Arr(decs));
+        }
+        if let Some(t) = trunc {
+            d.set("truncationStartIndex", Val::Int(t));
+        }
+        self.0.data.set("derivedTextData", d);
+        self
+    }
+    fn set(mut self, key: &str, val: Val) -> Self {
+        self.0.data.set(key, val);
+        self
+    }
+    fn build(self) -> Node {
+        self.0
+    }
 }
 
 fn px_at(px: &[u8], w: u16, x: usize, y: usize) -> [u8; 4] {
@@ -114,6 +251,166 @@ fn count_in_rect(
         }
     }
     n
+}
+
+const G1: &[(f64, Option<i64>)] = &[(0.0, Some(0))];
+const G2: &[(f64, Option<i64>)] = &[(0.0, Some(0)), (20.0, Some(1))];
+const G3: &[(f64, Option<i64>)] = &[(0.0, Some(0)), (20.0, Some(1)), (40.0, Some(2))];
+const G_TRUNC: &[(f64, Option<i64>)] = &[
+    (0.0, Some(0)),
+    (15.0, Some(1)),
+    (30.0, None),
+    (45.0, Some(3)),
+    (60.0, Some(4)),
+];
+
+struct StoredDecCase {
+    label: &'static str,
+    node_dec: &'static str,
+    node_dec_style: Option<&'static str>,
+    local_style_dec: Option<&'static str>,
+    chars: &'static str,
+    char_ids: &'static [i64],
+    overrides: Vec<Val>,
+    glyphs: &'static [(f64, Option<i64>)],
+    truncation_start: Option<i64>,
+    decorations: Option<Vec<Val>>,
+    expect_bar_xs: &'static [usize],
+    expect_clear_x: Option<usize>,
+    expected_approx: usize,
+    check_replay: bool,
+}
+
+impl StoredDecCase {
+    fn new(
+        label: &'static str,
+        node_dec: &'static str,
+        chars: &'static str,
+        char_ids: &'static [i64],
+        overrides: Vec<Val>,
+        decorations: Option<Vec<Val>>,
+        expected_approx: usize,
+    ) -> Self {
+        Self {
+            label,
+            node_dec,
+            node_dec_style: None,
+            local_style_dec: None,
+            chars,
+            char_ids,
+            overrides,
+            glyphs: G2,
+            truncation_start: None,
+            decorations,
+            expect_bar_xs: &[],
+            expect_clear_x: None,
+            expected_approx,
+            check_replay: expected_approx > 0,
+        }
+    }
+    fn glyphs(mut self, glyphs: &'static [(f64, Option<i64>)]) -> Self {
+        self.glyphs = glyphs;
+        self
+    }
+    fn bars(mut self, xs: &'static [usize]) -> Self {
+        self.expect_bar_xs = xs;
+        self
+    }
+    fn clear(mut self, x: usize) -> Self {
+        self.expect_clear_x = Some(x);
+        self
+    }
+    fn trunc(mut self, start: i64) -> Self {
+        self.truncation_start = Some(start);
+        self.glyphs = G_TRUNC;
+        self
+    }
+    fn dec_style(mut self, style: &'static str) -> Self {
+        self.node_dec_style = Some(style);
+        self
+    }
+    fn local_style(mut self, dec: &'static str) -> Self {
+        self.local_style_dec = Some(dec);
+        self
+    }
+}
+
+fn run_stored_dec_case(renderer: &mut Renderer, viewport: &Viewport, case: StoredDecCase) {
+    let mut doc = document(vec![node(1, 0, "CANVAS")]);
+    let blob = push_pillar_blob(&mut doc);
+    let mut tb = TextBuilder::new(2, 1, 80.0, 30.0, 20.0)
+        .fill(paint(0.0, 0.0, 1.0))
+        .dec(case.node_dec)
+        .runs(case.chars, case.char_ids, case.overrides)
+        .derived(
+            pillar_glyphs(blob, 20.0, 20.0, 0.5, case.glyphs),
+            case.decorations,
+            case.truncation_start,
+        );
+    if let Some(ds) = case.node_dec_style {
+        tb = tb.dec_style(ds);
+    }
+    let mut nodes = vec![node(1, 0, "CANVAS")];
+    if let Some(sdec) = case.local_style_dec {
+        nodes.push(text_style_node(20, sdec));
+        tb = tb.text_style(obj(&[("guid", id(20).to_val())]));
+    }
+    nodes.push(tb.build());
+    doc.set_nodes(nodes).unwrap();
+
+    let frame = renderer.render(&doc, id(1), viewport);
+    let px = frame.pixmap.data_as_u8_slice();
+    assert_eq!(
+        frame.stats.text_stored_glyphs, 1,
+        "{}: stored glyphs",
+        case.label
+    );
+    for &x in case.expect_bar_xs {
+        assert_eq!(
+            px_at(px, viewport.width, x, 22),
+            [0, 0, 255, 255],
+            "{}: expected stored bar at x={x}",
+            case.label
+        );
+    }
+    if let Some(x) = case.expect_clear_x {
+        assert_eq!(
+            px_at(px, viewport.width, x, 22),
+            [0, 0, 0, 0],
+            "{}: expected clear pixel at x={x}",
+            case.label
+        );
+    }
+    assert_eq!(
+        frame.stats.approximated_text_decorations, case.expected_approx,
+        "{}: approximated_text_decorations",
+        case.label
+    );
+
+    #[cfg(feature = "parallel")]
+    if case.check_replay {
+        let area = figstudio_render::kurbo::Rect::new(
+            0.0,
+            0.0,
+            f64::from(viewport.width),
+            f64::from(viewport.height),
+        );
+        let (rec, _) = renderer.record(&doc, id(1), viewport.transform, area, usize::MAX);
+        let (replayed, _) = rec.unwrap().render(viewport).unwrap();
+        assert_eq!(
+            replayed.stats.approximated_text_decorations, case.expected_approx,
+            "{}: replay lost approximated_text_decorations",
+            case.label
+        );
+        assert_eq!(
+            px,
+            replayed.pixmap.data_as_u8_slice(),
+            "{}: replay pixels",
+            case.label
+        );
+    }
+    #[cfg(not(feature = "parallel"))]
+    let _ = case.check_replay;
 }
 
 #[test]
@@ -205,134 +502,66 @@ fn public_fixtures_render_stored_strikethrough_and_underline() {
 fn stored_decorations_paint_inheritance_utf16_clipping_and_stats() {
     let mut doc = document(vec![node(1, 0, "CANVAS")]);
     let blob = push_pillar_blob(&mut doc);
+    let two_pillars = [(0.0, Some(0)), (30.0, Some(1))];
 
-    // 1. Half-alpha stored bar crossing pillars inside a clipping frame (width 24):
-    // uniform ~50% alpha inside frame, clipped cleanly outside x >= 24.
+    // 1. Half-alpha stored bar crossing pillars inside a clipping frame (width 24).
     let mut clip_frame = node(2, 1, "FRAME");
     clip_frame.data.set("size", size(24.0, 24.0));
     clip_frame.data.set("frameMaskDisabled", Val::Bool(false));
-    let mut clipped_text = node(3, 2, "TEXT");
-    clipped_text.data.set("size", size(60.0, 24.0));
-    clipped_text.data.set("fontSize", Val::Float(20.0));
-    clipped_text
-        .data
-        .set("textDecoration", Val::Enum("STRIKETHROUGH"));
-    clipped_text
-        .data
-        .set("fillPaints", rgba_paint(0.0, 0.0, 1.0, 1.0, 0.5));
-    clipped_text
-        .data
-        .set("textData", obj(&[("characters", Val::Str("AB".into()))]));
-    clipped_text.data.set(
-        "derivedTextData",
-        obj(&[
-            (
-                "glyphs",
-                Val::Arr(vec![
-                    pillar_glyph(blob, 0.0, 20.0, 20.0, 0, 0.5),
-                    pillar_glyph(blob, 30.0, 20.0, 20.0, 1, 0.5),
-                ]),
-            ),
-            (
-                "decorations",
-                Val::Arr(vec![obj(&[
-                    ("rects", Val::Arr(vec![dec_rect(0.0, 5.0, 40.0, 3.0)])),
-                    ("styleID", Val::Int(0)),
-                ])]),
-            ),
-        ]),
-    );
+    let clipped_text = TextBuilder::new(3, 2, 60.0, 24.0, 20.0)
+        .dec("STRIKETHROUGH")
+        .fill(rgba_paint(0.0, 0.0, 1.0, 1.0, 0.5))
+        .chars("AB")
+        .derived(
+            pillar_glyphs(blob, 20.0, 20.0, 0.5, &two_pillars),
+            Some(vec![bar_group(0, 0.0, 5.0, 40.0, 3.0)]),
+            None,
+        )
+        .build();
 
-    // 2. External library style (styleIdForText not in local tokens) with cached
-    // textDecoration: NONE must STILL render authoritative stored decorations.
-    let mut ext_text = node(4, 1, "TEXT");
-    ext_text.data.set("size", size(60.0, 24.0));
-    ext_text
-        .data
-        .set("transform", obj(&[("m12", Val::Float(30.0))]));
-    ext_text.data.set("fontSize", Val::Float(20.0));
-    ext_text.data.set("textDecoration", Val::Enum("NONE"));
-    ext_text.data.set(
-        "styleIdForText",
-        obj(&[("key", Val::Str("external-lib-key".into()))]),
-    );
-    ext_text.data.set("fillPaints", paint(0.0, 0.7, 0.0));
-    ext_text
-        .data
-        .set("textData", obj(&[("characters", Val::Str("AB".into()))]));
-    ext_text.data.set(
-        "derivedTextData",
-        obj(&[
-            (
-                "glyphs",
-                Val::Arr(vec![
-                    pillar_glyph(blob, 0.0, 20.0, 20.0, 0, 0.5),
-                    pillar_glyph(blob, 30.0, 20.0, 20.0, 1, 0.5),
-                ]),
-            ),
-            (
-                "decorations",
-                Val::Arr(vec![obj(&[
-                    ("rects", Val::Arr(vec![dec_rect(0.0, 8.0, 40.0, 3.0)])),
-                    ("styleID", Val::Int(0)),
-                ])]),
-            ),
-        ]),
-    );
+    // 2. External library style (not in local tokens) with stale textDecoration: NONE still
+    // renders authoritative stored decorations.
+    let ext_text = TextBuilder::new(4, 1, 60.0, 24.0, 20.0)
+        .at_y(30.0)
+        .dec("NONE")
+        .text_style(obj(&[("key", Val::Str("external-lib-key".into()))]))
+        .fill(paint(0.0, 0.7, 0.0))
+        .chars("AB")
+        .derived(
+            pillar_glyphs(blob, 20.0, 20.0, 0.5, &two_pillars),
+            Some(vec![bar_group(0, 0.0, 8.0, 40.0, 3.0)]),
+            None,
+        )
+        .build();
 
-    // 3. UTF-16 vs scalar `firstCharacter` + explicit empty `textDecorationFillPaints: []`:
-    // "😀12" -> UTF-16 units [0, 0, 1, 1]; glyph '1' has scalar firstCharacter=1 -> UTF-16 2 -> style 1.
-    // Node has BLUE fill and GREEN textDecorationFillPaints; run 1 has RED fill and explicit []
-    // textDecorationFillPaints -> must inherit RED run fill, NOT GREEN node decoration paint.
-    let mut utf16_text = node(5, 1, "TEXT");
-    utf16_text.data.set("size", size(90.0, 24.0));
-    utf16_text
-        .data
-        .set("transform", obj(&[("m12", Val::Float(60.0))]));
-    utf16_text.data.set("fontSize", Val::Float(20.0));
-    utf16_text.data.set("fillPaints", paint(0.0, 0.0, 1.0));
-    utf16_text
-        .data
-        .set("textDecorationFillPaints", paint(0.0, 0.8, 0.0));
-    utf16_text.data.set(
-        "textData",
-        obj(&[
-            ("characters", Val::Str("😀12".into())),
-            (
-                "characterStyleIDs",
-                Val::Arr(vec![Val::Int(0), Val::Int(0), Val::Int(1), Val::Int(1)]),
+    // 3. UTF-16 scalar `firstCharacter` + explicit empty `textDecorationFillPaints: []` inherits
+    // RED run fill rather than GREEN node decoration paint.
+    let utf16_text = TextBuilder::new(5, 1, 90.0, 24.0, 20.0)
+        .at_y(60.0)
+        .fill(paint(0.0, 0.0, 1.0))
+        .dec_fill(paint(0.0, 0.8, 0.0))
+        .runs(
+            "😀12",
+            &[0, 0, 1, 1],
+            vec![obj(&[
+                ("styleID", Val::Int(1)),
+                ("fillPaints", paint(1.0, 0.0, 0.0)),
+                ("textDecoration", Val::Enum("STRIKETHROUGH")),
+                ("textDecorationFillPaints", Val::Arr(vec![])),
+            ])],
+        )
+        .derived(
+            pillar_glyphs(
+                blob,
+                20.0,
+                20.0,
+                0.5,
+                &[(0.0, Some(0)), (20.0, Some(1)), (40.0, Some(2))],
             ),
-            (
-                "styleOverrideTable",
-                Val::Arr(vec![obj(&[
-                    ("styleID", Val::Int(1)),
-                    ("fillPaints", paint(1.0, 0.0, 0.0)),
-                    ("textDecoration", Val::Enum("STRIKETHROUGH")),
-                    ("textDecorationFillPaints", Val::Arr(vec![])),
-                ])]),
-            ),
-        ]),
-    );
-    utf16_text.data.set(
-        "derivedTextData",
-        obj(&[
-            (
-                "glyphs",
-                Val::Arr(vec![
-                    pillar_glyph(blob, 0.0, 20.0, 20.0, 0, 0.5),
-                    pillar_glyph(blob, 20.0, 20.0, 20.0, 1, 0.5),
-                    pillar_glyph(blob, 40.0, 20.0, 20.0, 2, 0.5),
-                ]),
-            ),
-            (
-                "decorations",
-                Val::Arr(vec![obj(&[
-                    ("rects", Val::Arr(vec![dec_rect(20.0, 10.0, 30.0, 3.0)])),
-                    ("styleID", Val::Int(1)),
-                ])]),
-            ),
-        ]),
-    );
+            Some(vec![bar_group(1, 20.0, 10.0, 30.0, 3.0)]),
+            None,
+        )
+        .build();
 
     doc.set_nodes(vec![
         node(1, 0, "CANVAS"),
@@ -345,13 +574,8 @@ fn stored_decorations_paint_inheritance_utf16_clipping_and_stats() {
 
     let mut r = Renderer::new();
     r.system_fonts = false;
-    let vp = Viewport {
-        width: 90,
-        height: 90,
-        transform: Affine::IDENTITY,
-        background: None,
-    };
-    let frame = r.render(&doc, id(1), &vp);
+    let viewport = vp(90, 90);
+    let frame = r.render(&doc, id(1), &viewport);
     assert!(!frame.stats.to_string().contains("text decorations"));
     let px = frame.pixmap.data_as_u8_slice();
 
@@ -398,46 +622,27 @@ fn stored_decorations_paint_inheritance_utf16_clipping_and_stats() {
 
     // 4. Stats policy: stored glyphs missing stored decorations, and WAVY stored decorations,
     // are counted instead of silently approximated.
-    let mut missing_dec = node(6, 1, "TEXT");
-    missing_dec.data.set("size", size(60.0, 24.0));
-    missing_dec.data.set("fontSize", Val::Float(20.0));
-    missing_dec
-        .data
-        .set("textDecoration", Val::Enum("STRIKETHROUGH"));
-    missing_dec.data.set("fillPaints", paint(0.2, 0.2, 0.2));
-    missing_dec
-        .data
-        .set("textData", obj(&[("characters", Val::Str("AB".into()))]));
-    missing_dec.data.set(
-        "derivedTextData",
-        obj(&[(
-            "glyphs",
-            Val::Arr(vec![pillar_glyph(blob, 0.0, 20.0, 20.0, 0, 0.5)]),
-        )]),
-    );
-    let mut wavy_dec = missing_dec.clone();
-    wavy_dec.id = id(7);
-    wavy_dec.data.set("guid", id(7).to_val());
-    wavy_dec.data.set("textDecorationStyle", Val::Enum("WAVY"));
-    wavy_dec.data.set(
-        "derivedTextData",
-        obj(&[
-            (
-                "glyphs",
-                Val::Arr(vec![pillar_glyph(blob, 0.0, 20.0, 20.0, 0, 0.5)]),
-            ),
-            (
-                "decorations",
-                Val::Arr(vec![obj(&[
-                    ("rects", Val::Arr(vec![dec_rect(0.0, 10.0, 20.0, 2.0)])),
-                    ("styleID", Val::Int(0)),
-                ])]),
-            ),
-        ]),
-    );
+    let one_glyph = pillar_glyphs(blob, 20.0, 20.0, 0.5, &[(0.0, Some(0))]);
+    let missing_dec = TextBuilder::new(6, 1, 60.0, 24.0, 20.0)
+        .dec("STRIKETHROUGH")
+        .fill(paint(0.2, 0.2, 0.2))
+        .chars("AB")
+        .derived(one_glyph.clone(), None, None)
+        .build();
+    let wavy_dec = TextBuilder::new(7, 1, 60.0, 24.0, 20.0)
+        .dec("STRIKETHROUGH")
+        .dec_style("WAVY")
+        .fill(paint(0.2, 0.2, 0.2))
+        .chars("AB")
+        .derived(
+            one_glyph,
+            Some(vec![bar_group(0, 0.0, 10.0, 20.0, 2.0)]),
+            None,
+        )
+        .build();
     doc.set_nodes(vec![node(1, 0, "CANVAS"), missing_dec, wavy_dec])
         .unwrap();
-    let stats_frame = r.render(&doc, id(1), &vp);
+    let stats_frame = r.render(&doc, id(1), &viewport);
     assert_eq!(stats_frame.stats.approximated_text_decorations, 2);
     assert!(
         stats_frame
@@ -453,78 +658,43 @@ fn stored_decorations_paint_inheritance_utf16_clipping_and_stats() {
 fn instance_overrides_and_uniform_scaling_on_stored_decorations() {
     let mut doc = document(vec![node(1, 0, "CANVAS")]);
     let blob = push_pillar_blob(&mut doc);
+    let small_glyphs = pillar_glyphs(blob, 10.0, 10.0, 1.0, &[(0.0, Some(0)), (15.0, Some(1))]);
 
-    // Local TEXT style with STRIKETHROUGH.
-    let mut strike_style = node(20, 0, "STYLE");
-    strike_style.data.set("styleType", Val::Enum("TEXT"));
-    strike_style
-        .data
-        .set("textDecoration", Val::Enum("STRIKETHROUGH"));
+    // Components 1 & 2: direct STRIKETHROUGH and attached local TEXT style STRIKETHROUGH.
+    let sym1 = hidden_symbol(2, 40.0, 20.0);
+    let text1 = TextBuilder::new(3, 2, 40.0, 20.0, 10.0)
+        .dec("STRIKETHROUGH")
+        .fill(paint(0.0, 0.6, 0.0))
+        .hack()
+        .chars("1   1")
+        .derived(
+            small_glyphs.clone(),
+            Some(vec![bar_group(0, 0.0, 6.0, 25.0, 2.0)]),
+            None,
+        )
+        .build();
+    let sym2 = hidden_symbol(4, 40.0, 20.0);
+    let text2 = TextBuilder::new(5, 4, 40.0, 20.0, 10.0)
+        .dec("NONE")
+        .text_style(obj(&[("guid", id(20).to_val())]))
+        .fill(paint(0.0, 0.6, 0.0))
+        .hack()
+        .chars("1   1")
+        .derived(
+            small_glyphs.clone(),
+            Some(vec![bar_group(0, 0.0, 6.0, 25.0, 2.0)]),
+            None,
+        )
+        .build();
 
-    // Component 1: direct STRIKETHROUGH + stored glyphs + stored decorations.
-    let mut sym1 = node(2, 1, "SYMBOL");
-    sym1.data.set("size", size(40.0, 20.0));
-    sym1.data.set("visible", Val::Bool(false));
-    let mut text1 = node(3, 2, "TEXT");
-    text1.data.set("size", size(40.0, 20.0));
-    text1.data.set("fontSize", Val::Float(10.0));
-    text1.data.set("textDecoration", Val::Enum("STRIKETHROUGH"));
-    text1.data.set("fillPaints", paint(0.0, 0.6, 0.0));
-    text1.data.set("fontName", hack_font_name());
-    text1
-        .data
-        .set("textData", obj(&[("characters", Val::Str("1   1".into()))]));
-    text1.data.set(
-        "derivedTextData",
-        obj(&[
-            (
-                "glyphs",
-                Val::Arr(vec![
-                    pillar_glyph(blob, 0.0, 10.0, 10.0, 0, 1.0),
-                    pillar_glyph(blob, 15.0, 10.0, 10.0, 1, 1.0),
-                ]),
-            ),
-            (
-                "decorations",
-                Val::Arr(vec![obj(&[
-                    ("rects", Val::Arr(vec![dec_rect(0.0, 6.0, 25.0, 2.0)])),
-                    ("styleID", Val::Int(0)),
-                ])]),
-            ),
-        ]),
-    );
-
-    // Component 2: attached local TEXT style (STRIKETHROUGH) with stale cached textDecoration: NONE.
-    let mut sym2 = node(4, 1, "SYMBOL");
-    sym2.data.set("size", size(40.0, 20.0));
-    sym2.data.set("visible", Val::Bool(false));
-    let mut text2 = node(5, 4, "TEXT");
-    text2.data.set("size", size(40.0, 20.0));
-    text2.data.set("fontSize", Val::Float(10.0));
-    text2.data.set("textDecoration", Val::Enum("NONE"));
-    text2
-        .data
-        .set("styleIdForText", obj(&[("guid", id(20).to_val())]));
-    text2.data.set("fillPaints", paint(0.0, 0.6, 0.0));
-    text2.data.set("fontName", hack_font_name());
-    text2
-        .data
-        .set("textData", obj(&[("characters", Val::Str("1   1".into()))]));
-    text2.data.set(
-        "derivedTextData",
-        text1.data.get("derivedTextData").unwrap().clone(),
-    );
-
-    // Instance A (x=0, y=0): explicit NONE override on Component 1 -> removes bar, KEEPS exact stored glyphs.
+    // Instance A (0, 0): explicit NONE removes bar, keeps stored glyphs.
     let inst_none_direct = instance(
         6,
         1,
         2,
         vec![patch(&[3], &[("textDecoration", Val::Enum("NONE"))])],
     );
-
-    // Instance B (x=0, y=25): explicit NONE override detaching Component 2's local TEXT style ->
-    // removes bar, KEEPS exact stored glyphs.
+    // Instance B (0, 25): explicit NONE detaching local TEXT style removes bar, keeps stored glyphs.
     let mut inst_none_styled = instance(
         7,
         1,
@@ -534,8 +704,7 @@ fn instance_overrides_and_uniform_scaling_on_stored_decorations() {
     inst_none_styled
         .data
         .set("transform", obj(&[("m12", Val::Float(25.0))]));
-
-    // Instance C (x=40, y=0): uniformScaleFactor: 2.0 -> scales stored decoration rect 2x.
+    // Instance C (40, 0): uniformScaleFactor: 2.0 scales stored decoration rect 2x.
     let mut inst_scaled = instance(8, 1, 2, vec![]);
     inst_scaled.data.set(
         "symbolData",
@@ -548,8 +717,7 @@ fn instance_overrides_and_uniform_scaling_on_stored_decorations() {
     inst_scaled
         .data
         .set("transform", obj(&[("m02", Val::Float(40.0))]));
-
-    // Instance D (x=0, y=50): override with fresh derivedSymbolData.derivedTextData -> draws fresh bar at y=2..4.
+    // Instance D (0, 50): fresh derivedSymbolData.derivedTextData draws fresh bar at y=2..4.
     let mut inst_fresh = instance(
         9,
         1,
@@ -566,32 +734,21 @@ fn instance_overrides_and_uniform_scaling_on_stored_decorations() {
             &[(
                 "derivedTextData",
                 obj(&[
-                    (
-                        "glyphs",
-                        Val::Arr(vec![
-                            pillar_glyph(blob, 0.0, 10.0, 10.0, 0, 1.0),
-                            pillar_glyph(blob, 15.0, 10.0, 10.0, 1, 1.0),
-                        ]),
-                    ),
+                    ("glyphs", Val::Arr(small_glyphs)),
                     (
                         "decorations",
-                        Val::Arr(vec![obj(&[
-                            ("rects", Val::Arr(vec![dec_rect(0.0, 2.0, 25.0, 2.0)])),
-                            ("styleID", Val::Int(0)),
-                        ])]),
+                        Val::Arr(vec![bar_group(0, 0.0, 2.0, 25.0, 2.0)]),
                     ),
                 ]),
             )],
         )]),
     );
 
-    // First verify Instances A-D with `system_fonts = false`: proves NONE overrides preserved exact
-    // custom-font stored outlines instead of discarding them to system fonts.
     doc.set_nodes(vec![
         node(1, 0, "CANVAS"),
-        strike_style,
-        sym1.clone(),
-        text1.clone(),
+        text_style_node(20, "STRIKETHROUGH"),
+        sym1,
+        text1,
         sym2,
         text2,
         inst_none_direct,
@@ -603,18 +760,12 @@ fn instance_overrides_and_uniform_scaling_on_stored_decorations() {
 
     let mut r = Renderer::new();
     r.system_fonts = false;
-    let vp = Viewport {
-        width: 120,
-        height: 80,
-        transform: Affine::IDENTITY,
-        background: None,
-    };
-    let frame = r.render(&doc, id(1), &vp);
+    let frame = r.render(&doc, id(1), &vp(120, 80));
     assert_eq!(frame.stats.text_stored_glyphs, 4);
     assert_eq!(frame.stats.text_system_fonts, 0);
     let px = frame.pixmap.data_as_u8_slice();
 
-    // Instance A (y=0): pillar 0 at x=0..2 stays drawn; gap x=5..12 has no bar.
+    // Instance A & B: pillars stay drawn, stale bars removed.
     assert!(
         count_in_rect(px, 120, 0, 2, 2, 10, |p| p[3] > 200) > 8,
         "explicit NONE override must preserve stored custom-font pillar glyphs"
@@ -624,8 +775,6 @@ fn instance_overrides_and_uniform_scaling_on_stored_decorations() {
         0,
         "explicit NONE override must suppress stale stored decoration"
     );
-
-    // Instance B (y=25): detached local TEXT style -> pillar stays drawn, stale bar removed.
     assert!(
         count_in_rect(px, 120, 0, 27, 2, 35, |p| p[3] > 200) > 8,
         "explicit NONE detaching local TEXT style must preserve stored glyphs"
@@ -636,7 +785,7 @@ fn instance_overrides_and_uniform_scaling_on_stored_decorations() {
         "explicit NONE detaching local TEXT style must suppress stale decoration"
     );
 
-    // Instance C (x=40, scale 2x): stored rect (0, 6, 25, 2) scales to (40..90, 12..16).
+    // Instance C (scale 2x): (0, 6, 25, 2) -> (40..90, 12..16).
     let scaled_bar = count_in_rect(px, 120, 48, 12, 66, 16, |p| p[1] > 100 && p[3] > 200);
     assert!(
         scaled_bar >= 60,
@@ -648,7 +797,7 @@ fn instance_overrides_and_uniform_scaling_on_stored_decorations() {
         "unscaled decoration coordinates must not be drawn"
     );
 
-    // Instance D (y=50): fresh derived decoration renders at y=52..54, old y=56..58 is empty.
+    // Instance D: fresh derived bar at y=52..54, old y=56..59 empty.
     assert!(
         count_in_rect(px, 120, 5, 52, 13, 54, |p| p[3] > 200) >= 12,
         "fresh derivedSymbolData.derivedTextData must preserve fresh stored decorations"
@@ -659,18 +808,102 @@ fn instance_overrides_and_uniform_scaling_on_stored_decorations() {
         "old component decoration position must not remain after fresh derived override"
     );
 
-    // Now verify non-NONE override (NONE -> STRIKETHROUGH) on an instance without stored glyphs
-    // renders via fallback shaping (`text_system_fonts == 1`) and draws the strikethrough bar.
-    let mut sym_plain = sym1;
-    let mut text_plain = text1;
-    text_plain.data.set("size", size(120.0, 36.0));
-    text_plain.data.set("fontSize", Val::Float(24.0));
-    text_plain.data.set("textDecoration", Val::Enum("NONE"));
-    if let Val::Obj(o) = &mut text_plain.data {
-        o.remove("derivedTextData");
-    }
-    sym_plain.data.set("size", size(120.0, 36.0));
+    // Decoration-only overrides (NONE -> UNDERLINE and UNDERLINE -> STRIKETHROUGH) without fresh
+    // derivedTextData keep stored custom-font glyphs even when a matching font is loaded, drop
+    // stale underline rects, count in approximated_text_decorations, and match record/replay.
+    let big_glyphs = pillar_glyphs(blob, 20.0, 20.0, 1.0, &[(0.0, Some(0)), (20.0, Some(1))]);
+    let text_plain = TextBuilder::new(3, 2, 80.0, 24.0, 20.0)
+        .dec("NONE")
+        .fill(paint(0.0, 0.6, 0.0))
+        .hack()
+        .chars("1   1")
+        .derived(big_glyphs.clone(), None, None)
+        .build();
     let inst_add = instance(
+        4,
+        1,
+        2,
+        vec![patch(&[3], &[("textDecoration", Val::Enum("UNDERLINE"))])],
+    );
+    let text_ul = TextBuilder::new(6, 5, 80.0, 24.0, 20.0)
+        .dec("UNDERLINE")
+        .fill(paint(0.0, 0.6, 0.0))
+        .hack()
+        .chars("1   1")
+        .derived(
+            big_glyphs,
+            Some(vec![bar_group(0, 0.0, 21.0, 30.0, 2.0)]),
+            None,
+        )
+        .build();
+    let mut inst_change = instance(
+        7,
+        1,
+        5,
+        vec![patch(
+            &[6],
+            &[("textDecoration", Val::Enum("STRIKETHROUGH"))],
+        )],
+    );
+    inst_change
+        .data
+        .set("transform", obj(&[("m12", Val::Float(30.0))]));
+    doc.set_nodes(vec![
+        node(1, 0, "CANVAS"),
+        hidden_symbol(2, 80.0, 24.0),
+        text_plain,
+        inst_add,
+        hidden_symbol(5, 80.0, 24.0),
+        text_ul,
+        inst_change,
+    ])
+    .unwrap();
+    let ov_vp = vp(80, 60);
+    for (with_fonts, mut r) in [(false, Renderer::new()), (true, fallback_renderer())] {
+        r.system_fonts = with_fonts;
+        let frame = r.render(&doc, id(1), &ov_vp);
+        assert_eq!(frame.stats.text_missing, 0, "with_fonts={with_fonts}");
+        assert_eq!(frame.stats.text_system_fonts, 0, "with_fonts={with_fonts}");
+        assert_eq!(frame.stats.text_stored_glyphs, 2, "with_fonts={with_fonts}");
+        assert_eq!(
+            frame.stats.approximated_text_decorations, 2,
+            "with_fonts={with_fonts}"
+        );
+        let px = frame.pixmap.data_as_u8_slice();
+        assert!(
+            count_in_rect(px, 80, 0, 4, 4, 20, |p| p[1] > 100 && p[3] > 200) >= 40,
+            "NONE -> UNDERLINE override must preserve stored glyphs (with_fonts={with_fonts})"
+        );
+        assert!(
+            count_in_rect(px, 80, 0, 34, 4, 50, |p| p[1] > 100 && p[3] > 200) >= 40,
+            "UNDERLINE -> STRIKETHROUGH override must preserve stored glyphs (with_fonts={with_fonts})"
+        );
+        assert_eq!(
+            count_in_rect(px, 80, 6, 51, 18, 53, |p| p[3] > 0),
+            0,
+            "stale stored underline must not remain after STRIKETHROUGH override"
+        );
+
+        #[cfg(feature = "parallel")]
+        {
+            let area = figstudio_render::kurbo::Rect::new(0.0, 0.0, 80.0, 60.0);
+            let (rec, _) = r.record(&doc, id(1), ov_vp.transform, area, usize::MAX);
+            let (replayed, _) = rec.unwrap().render(&ov_vp).unwrap();
+            assert_eq!(replayed.stats.text_missing, 0);
+            assert_eq!(replayed.stats.text_stored_glyphs, 2);
+            assert_eq!(replayed.stats.approximated_text_decorations, 2);
+            assert_eq!(px, replayed.pixmap.data_as_u8_slice());
+        }
+    }
+
+    // Instance E: non-NONE override on instance without stored glyphs renders via fallback shaping.
+    let text_no_stored = TextBuilder::new(3, 2, 120.0, 36.0, 24.0)
+        .dec("NONE")
+        .fill(paint(0.0, 0.6, 0.0))
+        .hack()
+        .chars("1   1")
+        .build();
+    let inst_fallback = instance(
         10,
         1,
         2,
@@ -679,16 +912,15 @@ fn instance_overrides_and_uniform_scaling_on_stored_decorations() {
             &[("textDecoration", Val::Enum("STRIKETHROUGH"))],
         )],
     );
-    doc.set_nodes(vec![node(1, 0, "CANVAS"), sym_plain, text_plain, inst_add])
-        .unwrap();
+    doc.set_nodes(vec![
+        node(1, 0, "CANVAS"),
+        hidden_symbol(2, 120.0, 36.0),
+        text_no_stored,
+        inst_fallback,
+    ])
+    .unwrap();
     let mut rf = fallback_renderer();
-    let add_vp = Viewport {
-        width: 120,
-        height: 40,
-        transform: Affine::IDENTITY,
-        background: None,
-    };
-    let add_frame = rf.render(&doc, id(1), &add_vp);
+    let add_frame = rf.render(&doc, id(1), &vp(120, 40));
     assert_eq!(add_frame.stats.text_system_fonts, 1);
     assert!(
         count_in_rect(
@@ -706,26 +938,20 @@ fn instance_overrides_and_uniform_scaling_on_stored_decorations() {
 
 #[test]
 fn edited_text_and_fallback_shaping_decorations_and_precedence() {
-    // 1. Real PR #90 edit path: stored-glyph TEXT edited via `apply_text_range_style` +
+    // 1. Real edit path: stored-glyph TEXT edited via `apply_text_range_style` +
     // `commit_text_data` clears `derivedTextData` and renders via fallback shaping.
-    let mut edited = node(2, 1, "TEXT");
-    edited.data.set("size", size(220.0, 36.0));
-    edited.data.set("fontSize", Val::Float(24.0));
-    edited.data.set("fillPaints", paint(0.4, 0.4, 0.4));
-    edited.data.set("fontName", hack_font_name());
-    edited.data.set(
-        "textData",
-        obj(&[("characters", Val::Str("1   1   1".into()))]),
-    );
-    let mut edit_doc = document(vec![node(1, 0, "CANVAS"), edited.clone()]);
+    let mut edit_doc = document(vec![node(1, 0, "CANVAS")]);
     let blob = push_pillar_blob(&mut edit_doc);
-    edited.data.set(
-        "derivedTextData",
-        obj(&[(
-            "glyphs",
-            Val::Arr(vec![pillar_glyph(blob, 0.0, 20.0, 24.0, 0, 0.6)]),
-        )]),
-    );
+    let edited = TextBuilder::new(2, 1, 220.0, 36.0, 24.0)
+        .fill(paint(0.4, 0.4, 0.4))
+        .hack()
+        .chars("1   1   1")
+        .derived(
+            pillar_glyphs(blob, 24.0, 20.0, 0.6, &[(0.0, Some(0))]),
+            None,
+            None,
+        )
+        .build();
     edit_doc
         .set_nodes(vec![node(1, 0, "CANVAS"), edited])
         .unwrap();
@@ -762,13 +988,7 @@ fn edited_text_and_fallback_shaping_decorations_and_precedence() {
     );
 
     let mut r = fallback_renderer();
-    let edit_vp = Viewport {
-        width: 220,
-        height: 40,
-        transform: Affine::IDENTITY,
-        background: None,
-    };
-    let edit_frame = r.render(&edit_doc, id(1), &edit_vp);
+    let edit_frame = r.render(&edit_doc, id(1), &vp(220, 40));
     assert_eq!(edit_frame.stats.text_system_fonts, 1);
     let epx = edit_frame.pixmap.data_as_u8_slice();
     assert!(
@@ -784,131 +1004,79 @@ fn edited_text_and_fallback_shaping_decorations_and_precedence() {
     // 2. Fallback shaping cases: local TEXT style precedence over stale cached NONE, explicit
     // underline_offset = 0, NONE hole override, tracked adjacent decorated runs (letterSpacing),
     // DOTTED Stats count, and 90-degree rotation.
-    let mut strike_style = node(30, 0, "STYLE");
-    strike_style.data.set("styleType", Val::Enum("TEXT"));
-    strike_style
-        .data
-        .set("textDecoration", Val::Enum("STRIKETHROUGH"));
-
-    let make_text = |n: u32, y: f64| {
-        let mut t = node(n, 1, "TEXT");
-        t.data.set("size", size(260.0, 36.0));
-        t.data.set("transform", obj(&[("m12", Val::Float(y))]));
-        t.data.set("fontSize", Val::Float(24.0));
-        t.data.set("fillPaints", paint(0.5, 0.5, 0.5));
-        t.data.set("fontName", hack_font_name());
-        t.data
-            .set("textData", obj(&[("characters", Val::Str("1   1".into()))]));
-        t
+    let base = |n: u32, y: f64| {
+        TextBuilder::new(n, 1, 260.0, 36.0, 24.0)
+            .at_y(y)
+            .fill(paint(0.5, 0.5, 0.5))
+            .hack()
+            .chars("1   1")
     };
 
-    // y=0: attached local TEXT style overrides stale cached textDecoration: NONE.
-    let mut styled = make_text(2, 0.0);
-    styled.data.set("textDecoration", Val::Enum("NONE"));
-    styled
-        .data
-        .set("styleIdForText", obj(&[("guid", id(30).to_val())]));
-
-    // y=40: explicit underline offset 0 px sits at baseline (~y=22) instead of default (~y=26+).
-    let mut ul_zero = make_text(3, 40.0);
-    ul_zero.data.set("textDecoration", Val::Enum("UNDERLINE"));
-    ul_zero.data.set(
-        "textUnderlineOffset",
-        obj(&[("units", Val::Enum("PIXELS")), ("value", Val::Float(0.0))]),
-    );
-    // y=80: default underline for direct comparison with explicit 0 px.
-    let mut ul_default = make_text(4, 80.0);
-    ul_default
-        .data
-        .set("textDecoration", Val::Enum("UNDERLINE"));
-
-    // y=120: node STRIKETHROUGH with middle NONE override punching a hole.
-    let mut hole = make_text(5, 120.0);
-    hole.data.set("textDecoration", Val::Enum("STRIKETHROUGH"));
-    hole.data.set(
-        "textData",
-        obj(&[
-            ("characters", Val::Str("1   1   1   1".into())),
-            (
-                "characterStyleIDs",
-                Val::Arr(
-                    [0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0]
-                        .into_iter()
-                        .map(Val::Int)
-                        .collect(),
-                ),
-            ),
-            (
-                "styleOverrideTable",
-                Val::Arr(vec![obj(&[
+    let styled = base(2, 0.0)
+        .dec("NONE")
+        .text_style(obj(&[("guid", id(30).to_val())]))
+        .build();
+    let ul_zero = base(3, 40.0)
+        .dec("UNDERLINE")
+        .set(
+            "textUnderlineOffset",
+            obj(&[("units", Val::Enum("PIXELS")), ("value", Val::Float(0.0))]),
+        )
+        .build();
+    let ul_default = base(4, 80.0).dec("UNDERLINE").build();
+    let hole = base(5, 120.0)
+        .dec("STRIKETHROUGH")
+        .runs(
+            "1   1   1   1",
+            &[0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0],
+            vec![ov(1, "NONE")],
+        )
+        .build();
+    let tracked = base(6, 160.0)
+        .set(
+            "letterSpacing",
+            obj(&[("units", Val::Enum("PIXELS")), ("value", Val::Float(12.0))]),
+        )
+        .runs(
+            "11",
+            &[1, 2],
+            vec![
+                obj(&[
                     ("styleID", Val::Int(1)),
-                    ("textDecoration", Val::Enum("NONE")),
-                ])]),
-            ),
-        ]),
-    );
-
-    // y=160: adjacent decorated runs with large positive letterSpacing (12 px) must connect
-    // continuously across the run boundary (no unstroked crack!).
-    let mut tracked = make_text(6, 160.0);
-    tracked.data.set(
-        "letterSpacing",
-        obj(&[("units", Val::Enum("PIXELS")), ("value", Val::Float(12.0))]),
-    );
-    tracked.data.set(
-        "textData",
-        obj(&[
-            ("characters", Val::Str("11".into())),
-            (
-                "characterStyleIDs",
-                Val::Arr(vec![Val::Int(1), Val::Int(2)]),
-            ),
-            (
-                "styleOverrideTable",
-                Val::Arr(vec![
-                    obj(&[
-                        ("styleID", Val::Int(1)),
-                        ("fillPaints", paint(1.0, 0.0, 0.0)),
-                        ("textDecoration", Val::Enum("STRIKETHROUGH")),
-                    ]),
-                    obj(&[
-                        ("styleID", Val::Int(2)),
-                        ("fillPaints", paint(0.0, 0.0, 1.0)),
-                        ("textDecoration", Val::Enum("STRIKETHROUGH")),
-                    ]),
+                    ("fillPaints", paint(1.0, 0.0, 0.0)),
+                    ("textDecoration", Val::Enum("STRIKETHROUGH")),
                 ]),
-            ),
-        ]),
-    );
-
-    // y=200: DOTTED decoration draws fallback bar and increments approximated_text_decorations.
-    let mut dotted = make_text(7, 200.0);
-    dotted
-        .data
-        .set("textDecoration", Val::Enum("STRIKETHROUGH"));
-    dotted.data.set("textDecorationStyle", Val::Enum("DOTTED"));
-
-    // 90-degree rotated text at x=230, y=5 (local (x, y) -> page (230 - y, 5 + x)).
-    let mut rotated = make_text(8, 0.0);
-    rotated.data.set("size", size(100.0, 36.0));
-    rotated
-        .data
-        .set("textDecoration", Val::Enum("STRIKETHROUGH"));
-    rotated.data.set(
-        "transform",
-        obj(&[
-            ("m00", Val::Float(0.0)),
-            ("m01", Val::Float(-1.0)),
-            ("m02", Val::Float(230.0)),
-            ("m10", Val::Float(1.0)),
-            ("m11", Val::Float(0.0)),
-            ("m12", Val::Float(5.0)),
-        ]),
-    );
+                obj(&[
+                    ("styleID", Val::Int(2)),
+                    ("fillPaints", paint(0.0, 0.0, 1.0)),
+                    ("textDecoration", Val::Enum("STRIKETHROUGH")),
+                ]),
+            ],
+        )
+        .build();
+    let dotted = base(7, 200.0)
+        .dec("STRIKETHROUGH")
+        .dec_style("DOTTED")
+        .build();
+    let rotated = base(8, 0.0)
+        .set("size", size(100.0, 36.0))
+        .dec("STRIKETHROUGH")
+        .set(
+            "transform",
+            obj(&[
+                ("m00", Val::Float(0.0)),
+                ("m01", Val::Float(-1.0)),
+                ("m02", Val::Float(230.0)),
+                ("m10", Val::Float(1.0)),
+                ("m11", Val::Float(0.0)),
+                ("m12", Val::Float(5.0)),
+            ]),
+        )
+        .build();
 
     let doc = document(vec![
         node(1, 0, "CANVAS"),
-        strike_style,
+        text_style_node(30, "STRIKETHROUGH"),
         styled,
         ul_zero,
         ul_default,
@@ -917,13 +1085,8 @@ fn edited_text_and_fallback_shaping_decorations_and_precedence() {
         dotted,
         rotated,
     ]);
-    let vp = Viewport {
-        width: 260,
-        height: 240,
-        transform: Affine::IDENTITY,
-        background: None,
-    };
-    let frame = r.render(&doc, id(1), &vp);
+    let viewport = vp(260, 240);
+    let frame = r.render(&doc, id(1), &viewport);
     assert_eq!(frame.stats.approximated_text_decorations, 1);
     assert!(
         frame
@@ -935,13 +1098,10 @@ fn edited_text_and_fallback_shaping_decorations_and_precedence() {
     );
     let px = frame.pixmap.data_as_u8_slice();
 
-    // Attached local TEXT style beat stale cached NONE.
     assert!(
         count_in_rect(px, 260, 20, 8, 52, 21, |p| p[3] > 80) > 20,
         "attached local TEXT style must override stale cached textDecoration: NONE"
     );
-
-    // Explicit underline_offset = 0 sits visibly higher than default underline.
     let first_bar_row = |y_base: usize| -> usize {
         (0..34)
             .find(|&dy| {
@@ -949,26 +1109,18 @@ fn edited_text_and_fallback_shaping_decorations_and_precedence() {
             })
             .expect("underline bar row")
     };
-    let zero_row = first_bar_row(40);
-    let def_row = first_bar_row(80);
+    let (zero_row, def_row) = (first_bar_row(40), first_bar_row(80));
     assert!(
         zero_row + 2 <= def_row,
         "explicit 0 px underline offset ({zero_row}) must sit higher than default ({def_row})"
     );
-
-    // NONE hole override on node 5 (y=120).
     assert!(count_in_rect(px, 260, 20, 128, 52, 141, |p| p[3] > 80) > 20);
     assert_eq!(count_in_rect(px, 260, 78, 128, 110, 141, |p| p[3] > 20), 0);
     assert!(count_in_rect(px, 260, 136, 128, 168, 141, |p| p[3] > 80) > 20);
-
-    // Tracked adjacent decorated runs (y=160): char 0 advance ~14.45 + 12px spacing -> gap at x=16..24
-    // must carry red strikethrough continuously up to char 1.
     assert!(
         count_in_rect(px, 260, 16, 168, 24, 181, |p| p[0] > 180 && p[3] > 80) >= 8,
         "tracked letterSpacing between adjacent decorated runs must not leave a crack"
     );
-
-    // Rotated text bar at page x=209..222, y=25..57.
     assert!(
         count_in_rect(px, 260, 209, 25, 222, 57, |p| p[3] > 80) > 20,
         "rotated text must rotate its strikethrough bar into page coordinates"
@@ -976,316 +1128,8 @@ fn edited_text_and_fallback_shaping_decorations_and_precedence() {
 
     #[cfg(feature = "parallel")]
     {
-        let par = r.render_parallel(&doc, id(1), &vp);
+        let par = r.render_parallel(&doc, id(1), &viewport);
         assert_eq!(px, par.pixmap.data_as_u8_slice());
-    }
-}
-
-#[test]
-fn decoration_only_override_preserves_stored_glyphs_without_fonts() {
-    let mut doc = document(vec![node(1, 0, "CANVAS")]);
-    let blob = push_pillar_blob(&mut doc);
-
-    // Component 1: plain undecorated TEXT with stored pillar glyphs.
-    let mut sym_plain = node(2, 1, "SYMBOL");
-    sym_plain.data.set("size", size(80.0, 24.0));
-    sym_plain.data.set("visible", Val::Bool(false));
-    let mut text_plain = node(3, 2, "TEXT");
-    text_plain.data.set("size", size(80.0, 24.0));
-    text_plain.data.set("fontSize", Val::Float(20.0));
-    text_plain.data.set("textDecoration", Val::Enum("NONE"));
-    text_plain.data.set("fillPaints", paint(0.0, 0.6, 0.0));
-    text_plain.data.set("fontName", hack_font_name());
-    text_plain
-        .data
-        .set("textData", obj(&[("characters", Val::Str("1   1".into()))]));
-    text_plain.data.set(
-        "derivedTextData",
-        obj(&[(
-            "glyphs",
-            Val::Arr(vec![
-                pillar_glyph(blob, 0.0, 20.0, 20.0, 0, 1.0),
-                pillar_glyph(blob, 20.0, 20.0, 20.0, 1, 1.0),
-            ]),
-        )]),
-    );
-
-    // Instance 1 (y=0): NONE -> UNDERLINE override without fresh derivedTextData.
-    let inst_add = instance(
-        4,
-        1,
-        2,
-        vec![patch(&[3], &[("textDecoration", Val::Enum("UNDERLINE"))])],
-    );
-
-    // Component 2: UNDERLINE TEXT with stored glyphs AND a stored underline rect in the gap.
-    let mut sym_ul = node(5, 1, "SYMBOL");
-    sym_ul.data.set("size", size(80.0, 24.0));
-    sym_ul.data.set("visible", Val::Bool(false));
-    let mut text_ul = text_plain.clone();
-    text_ul.id = id(6);
-    text_ul.parent = Some(id(5));
-    text_ul.data.set("guid", id(6).to_val());
-    text_ul.data.set("textDecoration", Val::Enum("UNDERLINE"));
-    text_ul.data.set(
-        "derivedTextData",
-        obj(&[
-            (
-                "glyphs",
-                Val::Arr(vec![
-                    pillar_glyph(blob, 0.0, 20.0, 20.0, 0, 1.0),
-                    pillar_glyph(blob, 20.0, 20.0, 20.0, 1, 1.0),
-                ]),
-            ),
-            (
-                "decorations",
-                Val::Arr(vec![obj(&[
-                    ("rects", Val::Arr(vec![dec_rect(0.0, 21.0, 30.0, 2.0)])),
-                    ("styleID", Val::Int(0)),
-                ])]),
-            ),
-        ]),
-    );
-
-    // Instance 2 (y=30): UNDERLINE -> STRIKETHROUGH override without fresh derivedTextData
-    // must keep stored glyphs and drop the stale underline rect.
-    let mut inst_change = instance(
-        7,
-        1,
-        5,
-        vec![patch(
-            &[6],
-            &[("textDecoration", Val::Enum("STRIKETHROUGH"))],
-        )],
-    );
-    inst_change
-        .data
-        .set("transform", obj(&[("m12", Val::Float(30.0))]));
-
-    doc.set_nodes(vec![
-        node(1, 0, "CANVAS"),
-        sym_plain,
-        text_plain,
-        inst_add,
-        sym_ul,
-        text_ul,
-        inst_change,
-    ])
-    .unwrap();
-
-    let vp = Viewport {
-        width: 80,
-        height: 60,
-        transform: Affine::IDENTITY,
-        background: None,
-    };
-
-    for mut r in [Renderer::new(), fallback_renderer()] {
-        r.system_fonts = false;
-        let frame = r.render(&doc, id(1), &vp);
-        assert_eq!(frame.stats.text_missing, 0);
-        assert_eq!(frame.stats.text_system_fonts, 0);
-        assert_eq!(frame.stats.text_stored_glyphs, 2);
-        assert_eq!(frame.stats.approximated_text_decorations, 2);
-        let px = frame.pixmap.data_as_u8_slice();
-
-        // Both instances keep their stored custom-font pillar glyphs (x=0..4, y=4..20 and y=34..50).
-        assert!(
-            count_in_rect(px, 80, 0, 4, 4, 20, |p| p[1] > 100 && p[3] > 200) >= 40,
-            "NONE -> UNDERLINE override must preserve stored glyphs"
-        );
-        assert!(
-            count_in_rect(px, 80, 0, 34, 4, 50, |p| p[1] > 100 && p[3] > 200) >= 40,
-            "UNDERLINE -> STRIKETHROUGH override must preserve stored glyphs"
-        );
-        // Stale underline rect at y=51..53 in the inter-pillar gap (x=6..18) must be removed.
-        assert_eq!(
-            count_in_rect(px, 80, 6, 51, 18, 53, |p| p[3] > 0),
-            0,
-            "stale stored underline must not remain after STRIKETHROUGH override"
-        );
-
-        #[cfg(feature = "parallel")]
-        {
-            let area = figstudio_render::kurbo::Rect::new(0.0, 0.0, 80.0, 60.0);
-            let (rec, _) = r.record(&doc, id(1), vp.transform, area, usize::MAX);
-            let (replayed, _) = rec.unwrap().render(&vp).unwrap();
-            assert_eq!(replayed.stats.text_missing, 0);
-            assert_eq!(replayed.stats.text_stored_glyphs, 2);
-            assert_eq!(replayed.stats.approximated_text_decorations, 2);
-            assert_eq!(px, replayed.pixmap.data_as_u8_slice());
-        }
-    }
-}
-
-#[test]
-fn unusable_stored_decoration_rects_are_counted_in_stats() {
-    let mut doc = document(vec![node(1, 0, "CANVAS")]);
-    let blob = push_pillar_blob(&mut doc);
-
-    let make_text = |n: u32, y: f64, dec: &'static str, rects: Val| {
-        let mut t = node(n, 1, "TEXT");
-        t.data.set("size", size(80.0, 24.0));
-        t.data.set("transform", obj(&[("m12", Val::Float(y))]));
-        t.data.set("fontSize", Val::Float(20.0));
-        t.data.set("textDecoration", Val::Enum(dec));
-        t.data.set("fillPaints", paint(0.1, 0.1, 0.1));
-        t.data
-            .set("textData", obj(&[("characters", Val::Str("AB".into()))]));
-        t.data.set(
-            "derivedTextData",
-            obj(&[
-                (
-                    "glyphs",
-                    Val::Arr(vec![pillar_glyph(blob, 0.0, 20.0, 20.0, 0, 0.5)]),
-                ),
-                (
-                    "decorations",
-                    Val::Arr(vec![obj(&[("rects", rects), ("styleID", Val::Int(0))])]),
-                ),
-            ]),
-        );
-        t
-    };
-
-    // Zero-width stored rect with UNDERLINE -> unusable, must count in approximated_text_decorations.
-    let zero_w = make_text(
-        2,
-        0.0,
-        "UNDERLINE",
-        Val::Arr(vec![dec_rect(10.0, 21.0, 0.0, 2.0)]),
-    );
-    // Empty `rects: []` with STRIKETHROUGH -> unusable, must count in approximated_text_decorations.
-    let empty_rects = make_text(3, 30.0, "STRIKETHROUGH", Val::Arr(vec![]));
-    // Negative control: `textDecoration = NONE` with zero-width rect -> must NOT count.
-    let none_dec = make_text(
-        4,
-        60.0,
-        "NONE",
-        Val::Arr(vec![dec_rect(10.0, 21.0, 0.0, 2.0)]),
-    );
-    // Mixed usable + unusable rects with UNDERLINE -> draws usable bar and counts approximation.
-    let mixed = make_text(
-        5,
-        90.0,
-        "UNDERLINE",
-        Val::Arr(vec![
-            dec_rect(10.0, 21.0, 20.0, 2.0),
-            dec_rect(10.0, 25.0, 0.0, 2.0),
-            dec_rect(10.0, 29.0, f64::NAN, 2.0),
-        ]),
-    );
-
-    doc.set_nodes(vec![
-        node(1, 0, "CANVAS"),
-        zero_w,
-        empty_rects,
-        none_dec,
-        mixed,
-    ])
-    .unwrap();
-
-    let mut r = Renderer::new();
-    r.system_fonts = false;
-    let vp = Viewport {
-        width: 80,
-        height: 120,
-        transform: Affine::IDENTITY,
-        background: None,
-    };
-    let frame = r.render(&doc, id(1), &vp);
-    assert_eq!(frame.stats.text_stored_glyphs, 4);
-    assert_eq!(frame.stats.approximated_text_decorations, 3);
-    assert!(
-        count_in_rect(frame.pixmap.data_as_u8_slice(), 80, 12, 111, 28, 113, |p| p
-            [3]
-            > 200)
-            >= 24,
-        "usable bar in mixed stored decorations must still render"
-    );
-
-    #[cfg(feature = "parallel")]
-    {
-        let area = figstudio_render::kurbo::Rect::new(0.0, 0.0, 80.0, 120.0);
-        let (rec, _) = r.record(&doc, id(1), vp.transform, area, usize::MAX);
-        let (replayed, _) = rec.unwrap().render(&vp).unwrap();
-        assert_eq!(replayed.stats.approximated_text_decorations, 3);
-        assert_eq!(
-            frame.pixmap.data_as_u8_slice(),
-            replayed.pixmap.data_as_u8_slice()
-        );
-    }
-}
-
-#[test]
-fn empty_stored_groups_count_only_requested_decorations_once_per_node() {
-    let mut renderer = Renderer::new();
-    renderer.system_fonts = false;
-    let vp = Viewport {
-        width: 48,
-        height: 24,
-        transform: Affine::IDENTITY,
-        background: None,
-    };
-    for (decoration, expected) in [("NONE", 0), ("STRIKETHROUGH", 1)] {
-        let mut doc = document(vec![node(1, 0, "CANVAS")]);
-        let blob = push_pillar_blob(&mut doc);
-        let mut text = node(2, 1, "TEXT");
-        text.data.set("size", size(48.0, 24.0));
-        text.data.set("fillPaints", paint(0.0, 0.0, 1.0));
-        text.data.set("textDecoration", Val::Enum("UNDERLINE"));
-        text.data.set(
-            "textData",
-            obj(&[
-                ("characters", Val::Str("ABC".into())),
-                (
-                    "characterStyleIDs",
-                    Val::Arr(vec![Val::Int(0), Val::Int(1), Val::Int(2)]),
-                ),
-                (
-                    "styleOverrideTable",
-                    Val::Arr(
-                        [1, 2]
-                            .map(|id| {
-                                obj(&[
-                                    ("styleID", Val::Int(id)),
-                                    ("textDecoration", Val::Enum(decoration)),
-                                ])
-                            })
-                            .into(),
-                    ),
-                ),
-            ]),
-        );
-        text.data.set(
-            "derivedTextData",
-            obj(&[
-                (
-                    "glyphs",
-                    Val::Arr(vec![pillar_glyph(blob, 0.0, 20.0, 20.0, 0, 0.5)]),
-                ),
-                (
-                    "decorations",
-                    Val::Arr(vec![
-                        obj(&[("styleID", Val::Int(1)), ("rects", Val::Arr(vec![]))]),
-                        obj(&[
-                            ("styleID", Val::Int(0)),
-                            ("rects", Val::Arr(vec![dec_rect(0.0, 21.0, 12.0, 2.0)])),
-                        ]),
-                        obj(&[("styleID", Val::Int(2))]),
-                    ]),
-                ),
-            ]),
-        );
-        doc.set_nodes(vec![node(1, 0, "CANVAS"), text]).unwrap();
-        let frame = renderer.render(&doc, id(1), &vp);
-        let pixels = frame.pixmap.data_as_u8_slice();
-        assert_eq!(px_at(pixels, vp.width, 8, 22), [0, 0, 255, 255]);
-        assert_eq!(px_at(pixels, vp.width, 24, 22), [0, 0, 0, 0]);
-        assert_eq!(
-            frame.stats.approximated_text_decorations, expected,
-            "{decoration}"
-        );
     }
 }
 
@@ -1293,55 +1137,36 @@ fn empty_stored_groups_count_only_requested_decorations_once_per_node() {
 fn run_only_fill_paints_render_without_decoration_geometry() {
     let mut doc = document(vec![node(1, 0, "CANVAS")]);
     let blob = push_pillar_blob(&mut doc);
+    let two_glyphs = pillar_glyphs(blob, 20.0, 20.0, 0.5, &[(0.0, Some(0)), (20.0, Some(1))]);
+    let red_blue_runs = vec![
+        obj(&[
+            ("styleID", Val::Int(1)),
+            ("fillPaints", paint(1.0, 0.0, 0.0)),
+        ]),
+        obj(&[
+            ("styleID", Val::Int(2)),
+            ("fillPaints", paint(0.0, 0.0, 1.0)),
+        ]),
+    ];
 
-    // 1. Component with empty node-level fillPaints, red run-only fill, and stored STRIKETHROUGH.
-    // Instance overrides only textDecoration -> clears derivedTextData.decorations.
-    let mut sym = node(2, 1, "SYMBOL");
-    sym.data.set("size", size(80.0, 24.0));
-    sym.data.set("visible", Val::Bool(false));
-    let mut master_text = node(3, 2, "TEXT");
-    master_text.data.set("size", size(80.0, 24.0));
-    master_text.data.set("fontSize", Val::Float(20.0));
-    master_text
-        .data
-        .set("textDecoration", Val::Enum("UNDERLINE"));
-    master_text.data.set("fillPaints", Val::Arr(vec![]));
-    master_text.data.set(
-        "textData",
-        obj(&[
-            ("characters", Val::Str("AB".into())),
-            (
-                "characterStyleIDs",
-                Val::Arr(vec![Val::Int(1), Val::Int(1)]),
-            ),
-            (
-                "styleOverrideTable",
-                Val::Arr(vec![obj(&[
-                    ("styleID", Val::Int(1)),
-                    ("fillPaints", paint(1.0, 0.0, 0.0)),
-                ])]),
-            ),
-        ]),
-    );
-    master_text.data.set(
-        "derivedTextData",
-        obj(&[
-            (
-                "glyphs",
-                Val::Arr(vec![
-                    pillar_glyph(blob, 0.0, 20.0, 20.0, 0, 0.5),
-                    pillar_glyph(blob, 20.0, 20.0, 20.0, 1, 0.5),
-                ]),
-            ),
-            (
-                "decorations",
-                Val::Arr(vec![obj(&[
-                    ("rects", Val::Arr(vec![dec_rect(0.0, 21.0, 24.0, 2.0)])),
-                    ("styleID", Val::Int(1)),
-                ])]),
-            ),
-        ]),
-    );
+    // 1. Instance with empty node fillPaints and cleared decorations keeps red run-only glyphs.
+    let master_text = TextBuilder::new(3, 2, 80.0, 24.0, 20.0)
+        .dec("UNDERLINE")
+        .fill(Val::Arr(vec![]))
+        .runs(
+            "AB",
+            &[1, 1],
+            vec![obj(&[
+                ("styleID", Val::Int(1)),
+                ("fillPaints", paint(1.0, 0.0, 0.0)),
+            ])],
+        )
+        .derived(
+            two_glyphs.clone(),
+            Some(vec![bar_group(1, 0.0, 21.0, 24.0, 2.0)]),
+            None,
+        )
+        .build();
     let inst = instance(
         4,
         1,
@@ -1352,49 +1177,15 @@ fn run_only_fill_paints_render_without_decoration_geometry() {
         )],
     );
 
-    // 2. Undecorated stored-glyph TEXT with empty node-level fillPaints and two run colors.
-    let mut undecorated_stored = node(5, 1, "TEXT");
-    undecorated_stored.data.set("size", size(80.0, 24.0));
-    undecorated_stored
-        .data
-        .set("transform", obj(&[("m12", Val::Float(30.0))]));
-    undecorated_stored.data.set("fontSize", Val::Float(20.0));
-    undecorated_stored.data.set("fillPaints", Val::Arr(vec![]));
-    undecorated_stored.data.set(
-        "textData",
-        obj(&[
-            ("characters", Val::Str("AB".into())),
-            (
-                "characterStyleIDs",
-                Val::Arr(vec![Val::Int(1), Val::Int(2)]),
-            ),
-            (
-                "styleOverrideTable",
-                Val::Arr(vec![
-                    obj(&[
-                        ("styleID", Val::Int(1)),
-                        ("fillPaints", paint(1.0, 0.0, 0.0)),
-                    ]),
-                    obj(&[
-                        ("styleID", Val::Int(2)),
-                        ("fillPaints", paint(0.0, 0.0, 1.0)),
-                    ]),
-                ]),
-            ),
-        ]),
-    );
-    undecorated_stored.data.set(
-        "derivedTextData",
-        obj(&[(
-            "glyphs",
-            Val::Arr(vec![
-                pillar_glyph(blob, 0.0, 20.0, 20.0, 0, 0.5),
-                pillar_glyph(blob, 20.0, 20.0, 20.0, 1, 0.5),
-            ]),
-        )]),
-    );
+    // 2. Undecorated stored-glyph TEXT with empty node fillPaints draws red/blue run fills.
+    let undecorated_stored = TextBuilder::new(5, 1, 80.0, 24.0, 20.0)
+        .at_y(30.0)
+        .fill(Val::Arr(vec![]))
+        .runs("AB", &[1, 2], red_blue_runs.clone())
+        .derived(two_glyphs, None, None)
+        .build();
 
-    // 3. Shadowed undecorated stored-glyph TEXT with node fill + run fill override counts shadow approximation.
+    // 3. Shadowed undecorated stored-glyph TEXT with run fill override counts shadow approximation.
     let mut shadowed = undecorated_stored.clone();
     shadowed.id = id(6);
     shadowed.data.set("guid", id(6).to_val());
@@ -1407,10 +1198,7 @@ fn run_only_fill_paints_render_without_decoration_geometry() {
         Val::Arr(vec![obj(&[
             ("type", Val::Str("DROP_SHADOW".into())),
             ("visible", Val::Bool(true)),
-            (
-                "offset",
-                obj(&[("x", Val::Float(4.0)), ("y", Val::Float(4.0))]),
-            ),
+            ("offset", size(4.0, 4.0)),
             ("radius", Val::Float(0.0)),
             (
                 "color",
@@ -1426,7 +1214,7 @@ fn run_only_fill_paints_render_without_decoration_geometry() {
 
     doc.set_nodes(vec![
         node(1, 0, "CANVAS"),
-        sym,
+        hidden_symbol(2, 80.0, 24.0),
         master_text,
         inst,
         undecorated_stored,
@@ -1436,25 +1224,17 @@ fn run_only_fill_paints_render_without_decoration_geometry() {
 
     let mut r = Renderer::new();
     r.system_fonts = false;
-    let vp = Viewport {
-        width: 80,
-        height: 90,
-        transform: Affine::IDENTITY,
-        background: None,
-    };
-    let frame = r.render(&doc, id(1), &vp);
+    let frame = r.render(&doc, id(1), &vp(80, 90));
     assert_eq!(frame.stats.text_stored_glyphs, 3);
     assert_eq!(frame.stats.approximated_text_decorations, 1);
     assert_eq!(frame.stats.approximated_effects, 1);
     let px = frame.pixmap.data_as_u8_slice();
 
-    // Instance (y=0): red stored glyphs survive cleared decorations.
     let inst_g = px_at(px, 80, 2, 10);
     assert!(
         inst_g[0] > 200 && inst_g[2] < 40 && inst_g[3] > 200,
         "instance with cleared decorations must keep red run fill, got {inst_g:?}"
     );
-    // Undecorated stored (y=30): red run 0 at x=2, blue run 1 at x=22.
     let g_red = px_at(px, 80, 2, 40);
     let g_blue = px_at(px, 80, 22, 40);
     assert!(
@@ -1466,51 +1246,16 @@ fn run_only_fill_paints_render_without_decoration_geometry() {
         "undecorated stored run 2 must render blue, got {g_blue:?}"
     );
 
-    // 4. Fallback shaping: undecorated TEXT with empty node fillPaints and two run colors.
-    let mut fallback_text = node(7, 1, "TEXT");
-    fallback_text.data.set("size", size(120.0, 36.0));
-    fallback_text.data.set("fontSize", Val::Float(24.0));
-    fallback_text.data.set("fillPaints", Val::Arr(vec![]));
-    fallback_text.data.set("fontName", hack_font_name());
-    fallback_text.data.set(
-        "textData",
-        obj(&[
-            ("characters", Val::Str("1   1".into())),
-            (
-                "characterStyleIDs",
-                Val::Arr(vec![
-                    Val::Int(1),
-                    Val::Int(0),
-                    Val::Int(0),
-                    Val::Int(0),
-                    Val::Int(2),
-                ]),
-            ),
-            (
-                "styleOverrideTable",
-                Val::Arr(vec![
-                    obj(&[
-                        ("styleID", Val::Int(1)),
-                        ("fillPaints", paint(1.0, 0.0, 0.0)),
-                    ]),
-                    obj(&[
-                        ("styleID", Val::Int(2)),
-                        ("fillPaints", paint(0.0, 0.0, 1.0)),
-                    ]),
-                ]),
-            ),
-        ]),
-    );
+    // 4. Fallback shaping: undecorated TEXT with empty node fillPaints draws red/blue run fills.
+    let fallback_text = TextBuilder::new(7, 1, 120.0, 36.0, 24.0)
+        .fill(Val::Arr(vec![]))
+        .hack()
+        .runs("1   1", &[1, 0, 0, 0, 2], red_blue_runs)
+        .build();
     doc.set_nodes(vec![node(1, 0, "CANVAS"), fallback_text])
         .unwrap();
     let mut rf = fallback_renderer();
-    let fvp = Viewport {
-        width: 120,
-        height: 40,
-        transform: Affine::IDENTITY,
-        background: None,
-    };
-    let fframe = rf.render(&doc, id(1), &fvp);
+    let fframe = rf.render(&doc, id(1), &vp(120, 40));
     assert_eq!(fframe.stats.text_system_fonts, 1);
     assert_eq!(fframe.stats.approximated_text_decorations, 0);
     let fpx = fframe.pixmap.data_as_u8_slice();
@@ -1534,497 +1279,347 @@ fn run_only_fill_paints_render_without_decoration_geometry() {
 fn partially_missing_stored_decoration_groups_are_counted() {
     let mut renderer = Renderer::new();
     renderer.system_fonts = false;
-    let vp = Viewport {
-        width: 80,
-        height: 30,
-        transform: Affine::IDENTITY,
-        background: None,
+    let viewport = vp(80, 30);
+    let bar = |sid: i64| bar_group(sid, 2.0, 21.0, 12.0, 2.0);
+    let bar_at = |sid: i64, x: f64| bar_group(sid, x, 21.0, 12.0, 2.0);
+    let case = |label, dec, chars, ids, ovs, decs| {
+        StoredDecCase::new(label, dec, chars, ids, ovs, decs, 1)
     };
 
-    let render_case = |renderer: &mut Renderer,
-                       label: &str,
-                       node_dec: &'static str,
-                       chars: &str,
-                       char_ids: &[i64],
-                       overrides: Vec<Val>,
-                       glyphs_spec: Vec<(f64, Option<i64>)>,
-                       truncation_start: Option<i64>,
-                       decorations: Vec<Val>| {
-        let mut doc = document(vec![node(1, 0, "CANVAS")]);
-        let blob = push_pillar_blob(&mut doc);
-        let mut text = node(2, 1, "TEXT");
-        text.data.set("size", size(80.0, 30.0));
-        text.data.set("fontSize", Val::Float(20.0));
-        text.data.set("fillPaints", paint(0.0, 0.0, 1.0));
-        text.data.set("textDecoration", Val::Enum(node_dec));
-        text.data.set(
-            "textData",
-            obj(&[
-                ("characters", Val::Str(chars.into())),
-                (
-                    "characterStyleIDs",
-                    Val::Arr(char_ids.iter().copied().map(Val::Int).collect()),
-                ),
-                ("styleOverrideTable", Val::Arr(overrides)),
+    let cases = [
+        // (a1)/(a2) Base 0 or override 1 missing when the other is stored.
+        case(
+            "base-0-missing-when-override-1-stored",
+            "UNDERLINE",
+            "AB",
+            &[0, 1],
+            vec![ov(1, "STRIKETHROUGH")],
+            Some(vec![bar(1)]),
+        )
+        .bars(&[8]),
+        case(
+            "override-1-missing-when-base-0-stored",
+            "UNDERLINE",
+            "AB",
+            &[0, 1],
+            vec![ov(1, "STRIKETHROUGH")],
+            Some(vec![bar(0)]),
+        )
+        .bars(&[8]),
+        // (b)/(b2) Override 2 missing on NONE node (ASCII and UTF-16 surrogate pair).
+        case(
+            "override-2-missing-when-override-1-stored",
+            "NONE",
+            "AB",
+            &[1, 2],
+            vec![ov(1, "UNDERLINE"), ov(2, "STRIKETHROUGH")],
+            Some(vec![bar(1)]),
+        )
+        .bars(&[8]),
+        case(
+            "utf16-override-2-missing-when-override-1-stored",
+            "NONE",
+            "😀AB",
+            &[0, 0, 1, 2],
+            vec![ov(1, "UNDERLINE"), ov(2, "STRIKETHROUGH")],
+            Some(vec![bar(1)]),
+        )
+        .glyphs(G3)
+        .bars(&[8]),
+        // (e1)/(e2) Unsupported DOUBLE decoration at node or override level with stored rects.
+        case(
+            "unsupported-node-decoration-with-stored-rect",
+            "DOUBLE",
+            "AB",
+            &[],
+            vec![],
+            Some(vec![bar(0)]),
+        )
+        .bars(&[8]),
+        case(
+            "unsupported-override-decoration-with-stored-rects",
+            "UNDERLINE",
+            "AB",
+            &[0, 1],
+            vec![ov(1, "DOUBLE")],
+            Some(vec![bar(0), bar(1)]),
+        )
+        .bars(&[8]),
+        // (t) Truncated text with visible missing override style 1.
+        case(
+            "truncated-visible-override-1-missing",
+            "UNDERLINE",
+            "AB CD",
+            &[0, 1, 0, 2, 2],
+            vec![ov(1, "STRIKETHROUGH"), ov(2, "UNDERLINE")],
+            Some(vec![bar(0)]),
+        )
+        .trunc(3)
+        .bars(&[8]),
+        // (s) Attached local TEXT style requests UNDERLINE on base 0 (stale cached NONE).
+        case(
+            "local-text-style-base-0-missing",
+            "NONE",
+            "AB",
+            &[0, 1],
+            vec![ov(1, "STRIKETHROUGH")],
+            Some(vec![bar(1)]),
+        )
+        .local_style("UNDERLINE")
+        .bars(&[8]),
+        // Unusable stored rects: zero-width, empty rects, and mixed usable + zero/NaN.
+        case(
+            "zero-width-stored-rect",
+            "UNDERLINE",
+            "AB",
+            &[],
+            vec![],
+            Some(vec![dec_group(0, vec![dec_rect(2.0, 21.0, 0.0, 2.0)])]),
+        )
+        .glyphs(G1)
+        .clear(8),
+        case(
+            "empty-stored-rects",
+            "STRIKETHROUGH",
+            "AB",
+            &[],
+            vec![],
+            Some(vec![dec_group(0, vec![])]),
+        )
+        .glyphs(G1)
+        .clear(8),
+        case(
+            "mixed-usable-and-unusable-rects",
+            "UNDERLINE",
+            "AB",
+            &[],
+            vec![],
+            Some(vec![dec_group(
+                0,
+                vec![
+                    dec_rect(2.0, 21.0, 12.0, 2.0),
+                    dec_rect(2.0, 25.0, 0.0, 2.0),
+                    dec_rect(2.0, 29.0, f64::NAN, 2.0),
+                ],
+            )]),
+        )
+        .glyphs(G1)
+        .bars(&[8])
+        .clear(24),
+        // Two empty/missing-rects groups on one node count once while style 0 draws.
+        case(
+            "multiple-empty-or-missing-rects-groups-count-once",
+            "UNDERLINE",
+            "ABC",
+            &[0, 1, 2],
+            vec![ov(1, "STRIKETHROUGH"), ov(2, "STRIKETHROUGH")],
+            Some(vec![
+                dec_group(1, vec![]),
+                bar_at(0, 0.0),
+                obj(&[("styleID", Val::Int(2))]),
             ]),
-        );
-        let glyph_vals: Vec<Val> = glyphs_spec
-            .into_iter()
-            .map(|(x, fc)| {
-                let mut g = obj(&[
-                    ("commandsBlob", Val::Int(blob)),
-                    ("fontSize", Val::Float(20.0)),
-                    ("position", size(x, 20.0)),
-                    ("advance", Val::Float(0.5)),
-                ]);
-                if let Some(first_char) = fc {
-                    g.set("firstCharacter", Val::Int(first_char));
-                }
-                g
-            })
-            .collect();
-        let mut derived = obj(&[
-            ("glyphs", Val::Arr(glyph_vals)),
-            ("decorations", Val::Arr(decorations)),
-        ]);
-        if let Some(t) = truncation_start {
-            derived.set("truncationStartIndex", Val::Int(t));
-        }
-        text.data.set("derivedTextData", derived);
-        doc.set_nodes(vec![node(1, 0, "CANVAS"), text]).unwrap();
+        )
+        .glyphs(G1)
+        .bars(&[8])
+        .clear(24),
+        // Duplicate styleID 1 (WAVY first, SOLID second): first entry wins -> approximated.
+        case(
+            "duplicate-style-id-wavy-first-wins",
+            "NONE",
+            "ABC",
+            &[0, 1, 2],
+            vec![
+                ov_styled(1, "UNDERLINE", "WAVY"),
+                ov_styled(1, "UNDERLINE", "SOLID"),
+                ov_styled(2, "STRIKETHROUGH", "SOLID"),
+            ],
+            Some(vec![bar_at(1, 2.0), bar_at(2, 22.0)]),
+        )
+        .glyphs(G3)
+        .bars(&[8, 28]),
+        // Absent derivedTextData.decorations with decorated overrides triggers lazy map build.
+        case(
+            "absent-decorations-with-decorated-overrides",
+            "NONE",
+            "ABC",
+            &[0, 1, 2],
+            vec![
+                ov_styled(0, "UNDERLINE", "WAVY"),
+                ov_styled(1, "UNDERLINE", "SOLID"),
+                ov_styled(1, "UNDERLINE", "WAVY"),
+                ov_styled(2, "STRIKETHROUGH", "SOLID"),
+            ],
+            None,
+        )
+        .glyphs(G3)
+        .clear(8),
+    ];
 
-        let frame = renderer.render(&doc, id(1), &vp);
-        let px = frame.pixmap.data_as_u8_slice();
-        // The present stored bar at x=2..14, y=21..23 must still render.
-        assert_eq!(
-            px_at(px, vp.width, 8, 22),
-            [0, 0, 255, 255],
-            "{label}: present stored bar did not draw"
-        );
-        assert_eq!(
-            frame.stats.approximated_text_decorations, 1,
-            "{label}: expected missing or unsupported decoration to increment Stats"
-        );
-
-        #[cfg(feature = "parallel")]
-        {
-            let area = figstudio_render::kurbo::Rect::new(0.0, 0.0, 80.0, 30.0);
-            let (rec, _) = renderer.record(&doc, id(1), vp.transform, area, usize::MAX);
-            let (replayed, _) = rec.unwrap().render(&vp).unwrap();
-            assert_eq!(
-                replayed.stats.approximated_text_decorations, 1,
-                "{label}: replay lost approximated_text_decorations"
-            );
-            assert_eq!(
-                px,
-                replayed.pixmap.data_as_u8_slice(),
-                "{label}: replay pixels"
-            );
-        }
-    };
-
-    let bar = |style_id: i64| {
-        obj(&[
-            ("styleID", Val::Int(style_id)),
-            ("rects", Val::Arr(vec![dec_rect(2.0, 21.0, 12.0, 2.0)])),
-        ])
-    };
-    let ov = |style_id: i64, dec: &'static str| {
-        obj(&[
-            ("styleID", Val::Int(style_id)),
-            ("textDecoration", Val::Enum(dec)),
-        ])
-    };
-
-    // (a1) Base style 0 (UNDERLINE) + override style 1 (STRIKETHROUGH); only style 1 stored.
-    render_case(
-        &mut renderer,
-        "base-0-missing-when-override-1-stored",
-        "UNDERLINE",
-        "AB",
-        &[0, 1],
-        vec![ov(1, "STRIKETHROUGH")],
-        vec![(0.0, Some(0)), (20.0, Some(1))],
-        None,
-        vec![bar(1)],
-    );
-
-    // (a2) Base style 0 (UNDERLINE) + override style 1 (STRIKETHROUGH); only style 0 stored.
-    render_case(
-        &mut renderer,
-        "override-1-missing-when-base-0-stored",
-        "UNDERLINE",
-        "AB",
-        &[0, 1],
-        vec![ov(1, "STRIKETHROUGH")],
-        vec![(0.0, Some(0)), (20.0, Some(1))],
-        None,
-        vec![bar(0)],
-    );
-
-    // (b) Override styles 1 (UNDERLINE) and 2 (STRIKETHROUGH) on NONE node; only style 1 stored.
-    render_case(
-        &mut renderer,
-        "override-2-missing-when-override-1-stored",
-        "NONE",
-        "AB",
-        &[1, 2],
-        vec![ov(1, "UNDERLINE"), ov(2, "STRIKETHROUGH")],
-        vec![(0.0, Some(0)), (20.0, Some(1))],
-        None,
-        vec![bar(1)],
-    );
-
-    // (b2) UTF-16 surrogate pair indexing: "😀AB" -> UTF-16 [0, 0, 1, 2]; only style 1 stored.
-    render_case(
-        &mut renderer,
-        "utf16-override-2-missing-when-override-1-stored",
-        "NONE",
-        "😀AB",
-        &[0, 0, 1, 2],
-        vec![ov(1, "UNDERLINE"), ov(2, "STRIKETHROUGH")],
-        vec![(0.0, Some(0)), (20.0, Some(1)), (40.0, Some(2))],
-        None,
-        vec![bar(1)],
-    );
-
-    // (e1) Unknown textDecoration variant at node level with usable stored rect still counts.
-    render_case(
-        &mut renderer,
-        "unsupported-node-decoration-with-stored-rect",
-        "DOUBLE",
-        "AB",
-        &[],
-        vec![],
-        vec![(0.0, Some(0)), (20.0, Some(1))],
-        None,
-        vec![bar(0)],
-    );
-
-    // (e2) Unknown textDecoration variant on active override style with usable stored rects.
-    render_case(
-        &mut renderer,
-        "unsupported-override-decoration-with-stored-rects",
-        "UNDERLINE",
-        "AB",
-        &[0, 1],
-        vec![ov(1, "DOUBLE")],
-        vec![(0.0, Some(0)), (20.0, Some(1))],
-        None,
-        vec![bar(0), bar(1)],
-    );
-
-    // (t) Truncated text with two visible decorated styles (0 and 1); style 1 missing.
-    render_case(
-        &mut renderer,
-        "truncated-visible-override-1-missing",
-        "UNDERLINE",
-        "AB CD",
-        &[0, 1, 0, 2, 2],
-        vec![ov(1, "STRIKETHROUGH"), ov(2, "UNDERLINE")],
-        vec![
-            (0.0, Some(0)),
-            (15.0, Some(1)),
-            (30.0, None),
-            (45.0, Some(3)),
-            (60.0, Some(4)),
-        ],
-        Some(3),
-        vec![bar(0)],
-    );
-
-    // (s) Attached local TEXT style requests UNDERLINE on base style 0 (stale cached NONE) while
-    // override style 1 draws STRIKETHROUGH; missing style 0 group must count.
-    let mut doc = document(vec![node(1, 0, "CANVAS")]);
-    let blob = push_pillar_blob(&mut doc);
-    let mut ul_style = node(20, 0, "STYLE");
-    ul_style.data.set("styleType", Val::Enum("TEXT"));
-    ul_style.data.set("textDecoration", Val::Enum("UNDERLINE"));
-    let mut styled_text = node(2, 1, "TEXT");
-    styled_text.data.set("size", size(80.0, 30.0));
-    styled_text.data.set("fontSize", Val::Float(20.0));
-    styled_text.data.set("fillPaints", paint(0.0, 0.0, 1.0));
-    styled_text.data.set("textDecoration", Val::Enum("NONE"));
-    styled_text
-        .data
-        .set("styleIdForText", obj(&[("guid", id(20).to_val())]));
-    styled_text.data.set(
-        "textData",
-        obj(&[
-            ("characters", Val::Str("AB".into())),
-            (
-                "characterStyleIDs",
-                Val::Arr(vec![Val::Int(0), Val::Int(1)]),
-            ),
-            ("styleOverrideTable", Val::Arr(vec![ov(1, "STRIKETHROUGH")])),
-        ]),
-    );
-    styled_text.data.set(
-        "derivedTextData",
-        obj(&[
-            (
-                "glyphs",
-                Val::Arr(vec![
-                    pillar_glyph(blob, 0.0, 20.0, 20.0, 0, 0.5),
-                    pillar_glyph(blob, 20.0, 20.0, 20.0, 1, 0.5),
-                ]),
-            ),
-            ("decorations", Val::Arr(vec![bar(1)])),
-        ]),
-    );
-    doc.set_nodes(vec![node(1, 0, "CANVAS"), ul_style, styled_text])
-        .unwrap();
-    let styled_frame = renderer.render(&doc, id(1), &vp);
-    assert_eq!(
-        px_at(styled_frame.pixmap.data_as_u8_slice(), vp.width, 8, 22),
-        [0, 0, 255, 255]
-    );
-    assert_eq!(
-        styled_frame.stats.approximated_text_decorations, 1,
-        "local TEXT style UNDERLINE on base style 0 missing its stored group must count"
-    );
+    for c in cases {
+        run_stored_dec_case(&mut renderer, &viewport, c);
+    }
 }
 
 #[test]
 fn complete_and_inactive_multi_style_decorations_are_not_counted() {
     let mut renderer = Renderer::new();
     renderer.system_fonts = false;
-    let vp = Viewport {
-        width: 80,
-        height: 30,
-        transform: Affine::IDENTITY,
-        background: None,
+    let viewport = vp(80, 30);
+    let bar_at = |sid: i64, x: f64| bar_group(sid, x, 21.0, 12.0, 2.0);
+    let case = |label, dec, chars, ids, ovs, decs| {
+        StoredDecCase::new(label, dec, chars, ids, ovs, decs, 0)
     };
 
-    let render_clean = |renderer: &mut Renderer,
-                        label: &str,
-                        node_dec: &'static str,
-                        node_dec_style: Option<&'static str>,
-                        chars: &str,
-                        char_ids: &[i64],
-                        overrides: Vec<Val>,
-                        glyphs_spec: Vec<(f64, Option<i64>)>,
-                        truncation_start: Option<i64>,
-                        decorations: Vec<Val>,
-                        expect_bar_at_x: Option<usize>| {
-        let mut doc = document(vec![node(1, 0, "CANVAS")]);
-        let blob = push_pillar_blob(&mut doc);
-        let mut text = node(2, 1, "TEXT");
-        text.data.set("size", size(80.0, 30.0));
-        text.data.set("fontSize", Val::Float(20.0));
-        text.data.set("fillPaints", paint(0.0, 0.0, 1.0));
-        text.data.set("textDecoration", Val::Enum(node_dec));
-        if let Some(ds) = node_dec_style {
-            text.data.set("textDecorationStyle", Val::Enum(ds));
-        }
-        text.data.set(
-            "textData",
-            obj(&[
-                ("characters", Val::Str(chars.into())),
-                (
-                    "characterStyleIDs",
-                    Val::Arr(char_ids.iter().copied().map(Val::Int).collect()),
-                ),
-                ("styleOverrideTable", Val::Arr(overrides)),
+    let cases = [
+        // (f1)/(f2) All active decorated styles present (ASCII and UTF-16).
+        case(
+            "all-active-styles-present",
+            "UNDERLINE",
+            "AB",
+            &[0, 1],
+            vec![ov(1, "STRIKETHROUGH")],
+            Some(vec![bar_at(0, 2.0), bar_at(1, 22.0)]),
+        )
+        .bars(&[8, 28]),
+        case(
+            "utf16-all-active-overrides-present",
+            "NONE",
+            "😀AB",
+            &[0, 0, 1, 2],
+            vec![ov(1, "UNDERLINE"), ov(2, "STRIKETHROUGH")],
+            Some(vec![bar_at(1, 2.0), bar_at(2, 22.0)]),
+        )
+        .glyphs(G3)
+        .bars(&[8, 28]),
+        // (c) Explicit NONE override needs no bar.
+        case(
+            "explicit-none-override-needs-no-bar",
+            "UNDERLINE",
+            "AB",
+            &[0, 1],
+            vec![ov(1, "NONE")],
+            Some(vec![bar_at(0, 2.0)]),
+        )
+        .bars(&[8]),
+        // (d1)/(d2)/(d3) Unused styleOverrideTable entries never count.
+        case(
+            "unused-table-entry-with-drawn-base-0",
+            "UNDERLINE",
+            "AB",
+            &[0, 0],
+            vec![ov(2, "UNDERLINE")],
+            Some(vec![bar_at(0, 2.0)]),
+        )
+        .bars(&[8]),
+        case(
+            "unused-table-entry-without-decorations",
+            "NONE",
+            "AB",
+            &[0, 0],
+            vec![ov(2, "UNDERLINE")],
+            Some(vec![]),
+        ),
+        case(
+            "unused-table-entry-with-stale-empty-group",
+            "NONE",
+            "AB",
+            &[0, 0],
+            vec![ov(2, "UNDERLINE")],
+            Some(vec![dec_group(2, vec![])]),
+        ),
+        // (t-neg) Truncated-away decorated style after truncationStartIndex needs no bar.
+        case(
+            "truncated-away-decorated-style",
+            "UNDERLINE",
+            "AB CD",
+            &[0, 0, 0, 1, 1],
+            vec![ov(1, "STRIKETHROUGH")],
+            Some(vec![bar_at(0, 2.0)]),
+        )
+        .trunc(3)
+        .bars(&[8]),
+        // (ws-neg) Base style 0 only on trailing space and newline; visible chars use style 1.
+        case(
+            "newline-and-trailing-space-only-base-style",
+            "UNDERLINE",
+            "A \nB",
+            &[1, 0, 0, 1],
+            vec![ov(1, "UNDERLINE")],
+            Some(vec![bar_at(1, 2.0)]),
+        )
+        .glyphs(&[(0.0, Some(0)), (20.0, Some(3))])
+        .bars(&[8]),
+        // (none-wavy-neg) & plain NONE with zero-width rect do not count.
+        case(
+            "none-with-leftover-wavy-and-zero-width-rect",
+            "NONE",
+            "AB",
+            &[],
+            vec![],
+            Some(vec![dec_group(0, vec![dec_rect(2.0, 21.0, 0.0, 2.0)])]),
+        )
+        .dec_style("WAVY"),
+        case(
+            "none-with-zero-width-rect",
+            "NONE",
+            "AB",
+            &[],
+            vec![],
+            Some(vec![dec_group(0, vec![dec_rect(2.0, 21.0, 0.0, 2.0)])]),
+        )
+        .glyphs(G1),
+        // Empty/missing-rects groups on NONE-overridden styles do not count while style 0 draws.
+        case(
+            "empty-or-missing-rects-groups-on-none-overrides",
+            "UNDERLINE",
+            "ABC",
+            &[0, 1, 2],
+            vec![ov(1, "NONE"), ov(2, "NONE")],
+            Some(vec![
+                dec_group(1, vec![]),
+                bar_at(0, 0.0),
+                obj(&[("styleID", Val::Int(2))]),
             ]),
-        );
-        let glyph_vals: Vec<Val> = glyphs_spec
-            .into_iter()
-            .map(|(x, fc)| {
-                let mut g = obj(&[
-                    ("commandsBlob", Val::Int(blob)),
-                    ("fontSize", Val::Float(20.0)),
-                    ("position", size(x, 20.0)),
-                    ("advance", Val::Float(0.5)),
-                ]);
-                if let Some(first_char) = fc {
-                    g.set("firstCharacter", Val::Int(first_char));
-                }
-                g
-            })
-            .collect();
-        let mut derived = obj(&[
-            ("glyphs", Val::Arr(glyph_vals)),
-            ("decorations", Val::Arr(decorations)),
-        ]);
-        if let Some(t) = truncation_start {
-            derived.set("truncationStartIndex", Val::Int(t));
-        }
-        text.data.set("derivedTextData", derived);
-        doc.set_nodes(vec![node(1, 0, "CANVAS"), text]).unwrap();
+        )
+        .glyphs(G1)
+        .bars(&[8])
+        .clear(24),
+        // Duplicate styleID 1 (SOLID first, WAVY second) + ignored styleID 0 + missing styleID.
+        case(
+            "duplicate-style-id-solid-first-ignores-zero-and-missing-id",
+            "NONE",
+            "ABC",
+            &[0, 1, 2],
+            vec![
+                ov_styled(0, "UNDERLINE", "WAVY"),
+                obj(&[
+                    ("textDecoration", Val::Enum("UNDERLINE")),
+                    ("textDecorationStyle", Val::Enum("WAVY")),
+                ]),
+                ov_styled(1, "UNDERLINE", "SOLID"),
+                ov_styled(1, "UNDERLINE", "WAVY"),
+                ov_styled(2, "STRIKETHROUGH", "SOLID"),
+            ],
+            Some(vec![bar_at(1, 2.0), bar_at(2, 22.0)]),
+        )
+        .glyphs(G3)
+        .bars(&[8, 28]),
+        // Absent derivedTextData.decorations with non-decoration override stays exact.
+        case(
+            "absent-decorations-with-non-decoration-override",
+            "NONE",
+            "ABC",
+            &[0, 1, 2],
+            vec![obj(&[
+                ("styleID", Val::Int(1)),
+                ("fontSize", Val::Float(24.0)),
+            ])],
+            None,
+        )
+        .glyphs(G3),
+    ];
 
-        let frame = renderer.render(&doc, id(1), &vp);
-        let px = frame.pixmap.data_as_u8_slice();
-        if let Some(x) = expect_bar_at_x {
-            assert_eq!(
-                px_at(px, vp.width, x, 22),
-                [0, 0, 255, 255],
-                "{label}: expected stored bar at x={x}"
-            );
-        }
-        assert_eq!(
-            frame.stats.approximated_text_decorations, 0,
-            "{label}: unexpected approximated_text_decorations"
-        );
-    };
-
-    let bar_at = |style_id: i64, x: f64| {
-        obj(&[
-            ("styleID", Val::Int(style_id)),
-            ("rects", Val::Arr(vec![dec_rect(x, 21.0, 12.0, 2.0)])),
-        ])
-    };
-    let ov = |style_id: i64, dec: &'static str| {
-        obj(&[
-            ("styleID", Val::Int(style_id)),
-            ("textDecoration", Val::Enum(dec)),
-        ])
-    };
-
-    // (f1) All active decorated styles present (base 0 + override 1).
-    render_clean(
-        &mut renderer,
-        "all-active-styles-present",
-        "UNDERLINE",
-        None,
-        "AB",
-        &[0, 1],
-        vec![ov(1, "STRIKETHROUGH")],
-        vec![(0.0, Some(0)), (20.0, Some(1))],
-        None,
-        vec![bar_at(0, 2.0), bar_at(1, 22.0)],
-        Some(28),
-    );
-
-    // (f2) UTF-16 multi-style text where every active override style (1 and 2) has usable rects.
-    render_clean(
-        &mut renderer,
-        "utf16-all-active-overrides-present",
-        "NONE",
-        None,
-        "😀AB",
-        &[0, 0, 1, 2],
-        vec![ov(1, "UNDERLINE"), ov(2, "STRIKETHROUGH")],
-        vec![(0.0, Some(0)), (20.0, Some(1)), (40.0, Some(2))],
-        None,
-        vec![bar_at(1, 2.0), bar_at(2, 22.0)],
-        Some(28),
-    );
-
-    // (c) Override style 1 explicitly sets NONE while base style 0 requests UNDERLINE.
-    render_clean(
-        &mut renderer,
-        "explicit-none-override-needs-no-bar",
-        "UNDERLINE",
-        None,
-        "AB",
-        &[0, 1],
-        vec![ov(1, "NONE")],
-        vec![(0.0, Some(0)), (20.0, Some(1))],
-        None,
-        vec![bar_at(0, 2.0)],
-        Some(8),
-    );
-
-    // (d1) Unused styleOverrideTable entry requesting UNDERLINE alongside drawn style 0.
-    render_clean(
-        &mut renderer,
-        "unused-table-entry-with-drawn-base-0",
-        "UNDERLINE",
-        None,
-        "AB",
-        &[0, 0],
-        vec![ov(2, "UNDERLINE")],
-        vec![(0.0, Some(0)), (20.0, Some(1))],
-        None,
-        vec![bar_at(0, 2.0)],
-        Some(8),
-    );
-
-    // (d2) Unused styleOverrideTable entry requesting UNDERLINE on NONE node with no decorations.
-    render_clean(
-        &mut renderer,
-        "unused-table-entry-without-decorations",
-        "NONE",
-        None,
-        "AB",
-        &[0, 0],
-        vec![ov(2, "UNDERLINE")],
-        vec![(0.0, Some(0)), (20.0, Some(1))],
-        None,
-        vec![],
-        None,
-    );
-
-    // (d3) Unused styleOverrideTable entry requesting UNDERLINE on NONE node (with stale empty group).
-    render_clean(
-        &mut renderer,
-        "unused-table-entry-with-stale-empty-group",
-        "NONE",
-        None,
-        "AB",
-        &[0, 0],
-        vec![ov(2, "UNDERLINE")],
-        vec![(0.0, Some(0)), (20.0, Some(1))],
-        None,
-        vec![obj(&[
-            ("styleID", Val::Int(2)),
-            ("rects", Val::Arr(vec![])),
-        ])],
-        None,
-    );
-
-    // (t-neg) Truncated-away style 1 (STRIKETHROUGH) after truncationStartIndex needs no bar.
-    render_clean(
-        &mut renderer,
-        "truncated-away-decorated-style",
-        "UNDERLINE",
-        None,
-        "AB CD",
-        &[0, 0, 0, 1, 1],
-        vec![ov(1, "STRIKETHROUGH")],
-        vec![
-            (0.0, Some(0)),
-            (15.0, Some(1)),
-            (30.0, None),
-            (45.0, Some(3)),
-            (60.0, Some(4)),
-        ],
-        Some(3),
-        vec![bar_at(0, 2.0)],
-        Some(8),
-    );
-
-    // (ws-neg) Base style 0 only appears on trailing space and newline; visible chars all use style 1.
-    render_clean(
-        &mut renderer,
-        "newline-and-trailing-space-only-base-style",
-        "UNDERLINE",
-        None,
-        "A \nB",
-        &[1, 0, 0, 1],
-        vec![ov(1, "UNDERLINE")],
-        vec![(0.0, Some(0)), (20.0, Some(3))],
-        None,
-        vec![bar_at(1, 2.0)],
-        Some(8),
-    );
-
-    // (none-wavy-neg) NONE node with leftover WAVY decorationStyle and zero-width rect does not count.
-    render_clean(
-        &mut renderer,
-        "none-with-leftover-wavy-and-zero-width-rect",
-        "NONE",
-        Some("WAVY"),
-        "AB",
-        &[],
-        vec![],
-        vec![(0.0, Some(0)), (20.0, Some(1))],
-        None,
-        vec![obj(&[
-            ("styleID", Val::Int(0)),
-            ("rects", Val::Arr(vec![dec_rect(2.0, 21.0, 0.0, 2.0)])),
-        ])],
-        None,
-    );
+    for c in cases {
+        run_stored_dec_case(&mut renderer, &viewport, c);
+    }
 }

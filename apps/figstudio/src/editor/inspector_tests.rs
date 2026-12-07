@@ -1,14 +1,123 @@
-//! Inspector edits: a new edit session starts a new undo step.
+//! Inspector edits: a new edit session starts a new undo step, drafts stay isolated across
+//! tabs/revisions, and Auto-Layout controls preserve asymmetric padding, sizing, and gaps.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use egui_kittest::Harness;
+use egui_kittest::kittest::Queryable;
+use figstudio_fig::resolve::InstancePath;
 use figstudio_fig::{Document, Guid};
 
 use crate::editor::apply_tab_ops;
 
 use super::*;
+
+fn fixture_path(name: &str) -> PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures")
+        .join(name)
+}
+
+fn open_tab(fixture: &str) -> Tab {
+    let path = fixture_path(fixture);
+    let doc = Arc::new(Document::open(&path).unwrap());
+    Tab::new(1, path, doc, None, Duration::ZERO)
+}
+
+fn make_frame(tab: &mut Tab, x: f64, y: f64, w: f64, h: f64) -> Guid {
+    let page = tab.page;
+    apply_tab_ops(
+        tab,
+        &[EditOp::CreateShape {
+            id: None,
+            kind: "FRAME".into(),
+            parent: page,
+            name: None,
+            x,
+            y,
+            width: w,
+            height: h,
+            corner_radius: 0.0,
+            fill_hex: None,
+            count: None,
+            star_inner_scale: None,
+        }],
+        None,
+        None,
+    )
+    .unwrap()[0]
+}
+
+fn set_autolayout(
+    tab: &mut Tab,
+    target: Guid,
+    mode: &str,
+    spacing: Option<f64>,
+    counter_spacing: Option<f64>,
+    padding: Option<[f64; 4]>,
+    fixed_sizing: bool,
+) {
+    let sizing = fixed_sizing.then(|| "FIXED".to_string());
+    apply_tab_ops(
+        tab,
+        &[EditOp::SetAutoLayout {
+            target,
+            mode: mode.into(),
+            spacing,
+            counter_spacing,
+            padding,
+            primary_sizing: sizing.clone(),
+            counter_sizing: sizing,
+            primary_align: None,
+            counter_align: None,
+            wrap: None,
+        }],
+        None,
+        None,
+    )
+    .unwrap();
+}
+
+struct TwoTabs {
+    active: usize,
+    tabs: [Tab; 2],
+}
+
+impl TwoTabs {
+    fn open(target: Guid, setup1: impl FnOnce(&mut Tab), setup2: impl FnOnce(&mut Tab)) -> Self {
+        let path = fixture_path("structure.fig");
+        let doc = Arc::new(Document::open(&path).unwrap());
+        let mut tab1 = Tab::new(1, path.clone(), doc.clone(), None, Duration::ZERO);
+        setup1(&mut tab1);
+        tab1.select(Some(target));
+        let mut tab2 = Tab::new(2, path, doc, None, Duration::ZERO);
+        setup2(&mut tab2);
+        tab2.select(Some(target));
+        Self {
+            active: 0,
+            tabs: [tab1, tab2],
+        }
+    }
+
+    fn harness(self) -> Harness<'static, Self> {
+        let mut h = Harness::new_ui_state(
+            |ui, state: &mut TwoTabs| {
+                properties_edit_controls(ui, &mut state.tabs[state.active]);
+            },
+            self,
+        );
+        open_edit_layer(&mut h);
+        h
+    }
+}
+
+fn open_edit_layer<S>(h: &mut Harness<'_, S>) {
+    h.run();
+    h.get_by_label("Edit Layer").click();
+    h.run_steps(3);
+}
 
 fn rename(tab: &mut Tab, name: &str) {
     let sel = tab.selection.unwrap();
@@ -24,12 +133,31 @@ fn rename(tab: &mut Tab, name: &str) {
     .unwrap();
 }
 
+fn drag_widget(h: &mut Harness<'_, Tab>, label: &str, dx: f32) {
+    let start = h.get_by_label(label).rect().center();
+    h.event(egui::Event::PointerMoved(start));
+    h.step();
+    h.event(egui::Event::PointerButton {
+        pos: start,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: egui::Modifiers::NONE,
+    });
+    h.step();
+    h.event(egui::Event::PointerMoved(start + egui::vec2(dx, 0.0)));
+    h.step();
+    h.event(egui::Event::PointerButton {
+        pos: start + egui::vec2(dx, 0.0),
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    h.run_steps(2);
+}
+
 #[test]
 fn a_changed_edit_session_seals_the_coalesced_undo_step() {
-    let path =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/structure.fig");
-    let doc = Arc::new(Document::open(&path).unwrap());
-    let mut tab = Tab::new(1, path, doc, None, Duration::ZERO);
+    let mut tab = open_tab("structure.fig");
     tab.select(Some(Guid(1, 25)));
     rename(&mut tab, "a");
     rename(&mut tab, "ab");
@@ -45,28 +173,24 @@ fn a_changed_edit_session_seals_the_coalesced_undo_step() {
 
 #[test]
 fn a_partial_fill_hex_is_kept_while_its_field_has_focus() {
-    use egui_kittest::kittest::Queryable;
-    let path =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/structure.fig");
-    let doc = Arc::new(Document::open(&path).unwrap());
-    let target = doc
+    let mut tab = open_tab("structure.fig");
+    let target = tab
+        .doc
         .nodes
         .iter()
         .find(|n| n.kind == "RECTANGLE" && first_solid_srgba(&n.data).is_some())
         .or_else(|| {
-            doc.nodes
+            tab.doc
+                .nodes
                 .iter()
                 .find(|n| first_solid_srgba(&n.data).is_some())
         })
         .map(|n| n.id)
         .expect("the fixture has a layer with a solid fill");
-    let before = first_solid_srgba(&doc.node(target).unwrap().data).unwrap();
-    let mut tab = Tab::new(1, path, doc, None, Duration::ZERO);
+    let before = first_solid_srgba(&tab.doc.node(target).unwrap().data).unwrap();
     tab.select(Some(target));
     let mut h = Harness::new_ui_state(properties_edit_controls, tab);
-    h.run();
-    h.get_by_label("Edit Layer").click();
-    h.run_steps(3);
+    open_edit_layer(&mut h);
     let hex = format!("#{:02X}{:02X}{:02X}", before[0], before[1], before[2]);
     let value = |h: &Harness<'_, Tab>| h.get_by_label("Fill colour hex").value();
     assert_eq!(value(&h).as_deref(), Some(hex.as_str()));
@@ -92,79 +216,24 @@ fn a_partial_fill_hex_is_kept_while_its_field_has_focus() {
 
 #[test]
 fn autolayout_gap_and_direction_preserve_asymmetric_padding_and_fixed_sizing() {
-    use egui_kittest::kittest::Queryable;
-    let path =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/structure.fig");
-    let doc = Arc::new(Document::open(&path).unwrap());
-    let mut tab = Tab::new(1, path, doc, None, Duration::ZERO);
-    let page = tab.page;
-    let frame = apply_tab_ops(
+    let mut tab = open_tab("structure.fig");
+    let frame = make_frame(&mut tab, 10.0, 10.0, 240.0, 120.0);
+    set_autolayout(
         &mut tab,
-        &[EditOp::CreateShape {
-            id: None,
-            kind: "FRAME".into(),
-            parent: page,
-            name: None,
-            x: 10.0,
-            y: 10.0,
-            width: 240.0,
-            height: 120.0,
-            corner_radius: 0.0,
-            fill_hex: None,
-            count: None,
-            star_inner_scale: None,
-        }],
+        frame,
+        "HORIZONTAL",
+        Some(8.0),
         None,
-        None,
-    )
-    .unwrap()[0];
-    apply_tab_ops(
-        &mut tab,
-        &[EditOp::SetAutoLayout {
-            target: frame,
-            mode: "HORIZONTAL".into(),
-            spacing: Some(8.0),
-            counter_spacing: None,
-            padding: Some([4.0, 20.0, 16.0, 8.0]),
-            primary_sizing: Some("FIXED".into()),
-            counter_sizing: Some("FIXED".into()),
-            primary_align: None,
-            counter_align: None,
-            wrap: None,
-        }],
-        None,
-        None,
-    )
-    .unwrap();
+        Some([4.0, 20.0, 16.0, 8.0]),
+        true,
+    );
     tab.select(Some(frame));
 
     let mut h = Harness::new_ui_state(properties_edit_controls, tab);
-    h.run();
-    h.get_by_label("Edit Layer").click();
-    h.run_steps(3);
+    open_edit_layer(&mut h);
 
     // Edit Gap only: asymmetric right/bottom padding and FIXED sizing must survive.
-    let gap_rect = h.get_by_label("Auto-layout gap").rect();
-    let start = gap_rect.center();
-    h.event(egui::Event::PointerMoved(start));
-    h.step();
-    h.event(egui::Event::PointerButton {
-        pos: start,
-        button: egui::PointerButton::Primary,
-        pressed: true,
-        modifiers: egui::Modifiers::NONE,
-    });
-    h.step();
-    h.event(egui::Event::PointerMoved(start + egui::vec2(10.0, 0.0)));
-    h.step();
-    h.event(egui::Event::PointerButton {
-        pos: start + egui::vec2(10.0, 0.0),
-        button: egui::PointerButton::Primary,
-        pressed: false,
-        modifiers: egui::Modifiers::NONE,
-    });
-    h.run_steps(2);
-
+    drag_widget(&mut h, "Auto-layout gap", 10.0);
     let data = &h.state().doc.node(frame).unwrap().data;
     assert_ne!(
         data.num("stackSpacing"),
@@ -193,68 +262,42 @@ fn autolayout_gap_and_direction_preserve_asymmetric_padding_and_fixed_sizing() {
 
 #[test]
 fn fill_hex_draft_is_isolated_across_tabs_and_document_revisions() {
-    use egui_kittest::kittest::Queryable;
-    let path =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/structure.fig");
-    let doc = Arc::new(Document::open(&path).unwrap());
     let target = Guid(1, 34);
-
-    let mut tab1 = Tab::new(1, path.clone(), doc.clone(), None, Duration::ZERO);
-    apply_tab_ops(
-        &mut tab1,
-        &[EditOp::SetSolidFill {
-            target,
-            hex: Some("#112233".into()),
-        }],
-        None,
-        None,
+    let set_fill = |tab: &mut Tab, hex: &str| {
+        apply_tab_ops(
+            tab,
+            &[EditOp::SetSolidFill {
+                target,
+                hex: Some(hex.into()),
+            }],
+            None,
+            None,
+        )
+        .unwrap();
+    };
+    let mut h = TwoTabs::open(
+        target,
+        |t1| set_fill(t1, "#112233"),
+        |t2| set_fill(t2, "#AA5500"),
     )
-    .unwrap();
-    tab1.select(Some(target));
-
-    let mut tab2 = Tab::new(2, path, doc, None, Duration::ZERO);
-    apply_tab_ops(
-        &mut tab2,
-        &[EditOp::SetSolidFill {
-            target,
-            hex: Some("#AA5500".into()),
-        }],
-        None,
-        None,
-    )
-    .unwrap();
-    tab2.select(Some(target));
-
-    struct TwoTabs {
-        active: usize,
-        tabs: [Tab; 2],
-    }
-
-    let mut h = Harness::new_ui_state(
-        |ui, state: &mut TwoTabs| {
-            properties_edit_controls(ui, &mut state.tabs[state.active]);
-        },
-        TwoTabs {
-            active: 0,
-            tabs: [tab1, tab2],
-        },
-    );
-    h.run();
-    h.get_by_label("Edit Layer").click();
-    h.run_steps(3);
+    .harness();
     assert_eq!(
         h.get_by_label("Fill colour hex").value().as_deref(),
         Some("#112233")
     );
 
+    let trim_four = |h: &mut Harness<'_, TwoTabs>| {
+        h.get_by_label("Fill colour hex").click();
+        h.run();
+        h.key_press(egui::Key::End);
+        for _ in 0..4 {
+            h.key_press(egui::Key::Backspace);
+        }
+        h.run_steps(3);
+    };
+
     // Leave a partial draft in tab 1's Fill hex field.
-    h.get_by_label("Fill colour hex").click();
-    h.run();
-    h.key_press(egui::Key::End);
-    for _ in 0..4 {
-        h.key_press(egui::Key::Backspace);
-    }
-    h.run_steps(3);
+    trim_four(&mut h);
     assert_eq!(
         h.get_by_label("Fill colour hex").value().as_deref(),
         Some("#11")
@@ -272,28 +315,13 @@ fn fill_hex_draft_is_isolated_across_tabs_and_document_revisions() {
     // Return to tab 1, focus a partial draft, then apply an external fill edit (new revision).
     h.state_mut().active = 0;
     h.run_steps(2);
-    h.get_by_label("Fill colour hex").click();
-    h.run();
-    h.key_press(egui::Key::End);
-    for _ in 0..4 {
-        h.key_press(egui::Key::Backspace);
-    }
-    h.run_steps(3);
+    trim_four(&mut h);
     assert_eq!(
         h.get_by_label("Fill colour hex").value().as_deref(),
         Some("#11")
     );
 
-    apply_tab_ops(
-        &mut h.state_mut().tabs[0],
-        &[EditOp::SetSolidFill {
-            target,
-            hex: Some("#44CC88".into()),
-        }],
-        None,
-        None,
-    )
-    .unwrap();
+    set_fill(&mut h.state_mut().tabs[0], "#44CC88");
     h.run_steps(2);
     assert_eq!(
         h.get_by_label("Fill colour hex").value().as_deref(),
@@ -304,13 +332,7 @@ fn fill_hex_draft_is_isolated_across_tabs_and_document_revisions() {
 
 #[test]
 fn switching_inner_instance_text_starts_a_new_undo_step() {
-    use egui_kittest::kittest::Queryable;
-    use figstudio_fig::resolve::InstancePath;
-
-    let path =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/structure.fig");
-    let doc = Arc::new(Document::open(&path).unwrap());
-    let mut tab = Tab::new(1, path, doc, None, Duration::ZERO);
+    let mut tab = open_tab("structure.fig");
     // Duplicate the TEXT node (1:42) inside the SYMBOL so instance 1:38 has two inner texts.
     let second_text = apply_tab_ops(
         &mut tab,
@@ -353,82 +375,24 @@ fn switching_inner_instance_text_starts_a_new_undo_step() {
     );
 }
 
-fn drag_widget(h: &mut Harness<'_, Tab>, label: &str, dx: f32) {
-    use egui_kittest::kittest::Queryable;
-    let start = h.get_by_label(label).rect().center();
-    h.event(egui::Event::PointerMoved(start));
-    h.step();
-    h.event(egui::Event::PointerButton {
-        pos: start,
-        button: egui::PointerButton::Primary,
-        pressed: true,
-        modifiers: egui::Modifiers::NONE,
-    });
-    h.step();
-    h.event(egui::Event::PointerMoved(start + egui::vec2(dx, 0.0)));
-    h.step();
-    h.event(egui::Event::PointerButton {
-        pos: start + egui::vec2(dx, 0.0),
-        button: egui::PointerButton::Primary,
-        pressed: false,
-        modifiers: egui::Modifiers::NONE,
-    });
-    h.run_steps(2);
-}
-
 #[test]
 fn dragging_numeric_fields_while_text_field_has_focus_keeps_separate_undo_steps() {
-    use egui_kittest::kittest::Queryable;
-    let path =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/structure.fig");
-    let doc = Arc::new(Document::open(&path).unwrap());
-    let mut tab = Tab::new(1, path, doc, None, Duration::ZERO);
-    let page = tab.page;
-    let frame = apply_tab_ops(
+    let mut tab = open_tab("structure.fig");
+    let frame = make_frame(&mut tab, 100.0, 120.0, 240.0, 120.0);
+    set_autolayout(
         &mut tab,
-        &[EditOp::CreateShape {
-            id: None,
-            kind: "FRAME".into(),
-            parent: page,
-            name: None,
-            x: 100.0,
-            y: 120.0,
-            width: 240.0,
-            height: 120.0,
-            corner_radius: 0.0,
-            fill_hex: None,
-            count: None,
-            star_inner_scale: None,
-        }],
+        frame,
+        "HORIZONTAL",
+        Some(8.0),
         None,
-        None,
-    )
-    .unwrap()[0];
-    apply_tab_ops(
-        &mut tab,
-        &[EditOp::SetAutoLayout {
-            target: frame,
-            mode: "HORIZONTAL".into(),
-            spacing: Some(8.0),
-            counter_spacing: None,
-            padding: Some([12.0, 12.0, 12.0, 12.0]),
-            primary_sizing: None,
-            counter_sizing: None,
-            primary_align: None,
-            counter_align: None,
-            wrap: None,
-        }],
-        None,
-        None,
-    )
-    .unwrap();
+        Some([12.0; 4]),
+        false,
+    );
     tab.history = figstudio_fig::edit::History::new(20);
     tab.select(Some(frame));
 
     let mut h = Harness::new_ui_state(properties_edit_controls, tab);
-    h.run();
-    h.get_by_label("Edit Layer").click();
-    h.run_steps(3);
+    open_edit_layer(&mut h);
 
     // Focus Layer name so ctx.memory().focused() stays Some(layer_name) across DragValue drags.
     h.get_by_label("Layer name").click();
@@ -467,61 +431,24 @@ fn dragging_numeric_fields_while_text_field_has_focus_keeps_separate_undo_steps(
 
 #[test]
 fn switching_tabs_isolates_in_progress_drag_value_and_name_edits() {
-    use egui_kittest::kittest::Queryable;
-    let path =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/structure.fig");
-    let doc = Arc::new(Document::open(&path).unwrap());
     let target = Guid(1, 34);
+    let move_x = |tab: &mut Tab, x: f64| {
+        apply_tab_ops(
+            tab,
+            &[EditOp::Move {
+                target,
+                x,
+                y: 50.0,
+                relative: false,
+            }],
+            None,
+            None,
+        )
+        .unwrap();
+    };
+    let mut h = TwoTabs::open(target, |t1| move_x(t1, 100.0), |t2| move_x(t2, 250.0)).harness();
 
-    let mut tab1 = Tab::new(1, path.clone(), doc.clone(), None, Duration::ZERO);
-    apply_tab_ops(
-        &mut tab1,
-        &[EditOp::Move {
-            target,
-            x: 100.0,
-            y: 50.0,
-            relative: false,
-        }],
-        None,
-        None,
-    )
-    .unwrap();
-    tab1.select(Some(target));
-
-    let mut tab2 = Tab::new(2, path, doc, None, Duration::ZERO);
-    apply_tab_ops(
-        &mut tab2,
-        &[EditOp::Move {
-            target,
-            x: 250.0,
-            y: 50.0,
-            relative: false,
-        }],
-        None,
-        None,
-    )
-    .unwrap();
-    tab2.select(Some(target));
-
-    struct TwoTabs {
-        active: usize,
-        tabs: [Tab; 2],
-    }
-
-    let mut h = Harness::new_ui_state(
-        |ui, state: &mut TwoTabs| {
-            properties_edit_controls(ui, &mut state.tabs[state.active]);
-        },
-        TwoTabs {
-            active: 0,
-            tabs: [tab1, tab2],
-        },
-    );
-    h.run();
-    h.get_by_label("Edit Layer").click();
-    h.run_steps(3);
-
-    // Click Position X on Tab 1 and type an uncommitted draft ("-") without pressing Enter.
+    // 1. Click Position X on Tab 1 and type an uncommitted draft ("-") without pressing Enter.
     h.get_by_label("Position X").click();
     h.run_steps(2);
     h.event(egui::Event::Text("-".into()));
@@ -538,7 +465,6 @@ fn switching_tabs_isolates_in_progress_drag_value_and_name_edits() {
         !h.get_by_label("Position X").is_focused(),
         "switching tabs must not transfer Tab 1's Position X focus onto Tab 2"
     );
-    // Typing after switching tabs must not edit Tab 2's X coordinate through leaked focus.
     h.event(egui::Event::Text("999".into()));
     h.run_steps(2);
     let (tab2_x, ..) = local_xywh(&h.state().tabs[1].doc.node(target).unwrap().data);
@@ -546,65 +472,52 @@ fn switching_tabs_isolates_in_progress_drag_value_and_name_edits() {
         (tab2_x - 250.0).abs() < 1e-3,
         "Tab 2's X coordinate must remain 250, got {tab2_x}"
     );
+
+    // 2. Focus Layer name on Tab 1 and switch to Tab 2: typing must not rename Tab 2's layer.
+    h.state_mut().active = 0;
+    h.run_steps(2);
+    let tab2_name = h.state().tabs[1].doc.node(target).unwrap().name.clone();
+    h.get_by_label("Layer name").click();
+    h.run_steps(2);
+    assert!(
+        h.get_by_label("Layer name").is_focused(),
+        "Tab 1's Layer name should have keyboard focus"
+    );
+    h.state_mut().active = 1;
+    h.run_steps(2);
+    assert!(
+        !h.get_by_label("Layer name").is_focused(),
+        "switching tabs must not transfer Tab 1's Layer name focus onto Tab 2"
+    );
+    h.event(egui::Event::Text("leaked".into()));
+    h.run_steps(2);
+    assert_eq!(
+        h.state().tabs[1].doc.node(target).unwrap().name,
+        tab2_name,
+        "Tab 2's layer name must not be modified through leaked focus"
+    );
 }
 
 #[test]
 fn autolayout_grid_inspector_reads_and_edits_column_and_row_gaps() {
-    use egui_kittest::kittest::Queryable;
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/fixtures/stacks_wrap.fig");
-    let doc = Arc::new(Document::open(&path).unwrap());
-    let mut tab = Tab::new(1, path, doc, None, Duration::ZERO);
-    let page = tab.page;
-
-    let frame = apply_tab_ops(
+    let mut tab = open_tab("stacks_wrap.fig");
+    let frame = make_frame(&mut tab, 10.0, 10.0, 240.0, 160.0);
+    set_autolayout(
         &mut tab,
-        &[EditOp::CreateShape {
-            id: None,
-            kind: "FRAME".into(),
-            parent: page,
-            name: None,
-            x: 10.0,
-            y: 10.0,
-            width: 240.0,
-            height: 160.0,
-            corner_radius: 0.0,
-            fill_hex: None,
-            count: None,
-            star_inner_scale: None,
-        }],
-        None,
-        None,
-    )
-    .unwrap()[0];
-    apply_tab_ops(
-        &mut tab,
-        &[EditOp::SetAutoLayout {
-            target: frame,
-            mode: "GRID".into(),
-            spacing: Some(24.0),
-            counter_spacing: Some(16.0),
-            padding: Some([12.0, 12.0, 12.0, 12.0]),
-            primary_sizing: Some("FIXED".into()),
-            counter_sizing: Some("FIXED".into()),
-            primary_align: None,
-            counter_align: None,
-            wrap: None,
-        }],
-        None,
-        None,
-    )
-    .unwrap();
+        frame,
+        "GRID",
+        Some(24.0),
+        Some(16.0),
+        Some([12.0; 4]),
+        true,
+    );
     tab.history = figstudio_fig::edit::History::new(20);
     tab.select(Some(frame));
 
     let mut h = Harness::new_ui_state(properties_edit_controls, tab);
-    h.run();
-    h.get_by_label("Edit Layer").click();
-    h.run_steps(3);
+    open_edit_layer(&mut h);
 
-    // Dragging Auto-layout gap right by +10 must increment gridColumnGap from 24 (NOT clobber
-    // it from the default 8!) while preserving gridRowGap and leaving stackSpacing unset.
+    // Dragging Auto-layout gap right by +10 increments gridColumnGap from 24 (not default 8).
     drag_widget(&mut h, "Auto-layout gap", 10.0);
     let data = &h.state().doc.node(frame).unwrap().data;
     let col_gap_after = data.num("gridColumnGap").expect("gridColumnGap set");
@@ -616,8 +529,7 @@ fn autolayout_grid_inspector_reads_and_edits_column_and_row_gaps() {
     assert_eq!(data.num("stackSpacing"), None);
     assert_eq!(h.state().history.undo_len(), 1);
 
-    // Dragging Auto-layout row gap right by +10 must increment gridRowGap from 16 as a separate
-    // undo step while preserving gridColumnGap.
+    // Dragging Auto-layout row gap right increments gridRowGap from 16 as undo step #2.
     drag_widget(&mut h, "Auto-layout row gap", 10.0);
     let data = &h.state().doc.node(frame).unwrap().data;
     let row_gap_after = data.num("gridRowGap").expect("gridRowGap set");
@@ -630,44 +542,16 @@ fn autolayout_grid_inspector_reads_and_edits_column_and_row_gaps() {
     assert_eq!(h.state().history.undo_len(), 2);
 
     // A GRID frame with unset gridColumnGap / gridRowGap starts from 0 (not 8).
-    let unset_frame = apply_tab_ops(
+    let unset_frame = make_frame(h.state_mut(), 300.0, 10.0, 200.0, 120.0);
+    set_autolayout(
         h.state_mut(),
-        &[EditOp::CreateShape {
-            id: None,
-            kind: "FRAME".into(),
-            parent: page,
-            name: None,
-            x: 300.0,
-            y: 10.0,
-            width: 200.0,
-            height: 120.0,
-            corner_radius: 0.0,
-            fill_hex: None,
-            count: None,
-            star_inner_scale: None,
-        }],
+        unset_frame,
+        "GRID",
         None,
         None,
-    )
-    .unwrap()[0];
-    apply_tab_ops(
-        h.state_mut(),
-        &[EditOp::SetAutoLayout {
-            target: unset_frame,
-            mode: "GRID".into(),
-            spacing: None,
-            counter_spacing: None,
-            padding: Some([12.0, 12.0, 12.0, 12.0]),
-            primary_sizing: Some("FIXED".into()),
-            counter_sizing: Some("FIXED".into()),
-            primary_align: None,
-            counter_align: None,
-            wrap: None,
-        }],
-        None,
-        None,
-    )
-    .unwrap();
+        Some([12.0; 4]),
+        true,
+    );
     h.state_mut().select(Some(unset_frame));
     h.run_steps(3);
     drag_widget(&mut h, "Auto-layout gap", 10.0);
@@ -687,157 +571,65 @@ fn autolayout_grid_inspector_reads_and_edits_column_and_row_gaps() {
 
 #[test]
 fn switching_active_autolayout_with_unset_gap_to_horiz_or_vert_keeps_zero_gap() {
-    use egui_kittest::kittest::Queryable;
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/fixtures/stacks_wrap.fig");
-    let doc = Arc::new(Document::open(&path).unwrap());
-    let mut tab = Tab::new(1, path, doc, None, Duration::ZERO);
-    let page = tab.page;
-
-    let make_frame = |tab: &mut Tab, x: f64| {
-        apply_tab_ops(
-            tab,
-            &[EditOp::CreateShape {
-                id: None,
-                kind: "FRAME".into(),
-                parent: page,
-                name: None,
-                x,
-                y: 10.0,
-                width: 200.0,
-                height: 120.0,
-                corner_radius: 0.0,
-                fill_hex: None,
-                count: None,
-                star_inner_scale: None,
-            }],
+    let mut tab = open_tab("stacks_wrap.fig");
+    let specs = [
+        (
+            Some(("HORIZONTAL", None, None)),
+            "Vert",
+            "VERTICAL",
+            0.0_f32,
+            "switching active HORIZONTAL with unset gap to Vert must preserve 0.0, not jump to 8.0",
+        ),
+        (
+            Some(("GRID", None, None)),
+            "Horiz",
+            "HORIZONTAL",
+            0.0_f32,
+            "switching active GRID with unset gap to Horiz must preserve 0.0, not jump to 8.0",
+        ),
+        (
+            Some(("GRID", Some(24.0), Some(16.0))),
+            "Horiz",
+            "HORIZONTAL",
+            24.0_f32,
+            "switching active GRID with gridColumnGap=24 to Horiz must carry over 24.0",
+        ),
+        (
             None,
-            None,
-        )
-        .unwrap()[0]
-    };
+            "Horiz",
+            "HORIZONTAL",
+            8.0_f32,
+            "enabling Auto-Layout from NONE with unset gap must still default to 8.0",
+        ),
+    ];
 
-    // 1. Active HORIZONTAL frame with unset stackSpacing (displayed as 0) switching to Vert
-    // must keep 0.0 rather than jumping to 8.0.
-    let horiz_unset = make_frame(&mut tab, 10.0);
-    apply_tab_ops(
-        &mut tab,
-        &[EditOp::SetAutoLayout {
-            target: horiz_unset,
-            mode: "HORIZONTAL".into(),
-            spacing: None,
-            counter_spacing: None,
-            padding: Some([12.0, 12.0, 12.0, 12.0]),
-            primary_sizing: Some("FIXED".into()),
-            counter_sizing: Some("FIXED".into()),
-            primary_align: None,
-            counter_align: None,
-            wrap: None,
-        }],
-        None,
-        None,
-    )
-    .unwrap();
+    let frames: Vec<Guid> = specs
+        .iter()
+        .enumerate()
+        .map(|(i, &(initial, ..))| {
+            let f = make_frame(&mut tab, 10.0 + (i as f64) * 230.0, 10.0, 200.0, 120.0);
+            if let Some((mode, spacing, counter)) = initial {
+                set_autolayout(&mut tab, f, mode, spacing, counter, Some([12.0; 4]), true);
+            }
+            f
+        })
+        .collect();
     assert_eq!(
-        tab.doc.node(horiz_unset).unwrap().data.num("stackSpacing"),
+        tab.doc.node(frames[0]).unwrap().data.num("stackSpacing"),
         None
     );
 
-    // 2. Active GRID frame with unset gridColumnGap (displayed as 0) switching to Horiz must
-    // keep 0.0 rather than jumping to 8.0.
-    let grid_unset = make_frame(&mut tab, 240.0);
-    apply_tab_ops(
-        &mut tab,
-        &[EditOp::SetAutoLayout {
-            target: grid_unset,
-            mode: "GRID".into(),
-            spacing: None,
-            counter_spacing: None,
-            padding: Some([12.0, 12.0, 12.0, 12.0]),
-            primary_sizing: Some("FIXED".into()),
-            counter_sizing: Some("FIXED".into()),
-            primary_align: None,
-            counter_align: None,
-            wrap: None,
-        }],
-        None,
-        None,
-    )
-    .unwrap();
-
-    // 3. Active GRID frame with explicit gridColumnGap = 24 carries over 24.0 to Horiz.
-    let grid_set = make_frame(&mut tab, 470.0);
-    apply_tab_ops(
-        &mut tab,
-        &[EditOp::SetAutoLayout {
-            target: grid_set,
-            mode: "GRID".into(),
-            spacing: Some(24.0),
-            counter_spacing: Some(16.0),
-            padding: Some([12.0, 12.0, 12.0, 12.0]),
-            primary_sizing: Some("FIXED".into()),
-            counter_sizing: Some("FIXED".into()),
-            primary_align: None,
-            counter_align: None,
-            wrap: None,
-        }],
-        None,
-        None,
-    )
-    .unwrap();
-
-    // 4. Plain frame (stackMode = NONE, unset gap) enabling Auto-Layout still defaults to 8.0.
-    let plain_none = make_frame(&mut tab, 700.0);
-
-    tab.select(Some(horiz_unset));
+    tab.select(Some(frames[0]));
     let mut h = Harness::new_ui_state(properties_edit_controls, tab);
-    h.run();
-    h.get_by_label("Edit Layer").click();
-    h.run_steps(3);
+    open_edit_layer(&mut h);
 
-    h.get_by_label("Vert").click();
-    h.run_steps(2);
-    let data = &h.state().doc.node(horiz_unset).unwrap().data;
-    assert_eq!(data.text("stackMode"), Some("VERTICAL"));
-    assert_eq!(
-        data.num("stackSpacing"),
-        Some(0.0),
-        "switching active HORIZONTAL with unset gap to Vert must preserve 0.0, not jump to 8.0"
-    );
-
-    h.state_mut().select(Some(grid_unset));
-    h.run_steps(3);
-    h.get_by_label("Horiz").click();
-    h.run_steps(2);
-    let data = &h.state().doc.node(grid_unset).unwrap().data;
-    assert_eq!(data.text("stackMode"), Some("HORIZONTAL"));
-    assert_eq!(
-        data.num("stackSpacing"),
-        Some(0.0),
-        "switching active GRID with unset gap to Horiz must preserve 0.0, not jump to 8.0"
-    );
-
-    h.state_mut().select(Some(grid_set));
-    h.run_steps(3);
-    h.get_by_label("Horiz").click();
-    h.run_steps(2);
-    let data = &h.state().doc.node(grid_set).unwrap().data;
-    assert_eq!(data.text("stackMode"), Some("HORIZONTAL"));
-    assert_eq!(
-        data.num("stackSpacing"),
-        Some(24.0),
-        "switching active GRID with gridColumnGap=24 to Horiz must carry over 24.0"
-    );
-
-    h.state_mut().select(Some(plain_none));
-    h.run_steps(3);
-    h.get_by_label("Horiz").click();
-    h.run_steps(2);
-    let data = &h.state().doc.node(plain_none).unwrap().data;
-    assert_eq!(data.text("stackMode"), Some("HORIZONTAL"));
-    assert_eq!(
-        data.num("stackSpacing"),
-        Some(8.0),
-        "enabling Auto-Layout from NONE with unset gap must still default to 8.0"
-    );
+    for (frame, &(_, button, want_mode, want_gap, msg)) in frames.into_iter().zip(&specs) {
+        h.state_mut().select(Some(frame));
+        h.run_steps(3);
+        h.get_by_label(button).click();
+        h.run_steps(2);
+        let data = &h.state().doc.node(frame).unwrap().data;
+        assert_eq!(data.text("stackMode"), Some(want_mode));
+        assert_eq!(data.num("stackSpacing"), Some(want_gap), "{msg}");
+    }
 }

@@ -155,3 +155,6 @@ pub(super) fn local_xywh(data: &Val) -> (f64, f64, f64, f64) {
     let (w, h) = figstudio_render::geom::size(data);
     (x, y, w, h)
 }
+
+#[cfg(test)]
+mod tab_reconcile_tests;
