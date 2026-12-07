@@ -1,9 +1,10 @@
 //! Walks an instance's resolved children and looks up one child by its Figma-style id path.
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use super::types::Kind;
 pub use super::types::{InstancePath, ResolveError};
-use super::{Definitions, Overrides, definitions, symbol_id};
+use super::{Definitions, Overrides, definitions, property_value, symbol_id};
 use crate::{Document, Guid, Node, Val};
 
 /// One node inside an instance with every override applied.
@@ -160,6 +161,102 @@ fn run(
     walk
 }
 
+/// Kind of deleted component resource still referenced by a surviving node.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DeletedRefKind {
+    Symbol(Guid),
+    PropDef(Guid),
+}
+
+/// Checks whether any surviving node stores a reference to a deleted or demoted component in its
+/// direct `symbolID` / `overriddenSymbolID`, nested `symbolOverrides` / `derivedSymbolData`,
+/// `componentPropAssignments`, or `componentPropDefs` (`initialValue` or `parentPropDefId`).
+/// Inspecting stored references directly covers active swaps, masked swap assignments, and
+/// inherited property defaults without relying on a node-limited instance traversal.
+pub(crate) fn find_deleted_symbol_reference(
+    nodes: &[Node],
+    deleted_ids: &HashSet<Guid>,
+    deleted_symbols: &HashSet<Guid>,
+    deleted_prop_defs: &HashSet<Guid>,
+) -> Option<(Guid, String, DeletedRefKind)> {
+    if deleted_ids.is_empty() && deleted_symbols.is_empty() && deleted_prop_defs.is_empty() {
+        return None;
+    }
+    let mut stack: Vec<&Val> = Vec::new();
+    for node in nodes {
+        if !deleted_symbols.is_empty() || !deleted_prop_defs.is_empty() {
+            for def in node
+                .data
+                .get("componentPropDefs")
+                .map(Val::items)
+                .unwrap_or_default()
+            {
+                if !deleted_prop_defs.is_empty()
+                    && let Some(parent_def) = def.get("parentPropDefId").and_then(Val::as_guid)
+                    && deleted_prop_defs.contains(&parent_def)
+                {
+                    return Some((
+                        node.id,
+                        node.kind.clone(),
+                        DeletedRefKind::PropDef(parent_def),
+                    ));
+                }
+                if !deleted_symbols.is_empty()
+                    && let Some(sym) = property_value(def, "initialValue").and_then(|v| v.as_guid())
+                    && deleted_symbols.contains(&sym)
+                {
+                    return Some((node.id, node.kind.clone(), DeletedRefKind::Symbol(sym)));
+                }
+            }
+        }
+        if node.kind != "INSTANCE" {
+            continue;
+        }
+        stack.clear();
+        stack.push(&node.data);
+        while let Some(val) = stack.pop() {
+            if let Some(sym) = val.get("overriddenSymbolID").and_then(Val::as_guid)
+                && (deleted_ids.contains(&sym) || deleted_symbols.contains(&sym))
+            {
+                return Some((node.id, node.kind.clone(), DeletedRefKind::Symbol(sym)));
+            }
+            if let Some(sym) = val.path(&["symbolData", "symbolID"]).and_then(Val::as_guid)
+                && (deleted_ids.contains(&sym) || deleted_symbols.contains(&sym))
+            {
+                return Some((node.id, node.kind.clone(), DeletedRefKind::Symbol(sym)));
+            }
+            if !deleted_symbols.is_empty() {
+                for assign in val
+                    .get("componentPropAssignments")
+                    .map(Val::items)
+                    .unwrap_or_default()
+                {
+                    if let Some(sym) = property_value(assign, "value").and_then(|v| v.as_guid())
+                        && deleted_symbols.contains(&sym)
+                    {
+                        return Some((node.id, node.kind.clone(), DeletedRefKind::Symbol(sym)));
+                    }
+                }
+            }
+            for ov in val
+                .path(&["symbolData", "symbolOverrides"])
+                .map(Val::items)
+                .unwrap_or_default()
+            {
+                stack.push(ov);
+            }
+            for ov in val
+                .get("derivedSymbolData")
+                .map(Val::items)
+                .unwrap_or_default()
+            {
+                stack.push(ov);
+            }
+        }
+    }
+    None
+}
+
 /// Enters the instance with resolved `data` at override path `base` and queues its children.
 fn enter(
     doc: &Document,
@@ -263,11 +360,34 @@ fn descend<'d>(
     Ok((chain, node, data))
 }
 
-/// The chain of descendants of `root` down to the one with override key (or guid) `key`, not
-/// looking inside instances.
+/// The descendant of `root` matching override key (or raw guid) `key`, not looking inside nested
+/// instances. Prefers an exact `override_key()` match over a raw `id` fallback.
+pub(crate) fn find_override_child(doc: &Document, root: Guid, key: Guid) -> Option<&Node> {
+    let mut stack: Vec<Guid> = doc.children(root).to_vec();
+    let mut budget = doc.nodes.len();
+    let mut raw_fallback = None;
+    while let Some(id) = stack.pop() {
+        budget = budget.checked_sub(1)?;
+        let node = doc.node(id)?;
+        if node.override_key() == key {
+            return Some(node);
+        }
+        if node.id == key && raw_fallback.is_none() {
+            raw_fallback = Some(node);
+        }
+        if node.kind != "INSTANCE" {
+            stack.extend_from_slice(doc.children(id));
+        }
+    }
+    raw_fallback
+}
+
+/// The chain of descendants of `root` down to the one with override key (or raw guid) `key`, not
+/// looking inside instances. Prefers an exact `override_key()` match over a raw `id` fallback.
 fn find_key(doc: &Document, root: Guid, key: Guid) -> Option<Vec<Guid>> {
     let mut stack: Vec<(Guid, usize)> = doc.children(root).iter().map(|id| (*id, 0)).collect();
     let mut trail = Vec::new();
+    let mut raw_fallback: Option<Vec<Guid>> = None;
     // Each node is visited at most once in a tree; the budget also ends any malformed loop.
     let mut budget = doc.nodes.len();
     while let Some((id, depth)) = stack.pop() {
@@ -275,14 +395,17 @@ fn find_key(doc: &Document, root: Guid, key: Guid) -> Option<Vec<Guid>> {
         let node = doc.node(id)?;
         trail.truncate(depth);
         trail.push(id);
-        if node.override_key() == key || node.id == key {
+        if node.override_key() == key {
             return Some(trail);
+        }
+        if node.id == key && raw_fallback.is_none() {
+            raw_fallback = Some(trail.clone());
         }
         if node.kind != "INSTANCE" {
             stack.extend(doc.children(id).iter().map(|id| (*id, depth + 1)));
         }
     }
-    None
+    raw_fallback
 }
 
 #[cfg(test)]

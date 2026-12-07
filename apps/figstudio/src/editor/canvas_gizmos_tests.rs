@@ -1,0 +1,269 @@
+//! Unit tests for canvas gizmo handle cursors, affine resize invariants, and drag lifecycle.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use figstudio_fig::edit::EditOp;
+use figstudio_render::kurbo::Point;
+
+use super::*;
+
+fn shape(kind: &str, parent: Guid, x: f64, y: f64, w: f64, h: f64) -> EditOp {
+    EditOp::CreateShape {
+        id: None,
+        kind: kind.into(),
+        parent,
+        name: None,
+        x,
+        y,
+        width: w,
+        height: h,
+        corner_radius: 0.0,
+        fill_hex: None,
+        count: None,
+        star_inner_scale: None,
+    }
+}
+
+fn page_point(doc: &Document, id: Guid, local: Point) -> Point {
+    absolute_transform(doc, id) * local
+}
+
+fn set_matrix(tab: &mut Tab, id: Guid, m: [f64; 6]) {
+    let doc = Arc::make_mut(&mut tab.doc);
+    let mut nodes = doc.nodes.clone();
+    let n = nodes.iter_mut().find(|n| n.id == id).expect("node exists");
+    let tf = n.data.get_mut("transform").expect("transform field");
+    for (k, v) in [
+        ("m00", m[0]),
+        ("m01", m[1]),
+        ("m02", m[2]),
+        ("m10", m[3]),
+        ("m11", m[4]),
+        ("m12", m[5]),
+    ] {
+        tf.set(k, figstudio_fig::Val::Float(v));
+    }
+    doc.set_nodes(nodes).unwrap();
+}
+
+#[test]
+fn rotated_handle_cursors_follow_screen_orientation() {
+    let rot90 = Affine::rotate(std::f64::consts::FRAC_PI_2);
+    assert_eq!(Handle::E.cursor_for(rot90), CursorIcon::ResizeVertical);
+    assert_eq!(Handle::W.cursor_for(rot90), CursorIcon::ResizeVertical);
+    assert_eq!(Handle::N.cursor_for(rot90), CursorIcon::ResizeHorizontal);
+    assert_eq!(Handle::S.cursor_for(rot90), CursorIcon::ResizeHorizontal);
+    assert_eq!(Handle::NW.cursor_for(rot90), CursorIcon::ResizeNeSw);
+    assert_eq!(Handle::NE.cursor_for(rot90), CursorIcon::ResizeNwSe);
+
+    let rot45 = Affine::rotate(std::f64::consts::FRAC_PI_4);
+    assert_eq!(Handle::E.cursor_for(rot45), CursorIcon::ResizeNwSe);
+    assert_eq!(Handle::S.cursor_for(rot45), CursorIcon::ResizeNeSw);
+    assert_eq!(Handle::SE.cursor_for(rot45), CursorIcon::ResizeVertical);
+    assert_eq!(Handle::NE.cursor_for(rot45), CursorIcon::ResizeHorizontal);
+}
+
+#[test]
+fn resize_preserves_opposite_edge_under_45deg_skew_and_nonuniform_transformed_parent() {
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/structure.fig");
+    let base_doc = Document::open(&path).unwrap();
+
+    type Mat = [f64; 6];
+    let cases: [(&str, Option<Mat>, Mat); 3] = [
+        // 45° rotated node
+        (
+            "45deg",
+            None,
+            [
+                std::f64::consts::FRAC_1_SQRT_2,
+                -std::f64::consts::FRAC_1_SQRT_2,
+                100.0,
+                std::f64::consts::FRAC_1_SQRT_2,
+                std::f64::consts::FRAC_1_SQRT_2,
+                120.0,
+            ],
+        ),
+        // Skewed node (m01 != 0)
+        ("skewed", None, [1.0, 0.5, 80.0, -0.25, 1.2, 60.0]),
+        // Node inside non-uniformly scaled & skewed parent
+        (
+            "nonuniform-skewed-parent",
+            Some([2.0, 0.6, 200.0, -0.3, 0.5, 150.0]),
+            [0.8, -0.4, 15.0, 0.3, 1.1, 25.0],
+        ),
+    ];
+
+    for (label, parent_mat, node_mat) in cases {
+        for handle in [Handle::W, Handle::N, Handle::NW] {
+            let mut tab = Tab::new(
+                1,
+                path.clone(),
+                Arc::new(base_doc.clone()),
+                None,
+                Duration::ZERO,
+            );
+            let page = tab.page;
+            let parent = if let Some(pm) = parent_mat {
+                let p = crate::editor::apply_tab_ops(
+                    &mut tab,
+                    &[shape("FRAME", page, 0.0, 0.0, 300.0, 300.0)],
+                    None,
+                    None,
+                )
+                .unwrap()[0];
+                set_matrix(&mut tab, p, pm);
+                p
+            } else {
+                page
+            };
+            let rect = crate::editor::apply_tab_ops(
+                &mut tab,
+                &[shape("RECTANGLE", parent, 0.0, 0.0, 80.0, 50.0)],
+                None,
+                None,
+            )
+            .unwrap()[0];
+            set_matrix(&mut tab, rect, node_mat);
+
+            let (_, _, orig_w, orig_h) =
+                crate::editor::local_xywh(&tab.doc.node(rect).unwrap().data);
+            let opp_before = page_point(&tab.doc, rect, Point::new(orig_w, orig_h));
+            let mut drag =
+                CanvasDrag::start_resize(&tab.doc, rect, handle, pos2(0.0, 0.0), false).unwrap();
+            let mut cursor = None;
+            assert!(step_edit_drag(
+                &mut tab,
+                &mut drag,
+                pos2(-13.7, -9.3),
+                6.0,
+                &mut cursor,
+            ));
+            let (_, _, w, h) = crate::editor::local_xywh(&tab.doc.node(rect).unwrap().data);
+            assert!(
+                (w - orig_w).abs() > 0.5 || (h - orig_h).abs() > 0.5,
+                "{label} {handle:?}: drag must resize the node ({orig_w}x{orig_h} -> {w}x{h})"
+            );
+            let opp_after = page_point(&tab.doc, rect, Point::new(w, h));
+            assert!(
+                (opp_after - opp_before).hypot() < 1e-3,
+                "{label} {handle:?}: SE corner drifted from {opp_before:?} to {opp_after:?}"
+            );
+        }
+    }
+
+    // Singular parent (zero-scale X): step_edit_drag must still read the node's own local matrix
+    // instead of falling back to singular `P * L` and zeroing out the shift.
+    let mut tab = Tab::new(1, path, Arc::new(base_doc), None, Duration::ZERO);
+    let page = tab.page;
+    let parent = crate::editor::apply_tab_ops(
+        &mut tab,
+        &[shape("FRAME", page, 0.0, 0.0, 200.0, 200.0)],
+        None,
+        None,
+    )
+    .unwrap()[0];
+    set_matrix(&mut tab, parent, [0.0, 0.0, 100.0, 0.0, 1.0, 100.0]);
+    let rect = crate::editor::apply_tab_ops(
+        &mut tab,
+        &[shape("RECTANGLE", parent, 20.0, 30.0, 80.0, 40.0)],
+        None,
+        None,
+    )
+    .unwrap()[0];
+    let mut drag =
+        CanvasDrag::start_resize(&tab.doc, rect, Handle::W, pos2(0.0, 0.0), false).unwrap();
+    let mut cursor = None;
+    assert!(step_edit_drag(
+        &mut tab,
+        &mut drag,
+        pos2(-10.0, 0.0),
+        6.0,
+        &mut cursor,
+    ));
+    let (x, _y, w, _h) = crate::editor::local_xywh(&tab.doc.node(rect).unwrap().data);
+    assert!(
+        (w - 90.0).abs() < 1e-6 && (x - 10.0).abs() < 1e-6,
+        "singular parent must still use node's local matrix for W shift: got x={x}, w={w}"
+    );
+}
+
+#[test]
+fn non_drag_tab_edits_end_drag_and_cancel_checks_history_ownership() {
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/structure.fig");
+    let doc = Arc::new(Document::open(&path).unwrap());
+    let mut tab = Tab::new(1, path, doc, None, Duration::ZERO);
+    let node_a = Guid(1, 34);
+    let node_b = Guid(1, 25);
+    tab.select(Some(node_a));
+
+    // 1. Direct history-ownership guard: if another mutation advances history without clearing
+    // edit_drag, cancel_edit_drag must not undo that unrelated transaction.
+    let mut drag = CanvasDrag::start_move(&tab.doc, node_a, pos2(0.0, 0.0)).unwrap();
+    let mut cursor = None;
+    assert!(step_edit_drag(
+        &mut tab,
+        &mut drag,
+        pos2(20.0, 0.0),
+        6.0,
+        &mut cursor
+    ));
+    tab.edit_drag = Some(drag);
+    crate::editor::apply_tab_ops(
+        &mut tab,
+        &[EditOp::Rename {
+            target: node_b,
+            name: "external-edit".into(),
+        }],
+        Some("Rename"),
+        None,
+    )
+    .unwrap();
+    assert!(cancel_edit_drag(&mut tab));
+    assert!(tab.edit_drag.is_none());
+    assert_eq!(tab.doc.node(node_b).unwrap().name, "external-edit");
+
+    // 2. Non-drag UI helpers (duplicate, delete, paste, undo, redo) end an active drag on commit.
+    let arm_move_drag = |tab: &mut Tab, target: Guid| {
+        let mut d = CanvasDrag::start_move(&tab.doc, target, pos2(0.0, 0.0)).unwrap();
+        let mut c = None;
+        assert!(step_edit_drag(tab, &mut d, pos2(12.0, 0.0), 6.0, &mut c));
+        tab.edit_drag = Some(d);
+    };
+
+    arm_move_drag(&mut tab, node_a);
+    crate::editor::duplicate_selection(&mut tab).unwrap();
+    assert!(
+        tab.edit_drag.is_none(),
+        "duplicate_selection ends active drag"
+    );
+
+    let dup_id = tab.selection.unwrap();
+    arm_move_drag(&mut tab, dup_id);
+    crate::editor::delete_selection(&mut tab).unwrap();
+    assert!(tab.edit_drag.is_none(), "delete_selection ends active drag");
+
+    tab.select(Some(node_a));
+    arm_move_drag(&mut tab, node_a);
+    let html = figstudio_fig::clipboard::encode_clipboard_html(&tab.doc, &[node_b], 1, None, None)
+        .unwrap();
+    crate::editor::paste_from_clipboard_or_text(&mut tab, Some(&html)).unwrap();
+    assert!(
+        tab.edit_drag.is_none(),
+        "paste_from_clipboard_or_text ends active drag"
+    );
+
+    tab.select(Some(node_a));
+    arm_move_drag(&mut tab, node_a);
+    assert!(crate::editor::undo_tab(&mut tab).unwrap().is_some());
+    assert!(tab.edit_drag.is_none(), "undo_tab ends active drag");
+
+    arm_move_drag(&mut tab, node_a);
+    // Re-seed redo stack by undoing once before testing redo_tab ends an active drag.
+    assert!(crate::editor::undo_tab(&mut tab).unwrap().is_some());
+    tab.edit_drag = CanvasDrag::start_move(&tab.doc, node_a, pos2(0.0, 0.0));
+    assert!(crate::editor::redo_tab(&mut tab).unwrap().is_some());
+    assert!(tab.edit_drag.is_none(), "redo_tab ends active drag");
+}
