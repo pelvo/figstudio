@@ -1,14 +1,15 @@
 //! Reading archives piece by piece (`archive`, `open_lazy`) against reading them whole.
 
+mod common;
+
 use std::io::{Cursor, Read, Write};
 use std::path::PathBuf;
 
+use common::{deflate_raw_with_crc, patch_zip_entry_deflate, with_zip64_eocd};
 use figstudio_fig::{Document, archive};
 
 fn fixture(name: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/fixtures")
-        .join(format!("{name}.fig"))
+    common::fixture(&format!("{name}.fig"))
 }
 
 const FIXTURES: [&str; 10] = [
@@ -165,15 +166,6 @@ fn hostile_offsets_and_sizes_are_refused() {
     assert!(archive::checked_range(u64::MAX - 3, 4, max).is_err());
 }
 
-fn deflate_raw_with_crc(plain: &[u8]) -> (Vec<u8>, u32) {
-    let mut enc = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
-    enc.write_all(plain).unwrap();
-    let compressed = enc.finish().unwrap();
-    let mut crc = flate2::Crc::new();
-    crc.update(plain);
-    (compressed, crc.sum())
-}
-
 /// Builds a synthetic `.fig` archive where `target_name` (either `canvas.fig` or `images/<hash>`)
 /// stores `raw_deflate_payload` with method=8, `compressed_size = raw_deflate_payload.len()`,
 /// `size = plain.len()`, and `crc32 = crc(plain)` in both local header and central directory.
@@ -210,49 +202,12 @@ fn archive_with_patched_deflate_entry(
         z.write_all(raw_deflate_payload).unwrap();
     }
     let mut bytes = z.finish().unwrap().into_inner();
-
-    let file_len = bytes.len() as u64;
-    let tail_len = archive::TAIL_LEN.min(file_len) as usize;
-    let (cd_offset, cd_size) =
-        archive::central_directory(&bytes[bytes.len() - tail_len..], file_len).unwrap();
-    let cd_start = usize::try_from(cd_offset).unwrap();
-    let cd_end = cd_start + usize::try_from(cd_size).unwrap();
-
-    let mut at = cd_start;
-    let mut patched = false;
-    while at + 46 <= cd_end {
-        assert_eq!(&bytes[at..at + 4], &[0x50, 0x4b, 0x01, 0x02]);
-        let name_len = usize::from(u16::from_le_bytes(
-            bytes[at + 28..at + 30].try_into().unwrap(),
-        ));
-        let extra_len = usize::from(u16::from_le_bytes(
-            bytes[at + 30..at + 32].try_into().unwrap(),
-        ));
-        let comment_len = usize::from(u16::from_le_bytes(
-            bytes[at + 32..at + 34].try_into().unwrap(),
-        ));
-        let name = &bytes[at + 46..at + 46 + name_len];
-        if name == target_name.as_bytes() {
-            let local_off = usize::try_from(u32::from_le_bytes(
-                bytes[at + 42..at + 46].try_into().unwrap(),
-            ))
-            .unwrap();
-            assert_eq!(&bytes[local_off..local_off + 4], &[0x50, 0x4b, 0x03, 0x04]);
-            let declared_uncomp = u32::try_from(target_plain.len()).unwrap();
-
-            bytes[at + 10..at + 12].copy_from_slice(&8u16.to_le_bytes());
-            bytes[at + 16..at + 20].copy_from_slice(&expected_crc.to_le_bytes());
-            bytes[at + 24..at + 28].copy_from_slice(&declared_uncomp.to_le_bytes());
-
-            bytes[local_off + 8..local_off + 10].copy_from_slice(&8u16.to_le_bytes());
-            bytes[local_off + 14..local_off + 18].copy_from_slice(&expected_crc.to_le_bytes());
-            bytes[local_off + 22..local_off + 26].copy_from_slice(&declared_uncomp.to_le_bytes());
-            patched = true;
-            break;
-        }
-        at += 46 + name_len + extra_len + comment_len;
-    }
-    assert!(patched, "target entry must be patched");
+    patch_zip_entry_deflate(
+        &mut bytes,
+        &target_name,
+        u32::try_from(target_plain.len()).unwrap(),
+        expected_crc,
+    );
     (bytes, target_name)
 }
 
@@ -512,48 +467,6 @@ fn entry_decode_and_open_lazy_reject_deflate_trailing_bytes_and_missing_eob() {
             "{name}: reopened saved copy must decode"
         );
     }
-}
-
-/// Rewrites a comment-free ZIP archive's trailing EOCD into a ZIP64 EOCD + ZIP64 Locator +
-/// sentinel EOCD declaring `declared_entries` while keeping the central directory unchanged.
-fn with_zip64_eocd(base: &[u8], declared_entries: u64) -> Vec<u8> {
-    let eocd_at = base.len() - 22;
-    assert_eq!(&base[eocd_at..eocd_at + 4], &0x0605_4b50u32.to_le_bytes());
-    let cd_size = u64::from(u32::from_le_bytes(
-        base[eocd_at + 12..eocd_at + 16].try_into().unwrap(),
-    ));
-    let cd_offset = u64::from(u32::from_le_bytes(
-        base[eocd_at + 16..eocd_at + 20].try_into().unwrap(),
-    ));
-
-    let mut out = base[..eocd_at].to_vec();
-    let z64_off = out.len() as u64;
-    // 56-byte ZIP64 EOCD record
-    out.extend_from_slice(&0x0606_4b50u32.to_le_bytes());
-    out.extend_from_slice(&44u64.to_le_bytes());
-    out.extend_from_slice(&45u16.to_le_bytes());
-    out.extend_from_slice(&45u16.to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes());
-    out.extend_from_slice(&declared_entries.to_le_bytes());
-    out.extend_from_slice(&declared_entries.to_le_bytes());
-    out.extend_from_slice(&cd_size.to_le_bytes());
-    out.extend_from_slice(&cd_offset.to_le_bytes());
-    // 20-byte ZIP64 EOCD Locator
-    out.extend_from_slice(&0x0706_4b50u32.to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes());
-    out.extend_from_slice(&z64_off.to_le_bytes());
-    out.extend_from_slice(&1u32.to_le_bytes());
-    // 22-byte EOCD with ZIP64 sentinels
-    out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes());
-    out.extend_from_slice(&u16::MAX.to_le_bytes());
-    out.extend_from_slice(&u16::MAX.to_le_bytes());
-    out.extend_from_slice(&u32::MAX.to_le_bytes());
-    out.extend_from_slice(&u32::MAX.to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes());
-    out
 }
 
 #[test]

@@ -144,6 +144,26 @@ mod tests {
             );
             lo = mid;
         }
+
+        // 150 repeated front insertions stay strictly ordered within the printable alphabet.
+        let mut cur = between(None, None);
+        for step in 0..150 {
+            let prev = between(None, Some(&cur));
+            assert!(
+                prev.bytes().all(|b| (b'!'..=b'~').contains(&b)),
+                "step {step}: {prev:?} left '!'..='~'"
+            );
+            assert!(
+                prev.as_bytes() < cur.as_bytes(),
+                "step {step}: {prev:?} is not < {cur:?}"
+            );
+            cur = prev;
+        }
+        let before_bang = between(None, Some("!"));
+        assert!(
+            before_bang.bytes().all(|b| (b'!'..=b'~').contains(&b)),
+            "before '!' produced out-of-alphabet {before_bang:?}"
+        );
     }
 
     #[test]

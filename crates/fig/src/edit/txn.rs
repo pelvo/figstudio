@@ -1044,176 +1044,101 @@ mod tests {
         let ephemeral_id = Guid(950, 3);
         let missing_id = Guid(950, 99);
 
-        // Seed a committed base node.
-        let mut seed = Txn::new("seed base frame");
-        seed.create_node(
-            base_id,
-            make_node_data(base_id, Some(page), "FRAME", "Base", "!"),
-        );
-        doc.apply_txn(&seed).unwrap();
+        let build_seq = |id: Guid, pos: &str, steps: &[char], final_name: &str| -> Txn {
+            let mut txn = Txn::new(format!("seq {steps:?}"));
+            for (i, &step) in steps.iter().enumerate() {
+                match step {
+                    'C' => txn.create_node(
+                        id,
+                        make_node_data(id, Some(page), "FRAME", &format!("N{i}"), pos),
+                    ),
+                    'D' => txn.delete_node(id),
+                    'M' => txn.set_field(id, "name", Val::Str(final_name.into())),
+                    other => panic!("unexpected step {other}"),
+                }
+            }
+            txn
+        };
 
-        // Modify-only on an existing node succeeds without whole-doc key copy.
-        let mut modify_base = Txn::new("modify base");
-        modify_base.set_field(base_id, "name", Val::Str("BaseRenamed".into()));
-        doc.apply_txn(&modify_base).unwrap();
+        // Valid transitions: seed base, modify-only, C+M, C+D, C+D+C+M, D+C+M.
+        doc.apply_txn(&build_seq(base_id, "!", &['C'], "Base"))
+            .unwrap();
+        doc.apply_txn(&build_seq(base_id, "!", &['M'], "BaseRenamed"))
+            .unwrap();
         assert_eq!(doc.node(base_id).unwrap().name, "BaseRenamed");
 
-        // Create + Modify in one txn succeeds.
-        let mut create_modify = Txn::new("create then modify");
-        create_modify.create_node(
-            fresh_id,
-            make_node_data(fresh_id, Some(page), "FRAME", "Fresh", "\""),
-        );
-        create_modify.set_field(fresh_id, "name", Val::Str("FreshUpdated".into()));
-        doc.apply_txn(&create_modify).unwrap();
+        doc.apply_txn(&build_seq(fresh_id, "\"", &['C', 'M'], "FreshUpdated"))
+            .unwrap();
         assert_eq!(doc.node(fresh_id).unwrap().name, "FreshUpdated");
 
-        // Create + Delete of a fresh ID in one txn succeeds and leaves it absent.
-        let mut create_delete = Txn::new("create then delete");
-        create_delete.create_node(
-            ephemeral_id,
-            make_node_data(ephemeral_id, Some(page), "FRAME", "Temp", "#"),
-        );
-        create_delete.delete_node(ephemeral_id);
-        doc.apply_txn(&create_delete).unwrap();
+        doc.apply_txn(&build_seq(ephemeral_id, "#", &['C', 'D'], ""))
+            .unwrap();
         assert!(doc.node(ephemeral_id).is_none());
 
-        // Create + Delete + Create + Modify on a fresh ID succeeds.
-        let mut create_delete_recreate = Txn::new("create delete recreate modify");
-        create_delete_recreate.create_node(
+        doc.apply_txn(&build_seq(
             ephemeral_id,
-            make_node_data(ephemeral_id, Some(page), "FRAME", "Temp1", "#"),
-        );
-        create_delete_recreate.delete_node(ephemeral_id);
-        create_delete_recreate.create_node(
-            ephemeral_id,
-            make_node_data(ephemeral_id, Some(page), "FRAME", "Temp2", "#"),
-        );
-        create_delete_recreate.set_field(ephemeral_id, "name", Val::Str("TempFinal".into()));
-        doc.apply_txn(&create_delete_recreate).unwrap();
+            "#",
+            &['C', 'D', 'C', 'M'],
+            "TempFinal",
+        ))
+        .unwrap();
         assert_eq!(doc.node(ephemeral_id).unwrap().name, "TempFinal");
 
-        // Delete + Create + Modify on an existing base ID succeeds.
-        let mut delete_recreate = Txn::new("delete recreate modify base");
-        delete_recreate.delete_node(base_id);
-        delete_recreate.create_node(
+        doc.apply_txn(&build_seq(
             base_id,
-            make_node_data(base_id, Some(page), "FRAME", "BaseReborn", "!"),
-        );
-        delete_recreate.set_field(base_id, "name", Val::Str("BaseRebornEdited".into()));
-        doc.apply_txn(&delete_recreate).unwrap();
+            "!",
+            &['D', 'C', 'M'],
+            "BaseRebornEdited",
+        ))
+        .unwrap();
         assert_eq!(doc.node(base_id).unwrap().name, "BaseRebornEdited");
 
-        // Invalid transitions must fail atomically with matching errors:
-        // 1. Modify missing node
-        let mut mod_missing = Txn::new("modify missing");
-        mod_missing.set_field(missing_id, "name", Val::Str("Nope".into()));
-        assert_txn_err_atomic(&mut doc, &mod_missing, "cannot modify missing node");
+        // Invalid transitions must fail atomically with matching errors (including D+C+D+M/D
+        // catching any base-vs-created delta tracking bug).
+        let invalid: &[(Guid, &str, &[char], &str)] = &[
+            (missing_id, "$", &['M'], "cannot modify missing node"),
+            (missing_id, "$", &['D'], "cannot delete missing node"),
+            (base_id, "!", &['C'], "already exists"),
+            (missing_id, "$", &['C', 'C'], "already exists"),
+            (base_id, "!", &['D', 'D'], "cannot delete missing node"),
+            (base_id, "!", &['D', 'M'], "cannot modify missing node"),
+            (base_id, "!", &['D', 'C', 'C'], "already exists"),
+            (
+                base_id,
+                "!",
+                &['D', 'C', 'D', 'M'],
+                "cannot modify missing node",
+            ),
+            (
+                base_id,
+                "!",
+                &['D', 'C', 'D', 'D'],
+                "cannot delete missing node",
+            ),
+            (
+                missing_id,
+                "$",
+                &['C', 'D', 'M'],
+                "cannot modify missing node",
+            ),
+            (
+                missing_id,
+                "$",
+                &['C', 'D', 'D'],
+                "cannot delete missing node",
+            ),
+        ];
+        for &(id, pos, steps, needle) in invalid {
+            let txn = build_seq(id, pos, steps, "Ghost");
+            assert_txn_err_atomic(&mut doc, &txn, needle);
+        }
 
-        // 2. Delete missing node
-        let mut del_missing = Txn::new("delete missing");
-        del_missing.delete_node(missing_id);
-        assert_txn_err_atomic(&mut doc, &del_missing, "cannot delete missing node");
-
-        // 3. Duplicate Create on existing base node
-        let mut dup_create_existing = Txn::new("dup create existing");
-        dup_create_existing.create_node(
-            base_id,
-            make_node_data(base_id, Some(page), "FRAME", "Dup", "!"),
-        );
-        assert_txn_err_atomic(&mut doc, &dup_create_existing, "already exists");
-
-        // 4. Duplicate Create on fresh node
-        let mut dup_create_fresh = Txn::new("dup create fresh");
-        dup_create_fresh.create_node(
-            missing_id,
-            make_node_data(missing_id, Some(page), "FRAME", "A", "$"),
-        );
-        dup_create_fresh.create_node(
-            missing_id,
-            make_node_data(missing_id, Some(page), "FRAME", "B", "$"),
-        );
-        assert_txn_err_atomic(&mut doc, &dup_create_fresh, "already exists");
-
-        // 5. Double Delete on existing base node
-        let mut double_del = Txn::new("double delete");
-        double_del.delete_node(base_id);
-        double_del.delete_node(base_id);
-        assert_txn_err_atomic(&mut doc, &double_del, "cannot delete missing node");
-
-        // 6. Delete + Modify on existing base node
-        let mut del_then_mod = Txn::new("delete then modify");
-        del_then_mod.delete_node(base_id);
-        del_then_mod.set_field(base_id, "name", Val::Str("Ghost".into()));
-        assert_txn_err_atomic(&mut doc, &del_then_mod, "cannot modify missing node");
-
-        // 7. Delete + Create + Create on existing base node
-        let mut del_create_dup = Txn::new("delete create create");
-        del_create_dup.delete_node(base_id);
-        del_create_dup.create_node(
-            base_id,
-            make_node_data(base_id, Some(page), "FRAME", "R1", "!"),
-        );
-        del_create_dup.create_node(
-            base_id,
-            make_node_data(base_id, Some(page), "FRAME", "R2", "!"),
-        );
-        assert_txn_err_atomic(&mut doc, &del_create_dup, "already exists");
-
-        // 8. Delete + Create + Delete + Modify on existing base node (catches broken base/created
-        //    invariant where a recreated base ID is placed in `created` instead of clearing `deleted`).
-        let mut del_create_del_mod = Txn::new("delete create delete modify");
-        del_create_del_mod.delete_node(base_id);
-        del_create_del_mod.create_node(
-            base_id,
-            make_node_data(base_id, Some(page), "FRAME", "R1", "!"),
-        );
-        del_create_del_mod.delete_node(base_id);
-        del_create_del_mod.set_field(base_id, "name", Val::Str("GhostAfterReborn".into()));
-        assert_txn_err_atomic(&mut doc, &del_create_del_mod, "cannot modify missing node");
-
-        // 9. Delete + Create + Delete + Delete on existing base node
-        let mut del_create_del_del = Txn::new("delete create delete delete");
-        del_create_del_del.delete_node(base_id);
-        del_create_del_del.create_node(
-            base_id,
-            make_node_data(base_id, Some(page), "FRAME", "R1", "!"),
-        );
-        del_create_del_del.delete_node(base_id);
-        del_create_del_del.delete_node(base_id);
-        assert_txn_err_atomic(&mut doc, &del_create_del_del, "cannot delete missing node");
-
-        // 10. Create + Delete + Modify and Create + Delete + Delete on fresh node
-        let mut create_del_mod = Txn::new("create delete modify");
-        create_del_mod.create_node(
-            missing_id,
-            make_node_data(missing_id, Some(page), "FRAME", "Tmp", "$"),
-        );
-        create_del_mod.delete_node(missing_id);
-        create_del_mod.set_field(missing_id, "name", Val::Str("Ghost".into()));
-        assert_txn_err_atomic(&mut doc, &create_del_mod, "cannot modify missing node");
-
-        let mut create_del_del = Txn::new("create delete delete");
-        create_del_del.create_node(
-            missing_id,
-            make_node_data(missing_id, Some(page), "FRAME", "Tmp", "$"),
-        );
-        create_del_del.delete_node(missing_id);
-        create_del_del.delete_node(missing_id);
-        assert_txn_err_atomic(&mut doc, &create_del_del, "cannot delete missing node");
-
-        // 11. Valid Delete + Create + Delete on existing base node removes it cleanly.
-        let mut del_create_del = Txn::new("delete create delete");
-        del_create_del.delete_node(base_id);
-        del_create_del.create_node(
-            base_id,
-            make_node_data(base_id, Some(page), "FRAME", "Transient", "!"),
-        );
-        del_create_del.delete_node(base_id);
-        doc.apply_txn(&del_create_del).unwrap();
+        // Valid D+C+D on existing base node removes it cleanly.
+        doc.apply_txn(&build_seq(base_id, "!", &['D', 'C', 'D'], ""))
+            .unwrap();
         assert!(doc.node(base_id).is_none());
 
-        // 12. Deleting DOCUMENT root is still rejected.
+        // Deleting DOCUMENT root is rejected.
         let root = doc.root.expect("fixture has DOCUMENT root");
         let mut del_root = Txn::new("delete root");
         del_root.delete_node(root);
@@ -1258,36 +1183,6 @@ mod tests {
         );
         doc.apply_txn(&setup).unwrap();
 
-        // Direct check on helper: keeping all old IDs records nothing; removing one records only
-        // the absent ID; unset (`None`) and non-list values record all old IDs.
-        let old_defs = Val::Arr(vec![
-            prop_def(def_inherited, "Visible", None),
-            prop_def(def_extra, "Unused", None),
-        ]);
-        let kept_all = Val::Arr(vec![
-            prop_def(def_inherited, "VisibleRenamed", None),
-            prop_def(def_extra, "Unused", None),
-            prop_def(Guid(951, 99), "Added", None),
-        ]);
-        let mut out = HashSet::new();
-        record_removed_prop_defs(&old_defs, Some(&kept_all), &mut out);
-        assert!(
-            out.is_empty(),
-            "keeping every existing prop def ID should record zero removed IDs, got {out:?}"
-        );
-
-        let drop_one = Val::Arr(vec![prop_def(def_extra, "Unused", None)]);
-        record_removed_prop_defs(&old_defs, Some(&drop_one), &mut out);
-        assert_eq!(out, HashSet::from([def_inherited]));
-
-        out.clear();
-        record_removed_prop_defs(&old_defs, None, &mut out);
-        assert_eq!(out, HashSet::from([def_inherited, def_extra]));
-
-        out.clear();
-        record_removed_prop_defs(&old_defs, Some(&Val::Bool(false)), &mut out);
-        assert_eq!(out, HashSet::from([def_inherited, def_extra]));
-
         // 1. Updating `componentPropDefs` while keeping `def_inherited` (renaming + dropping
         //    unreferenced `def_extra`) succeeds.
         let mut update_keep = Txn::new("update prop defs keeping referenced ID");
@@ -1309,7 +1204,7 @@ mod tests {
         unset_and_keep.modify(owner_sym, set_obj, vec!["componentPropDefs".into()]);
         doc.apply_txn(&unset_and_keep).unwrap();
 
-        // 3. Replacing `componentPropDefs` with a list missing `def_inherited` is rejected!
+        // 3. Replacing `componentPropDefs` with a list missing `def_inherited` is rejected.
         let mut drop_ref_in_list = Txn::new("replace prop defs dropping referenced ID");
         drop_ref_in_list.set_field(
             owner_sym,
@@ -1318,12 +1213,12 @@ mod tests {
         );
         assert_txn_err_atomic(&mut doc, &drop_ref_in_list, "property definition");
 
-        // 4. Replacing `componentPropDefs` with an empty list is rejected!
+        // 4. Replacing `componentPropDefs` with an empty list is rejected.
         let mut clear_defs = Txn::new("clear prop defs");
         clear_defs.set_field(owner_sym, "componentPropDefs", Val::Arr(Vec::new()));
         assert_txn_err_atomic(&mut doc, &clear_defs, "property definition");
 
-        // 5. Unsetting `componentPropDefs` is rejected!
+        // 5. Unsetting `componentPropDefs` is rejected.
         let mut unset_defs = Txn::new("unset prop defs");
         unset_defs.unset_field(owner_sym, "componentPropDefs");
         assert_txn_err_atomic(&mut doc, &unset_defs, "property definition");
@@ -1352,52 +1247,6 @@ mod tests {
                 .get("componentPropDefs")
                 .is_some()
         );
-    }
-
-    #[test]
-    fn delete_and_recreate_parent_same_id_handles_existing_child_cleanly() {
-        let (mut doc, page) = open_fixture();
-        let parent_id = Guid(952, 1);
-        let child_id = Guid(952, 2);
-        let other_id = Guid(952, 3);
-
-        let mut setup = Txn::new("create parent and child");
-        setup.create_node(
-            parent_id,
-            make_node_data(parent_id, Some(page), "FRAME", "Parent", "!"),
-        );
-        setup.create_node(
-            child_id,
-            make_node_data(child_id, Some(parent_id), "RECTANGLE", "Child", "!"),
-        );
-        doc.apply_txn(&setup).unwrap();
-
-        // Deleting parent without recreating or deleting/reparenting its child is rejected.
-        let mut orphan_del = Txn::new("delete parent leaving child orphaned");
-        orphan_del.delete_node(parent_id);
-        assert_txn_err_atomic(&mut doc, &orphan_del, "was deleted without deleting");
-
-        // Deleting parent and creating an unrelated ID still rejects the orphaned child.
-        let mut del_create_other = Txn::new("delete parent create other id");
-        del_create_other.delete_node(parent_id);
-        del_create_other.create_node(
-            other_id,
-            make_node_data(other_id, Some(page), "FRAME", "Other", "\""),
-        );
-        assert_txn_err_atomic(&mut doc, &del_create_other, "was deleted without deleting");
-
-        // Delete + Create the SAME parent ID in one atomic Txn leaves the existing child valid
-        // (orphan check gates on `gone_ids`, which is empty after recreation).
-        let mut recreate_parent = Txn::new("delete and recreate parent with same id");
-        recreate_parent.delete_node(parent_id);
-        recreate_parent.create_node(
-            parent_id,
-            make_node_data(parent_id, Some(page), "FRAME", "ParentRebuilt", "!"),
-        );
-        doc.apply_txn(&recreate_parent).unwrap();
-        assert_eq!(doc.node(parent_id).unwrap().name, "ParentRebuilt");
-        assert_eq!(doc.node(child_id).unwrap().parent, Some(parent_id));
-        assert_eq!(doc.children(parent_id), &[child_id]);
     }
 
     #[test]
@@ -1481,10 +1330,11 @@ mod tests {
     }
 
     #[test]
-    fn delete_and_recreate_parent_rejects_non_container_kinds_and_allows_frame() {
+    fn delete_and_recreate_parent_validates_surviving_children() {
         let (mut doc, page) = open_fixture();
         let parent_id = Guid(955, 1);
         let child_id = Guid(955, 2);
+        let other_id = Guid(955, 3);
 
         let mut setup = Txn::new("seed frame parent with surviving child");
         setup.create_node(
@@ -1496,6 +1346,20 @@ mod tests {
             make_node_data(child_id, Some(parent_id), "RECTANGLE", "Child", "!"),
         );
         doc.apply_txn(&setup).unwrap();
+
+        // Deleting parent without recreating or deleting/reparenting its child is rejected.
+        let mut orphan_del = Txn::new("delete parent leaving child orphaned");
+        orphan_del.delete_node(parent_id);
+        assert_txn_err_atomic(&mut doc, &orphan_del, "was deleted without deleting");
+
+        // Deleting parent and creating an unrelated ID still rejects the orphaned child.
+        let mut del_create_other = Txn::new("delete parent create other id");
+        del_create_other.delete_node(parent_id);
+        del_create_other.create_node(
+            other_id,
+            make_node_data(other_id, Some(page), "FRAME", "Other", "\""),
+        );
+        assert_txn_err_atomic(&mut doc, &del_create_other, "was deleted without deleting");
 
         // Recreating a parent that still has a surviving child as any kind that cannot draw
         // structural children must fail atomically and leave the document unchanged.
@@ -1517,7 +1381,7 @@ mod tests {
             assert_eq!(doc.children(parent_id), &[child_id]);
         }
 
-        // Recreating the same parent ID as FRAME still succeeds and preserves the surviving child.
+        // Recreating the same parent ID as FRAME succeeds and preserves the surviving child.
         let mut recreate_frame = Txn::new("delete and recreate parent as FRAME");
         recreate_frame.delete_node(parent_id);
         recreate_frame.create_node(
@@ -1529,6 +1393,21 @@ mod tests {
         assert_eq!(doc.node(parent_id).unwrap().name, "ParentReborn");
         assert_eq!(doc.node(child_id).unwrap().parent, Some(parent_id));
         assert_eq!(doc.children(parent_id), &[child_id]);
+
+        // Reparenting the child away and deleting the parent in the same Txn succeeds.
+        let mut reparent_and_delete = Txn::new("reparent child then delete parent");
+        reparent_and_delete.set_field(
+            child_id,
+            "parentIndex",
+            Val::Obj(Obj::from([
+                ("guid", page.to_val()),
+                ("position", Val::Str("~z".into())),
+            ])),
+        );
+        reparent_and_delete.delete_node(parent_id);
+        doc.apply_txn(&reparent_and_delete).unwrap();
+        assert!(doc.node(parent_id).is_none());
+        assert_eq!(doc.node(child_id).unwrap().parent, Some(page));
     }
 
     #[test]
@@ -1547,59 +1426,45 @@ mod tests {
         // Seed pre-existing detached/malformed nodes pointing to missing parents (and a
         // non-indexed extra DOCUMENT with a CANVAS child), as imported files can contain.
         let mut nodes = doc.nodes.clone();
-        nodes.push(
-            Node::from_data(make_node_data(
+        for (id, parent, kind, name, pos) in [
+            (
                 orphan_rect,
                 Some(missing_for_rect),
                 "RECTANGLE",
                 "DanglingRect",
                 "!",
-            ))
-            .unwrap(),
-        );
-        nodes.push(
-            Node::from_data(make_node_data(
+            ),
+            (
                 orphan_canvas,
                 Some(missing_for_canvas),
                 "CANVAS",
                 "DanglingCanvas",
                 "!",
-            ))
-            .unwrap(),
-        );
-        nodes.push(
-            Node::from_data(make_node_data(extra_doc, None, "DOCUMENT", "ExtraDoc", "")).unwrap(),
-        );
-        nodes.push(
-            Node::from_data(make_node_data(
-                extra_canvas,
-                Some(extra_doc),
-                "CANVAS",
-                "ExtraCanvas",
-                "!",
-            ))
-            .unwrap(),
-        );
-        nodes.push(
-            Node::from_data(make_node_data(
+            ),
+            (extra_doc, None, "DOCUMENT", "ExtraDoc", ""),
+            (extra_canvas, Some(extra_doc), "CANVAS", "ExtraCanvas", "!"),
+            (
                 orphan_doc,
                 Some(missing_for_doc),
                 "DOCUMENT",
                 "DanglingDoc",
                 "!",
-            ))
-            .unwrap(),
-        );
+            ),
+        ] {
+            nodes.push(Node::from_data(make_node_data(id, parent, kind, name, pos)).unwrap());
+        }
         doc.set_nodes(nodes).unwrap();
+
+        let create_txn = |id: Guid, parent: Guid, kind: &str, name: &str, pos: &str| -> Txn {
+            let mut txn = Txn::new(format!("create {kind} {name}"));
+            txn.create_node(id, make_node_data(id, Some(parent), kind, name, pos));
+            txn
+        };
 
         // 1. Creating TEXT/INSTANCE/CONNECTOR at an ID referenced by a pre-existing detached node
         //    must fail atomically so the node cannot adopt structural children.
         for bad_kind in ["TEXT", "INSTANCE", "CONNECTOR"] {
-            let mut txn = Txn::new(format!("create {bad_kind} adopting dangling rect"));
-            txn.create_node(
-                missing_for_rect,
-                make_node_data(missing_for_rect, Some(page), bad_kind, "Adopter", "!"),
-            );
+            let txn = create_txn(missing_for_rect, page, bad_kind, "Adopter", "!");
             assert_txn_err_atomic(
                 &mut doc,
                 &txn,
@@ -1613,12 +1478,14 @@ mod tests {
         }
 
         // Creating a FRAME at that ID is valid and adopts the detached rectangle onto the page.
-        let mut adopt_frame = Txn::new("create FRAME adopting dangling rect");
-        adopt_frame.create_node(
+        doc.apply_txn(&create_txn(
             missing_for_rect,
-            make_node_data(missing_for_rect, Some(page), "FRAME", "ValidAdopter", "!"),
-        );
-        doc.apply_txn(&adopt_frame).unwrap();
+            page,
+            "FRAME",
+            "ValidAdopter",
+            "!",
+        ))
+        .unwrap();
         assert_eq!(doc.node(missing_for_rect).unwrap().kind, "FRAME");
         assert_eq!(doc.children(missing_for_rect), &[orphan_rect]);
         assert_eq!(doc.page_of(orphan_rect), Some(page));
@@ -1626,41 +1493,18 @@ mod tests {
         // 2. Creating a non-DOCUMENT node at an ID referenced by a detached CANVAS (as FRAME or
         //    CANVAS), or deleting a non-indexed DOCUMENT and recreating it as FRAME while its
         //    CANVAS child survives, must fail atomically.
-        let mut adopt_canvas_as_frame = Txn::new("create FRAME adopting dangling CANVAS");
-        adopt_canvas_as_frame.create_node(
-            missing_for_canvas,
-            make_node_data(
-                missing_for_canvas,
-                Some(page),
-                "FRAME",
-                "BadCanvasParent",
-                "\"",
-            ),
-        );
-        assert_txn_err_atomic(
-            &mut doc,
-            &adopt_canvas_as_frame,
-            "CANVAS page must be parented directly under the indexed DOCUMENT root",
-        );
-        assert!(doc.node(missing_for_canvas).is_none());
-
-        let mut adopt_canvas_as_canvas = Txn::new("create CANVAS adopting dangling CANVAS");
-        adopt_canvas_as_canvas.create_node(
-            missing_for_canvas,
-            make_node_data(
-                missing_for_canvas,
-                Some(root),
-                "CANVAS",
-                "NestedCanvasParent",
-                "~",
-            ),
-        );
-        assert_txn_err_atomic(
-            &mut doc,
-            &adopt_canvas_as_canvas,
-            "CANVAS page must be parented directly under the indexed DOCUMENT root",
-        );
-        assert!(doc.node(missing_for_canvas).is_none());
+        let canvas_err = "CANVAS page must be parented directly under the indexed DOCUMENT root";
+        for (parent, kind, name, pos) in [
+            (page, "FRAME", "BadCanvasParent", "\""),
+            (root, "CANVAS", "NestedCanvasParent", "~"),
+        ] {
+            assert_txn_err_atomic(
+                &mut doc,
+                &create_txn(missing_for_canvas, parent, kind, name, pos),
+                canvas_err,
+            );
+            assert!(doc.node(missing_for_canvas).is_none());
+        }
 
         let mut replace_extra_doc = Txn::new("delete extra DOCUMENT and recreate as FRAME");
         replace_extra_doc.delete_node(extra_doc);
@@ -1668,24 +1512,15 @@ mod tests {
             extra_doc,
             make_node_data(extra_doc, Some(page), "FRAME", "DemotedDoc", "#"),
         );
-        assert_txn_err_atomic(
-            &mut doc,
-            &replace_extra_doc,
-            "CANVAS page must be parented directly under the indexed DOCUMENT root",
-        );
+        assert_txn_err_atomic(&mut doc, &replace_extra_doc, canvas_err);
         assert_eq!(doc.node(extra_doc).unwrap().kind, "DOCUMENT");
         assert_eq!(doc.node(extra_canvas).unwrap().parent, Some(extra_doc));
 
         // 3. Creating a non-DOCUMENT node at an ID referenced by a detached DOCUMENT child must
         //    fail atomically.
-        let mut adopt_doc_as_frame = Txn::new("create FRAME adopting dangling DOCUMENT");
-        adopt_doc_as_frame.create_node(
-            missing_for_doc,
-            make_node_data(missing_for_doc, Some(page), "FRAME", "BadDocParent", "$"),
-        );
         assert_txn_err_atomic(
             &mut doc,
-            &adopt_doc_as_frame,
+            &create_txn(missing_for_doc, page, "FRAME", "BadDocParent", "$"),
             "DOCUMENT root cannot have a parent",
         );
         assert!(doc.node(missing_for_doc).is_none());

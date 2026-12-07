@@ -585,4 +585,14 @@ mod tests {
             20
         );
     }
+
+    #[test]
+    fn multibyte_hex_and_sha1_inputs_return_err() {
+        assert!(hex_paint("aé123").is_err());
+        assert!(hex_paint("#aé12345").is_err());
+
+        let bad_40_bytes = format!("é{}", "a".repeat(38));
+        assert_eq!(bad_40_bytes.len(), 40);
+        assert!(image_paint(&bad_40_bytes, "FILL", 1.0).is_err());
+    }
 }

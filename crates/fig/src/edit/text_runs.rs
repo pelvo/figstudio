@@ -723,4 +723,27 @@ mod tests {
         assert_eq!(cleaned.text("characters"), Some("AB"));
         assert!(cleaned.get("styleOverrideTable").is_none());
     }
+
+    #[test]
+    fn a_style_id_at_the_top_of_u32_is_an_error_not_a_wrap() {
+        let td = Val::Obj(Obj::from([
+            ("characters", Val::Str("ab".into())),
+            (
+                "characterStyleIDs",
+                Val::Arr(vec![Val::Int(i64::from(u32::MAX)), Val::Int(0)]),
+            ),
+            (
+                "styleOverrideTable",
+                Val::Arr(vec![Val::Obj(Obj::from([(
+                    "styleID",
+                    Val::Int(i64::from(u32::MAX)),
+                )]))]),
+            ),
+        ]));
+        let patch = TextStyleRunPatch {
+            font_size: Some(20.0),
+            ..Default::default()
+        };
+        assert!(apply_text_range_style(&td, 0, 2, &patch).is_err());
+    }
 }

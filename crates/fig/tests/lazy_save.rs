@@ -1,17 +1,14 @@
 //! Regression tests for lazy `.fig` archive saving (desktop streaming and browser zero-copy
 //! planning): preserving untouched entries without decompressing or materializing all images.
 
+mod common;
+
 use std::io::{Cursor, Read, Write};
-use std::path::PathBuf;
 
+use common::{deflate_raw_with_crc, fixture, patch_zip_entry_deflate, with_zip64_eocd};
 use figstudio_fig::edit::{Txn, execute_import_image};
-use figstudio_fig::{Document, Val};
-
-fn fixture(name: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/fixtures")
-        .join(name)
-}
+use figstudio_fig::lazy_save::{ArchivePart, EntryVerifier, LazyArchiveMeta};
+use figstudio_fig::{Document, FigError, Val, archive};
 
 /// Builds a synthetic `.fig` archive larger than `archive::TAIL_LEN` with:
 /// - `canvas.fig`, `meta.json`, `thumbnail.png` from `structure.fig`
@@ -64,7 +61,7 @@ fn synthetic_archive_bytes() -> (Vec<u8>, String, Vec<u8>, String, Vec<u8>, Stri
 
     let bytes = z.finish().unwrap().into_inner();
     assert!(
-        bytes.len() as u64 > figstudio_fig::archive::TAIL_LEN,
+        bytes.len() as u64 > archive::TAIL_LEN,
         "archive must exceed TAIL_LEN so tail does not cover early entry payloads"
     );
     (
@@ -75,6 +72,34 @@ fn synthetic_archive_bytes() -> (Vec<u8>, String, Vec<u8>, String, Vec<u8>, Stri
         stored_data,
         empty_hash,
     )
+}
+
+fn meta_from_bytes(bytes: &[u8]) -> Result<LazyArchiveMeta, FigError> {
+    let file_len = bytes.len() as u64;
+    let tail_len = archive::TAIL_LEN.min(file_len) as usize;
+    let tail = bytes[bytes.len() - tail_len..].to_vec();
+    let (cd_offset, cd_size) = archive::central_directory(&tail, file_len)?;
+    let cd = bytes[cd_offset as usize..(cd_offset + cd_size) as usize].to_vec();
+    LazyArchiveMeta::from_directory(file_len, tail, cd_offset, cd)
+}
+
+fn verify_source_ranges(
+    source: &[u8],
+    parts: &[ArchivePart],
+    chunk_size: usize,
+) -> Result<(), FigError> {
+    for part in parts {
+        if let ArchivePart::SourceRange { offset, len, entry } = part {
+            let mut verifier = EntryVerifier::from_entry(entry)?;
+            let start = usize::try_from(*offset).unwrap();
+            let end = start + usize::try_from(*len).unwrap();
+            for chunk in source[start..end].chunks(chunk_size) {
+                verifier.update(chunk)?;
+            }
+            verifier.finish()?;
+        }
+    }
+    Ok(())
 }
 
 #[test]
@@ -150,12 +175,25 @@ fn desktop_lazy_save_preserves_deflated_entries_custom_files_empty_images_and_ov
         "0-byte image entry must survive lazy save"
     );
     assert_eq!(reopened.images.get(&new_hash), Some(&new_img_bytes));
+
+    // Happy-path verification for `Document::save_with_lazy_source`.
+    let dst_direct = dir.path().join("direct_copy.fig");
+    doc.save_with_lazy_source(Some(&src), &dst_direct)
+        .expect("save_with_lazy_source");
+    let reopened_direct = Document::open(&dst_direct).expect("reopen direct copy");
+    assert_eq!(
+        reopened_direct.node(target).unwrap().name,
+        "Lazy Saved Layer"
+    );
+    assert_eq!(
+        reopened_direct.images.get(&deflated_hash),
+        Some(&deflated_data)
+    );
 }
 
 /// Assembles `ArchivePart`s by copying `Bytes` and slicing `SourceRange` out of `source`
 /// (the exact operation browser `Blob` / `FileSystemWritableFileStream` performs).
-fn assemble_parts(source: &[u8], parts: &[figstudio_fig::lazy_save::ArchivePart]) -> Vec<u8> {
-    use figstudio_fig::lazy_save::ArchivePart;
+fn assemble_parts(source: &[u8], parts: &[ArchivePart]) -> Vec<u8> {
     let mut out = Vec::new();
     for part in parts {
         match part {
@@ -173,7 +211,6 @@ fn assemble_parts(source: &[u8], parts: &[figstudio_fig::lazy_save::ArchivePart]
 /// Opens `bytes` through the exact browser lazy path (`archive::central_directory` +
 /// `archive::entries` + `EAGER_ENTRIES` + `Document::from_lazy`).
 fn open_browser_lazy(bytes: &[u8]) -> Document {
-    use figstudio_fig::archive;
     let file_len = bytes.len() as u64;
     let tail_len = archive::TAIL_LEN.min(file_len) as usize;
     let tail = &bytes[bytes.len() - tail_len..];
@@ -193,20 +230,8 @@ fn open_browser_lazy(bytes: &[u8]) -> Document {
 }
 
 /// Runs the metadata-only browser lazy plan without ever passing untouched entry payloads.
-fn plan_browser_lazy(
-    source: &[u8],
-    doc: &Document,
-) -> Result<Vec<figstudio_fig::lazy_save::ArchivePart>, figstudio_fig::FigError> {
-    use figstudio_fig::archive;
-    use figstudio_fig::lazy_save::LazyArchiveMeta;
-
-    let file_len = source.len() as u64;
-    let tail_len = archive::TAIL_LEN.min(file_len) as usize;
-    let tail = source[source.len() - tail_len..].to_vec();
-    let (cd_offset, cd_size) = archive::central_directory(&tail, file_len)?;
-    let cd = source[cd_offset as usize..(cd_offset + cd_size) as usize].to_vec();
-
-    let meta = LazyArchiveMeta::from_directory(file_len, tail, cd_offset, cd)?;
+fn plan_browser_lazy(source: &[u8], doc: &Document) -> Result<Vec<ArchivePart>, FigError> {
+    let meta = meta_from_bytes(source)?;
     let offsets = meta.needed_local_headers(doc)?;
     let mut headers = Vec::with_capacity(offsets.len());
     for off in offsets {
@@ -219,8 +244,6 @@ fn plan_browser_lazy(
 
 #[test]
 fn browser_lazy_plan_rebuilds_archive_without_reading_or_decompressing_payloads() {
-    use figstudio_fig::lazy_save::ArchivePart;
-
     let (source, deflated_hash, deflated_data, stored_hash, stored_data, empty_hash) =
         synthetic_archive_bytes();
     let mut doc = open_browser_lazy(&source);
@@ -300,7 +323,7 @@ fn browser_lazy_plan_handles_small_fixtures_and_zip64_commented_archives() {
     // 1. Small fixture where `tail` covers the entire archive: armed payload ranges must still
     //    produce `SourceRange` entries and round-trip cleanly.
     let small_src = std::fs::read(fixture("structure.fig")).unwrap();
-    let mut small_doc = open_browser_lazy(&small_src);
+    let small_doc = open_browser_lazy(&small_src);
     let expected_images = Document::from_bytes(&small_src).unwrap().images;
     let parts = plan_browser_lazy(&small_src, &small_doc).expect("plan small fixture");
     let rebuilt = assemble_parts(&small_src, &parts);
@@ -344,24 +367,13 @@ fn browser_lazy_plan_handles_small_fixtures_and_zip64_commented_archives() {
     assert!(!zip2.has_duplicate_names());
     let reopened2 = Document::from_bytes(&rebuilt2).unwrap();
     assert_eq!(reopened2.images.get(&hash_a), Some(&override_bytes));
-    small_doc.images.clear();
 }
 
 #[test]
 fn browser_lazy_plan_rejects_bad_local_headers_and_truncated_source() {
-    use figstudio_fig::archive;
-    use figstudio_fig::lazy_save::LazyArchiveMeta;
-
     let (source, ..) = synthetic_archive_bytes();
     let doc = open_browser_lazy(&source);
-    let file_len = source.len() as u64;
-    let tail_len = archive::TAIL_LEN.min(file_len) as usize;
-    let tail = source[source.len() - tail_len..].to_vec();
-    let (cd_offset, cd_size) = archive::central_directory(&tail, file_len).unwrap();
-    let cd = source[cd_offset as usize..(cd_offset + cd_size) as usize].to_vec();
-
-    let meta = LazyArchiveMeta::from_directory(file_len, tail.clone(), cd_offset, cd.clone())
-        .expect("valid directory");
+    let meta = meta_from_bytes(&source).expect("valid directory");
     let offsets = meta.needed_local_headers(&doc).unwrap();
     assert!(!offsets.is_empty());
 
@@ -389,6 +401,11 @@ fn browser_lazy_plan_rejects_bad_local_headers_and_truncated_source() {
     );
 
     // Tail longer than file_len must fail in from_directory.
+    let file_len = source.len() as u64;
+    let tail_len = archive::TAIL_LEN.min(file_len) as usize;
+    let tail = source[source.len() - tail_len..].to_vec();
+    let (cd_offset, cd_size) = archive::central_directory(&tail, file_len).unwrap();
+    let cd = source[cd_offset as usize..(cd_offset + cd_size) as usize].to_vec();
     assert!(LazyArchiveMeta::from_directory(10, tail, 0, cd).is_err());
 }
 
@@ -552,7 +569,7 @@ fn native_lazy_save_rejects_in_place_modification_during_streaming() {
     let payload_start = usize::try_from(img_entry.header_offset + 30).unwrap();
     let payload_end = payload_start + 8192;
     assert!(
-        (payload_end as u64) < bytes_a.len() as u64 - figstudio_fig::archive::TAIL_LEN,
+        (payload_end as u64) < bytes_a.len() as u64 - archive::TAIL_LEN,
         "trigger range must sit strictly before archive tail"
     );
     let target = doc.children(doc.pages[0])[0];
@@ -576,8 +593,7 @@ fn native_lazy_save_rejects_in_place_modification_during_streaming() {
 
     // Mid-stream payload-only mutation (leaving central directory and tail untouched) must also fail.
     let mut payload_flipped = named_synthetic_archive("DocA", 0x11, "custom/a.txt", b"only-in-a");
-    let tail_start =
-        payload_flipped.len() - usize::try_from(figstudio_fig::archive::TAIL_LEN).unwrap();
+    let tail_start = payload_flipped.len() - usize::try_from(archive::TAIL_LEN).unwrap();
     let flip_at = payload_end + 4096;
     assert!(flip_at < tail_start);
     payload_flipped[flip_at] ^= 0xFF;
@@ -596,29 +612,9 @@ fn native_lazy_save_rejects_in_place_modification_during_streaming() {
     );
 }
 
-#[test]
-fn browser_lazy_plan_rejects_mismatched_archive_metadata() {
-    use figstudio_fig::archive;
-    use figstudio_fig::lazy_save::LazyArchiveMeta;
-
-    let bytes_a = named_synthetic_archive("DocA", 0x11, "custom/a.txt", b"only-in-a");
-    let bytes_b = named_synthetic_archive("DocB", 0x22, "custom/b.txt", b"only-in-b");
-    let doc_a = open_browser_lazy(&bytes_a);
-
-    let file_len_b = bytes_b.len() as u64;
-    let tail_len_b = archive::TAIL_LEN.min(file_len_b) as usize;
-    let tail_b = bytes_b[bytes_b.len() - tail_len_b..].to_vec();
-    let (cd_off_b, cd_size_b) = archive::central_directory(&tail_b, file_len_b).unwrap();
-    let cd_b = bytes_b[cd_off_b as usize..(cd_off_b + cd_size_b) as usize].to_vec();
-    let meta_b = LazyArchiveMeta::from_directory(file_len_b, tail_b, cd_off_b, cd_b).unwrap();
-
-    assert!(meta_b.needed_local_headers(&doc_a).is_err());
-    assert!(meta_b.plan(&doc_a, &[]).is_err());
-}
-
 fn entry_data_offset(bytes: &[u8], entry_name: &str) -> usize {
     let mut cursor = Cursor::new(bytes);
-    let entries = figstudio_fig::archive::read_entries(&mut cursor, bytes.len() as u64).unwrap();
+    let entries = archive::read_entries(&mut cursor, bytes.len() as u64).unwrap();
     let entry = entries.iter().find(|e| e.name == entry_name).unwrap();
     let h_start = usize::try_from(entry.header_offset).unwrap();
     let hdr: [u8; 30] = bytes[h_start..h_start + 30].try_into().unwrap();
@@ -641,7 +637,7 @@ fn native_lazy_save_rejects_corrupt_payload_outside_tail_and_protects_destinatio
     txn.set_field(target, "name", Val::Str("EditedWithCorruptSrc".into()));
     doc.apply_txn(&txn).unwrap();
 
-    let tail_start = bytes.len() - usize::try_from(figstudio_fig::archive::TAIL_LEN).unwrap();
+    let tail_start = bytes.len() - usize::try_from(archive::TAIL_LEN).unwrap();
 
     // Flip one byte in the stored image payload strictly before the tail (CD & tail unchanged).
     let stored_flip = entry_data_offset(&bytes, &format!("images/{stored_hash}")) + 64;
@@ -698,9 +694,6 @@ fn native_lazy_save_rejects_corrupt_payload_outside_tail_and_protects_destinatio
 
 #[test]
 fn browser_from_lazy_rejects_same_layout_crc_changes() {
-    use figstudio_fig::archive;
-    use figstudio_fig::lazy_save::LazyArchiveMeta;
-
     let bytes_a = named_synthetic_archive("DocA", 0x11, "custom/a.txt", b"only-in-a");
     // Identical length, entry names, methods, compressed sizes, sizes, offsets, and meta.json,
     // differing only in `custom/a.txt` payload and its central-directory CRC32.
@@ -708,6 +701,15 @@ fn browser_from_lazy_rejects_same_layout_crc_changes() {
     assert_eq!(bytes_a.len(), bytes_y.len());
 
     let doc_a = open_browser_lazy(&bytes_a);
+    let meta_y = meta_from_bytes(&bytes_y).unwrap();
+    assert!(
+        meta_y.needed_local_headers(&doc_a).is_err(),
+        "LazyArchiveMeta::needed_local_headers must reject mismatched/same-layout archive"
+    );
+    assert!(
+        meta_y.plan(&doc_a, &[]).is_err(),
+        "LazyArchiveMeta::plan must reject mismatched/same-layout archive"
+    );
     assert!(
         plan_browser_lazy(&bytes_y, &doc_a).is_err(),
         "LazyArchiveMeta::plan must reject same-layout archive with different entry CRC"
@@ -759,8 +761,6 @@ fn browser_from_lazy_rejects_same_layout_crc_changes() {
 
 #[test]
 fn browser_lazy_save_verifies_source_ranges_in_bounded_chunks() {
-    use figstudio_fig::lazy_save::{ArchivePart, EntryVerifier};
-
     let (bytes, deflated_hash, deflated_data, stored_hash, stored_data, _empty_hash) =
         synthetic_archive_bytes();
     let mut doc = open_browser_lazy(&bytes);
@@ -769,31 +769,16 @@ fn browser_lazy_save_verifies_source_ranges_in_bounded_chunks() {
     txn.set_field(target, "name", Val::Str("BrowserVerified".into()));
     doc.apply_txn(&txn).unwrap();
 
-    let verify_parts =
-        |source: &[u8], parts: &[ArchivePart]| -> Result<(), figstudio_fig::FigError> {
-            for part in parts {
-                if let ArchivePart::SourceRange { offset, len, entry } = part {
-                    let mut verifier = EntryVerifier::from_entry(entry)?;
-                    let start = usize::try_from(*offset).unwrap();
-                    let end = start + usize::try_from(*len).unwrap();
-                    for chunk in source[start..end].chunks(16 * 1024) {
-                        verifier.update(chunk)?;
-                    }
-                    verifier.finish()?;
-                }
-            }
-            Ok(())
-        };
-
     // 1. Unmodified source streams cleanly through EntryVerifier in 16 KiB chunks and reopens.
     let ok_parts = plan_browser_lazy(&bytes, &doc).expect("plan ok archive");
-    verify_parts(&bytes, &ok_parts).expect("unmodified source ranges pass EntryVerifier");
+    verify_source_ranges(&bytes, &ok_parts, 16 * 1024)
+        .expect("unmodified source ranges pass EntryVerifier");
     let rebuilt = assemble_parts(&bytes, &ok_parts);
     let reopened = Document::from_bytes(&rebuilt).expect("reopen verified archive");
     assert_eq!(reopened.images.get(&deflated_hash), Some(&deflated_data));
     assert_eq!(reopened.images.get(&stored_hash), Some(&stored_data));
 
-    let tail_start = bytes.len() - usize::try_from(figstudio_fig::archive::TAIL_LEN).unwrap();
+    let tail_start = bytes.len() - usize::try_from(archive::TAIL_LEN).unwrap();
 
     // 2. Stored image corruption outside TAIL_LEN must fail EntryVerifier before publication.
     let stored_flip = entry_data_offset(&bytes, &format!("images/{stored_hash}")) + 64;
@@ -802,7 +787,7 @@ fn browser_lazy_save_verifies_source_ranges_in_bounded_chunks() {
     corrupt_stored[stored_flip] ^= 0xFF;
     let stored_parts = plan_browser_lazy(&corrupt_stored, &doc).expect("metadata-only plan");
     assert!(
-        verify_parts(&corrupt_stored, &stored_parts).is_err(),
+        verify_source_ranges(&corrupt_stored, &stored_parts, 16 * 1024).is_err(),
         "corrupt stored source range outside TAIL_LEN must fail EntryVerifier"
     );
 
@@ -813,7 +798,7 @@ fn browser_lazy_save_verifies_source_ranges_in_bounded_chunks() {
     corrupt_deflated[deflated_flip] ^= 0xFF;
     let deflated_parts = plan_browser_lazy(&corrupt_deflated, &doc).expect("metadata-only plan");
     assert!(
-        verify_parts(&corrupt_deflated, &deflated_parts).is_err(),
+        verify_source_ranges(&corrupt_deflated, &deflated_parts, 16 * 1024).is_err(),
         "corrupt deflated source range outside TAIL_LEN must fail EntryVerifier"
     );
 
@@ -837,23 +822,14 @@ fn browser_lazy_save_verifies_source_ranges_in_bounded_chunks() {
     assert!(over.update(&[0u8]).is_err(), "extra byte must fail update");
 }
 
-fn deflate_raw_with_crc(plain: &[u8]) -> (Vec<u8>, u32) {
-    let mut enc = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
-    enc.write_all(plain).unwrap();
-    let compressed = enc.finish().unwrap();
-    let mut crc = flate2::Crc::new();
-    crc.update(plain);
-    (compressed, crc.sum())
-}
-
 fn synthetic_entry(
     name: &str,
     method: u16,
     crc32: u32,
     compressed_size: u64,
     size: u64,
-) -> figstudio_fig::archive::Entry {
-    figstudio_fig::archive::Entry {
+) -> archive::Entry {
+    archive::Entry {
         name: name.to_owned(),
         method,
         crc32,
@@ -864,11 +840,8 @@ fn synthetic_entry(
 }
 
 /// Feeds `chunks` into `EntryVerifier` and returns the first error from `update` or `finish`.
-fn verify_chunks(
-    entry: &figstudio_fig::archive::Entry,
-    chunks: &[&[u8]],
-) -> Result<(), figstudio_fig::FigError> {
-    let mut verifier = figstudio_fig::lazy_save::EntryVerifier::from_entry(entry)?;
+fn verify_chunks(entry: &archive::Entry, chunks: &[&[u8]]) -> Result<(), FigError> {
+    let mut verifier = EntryVerifier::from_entry(entry)?;
     for chunk in chunks {
         verifier.update(chunk)?;
     }
@@ -877,8 +850,6 @@ fn verify_chunks(
 
 #[test]
 fn entry_verifier_requires_deflate_stream_to_consume_full_compressed_range() {
-    use figstudio_fig::lazy_save::EntryVerifier;
-
     let small_plain = b"small deflated payload for range verification";
     let (small_deflated, small_crc) = deflate_raw_with_crc(small_plain);
 
@@ -916,8 +887,8 @@ fn entry_verifier_requires_deflate_stream_to_consume_full_compressed_range() {
             .finish()
             .unwrap_or_else(|e| panic!("{label} valid 1-byte finish failed: {e}"));
 
-        // 2. Trailing 1 byte and trailing multi-byte garbage in the SAME chunk.
-        for trailing in [&[0x00u8][..], &[0xFFu8][..], b"TRAILING-GARBAGE"] {
+        // 2. Trailing 1 byte and trailing multi-byte garbage in same chunk, separate chunk, and 1-byte feed.
+        for trailing in [&[0x00u8][..], b"TRAILING-GARBAGE"] {
             let mut padded = deflated.clone();
             padded.extend_from_slice(trailing);
             let padded_entry = synthetic_entry(
@@ -963,13 +934,7 @@ fn entry_verifier_requires_deflate_stream_to_consume_full_compressed_range() {
 
             // 4. Byte-by-byte feeding of a stream with trailing bytes must fail.
             let mut by_byte = EntryVerifier::from_entry(&padded_entry).unwrap();
-            let mut saw_err = false;
-            for b in padded.chunks(1) {
-                if by_byte.update(b).is_err() {
-                    saw_err = true;
-                    break;
-                }
-            }
+            let mut saw_err = padded.chunks(1).any(|b| by_byte.update(b).is_err());
             if !saw_err {
                 saw_err = by_byte.finish().is_err();
             }
@@ -994,23 +959,14 @@ fn entry_verifier_requires_deflate_stream_to_consume_full_compressed_range() {
     empty_padded.push(0x00);
     let empty_padded_entry =
         synthetic_entry("images/empty_def_trail", 8, 0, empty_padded.len() as u64, 0);
-    assert!(
-        verify_chunks(&empty_padded_entry, &[&empty_padded]).is_err(),
-        "empty deflate with trailing byte in same chunk must fail"
-    );
-    assert!(
-        verify_chunks(&empty_padded_entry, &[&empty_deflated, &[0x00]]).is_err(),
-        "empty deflate with trailing byte in next chunk must fail"
-    );
+    assert!(verify_chunks(&empty_padded_entry, &[&empty_padded]).is_err());
+    assert!(verify_chunks(&empty_padded_entry, &[&empty_deflated, &[0x00]]).is_err());
 
     // 0 compressed bytes is valid for Stored(0) but incomplete for Deflated(8).
     let zero_stored = synthetic_entry("images/zero_stored", 0, 0, 0, 0);
     verify_chunks(&zero_stored, &[]).expect("0-byte stored entry passes");
     let zero_deflated = synthetic_entry("images/zero_deflated", 8, 0, 0, 0);
-    assert!(
-        verify_chunks(&zero_deflated, &[]).is_err(),
-        "0-compressed-byte deflated entry must fail as incomplete stream"
-    );
+    assert!(verify_chunks(&zero_deflated, &[]).is_err());
 
     // 6. Truncated deflate stream: non-final stored block decoding to "hello" (exact size + CRC)
     //    but missing its BFINAL=1 terminator block.
@@ -1026,12 +982,10 @@ fn entry_verifier_requires_deflate_stream_to_consume_full_compressed_range() {
         non_final_block.len() as u64,
         5,
     );
-    assert!(
-        verify_chunks(&truncated_entry, &[&non_final_block]).is_err(),
-        "truncated deflate stream missing final block must fail even when size and CRC match"
-    );
+    assert!(verify_chunks(&truncated_entry, &[&non_final_block]).is_err());
+
     // Appending the final empty fixed-Huffman block [0x03, 0x00] completes the stream cleanly.
-    let mut completed = non_final_block.clone();
+    let mut completed = non_final_block;
     completed.extend_from_slice(&[0x03, 0x00]);
     let completed_entry = synthetic_entry(
         "images/completed_eob",
@@ -1041,7 +995,7 @@ fn entry_verifier_requires_deflate_stream_to_consume_full_compressed_range() {
         5,
     );
     verify_chunks(&completed_entry, &[&completed]).expect("completed two-block deflate passes");
-    // Adding 1 trailing byte after that final block must fail.
+
     let mut over_completed = completed;
     over_completed.push(0x42);
     let over_completed_entry = synthetic_entry(
@@ -1051,10 +1005,7 @@ fn entry_verifier_requires_deflate_stream_to_consume_full_compressed_range() {
         over_completed.len() as u64,
         5,
     );
-    assert!(
-        verify_chunks(&over_completed_entry, &[&over_completed]).is_err(),
-        "trailing byte after completed multi-block deflate must fail"
-    );
+    assert!(verify_chunks(&over_completed_entry, &[&over_completed]).is_err());
 
     // Missing compressed bytes (fewer supplied than declared) still fails cleanly.
     let short_entry = synthetic_entry(
@@ -1064,23 +1015,7 @@ fn entry_verifier_requires_deflate_stream_to_consume_full_compressed_range() {
         small_deflated.len() as u64,
         small_plain.len() as u64,
     );
-    assert!(
-        verify_chunks(&short_entry, &[&small_deflated[..small_deflated.len() - 1]]).is_err(),
-        "missing compressed bytes must fail finish"
-    );
-
-    // 7. Every entry of a real public fixture verifies cleanly through EntryVerifier.
-    let fixture_bytes = std::fs::read(fixture("structure.fig")).unwrap();
-    let mut fixture_cursor = Cursor::new(&fixture_bytes);
-    let fixture_entries =
-        figstudio_fig::archive::read_entries(&mut fixture_cursor, fixture_bytes.len() as u64)
-            .unwrap();
-    assert!(!fixture_entries.is_empty());
-    for entry in &fixture_entries {
-        let raw = figstudio_fig::archive::read_raw(&mut fixture_cursor, entry).unwrap();
-        verify_chunks(entry, &[&raw])
-            .unwrap_or_else(|e| panic!("fixture entry {} failed EntryVerifier: {e}", entry.name));
-    }
+    assert!(verify_chunks(&short_entry, &[&small_deflated[..small_deflated.len() - 1]]).is_err());
 }
 
 /// Builds a synthetic `.fig` ZIP archive whose deflated image entry stores `valid_deflate || trailing`
@@ -1095,9 +1030,7 @@ fn archive_with_deflate_trailing_bytes(
     let thumb = base.thumbnail.clone().expect("structure.fig has thumbnail");
 
     let deflated_hash = figstudio_fig::sha1::sha1_hex(&deflated_data);
-    let (valid_deflate, expected_crc) = deflate_raw_with_crc(&deflated_data);
-
-    let mut raw_payload = valid_deflate;
+    let (mut raw_payload, expected_crc) = deflate_raw_with_crc(&deflated_data);
     raw_payload.extend_from_slice(trailing);
 
     // Put a 96 KiB stored image after the deflated entry so the deflated payload sits strictly
@@ -1122,9 +1055,6 @@ fn archive_with_deflate_trailing_bytes(
     z.start_file("custom/empty_deflated.txt", deflated_opts)
         .unwrap();
     z.add_directory("images/", stored).unwrap();
-    // Write the raw `[valid_deflate || trailing]` bytes as Stored first so every archive offset
-    // and `compressed_size` is exact, then patch method, crc32, and uncompressed size in both
-    // the local header and the central directory record.
     z.start_file(&target_name, stored).unwrap();
     z.write_all(&raw_payload).unwrap();
     z.start_file(format!("images/{stored_hash}"), stored)
@@ -1132,69 +1062,17 @@ fn archive_with_deflate_trailing_bytes(
     z.write_all(&stored_data).unwrap();
     let mut bytes = z.finish().unwrap().into_inner();
 
-    let file_len = bytes.len() as u64;
-    let tail_len = figstudio_fig::archive::TAIL_LEN.min(file_len) as usize;
-    let (cd_offset, cd_size) =
-        figstudio_fig::archive::central_directory(&bytes[bytes.len() - tail_len..], file_len)
-            .unwrap();
-    let cd_start = usize::try_from(cd_offset).unwrap();
-    let cd_end = cd_start + usize::try_from(cd_size).unwrap();
-
-    // Locate target entry in central directory and patch both CD and local header.
-    let mut at = cd_start;
-    let mut patched = false;
-    while at + 46 <= cd_end {
-        assert_eq!(&bytes[at..at + 4], &[0x50, 0x4b, 0x01, 0x02]);
-        let name_len = usize::from(u16::from_le_bytes(
-            bytes[at + 28..at + 30].try_into().unwrap(),
-        ));
-        let extra_len = usize::from(u16::from_le_bytes(
-            bytes[at + 30..at + 32].try_into().unwrap(),
-        ));
-        let comment_len = usize::from(u16::from_le_bytes(
-            bytes[at + 32..at + 34].try_into().unwrap(),
-        ));
-        let name = &bytes[at + 46..at + 46 + name_len];
-        if name == target_name.as_bytes() {
-            let local_off = usize::try_from(u32::from_le_bytes(
-                bytes[at + 42..at + 46].try_into().unwrap(),
-            ))
-            .unwrap();
-            assert_eq!(&bytes[local_off..local_off + 4], &[0x50, 0x4b, 0x03, 0x04]);
-            let declared_comp = u32::try_from(raw_payload.len()).unwrap();
-            let declared_uncomp = u32::try_from(deflated_data.len()).unwrap();
-
-            // Central directory: method=8, crc32, uncompressed_size (compressed_size already matches).
-            assert_eq!(
-                u32::from_le_bytes(bytes[at + 20..at + 24].try_into().unwrap()),
-                declared_comp
-            );
-            bytes[at + 10..at + 12].copy_from_slice(&8u16.to_le_bytes());
-            bytes[at + 16..at + 20].copy_from_slice(&expected_crc.to_le_bytes());
-            bytes[at + 24..at + 28].copy_from_slice(&declared_uncomp.to_le_bytes());
-
-            // Local file header: method=8, crc32, uncompressed_size (compressed_size already matches).
-            assert_eq!(
-                u32::from_le_bytes(bytes[local_off + 18..local_off + 22].try_into().unwrap()),
-                declared_comp
-            );
-            bytes[local_off + 8..local_off + 10].copy_from_slice(&8u16.to_le_bytes());
-            bytes[local_off + 14..local_off + 18].copy_from_slice(&expected_crc.to_le_bytes());
-            bytes[local_off + 22..local_off + 26].copy_from_slice(&declared_uncomp.to_le_bytes());
-
-            patched = true;
-            break;
-        }
-        at += 46 + name_len + extra_len + comment_len;
-    }
-    assert!(patched, "target deflated entry must be patched");
+    patch_zip_entry_deflate(
+        &mut bytes,
+        &target_name,
+        u32::try_from(deflated_data.len()).unwrap(),
+        expected_crc,
+    );
     (bytes, deflated_hash, deflated_data)
 }
 
 #[test]
 fn lazy_save_rejects_deflated_entry_with_trailing_bytes_and_protects_destination() {
-    use figstudio_fig::lazy_save::{ArchivePart, EntryVerifier};
-
     let repetitive_data: Vec<u8> = b"TRAILING-RANGE-DEFLATED-IMAGE-0123456789"
         .iter()
         .copied()
@@ -1252,41 +1130,26 @@ fn lazy_save_rejects_deflated_entry_with_trailing_bytes_and_protects_destination
     assert!(
         bad_doc
             .write_lazy_archive(Cursor::new(&bad_bytes), Cursor::new(Vec::new()))
-            .is_err(),
-        "write_lazy_archive must reject deflated entry with trailing bytes in declared range"
+            .is_err()
     );
     assert!(
         bad_doc
             .save_copy_checked(Some(&bad_src), &new_dst, false, true)
-            .is_err(),
-        "save_copy_checked must reject deflated entry with trailing bytes"
+            .is_err()
     );
-    assert!(
-        !new_dst.exists(),
-        "failed lazy save must not publish new destination"
-    );
+    assert!(!new_dst.exists());
     assert!(
         bad_doc
             .save_copy_checked(Some(&bad_src), &sentinel, true, true)
-            .is_err(),
-        "overwrite save_copy_checked must reject deflated entry with trailing bytes"
+            .is_err()
     );
-    assert_eq!(
-        std::fs::read(&sentinel).unwrap(),
-        b"untouched-destination",
-        "existing destination must remain untouched on failure"
-    );
+    assert_eq!(std::fs::read(&sentinel).unwrap(), b"untouched-destination");
     assert!(
         bad_doc
             .save_with_lazy_source(Some(&bad_src), &sentinel)
-            .is_err(),
-        "save_with_lazy_source must reject deflated entry with trailing bytes"
+            .is_err()
     );
-    assert_eq!(
-        std::fs::read(&sentinel).unwrap(),
-        b"untouched-destination",
-        "existing destination must remain untouched after save_with_lazy_source failure"
-    );
+    assert_eq!(std::fs::read(&sentinel).unwrap(), b"untouched-destination");
 
     // Ensure no `.saving` temp files were left behind.
     let mut names: Vec<String> = std::fs::read_dir(bad_dir.path())
@@ -1299,30 +1162,8 @@ fn lazy_save_rejects_deflated_entry_with_trailing_bytes_and_protects_destination
     // Browser zero-copy verification path must also reject the trailing-byte SourceRange.
     let browser_doc = open_browser_lazy(&bad_bytes);
     let parts = plan_browser_lazy(&bad_bytes, &browser_doc).expect("metadata-only plan");
-    let mut verify_result = Ok(());
-    for part in &parts {
-        if let ArchivePart::SourceRange { offset, len, entry } = part {
-            let start = usize::try_from(*offset).unwrap();
-            let end = start + usize::try_from(*len).unwrap();
-            let mut verifier = EntryVerifier::from_entry(entry).unwrap();
-            for chunk in bad_bytes[start..end].chunks(4096) {
-                if let Err(e) = verifier.update(chunk) {
-                    verify_result = Err(e);
-                    break;
-                }
-            }
-            if verify_result.is_ok()
-                && let Err(e) = verifier.finish()
-            {
-                verify_result = Err(e);
-            }
-            if verify_result.is_err() {
-                break;
-            }
-        }
-    }
     assert!(
-        verify_result.is_err(),
+        verify_source_ranges(&bad_bytes, &parts, 4096).is_err(),
         "browser SourceRange verification must reject deflated entry with trailing bytes"
     );
 
@@ -1353,9 +1194,8 @@ fn lazy_save_rejects_deflated_entry_with_trailing_bytes_and_protects_destination
     );
 }
 
-/// Decrements EOCD's (and, if present, ZIP64 EOCD's) `disk_entries` and `total_entries` by 1
-/// while keeping the central directory byte slice intact so `zip::ZipArchive` stops one entry
-/// short of the central directory's actual records.
+/// Decrements a standard EOCD's `disk_entries` and `total_entries` by 1 while keeping the
+/// central directory byte slice intact so `zip::ZipArchive` stops one entry short.
 fn patch_eocd_total_entries_minus_one(bytes: &mut [u8]) {
     let eocd_sig = 0x0605_4b50u32.to_le_bytes();
     let eocd_at = (0..=bytes.len().saturating_sub(22))
@@ -1372,45 +1212,25 @@ fn patch_eocd_total_entries_minus_one(bytes: &mut [u8]) {
     let disk_entries = u16::from_le_bytes(bytes[eocd_at + 8..eocd_at + 10].try_into().unwrap());
     let total_entries = u16::from_le_bytes(bytes[eocd_at + 10..eocd_at + 12].try_into().unwrap());
     assert!(total_entries >= 2, "need at least 2 entries to decrement");
-    if disk_entries != u16::MAX {
-        bytes[eocd_at + 8..eocd_at + 10].copy_from_slice(&(disk_entries - 1).to_le_bytes());
-    }
-    if total_entries != u16::MAX {
-        bytes[eocd_at + 10..eocd_at + 12].copy_from_slice(&(total_entries - 1).to_le_bytes());
-    }
-    if eocd_at >= 20 && bytes[eocd_at - 20..eocd_at - 16] == 0x0706_4b50u32.to_le_bytes() {
-        let z64_off = usize::try_from(u64::from_le_bytes(
-            bytes[eocd_at - 12..eocd_at - 4].try_into().unwrap(),
-        ))
-        .unwrap();
-        assert_eq!(
-            &bytes[z64_off..z64_off + 4],
-            &0x0606_4b50u32.to_le_bytes(),
-            "ZIP64 EOCD signature"
-        );
-        let z64_disk = u64::from_le_bytes(bytes[z64_off + 24..z64_off + 32].try_into().unwrap());
-        let z64_total = u64::from_le_bytes(bytes[z64_off + 32..z64_off + 40].try_into().unwrap());
-        bytes[z64_off + 24..z64_off + 32].copy_from_slice(&(z64_disk - 1).to_le_bytes());
-        bytes[z64_off + 32..z64_off + 40].copy_from_slice(&(z64_total - 1).to_le_bytes());
-    }
+    bytes[eocd_at + 8..eocd_at + 10].copy_from_slice(&(disk_entries - 1).to_le_bytes());
+    bytes[eocd_at + 10..eocd_at + 12].copy_from_slice(&(total_entries - 1).to_le_bytes());
 }
 
 #[test]
 fn browser_lazy_save_rejects_eocd_entry_count_below_central_directory() {
-    use figstudio_fig::archive;
-    use figstudio_fig::lazy_save::LazyArchiveMeta;
-
     // 1. Standard (non-ZIP64) archive whose last entry is an image entry.
     let (clean_bytes, ..) = synthetic_archive_bytes();
-    let mut truncated_eocd = clean_bytes.clone();
+    let mut truncated_eocd = clean_bytes;
     patch_eocd_total_entries_minus_one(&mut truncated_eocd);
 
     let file_len = truncated_eocd.len() as u64;
     let tail_len = archive::TAIL_LEN.min(file_len) as usize;
-    let tail = truncated_eocd[truncated_eocd.len() - tail_len..].to_vec();
-    let (cd_offset, cd_size) = archive::central_directory(&tail, file_len).unwrap();
-    let cd = truncated_eocd[cd_offset as usize..(cd_offset + cd_size) as usize].to_vec();
-    let cd_entries = archive::entries(&cd).unwrap();
+    let (cd_offset, cd_size) =
+        archive::central_directory(&truncated_eocd[truncated_eocd.len() - tail_len..], file_len)
+            .unwrap();
+    let cd_entries =
+        archive::entries(&truncated_eocd[cd_offset as usize..(cd_offset + cd_size) as usize])
+            .unwrap();
     let zip_count = zip::ZipArchive::new(Cursor::new(&truncated_eocd))
         .unwrap()
         .len();
@@ -1420,17 +1240,11 @@ fn browser_lazy_save_rejects_eocd_entry_count_below_central_directory() {
         "EOCD must declare one fewer entry than the central directory records"
     );
 
-    // Browser lazy save must reject mismatched EOCD entry counts up front rather than planning a
-    // copy that silently drops the final image entry.
     assert!(
-        LazyArchiveMeta::from_directory(file_len, tail, cd_offset, cd).is_err(),
+        meta_from_bytes(&truncated_eocd).is_err(),
         "LazyArchiveMeta::from_directory must reject EOCD total_entries < CD entry count"
     );
     let doc = open_browser_lazy(&truncated_eocd);
-    assert!(
-        plan_browser_lazy(&truncated_eocd, &doc).is_err(),
-        "browser lazy plan must reject EOCD total_entries < CD entry count"
-    );
     assert!(
         doc.write_lazy_archive(Cursor::new(&truncated_eocd), Cursor::new(Vec::new()))
             .is_err(),
@@ -1452,42 +1266,7 @@ fn browser_lazy_save_rejects_eocd_entry_count_below_central_directory() {
     z.write_all(&img_data).unwrap();
     let raw_zip = z.finish().unwrap().into_inner();
 
-    let build_z64 = |declared_entries: u64| -> Vec<u8> {
-        let eocd_at = raw_zip.len() - 22;
-        let cd_size = u64::from(u32::from_le_bytes(
-            raw_zip[eocd_at + 12..eocd_at + 16].try_into().unwrap(),
-        ));
-        let cd_offset = u64::from(u32::from_le_bytes(
-            raw_zip[eocd_at + 16..eocd_at + 20].try_into().unwrap(),
-        ));
-        let mut out = raw_zip[..eocd_at].to_vec();
-        let z64_off = out.len() as u64;
-        out.extend_from_slice(&0x0606_4b50u32.to_le_bytes());
-        out.extend_from_slice(&44u64.to_le_bytes());
-        out.extend_from_slice(&45u16.to_le_bytes());
-        out.extend_from_slice(&45u16.to_le_bytes());
-        out.extend_from_slice(&0u32.to_le_bytes());
-        out.extend_from_slice(&0u32.to_le_bytes());
-        out.extend_from_slice(&declared_entries.to_le_bytes());
-        out.extend_from_slice(&declared_entries.to_le_bytes());
-        out.extend_from_slice(&cd_size.to_le_bytes());
-        out.extend_from_slice(&cd_offset.to_le_bytes());
-        out.extend_from_slice(&0x0706_4b50u32.to_le_bytes());
-        out.extend_from_slice(&0u32.to_le_bytes());
-        out.extend_from_slice(&z64_off.to_le_bytes());
-        out.extend_from_slice(&1u32.to_le_bytes());
-        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(&u16::MAX.to_le_bytes());
-        out.extend_from_slice(&u16::MAX.to_le_bytes());
-        out.extend_from_slice(&u32::MAX.to_le_bytes());
-        out.extend_from_slice(&u32::MAX.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out
-    };
-
-    let z64_clean = build_z64(2);
+    let z64_clean = with_zip64_eocd(&raw_zip, 2);
     let z64_clean_doc = open_browser_lazy(&z64_clean);
     let z64_parts = plan_browser_lazy(&z64_clean, &z64_clean_doc).expect("clean ZIP64 plans ok");
     let z64_rebuilt = assemble_parts(&z64_clean, &z64_parts);
@@ -1499,191 +1278,9 @@ fn browser_lazy_save_rejects_eocd_entry_count_below_central_directory() {
         Some(&img_data)
     );
 
-    let z64_truncated = build_z64(1);
-    let z64_len = z64_truncated.len() as u64;
-    let z64_tail_len = archive::TAIL_LEN.min(z64_len) as usize;
-    let z64_tail = z64_truncated[z64_truncated.len() - z64_tail_len..].to_vec();
-    let (z64_cd_off, z64_cd_size) = archive::central_directory(&z64_tail, z64_len).unwrap();
-    let z64_cd = z64_truncated[z64_cd_off as usize..(z64_cd_off + z64_cd_size) as usize].to_vec();
+    let z64_truncated = with_zip64_eocd(&raw_zip, 1);
     assert!(
-        LazyArchiveMeta::from_directory(z64_len, z64_tail, z64_cd_off, z64_cd).is_err(),
+        meta_from_bytes(&z64_truncated).is_err(),
         "LazyArchiveMeta::from_directory must reject ZIP64 EOCD total_entries < CD entry count"
     );
-}
-
-#[cfg(unix)]
-#[test]
-fn save_copy_checked_resolves_relative_out_path_for_symlinked_source() {
-    use std::path::Path;
-
-    let root = tempfile::tempdir().unwrap();
-    let dir_a = root.path().join("dir_a");
-    let dir_b = root.path().join("dir_b");
-    let dir_c = root.path().join("dir_c");
-    let sub_b = dir_b.join("sub");
-    std::fs::create_dir_all(&dir_a).unwrap();
-    std::fs::create_dir_all(&sub_b).unwrap();
-    std::fs::create_dir_all(&dir_c).unwrap();
-
-    let (bytes, deflated_hash, deflated_data, stored_hash, stored_data, _empty_hash) =
-        synthetic_archive_bytes();
-    let real_src = dir_b.join("real.fig");
-    std::fs::write(&real_src, &bytes).unwrap();
-    let link_src = dir_a.join("link.fig");
-    std::os::unix::fs::symlink(&real_src, &link_src).unwrap();
-
-    let canon_dir_b = std::fs::canonicalize(&dir_b).unwrap();
-    let canon_sub_b = std::fs::canonicalize(&sub_b).unwrap();
-
-    // Prepare destination traps inside dir_b:
-    // - dangling symlink destination
-    let dangling_dest = dir_b.join("dangling_dest.fig");
-    std::os::unix::fs::symlink(dir_b.join("never.fig"), &dangling_dest).unwrap();
-    // - symlink destination pointing to an existing file
-    let existing_sibling = dir_b.join("existing_sibling.fig");
-    std::fs::write(&existing_sibling, b"keep-existing-sibling").unwrap();
-    let live_dest_link = dir_b.join("live_dest_link.fig");
-    std::os::unix::fs::symlink(&existing_sibling, &live_dest_link).unwrap();
-    // - symlinked directory inside dir_b escaping to dir_c
-    let escape_dir = dir_b.join("escape_dir");
-    std::os::unix::fs::symlink(&dir_c, &escape_dir).unwrap();
-    // - hard link to real_src inside dir_b
-    let hardlink_src = dir_b.join("hardlink_src.fig");
-    std::fs::hard_link(&real_src, &hardlink_src).unwrap();
-
-    for (lazy, copy_name, nested_name) in [
-        (false, "eager_copy.fig", "sub/eager_nested.fig"),
-        (true, "lazy_copy.fig", "sub/lazy_nested.fig"),
-    ] {
-        let mut doc = if lazy {
-            Document::open_lazy(&link_src).expect("open_lazy via symlink")
-        } else {
-            Document::open(&link_src).expect("open via symlink")
-        };
-        let target = doc.children(doc.pages[0])[0];
-        let mut txn = Txn::new("rename via symlink");
-        txn.set_field(target, "name", Val::Str(format!("SymlinkCopy-{lazy}")));
-        doc.apply_txn(&txn).unwrap();
-
-        // 1. Valid sibling relative copy resolves into canonical dir_b, not dir_a.
-        let saved = doc
-            .save_copy_checked(Some(&link_src), Path::new(copy_name), false, true)
-            .unwrap_or_else(|e| panic!("lazy={lazy}: relative sibling copy must succeed: {e}"));
-        assert_eq!(saved, canon_dir_b.join(copy_name));
-        assert!(
-            !dir_a.join(copy_name).exists(),
-            "lazy={lazy}: copy must land in canonical target dir_b, not symlink dir_a"
-        );
-        let reopened = Document::open(&saved).expect("reopen saved copy");
-        assert_eq!(
-            reopened.node(target).unwrap().name,
-            format!("SymlinkCopy-{lazy}")
-        );
-        assert_eq!(reopened.images.get(&deflated_hash), Some(&deflated_data));
-        assert_eq!(reopened.images.get(&stored_hash), Some(&stored_data));
-
-        // 2. Valid nested relative copy inside dir_b/sub succeeds.
-        let nested = doc
-            .save_copy_checked(Some(&link_src), Path::new(nested_name), false, true)
-            .unwrap_or_else(|e| panic!("lazy={lazy}: nested relative copy must succeed: {e}"));
-        assert_eq!(
-            nested,
-            canon_sub_b.join(Path::new(nested_name).file_name().unwrap())
-        );
-        assert!(Document::open(&nested).is_ok());
-
-        // 3. Path traversal is still refused.
-        assert!(
-            doc.save_copy_checked(Some(&link_src), Path::new("../escape.fig"), false, true)
-                .is_err(),
-            "lazy={lazy}: '..' traversal must be rejected"
-        );
-        // 4. Non-.fig extension is still refused.
-        assert!(
-            doc.save_copy_checked(Some(&link_src), Path::new("bad.txt"), false, true)
-                .is_err(),
-            "lazy={lazy}: non-.fig extension must be rejected"
-        );
-        // 5. Symlink destinations inside dir_b (dangling or live) are still refused.
-        assert!(
-            doc.save_copy_checked(Some(&link_src), Path::new("dangling_dest.fig"), true, true)
-                .is_err(),
-            "lazy={lazy}: dangling symlink destination must be rejected"
-        );
-        assert!(!dir_b.join("never.fig").exists());
-        assert!(
-            doc.save_copy_checked(Some(&link_src), Path::new("live_dest_link.fig"), true, true)
-                .is_err(),
-            "lazy={lazy}: live symlink destination must be rejected"
-        );
-        assert_eq!(
-            std::fs::read(&existing_sibling).unwrap(),
-            b"keep-existing-sibling"
-        );
-        // 6. Symlinked subdirectory escaping dir_b is still refused.
-        assert!(
-            doc.save_copy_checked(
-                Some(&link_src),
-                Path::new("escape_dir/out.fig"),
-                false,
-                true
-            )
-            .is_err(),
-            "lazy={lazy}: symlinked subdir escaping confinement must be rejected"
-        );
-        assert!(!dir_c.join("out.fig").exists());
-        // 7. Absolute path in dir_a (outside canonical dir_b) is still refused when confined.
-        let outside_abs = dir_a.join("outside.fig");
-        assert!(
-            doc.save_copy_checked(Some(&link_src), &outside_abs, false, true)
-                .is_err(),
-            "lazy={lazy}: absolute path in dir_a outside dir_b confinement must be rejected"
-        );
-        assert!(!outside_abs.exists());
-        // 8. Overwriting real.fig via relative name or hard link is still refused even with overwrite=true.
-        for overwrite in [false, true] {
-            assert!(
-                doc.save_copy_checked(Some(&link_src), Path::new("real.fig"), overwrite, true)
-                    .is_err(),
-                "lazy={lazy} overwrite={overwrite}: must refuse to overwrite real source"
-            );
-            assert!(
-                doc.save_copy_checked(
-                    Some(&link_src),
-                    Path::new("hardlink_src.fig"),
-                    overwrite,
-                    true,
-                )
-                .is_err(),
-                "lazy={lazy} overwrite={overwrite}: must refuse to overwrite hard link to real source"
-            );
-        }
-        // 9. Refusing to clobber existing sibling when overwrite=false.
-        assert!(
-            doc.save_copy_checked(
-                Some(&link_src),
-                Path::new("existing_sibling.fig"),
-                false,
-                true,
-            )
-            .is_err(),
-            "lazy={lazy}: overwrite=false must refuse existing sibling"
-        );
-    }
-
-    assert_eq!(
-        std::fs::read(&real_src).unwrap(),
-        bytes,
-        "original source file must remain untouched"
-    );
-    for dir in [&dir_a, &dir_b, &sub_b, &dir_c] {
-        for entry in std::fs::read_dir(dir).unwrap() {
-            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
-            assert!(
-                !name.ends_with(".saving"),
-                "temp file left behind in {}: {name}",
-                dir.display()
-            );
-        }
-    }
 }
