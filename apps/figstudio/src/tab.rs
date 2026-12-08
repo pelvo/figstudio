@@ -183,6 +183,7 @@ const SCROLL_SETTLE: f64 = 0.15;
 fn doc_has_valid_page(doc: &Document, page: Guid) -> bool {
     doc.pages.contains(&page)
         || doc.internal_pages.contains(&page)
+        || doc.node(page).is_some_and(|n| n.kind == "CANVAS")
         || (doc.pages.is_empty() && doc.internal_pages.is_empty() && doc.root == Some(page))
 }
 

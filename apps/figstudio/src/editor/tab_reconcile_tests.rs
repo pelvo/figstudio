@@ -634,6 +634,7 @@ fn reparenting_nodes_to_another_page_clears_selection_hover_and_fit_node() {
     apply(
         &mut tab,
         &[EditOp::Reparent {
+            keep_position: false,
             target: rect,
             new_parent: page_2,
             index: None,
@@ -658,6 +659,7 @@ fn reparenting_nodes_to_another_page_clears_selection_hover_and_fit_node() {
     apply(
         &mut tab,
         &[EditOp::Reparent {
+            keep_position: false,
             target: sibling,
             new_parent: page_2,
             index: None,
@@ -676,6 +678,7 @@ fn reparenting_nodes_to_another_page_clears_selection_hover_and_fit_node() {
     apply(
         &mut tab,
         &[EditOp::Reparent {
+            keep_position: false,
             target: child,
             new_parent: container,
             index: None,

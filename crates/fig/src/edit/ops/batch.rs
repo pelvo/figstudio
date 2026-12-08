@@ -4,7 +4,7 @@ use std::cmp::Reverse;
 use std::collections::HashSet;
 
 use crate::clipboard::{decode_clipboard_html, paste_kiwi_into};
-use crate::edit::autolayout::try_append_auto_layout_patches;
+use crate::edit::autolayout::try_append_auto_layout_patches_for_touched;
 use crate::edit::geometry::{
     SHAPE_GEOMETRY_INPUTS, TEXT_LAYOUT_INPUTS, patch_touches_any, sync_derived_caches_in_txn,
 };
@@ -580,7 +580,7 @@ pub fn describe_edit_ops_markdown() -> &'static str {
         "- `set_text`: `{ target, characters }`\n",
         "- `splice_text`: `{ target, utf16_start, utf16_delete_len, insert }`\n",
         "- `style_text_range`: `{ target, utf16_start, utf16_end, style: { font_family?, font_style?, font_size?, fill_hex?, text_decoration?, text_case?, letter_spacing_px?, line_height_px? } }`\n",
-        "- `set_typography`: `{ target, font_family?, font_style?, font_size?, align_horizontal?, auto_resize?, line_height?: \"auto\" | { px } | { percent }, letter_spacing?: { px } | { percent }, paragraph_spacing?, paragraph_indent?, align_vertical?: TOP|CENTER|BOTTOM, decoration?: NONE|UNDERLINE|STRIKETHROUGH, case?: ORIGINAL|UPPER|LOWER|TITLE|SMALL_CAPS|SMALL_CAPS_FORCED, truncate?, max_lines? }` (whole-text settings clear the same setting on character runs)\n",
+        "- `set_typography`: `{ target, font_family?, font_style?, font_size?, align_horizontal?, auto_resize?, line_height?: \"auto\" | { px } | { percent }, letter_spacing?: { px } | { percent }, paragraph_spacing?, paragraph_indent?, align_vertical?: TOP|CENTER|BOTTOM, decoration?: NONE|UNDERLINE|STRIKETHROUGH, case?: ORIGINAL|UPPER|LOWER|TITLE|SMALL_CAPS|SMALL_CAPS_FORCED, truncate?, max_lines? }` (text edits require a `TEXT` target; whole-text settings clear the same setting on character runs; outline-changing edits on a `TEXT` operand inside a visible `BOOLEAN_OPERATION` are rejected without replacement `fillGeometry`)\n",
         "  - Text edits require a `TEXT` target. Outline-changing edits on a `TEXT` operand inside a visible `BOOLEAN_OPERATION` require replacement `fillGeometry`.\n",
         "- `set_instance_override`: `{ instance, override_path: [\"1:2\", ...], characters?, visible?, fill_hex?, opacity?, fields?: { field: value } }` (`fields` in the `patch_raw` value form, schema-checked; structural fields refused)\n",
         "- `add_component_prop`: `{ component, name, kind: bool|text|instance_swap, default: { kind, value } }` (id in `created_ids`) / `edit_component_prop`: `{ component, prop, name?, default? }` / `remove_component_prop`: `{ component, prop }`\n",

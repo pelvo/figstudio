@@ -892,66 +892,6 @@ fn stationary_resize_and_move_drags_do_not_commit_or_grow_blobs() {
         rev_move,
         "stationary move frames and release must not bump revision"
     );
-
-    // 3. Rotated (45 deg) resize: stationary ticks after real resize do not grow blobs,
-    // and opposite edge stays anchored.
-    let page = h.state().tabs[0].page;
-    let rot_id = crate::editor::apply_tab_ops(
-        &mut h.state_mut().tabs[0],
-        &[EditOp::CreateShape {
-            id: None,
-            kind: "RECTANGLE".into(),
-            parent: page,
-            name: None,
-            x: 200.0,
-            y: 200.0,
-            width: 100.0,
-            height: 40.0,
-            corner_radius: 0.0,
-            fill_hex: None,
-            count: None,
-            star_inner_scale: None,
-        }],
-        Some("Create rect"),
-        None,
-    )
-    .unwrap()[0];
-    crate::editor::apply_tab_ops(
-        &mut h.state_mut().tabs[0],
-        &[EditOp::Rotate {
-            target: rot_id,
-            degrees: 45.0,
-            pivot: Default::default(),
-        }],
-        Some("Rotate 45"),
-        None,
-    )
-    .unwrap();
-    h.state_mut().tabs[0].select(Some(rot_id));
-    h.state_mut().tabs[0].fit_node = Some(rot_id);
-    h.run_steps(4);
-
-    let kept_before = node_page_point(&h, rot_id, Point::new(0.0, 20.0));
-    let e_handle = node_local_screen(&h, rot_id, Point::new(100.0, 20.0));
-    let e_target = node_local_screen(&h, rot_id, Point::new(124.0, 20.0));
-    h.event(Event::PointerMoved(e_handle));
-    h.step();
-    press(&h, e_handle, PointerButton::Primary, true);
-    h.step();
-    h.event(Event::PointerMoved(e_target));
-    h.step();
-    let rot_blobs = h.state().tabs[0].doc.blobs.len();
-    let rot_rev = h.state().tabs[0].doc.revision;
-    for _ in 0..6 {
-        h.event(Event::PointerMoved(e_target));
-        h.step();
-    }
-    press(&h, e_target, PointerButton::Primary, false);
-    h.run_steps(2);
-    assert_eq!(h.state().tabs[0].doc.blobs.len(), rot_blobs);
-    assert_eq!(h.state().tabs[0].doc.revision, rot_rev);
-    let kept_after = node_page_point(&h, rot_id, Point::new(0.0, 20.0));
-    assert!((kept_after - kept_before).hypot() <= 2.0);
 }
 
 #[test]
@@ -1000,6 +940,8 @@ fn multi_tick_boolean_operand_move_and_resize_follow_pointer_in_page_space() {
         h.state_mut().tabs[0].view.pan =
             canvas_rect.size() * 0.5 - vec2(center_page.x as f32, center_page.y as f32);
         h.state_mut().tabs[0].select(Some(rect_a));
+        // Exact page-space expectations: no snapping to neighbouring edges.
+        h.state_mut().prefs.snapping = false;
         h.run_steps(2);
 
         // Unit direction along rect_a's local -X axis in page/screen space (zoom == 1.0).

@@ -900,6 +900,7 @@ fn direct_and_auto_layout_text_resize_drop_stored_glyph_layout() {
         &mut history,
         &[
             EditOp::Reparent {
+                keep_position: false,
                 target: text,
                 new_parent: frame,
                 index: None,
@@ -1211,6 +1212,7 @@ fn set_typography_resizes_auto_sized_text_in_hug_stack_and_keeps_none_fixed() {
         pos_of(&doc, sib).0,
     );
     let typo = |font_size: Option<f64>, auto_resize: Option<&str>| EditOp::SetTypography {
+        extra: Default::default(),
         target: txt,
         font_family: None,
         font_style: None,

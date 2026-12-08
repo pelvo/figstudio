@@ -148,6 +148,8 @@ struct Stack {
     add_defaults: bool,
     mode: Option<String>,
     spacing: Option<f64>,
+    /// A grid's row gap (`spacing` is its column gap).
+    counter_spacing: Option<f64>,
     padding: Option<[Option<f64>; 4]>,
     primary_sizing: Option<&'static str>,
     counter_sizing: Option<&'static str>,
@@ -194,7 +196,7 @@ fn set_stack(tab: &mut Tab, ids: &[Guid], label: &str, key: Option<&str>, s: Sta
                 spacing: s.spacing.or_else(|| {
                     (s.add_defaults && d.num("stackSpacing").is_none()).then_some(10.0)
                 }),
-                counter_spacing: None,
+                counter_spacing: s.counter_spacing,
                 padding: s
                     .padding
                     .map(|p| [0, 1, 2, 3].map(|i| p[i].unwrap_or(pad[i])))
@@ -281,14 +283,23 @@ fn auto_layout(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
                 );
             }
         });
-        let gap = nums(tab, ids, |d| d.num("stackSpacing").map_or(0.0, f64::from));
+        let grid = mode.as_deref() == Some("GRID");
+        let gap = nums(tab, ids, |d| {
+            let field = if grid {
+                "gridColumnGap"
+            } else {
+                "stackSpacing"
+            };
+            d.num(field).map_or(0.0, f64::from)
+        });
         ui.horizontal(|ui| {
             let icon = if mode.as_deref() == Some("VERTICAL") {
                 "↕"
             } else {
                 "↔"
             };
-            if let Some(v) = num_field(ui, icon, "Gap", gap, 1.0, 44.0) {
+            let name = if grid { "Column gap" } else { "Gap" };
+            if let Some(v) = num_field(ui, icon, name, gap, 1.0, 44.0) {
                 set_stack(
                     tab,
                     ids,
@@ -299,6 +310,21 @@ fn auto_layout(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
                         ..Stack::default()
                     },
                 );
+            }
+            if grid {
+                let rows = nums(tab, ids, |d| d.num("gridRowGap").map_or(0.0, f64::from));
+                if let Some(v) = num_field(ui, "↕", "Row gap", rows, 1.0, 44.0) {
+                    set_stack(
+                        tab,
+                        ids,
+                        "Auto layout row gap",
+                        Some("design:row-gap"),
+                        Stack {
+                            counter_spacing: Some(v.max(0.0)),
+                            ..Stack::default()
+                        },
+                    );
+                }
             }
         });
         let pads: Vec<[f64; 4]> = ids

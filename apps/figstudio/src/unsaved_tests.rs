@@ -226,7 +226,80 @@ fn unsaved_modal_stays_above_foreground_overlays_and_buttons_are_clickable() {
         PeekSidebar,
     }
 
-    // 2. A previously focused Design text field must not accept typing on the first frame
+    for overlay in [
+        Overlay::CommandBar,
+        Overlay::SpacePopover,
+        Overlay::PeekSidebar,
+    ] {
+        let mut h = match overlay {
+            Overlay::CommandBar => edited(),
+            Overlay::SpacePopover | Overlay::PeekSidebar => compact_edited(),
+        };
+        let ctx = h.ctx.clone();
+        prime_unsaved_modal(&mut h, &ctx);
+
+        match overlay {
+            Overlay::CommandBar => {
+                h.state_mut().apply(Action::CommandBar, &ctx);
+                h.run_steps(3);
+                assert!(h.state().command.is_open());
+                h.state_mut().apply(Action::Quit, &ctx);
+                h.run_steps(3);
+                assert_eq!(h.state().unsaved, Some(Pending::Quit));
+
+                let quit_btn = h.get_by_label("Quit without saving").rect().center();
+                let bar_rect = h
+                    .ctx
+                    .memory(|m| m.area_rect(egui::Id::new("command-bar")))
+                    .expect("command bar is laid out");
+                assert!(
+                    bar_rect.contains(quit_btn),
+                    "test setup must overlap command bar ({bar_rect:?}) and Quit button ({quit_btn:?})"
+                );
+                click_point(&mut h, quit_btn);
+                assert!(
+                    h.state().quit_confirmed,
+                    "unsaved-edits Quit button must be clickable above an open Command Bar"
+                );
+                assert_eq!(h.state().unsaved, None);
+            }
+            Overlay::SpacePopover => {
+                h.state_mut().apply(Action::SpaceColour, &ctx);
+                h.run_steps(3);
+                assert!(h.state().space_editing.is_some());
+                h.state_mut().apply(Action::Quit, &ctx);
+                h.run_steps(3);
+                assert_eq!(h.state().unsaved, Some(Pending::Quit));
+
+                let quit_btn = h.get_by_label("Quit without saving").rect().center();
+                click_point(&mut h, quit_btn);
+                assert!(
+                    h.state().quit_confirmed,
+                    "unsaved-edits Quit button must be clickable above an open Space Popover"
+                );
+                assert_eq!(h.state().unsaved, None);
+            }
+            Overlay::PeekSidebar => {
+                h.state_mut().apply(Action::Quit, &ctx);
+                h.run_steps(2);
+                // Move pointer to left edge to trigger peek_sidebar while unsaved-edits is open.
+                h.event(egui::Event::PointerMoved(egui::pos2(2.0, 180.0)));
+                h.step();
+                let cancel_pt = h.get_by_label("Cancel").rect().center();
+                click_point(&mut h, cancel_pt);
+                assert_eq!(
+                    h.state().unsaved,
+                    None,
+                    "peek_sidebar must not intercept Cancel clicks on unsaved-edits"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn unsaved_modal_blocks_background_text_edit_and_welcome_keys() {
+    // 1. A previously focused Design text field must not accept typing on the first frame
     // or subsequent frames while unsaved-edits is up.
     {
         let mut h = crate::ui_tests::harness();

@@ -21,6 +21,7 @@ pub use html::{
 };
 pub(crate) use paste::duplicate_subtree_in_doc;
 pub use paste::paste_kiwi_into;
+pub(crate) use paste::paste_kiwi_into_with;
 
 fn collect_subtree_preorder(
     doc: &Document,

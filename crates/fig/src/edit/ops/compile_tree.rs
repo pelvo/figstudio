@@ -267,7 +267,9 @@ pub(super) fn compile_single_op(
             };
             let next_tf = rotate_transform(node.data.get("transform"), *degrees, pivot)?;
             txn.set_field(*target, "transform", next_tf);
-            layout_touched.push(*target);
+            if let Some(p) = node.parent {
+                layout_touched.push(p);
+            }
         }
         EditOp::Reparent {
             target,

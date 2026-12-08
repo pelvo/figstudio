@@ -61,6 +61,7 @@ pub fn apply_tab_ops(
     if report.applied {
         tab.sync_unsaved();
         tab.motion_preview = None;
+        tab.reconcile_page();
         tab.prune_selection();
     }
     Ok(report.created_ids)
@@ -96,6 +97,7 @@ pub fn undo_tab(tab: &mut Tab) -> Result<Option<String>, String> {
         end_edit_drag(tab);
         tab.sync_unsaved();
         tab.motion_preview = None;
+        tab.reconcile_page();
         tab.prune_selection();
         Ok(Some(label))
     } else {
@@ -111,6 +113,7 @@ pub fn redo_tab(tab: &mut Tab) -> Result<Option<String>, String> {
         end_edit_drag(tab);
         tab.sync_unsaved();
         tab.motion_preview = None;
+        tab.reconcile_page();
         tab.prune_selection();
         Ok(Some(label))
     } else {

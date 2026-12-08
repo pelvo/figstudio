@@ -941,15 +941,15 @@ mod system {
                 .path(&["textData", "characterStyleIDs"])
                 .map(Val::items)
                 .unwrap_or_default();
-            let override_map = style_override_map(data);
+            let override_map = style_override_map(style_override_table(data));
+            let node_dec = decoration_from_scope(data, tokens).unwrap_or(TextDecoration::None);
+            // Caret placement never draws, so it skips decoration work.
             let has_decorations = carets.is_none()
-                && (decoration_from_scope(data, tokens).is_some_and(|d| d != TextDecoration::None)
+                && (node_dec != TextDecoration::None
                     || override_map.values().any(|ov| {
                         decoration_from_scope(ov, tokens).is_some_and(|d| d != TextDecoration::None)
                     }));
-            let has_run_fills = override_map
-                .values()
-                .any(|ov| ov.get("fillPaints").is_some());
+            let has_run_fills = override_map.values().copied().any(has_run_fill_override);
 
             let (data_bytes, index) = self.face_data(primary)?;
             let (ascent, descent, natural, primary_metrics) = {

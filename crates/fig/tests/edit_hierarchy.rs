@@ -103,21 +103,25 @@ fn page_hierarchy_rejects_invalid_document_and_canvas_parenting_atomically() {
 
     for bad in [
         EditOp::Reparent {
+            keep_position: false,
             target: page2,
             new_parent: page1,
             index: None,
         },
         EditOp::Reparent {
+            keep_position: false,
             target: page2,
             new_parent: rect,
             index: None,
         },
         EditOp::Reparent {
+            keep_position: false,
             target: root,
             new_parent: page1,
             index: None,
         },
         EditOp::Reparent {
+            keep_position: false,
             target: rect,
             new_parent: root,
             index: None,
@@ -141,6 +145,7 @@ fn page_hierarchy_rejects_invalid_document_and_canvas_parenting_atomically() {
         &mut doc,
         &mut history,
         &[EditOp::Reparent {
+            keep_position: false,
             target: page1,
             new_parent: root,
             index: None,
@@ -253,6 +258,7 @@ fn raw_hierarchy_edits_preserve_canvas_kind_and_parent_reachability() {
     .unwrap();
     for bad in [
         EditOp::Reparent {
+            keep_position: false,
             target: frame,
             new_parent: orphan_id,
             index: None,
@@ -405,6 +411,7 @@ fn hierarchy_rejects_non_rendering_ancestors_while_keeping_imported_nodes_editab
     // 1. Direct & indirect TEXT structural parenting and morphing a non-empty FRAME to TEXT fail.
     for bad in [
         EditOp::Reparent {
+            keep_position: false,
             target: frame,
             new_parent: text,
             index: None,
@@ -420,6 +427,7 @@ fn hierarchy_rejects_non_rendering_ancestors_while_keeping_imported_nodes_editab
         raw_under_text,
         morph_to_text,
         EditOp::Reparent {
+            keep_position: false,
             target: frame,
             new_parent: under_text,
             index: None,
@@ -438,6 +446,7 @@ fn hierarchy_rejects_non_rendering_ancestors_while_keeping_imported_nodes_editab
     // 2. Direct & indirect INSTANCE structural parenting fail atomically.
     for bad in [
         EditOp::Reparent {
+            keep_position: false,
             target: frame,
             new_parent: inst,
             index: None,
@@ -450,6 +459,7 @@ fn hierarchy_rejects_non_rendering_ancestors_while_keeping_imported_nodes_editab
             Some("#112233"),
         ),
         EditOp::Reparent {
+            keep_position: false,
             target: frame,
             new_parent: under_inst,
             index: None,
@@ -476,6 +486,7 @@ fn hierarchy_rejects_non_rendering_ancestors_while_keeping_imported_nodes_editab
                 name: "StillEditable2".into(),
             },
             EditOp::Reparent {
+                keep_position: false,
                 target: under_text,
                 new_parent: page,
                 index: None,
@@ -589,11 +600,13 @@ fn hierarchy_enforces_parentless_indexed_document_root() {
     // 1. Moving/creating layers or moving pages onto stray `doc2` must fail atomically.
     for bad in [
         EditOp::Reparent {
+            keep_position: false,
             target: layer,
             new_parent: page2,
             index: None,
         },
         EditOp::Reparent {
+            keep_position: false,
             target: layer,
             new_parent: stray_frame,
             index: None,
@@ -606,11 +619,13 @@ fn hierarchy_enforces_parentless_indexed_document_root() {
             Some("#336699"),
         ),
         EditOp::Reparent {
+            keep_position: false,
             target: page1,
             new_parent: doc2,
             index: None,
         },
         EditOp::Reparent {
+            keep_position: false,
             target: page2,
             new_parent: doc2,
             index: None,
@@ -671,6 +686,7 @@ fn hierarchy_enforces_parentless_indexed_document_root() {
         &mut history,
         &[
             EditOp::Reparent {
+                keep_position: false,
                 target: layer,
                 new_parent: container,
                 index: None,
@@ -719,11 +735,13 @@ fn hierarchy_enforces_parentless_indexed_document_root() {
             name: "Page Under Parented Doc".into(),
         },
         EditOp::Reparent {
+            keep_position: false,
             target: p_page1,
             new_parent: p_doc1,
             index: None,
         },
         EditOp::Reparent {
+            keep_position: false,
             target: p_layer,
             new_parent: p_page1,
             index: None,

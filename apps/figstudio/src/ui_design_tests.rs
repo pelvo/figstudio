@@ -125,6 +125,44 @@ fn fills_strokes_and_effects_are_added_edited_and_removed() {
 }
 
 #[test]
+fn grid_auto_layout_edits_column_and_row_gaps_separately() {
+    // GRID needs a schema that has it; structure.fig predates it.
+    let mut h = harness_fixture("stacks_wrap.fig", 1.0 / 60.0);
+    let (_, _, frame) = layout(&mut h);
+    h.state_mut().tabs[0].select(Some(frame));
+    h.run_steps(3);
+    click_label(&mut h, &mut Vec::new(), "Add auto layout");
+    click_label(&mut h, &mut Vec::new(), "Grid layout");
+    assert_eq!(data(&h, frame).text("stackMode"), Some("GRID"));
+    assert!(
+        h.query_by_label("Gap").is_none(),
+        "a grid has column and row gaps"
+    );
+    type_into(&mut h, "Column gap", "24");
+    assert_eq!(num(&h, frame, &["gridColumnGap"]), 24.0);
+    type_into(&mut h, "Row gap", "16");
+    assert_eq!(num(&h, frame, &["gridRowGap"]), 16.0);
+    assert_eq!(num(&h, frame, &["gridColumnGap"]), 24.0);
+    assert!(
+        data(&h, frame)
+            .num("stackSpacing")
+            .is_none_or(|v| v != 24.0 && v != 16.0)
+    );
+    let tab = &mut h.state_mut().tabs[0];
+    crate::editor::undo_tab(tab).unwrap();
+    assert_eq!(
+        tab.doc
+            .node(frame)
+            .unwrap()
+            .data
+            .num("gridRowGap")
+            .map(f64::from)
+            .unwrap_or(0.0),
+        0.0
+    );
+}
+
+#[test]
 fn rename_auto_layout_and_child_options_edit_the_layers() {
     let mut h = harness();
     let (_, _, frame) = layout(&mut h);
