@@ -91,7 +91,6 @@ impl Model {
                 tab: self.tab.id,
                 doc: self.tab.doc.clone(),
                 source: None,
-                root: page,
                 background: None,
                 images: 0,
                 tiles: batch.iter().copied().collect(),

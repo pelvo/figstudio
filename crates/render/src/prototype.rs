@@ -1,8 +1,8 @@
 //! Prototype flows and links read from a document, and a player that follows them. Shared by
 //! the app's Preview, the CLI `prototype` command and the MCP `get_prototype` tool.
 //!
-//! Played: "On click" links that navigate to a frame or go back. Every other interaction
-//! (hover, after delay, overlays, swap state, scroll to, URLs, variables) is listed with
+//! Played: links that navigate to a frame, go back, swap a variant, open or close an overlay.
+//! Every other interaction (hover overlays, scroll to, URLs, variables) is listed with
 //! [`Link::step`] `None`, so each surface can count it instead of hiding it.
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
@@ -576,6 +576,10 @@ pub enum Step {
         target: Layer,
         to: Guid,
     },
+    /// Open frame `to` over the screen, placed as its overlay settings say.
+    Overlay(Guid),
+    /// Close the newest overlay.
+    Close,
 }
 
 /// A layer's box placed on the page: `transform` maps `0..w × 0..h` to page space, so a
@@ -647,9 +651,47 @@ pub struct Screen {
     pub truncated: bool,
     /// The frames that scroll their content, back to front.
     pub scrollers: Vec<Scroller>,
+    /// The frame's page-space bounding box.
+    pub bounds: Rect,
+    /// Whether, as an overlay, a click outside the frame closes it.
+    pub close_outside: bool,
 }
 
 impl Screen {
+    /// The screen with everything moved by `by` (an overlay where it is placed).
+    pub fn moved(&self, by: Vec2) -> Screen {
+        let to = Affine::translate(by);
+        let area = |a: &Area| Area {
+            transform: to * a.transform,
+            ..*a
+        };
+        Screen {
+            frame: self.frame,
+            links: self
+                .links
+                .iter()
+                .map(|l| Link {
+                    bounds: l.bounds + by,
+                    area: area(&l.area),
+                    clips: l.clips.iter().map(area).collect(),
+                    ..l.clone()
+                })
+                .collect(),
+            truncated: self.truncated,
+            scrollers: self
+                .scrollers
+                .iter()
+                .map(|s| Scroller {
+                    area: area(&s.area),
+                    clips: s.clips.iter().map(area).collect(),
+                    ..s.clone()
+                })
+                .collect(),
+            bounds: self.bounds + by,
+            close_outside: self.close_outside,
+        }
+    }
+
     /// The links of `frame`, inside instances too, found in one walk the way the renderer
     /// draws it (overrides applied, hidden layers left out).
     pub fn read(renderer: &mut Renderer, doc: &Document, frame: Guid) -> Screen {
@@ -669,6 +711,11 @@ impl Screen {
             links: Vec::new(),
             truncated: ctx.exhausted || ctx.stats.depth_skipped > 0,
             scrollers: std::mem::take(&mut ctx.scrollers),
+            bounds: node_bounds(doc, frame).unwrap_or(Rect::ZERO),
+            close_outside: doc
+                .node(frame)
+                .and_then(|n| n.data.text("overlayBackgroundInteraction"))
+                == Some("CLOSE_ON_CLICK_OUTSIDE"),
         };
         let mut variants: HashMap<Vec<Guid>, Option<Guid>> = std::mem::take(&mut ctx.variants)
             .into_iter()
@@ -732,6 +779,12 @@ impl Screen {
                     match kind {
                         "NAVIGATE" => destination.filter(|d| shown(doc, *d)).map(Step::Navigate),
                         "BACK" => Some(Step::Back),
+                        "CLOSE" => Some(Step::Close),
+                        // A hover overlay lasts only while the pointer is over the layer; that
+                        // is not played, so it stays listed and counted.
+                        "OVERLAY" if !HOVER.contains(&trigger) => {
+                            destination.filter(|d| shown(doc, *d)).map(Step::Overlay)
+                        }
                         "SWAP_STATE" => destination.and_then(|to| {
                             let (target, to) =
                                 swap_target(doc, state, definitions, variants, &layer, to)?;
@@ -838,6 +891,31 @@ pub enum Pointer {
     Leave,
     /// A scroll by `delta` page units (positive: towards the content's end) over a point.
     Scroll(Point, Vec2),
+}
+
+/// How far overlay frame `overlay` moves from its own place to where it opens over `base`,
+/// by its stored position (centred when none is stored). `None` when either has no bounds.
+pub fn overlay_offset(doc: &Document, base: Guid, overlay: Guid) -> Option<Vec2> {
+    let (b, o) = (node_bounds(doc, base)?, node_bounds(doc, overlay)?);
+    let (w, h) = (o.width(), o.height());
+    let data = &doc.node(overlay)?.data;
+    let centre = (b.center().x - w / 2.0, b.center().y - h / 2.0);
+    let (x, y) = match data.text("overlayPositionType").unwrap_or("CENTER") {
+        "TOP_LEFT" => (b.x0, b.y0),
+        "TOP_CENTER" => (centre.0, b.y0),
+        "TOP_RIGHT" => (b.x1 - w, b.y0),
+        "BOTTOM_LEFT" => (b.x0, b.y1 - h),
+        "BOTTOM_CENTER" => (centre.0, b.y1 - h),
+        "BOTTOM_RIGHT" => (b.x1 - w, b.y1 - h),
+        // shortcut: manual placement reads the frame's relative position from the screen's top
+        // left; Figma may anchor it to the trigger layer, which is not checked.
+        "MANUAL" => data
+            .get("overlayRelativePosition")
+            .and_then(|p| Some((b.x0 + f64::from(p.num("x")?), b.y0 + f64::from(p.num("y")?))))
+            .unwrap_or(centre),
+        _ => centre,
+    };
+    Some(Vec2::new(x - o.x0, y - o.y0))
 }
 
 /// Seconds a transition takes when the file stores none (Figma's default).
@@ -1010,6 +1088,8 @@ pub struct Player {
     now: f64,
     /// The animated screen change a played link started, until its time is up.
     running: Option<Running>,
+    /// Frames open over the screen, newest last; a new screen closes them.
+    overlays: Vec<Guid>,
 }
 
 const HOVER: &[&str] = &[
@@ -1033,7 +1113,18 @@ impl Player {
             since: 0.0,
             now: 0.0,
             running: None,
+            overlays: Vec::new(),
         }
+    }
+
+    /// The open overlays, oldest first.
+    pub fn overlays(&self) -> &[Guid] {
+        &self.overlays
+    }
+
+    /// The newest open overlay, which takes the pointer.
+    pub fn overlay(&self) -> Option<Guid> {
+        self.overlays.last().copied()
     }
 
     /// The screen change in progress at `now`, if a played link's transition is animated and
@@ -1092,6 +1183,18 @@ impl Player {
     /// Follows `step`; returns whether the screen or the state changed.
     pub fn go(&mut self, step: Step) -> bool {
         let changed = match step {
+            Step::Overlay(to) => {
+                let open = !self.overlays.contains(&to) && to != self.screen();
+                if open {
+                    self.overlays.push(to);
+                }
+                open
+            }
+            Step::Close | Step::Back if !self.overlays.is_empty() => {
+                self.overlays.pop();
+                true
+            }
+            Step::Close => false,
             Step::Navigate(to) if to != self.screen() => {
                 self.history.push(to);
                 self.left_screen();
@@ -1149,6 +1252,7 @@ impl Player {
 
     fn left_screen(&mut self) {
         self.running = None;
+        self.overlays.clear();
         // A new screen starts scrolled to the top, as Figma's do by default.
         self.state.scrolls.clear();
         self.hovered.clear();
@@ -1161,6 +1265,18 @@ impl Player {
     /// returns whether the screen or the state changed.
     pub fn pointer(&mut self, screen: &Screen, event: Pointer, now: f64) -> bool {
         self.now = now;
+        // `screen` is the newest overlay's while one is open: a click outside it closes it
+        // when its settings say so, and never reaches the screen below.
+        if let Pointer::Up(p) = event
+            && self.overlay() == Some(screen.frame)
+            && screen.close_outside
+            && !screen.bounds.contains(p)
+        {
+            self.overlays.pop();
+            self.pressed = None;
+            self.since = now;
+            return true;
+        }
         let inside = |area: &Area, clips: &[Area], p: Point| {
             area.contains(p) && clips.iter().all(|c| c.contains(p))
         };

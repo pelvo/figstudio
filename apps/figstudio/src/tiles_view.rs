@@ -174,7 +174,10 @@ impl Tiles {
         let mut elapsed = Duration::ZERO;
         let mut fallbacks = 0;
         let mut wanted = Vec::new();
+        let screen_root = page;
         for (i, layer) in layers.iter().enumerate() {
+            // An overlay layer draws its own frame.
+            let page = layer.root.unwrap_or(screen_root);
             // A layer drawn moved by `shift`: the view sees it at its page position + shift.
             let moved = |v: crate::tab::View| crate::tab::View {
                 zoom: v.zoom,
@@ -280,7 +283,6 @@ impl Tiles {
             tab: tab.id,
             doc: tab.doc.clone(),
             source: tab.source.clone(),
-            root: page,
             background: Some(tab.background()),
             images,
             // An empty batch still goes out: it cancels the tiles of the previous one.

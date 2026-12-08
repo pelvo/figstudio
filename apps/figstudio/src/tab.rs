@@ -151,6 +151,8 @@ pub struct DrawLayer {
     pub shift: egui::Vec2,
     /// Page-space rectangle it is drawn inside (before the shift), if any.
     pub clip: Option<egui::Rect>,
+    /// The frame it draws instead of the tab's root (an open overlay).
+    pub root: Option<Guid>,
 }
 
 /// Which picture a [`DrawLayer`] is, kept across states (for its fallback).
@@ -159,6 +161,7 @@ pub enum LayerId {
     Screen,
     Content(Vec<Guid>),
     Pinned(Vec<Guid>, Guid),
+    Overlay(Guid),
 }
 
 /// The page-space bounding box of an area.
@@ -200,6 +203,15 @@ fn state_doc(doc: u64, state: &prototype::State) -> u64 {
     scrolls.sort();
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     (doc, swaps, scrolls, &state.pass).hash(&mut hasher);
+    hasher.finish() | 1 << 63
+}
+
+/// The document number of the tiles of overlay `frame` drawn over `doc`: its own, so they
+/// never mix with the screen's.
+fn overlay_doc(doc: u64, frame: Guid) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    (doc, frame, "overlay").hash(&mut hasher);
     hasher.finish() | 1 << 63
 }
 
@@ -646,7 +658,7 @@ impl Tab {
         let Some(screen) = self.preview.as_ref().map(|p| p.player.screen()) else {
             return;
         };
-        let links = self.read_screen(screen);
+        let links = self.read_interactive(screen);
         if let Some(preview) = self.preview.as_mut() {
             preview.screen = links;
             preview.stale_since = None;
@@ -691,7 +703,7 @@ impl Tab {
         if screen != before {
             self.show_screen(screen);
         }
-        let links = self.read_screen(screen);
+        let links = self.read_interactive(screen);
         if let Some(preview) = self.preview.as_mut() {
             preview.screen = links;
             preview.missed = None;
@@ -710,6 +722,7 @@ impl Tab {
     /// children. Scrolling changes only the shifts, so it re-renders nothing.
     pub fn draw_layers(&self) -> Vec<DrawLayer> {
         let mut layers = self.draw_layers_in_place();
+        layers.extend(self.overlay_layers());
         // A transition holds the entering screen away from its place, seen through its frame.
         if let Some(slide) = self.preview.as_ref().and_then(|p| p.slide) {
             for layer in &mut layers {
@@ -722,6 +735,42 @@ impl Tab {
         layers
     }
 
+    /// Where an open overlay is placed over the screen: how far it moves from its own place,
+    /// and its frame there.
+    fn overlay_place(&self, overlay: Guid) -> Option<(egui::Vec2, egui::Rect)> {
+        let base = self.preview.as_ref()?.player.screen();
+        let by = prototype::overlay_offset(&self.doc, base, overlay)?;
+        let b = figstudio_render::node_bounds(&self.doc, overlay)? + by;
+        let rect = egui::Rect::from_min_max(
+            egui::pos2(b.x0 as f32, b.y0 as f32),
+            egui::pos2(b.x1 as f32, b.y1 as f32),
+        );
+        Some((egui::vec2(by.x as f32, by.y as f32), rect))
+    }
+
+    /// The pictures of the open overlays, oldest first, each drawn from its own frame.
+    fn overlay_layers(&self) -> Vec<DrawLayer> {
+        let Some(preview) = &self.preview else {
+            return Vec::new();
+        };
+        preview
+            .player
+            .overlays()
+            .iter()
+            .filter_map(|&frame| {
+                let (shift, rect) = self.overlay_place(frame)?;
+                Some(DrawLayer {
+                    id: LayerId::Overlay(frame),
+                    doc: overlay_doc(self.doc.instance, frame),
+                    state: preview.drawn.1.clone(),
+                    shift,
+                    clip: Some(rect),
+                    root: Some(frame),
+                })
+            })
+            .collect()
+    }
+
     fn draw_layers_in_place(&self) -> Vec<DrawLayer> {
         let whole = |doc, state| DrawLayer {
             id: LayerId::Screen,
@@ -729,6 +778,7 @@ impl Tab {
             state,
             shift: egui::Vec2::ZERO,
             clip: None,
+            root: None,
         };
         let Some(preview) = &self.preview else {
             return vec![whole(self.doc.instance, Arc::default())];
@@ -770,6 +820,7 @@ impl Tab {
                 state,
                 shift: egui::vec2(-offset.0 as f32, -offset.1 as f32),
                 clip: Some(clip),
+                root: None,
             });
             for (child, pin) in &scroller.pinned {
                 let (dx, dy) = pin.shift(offset);
@@ -780,6 +831,7 @@ impl Tab {
                     state,
                     shift: egui::vec2(dx as f32, dy as f32),
                     clip: Some(clip),
+                    root: None,
                 });
             }
         }
@@ -822,6 +874,21 @@ impl Tab {
             self.set_page(page);
         }
         self.fit_node = Some(screen);
+    }
+
+    /// The links of what takes the pointer: the newest open overlay, moved to where it is
+    /// placed, else the screen.
+    fn read_interactive(&self, screen: Guid) -> Screen {
+        let overlay = self.preview.as_ref().and_then(|p| p.player.overlay());
+        match overlay.and_then(|o| Some((o, self.overlay_place(o)?.0))) {
+            Some((o, by)) => self
+                .read_screen(o)
+                .moved(figstudio_render::kurbo::Vec2::new(
+                    f64::from(by.x),
+                    f64::from(by.y),
+                )),
+            None => self.read_screen(screen),
+        }
     }
 
     // shortcut: read on the UI thread with the pick renderer (about 0.1 s for a screen with

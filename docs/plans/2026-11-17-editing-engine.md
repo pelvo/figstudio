@@ -690,3 +690,30 @@ Engine first (E0–E3), then the controls (U1–U8). Stacked on PR #90 (`feat/ed
   instant and zero-duration links, the 300 ms default, restart) and
   `a_link_with_a_push_transition_slides_the_new_screen_in_and_then_settles`, which fails when
   the player stops starting transitions.
+
+### 2026-12-08T060836Z editing-engine-overlay-playback
+- Preview listed overlay links but never played them. `Step::Overlay` and `Step::Close` are
+  now played for every trigger except hover (a hover overlay lasts only while the pointer is
+  over the layer; it stays listed and counted). `Player` keeps a stack of open overlays: Back
+  and Close pop the newest, opening one already open does nothing, a new screen closes them
+  all, and a click outside the newest overlay closes it when its frame stores
+  `CLOSE_ON_CLICK_OUTSIDE`; the click never reaches the screen below.
+- `overlay_offset` places the frame over its screen from `overlayPositionType` (centre by
+  default, the corners and edge centres, or manual from the frame's `overlayRelativePosition`).
+  `Screen::moved` carries its links to where it is placed, and Preview reads those as the
+  screen that takes the pointer while an overlay is open.
+- Preview draws an overlay as one more `DrawLayer` with its own tile document number and root
+  frame (`DrawLayer::root`). The worker now renders the frame its tile key names, so
+  `RenderJob::root` is gone.
+- Shortcuts, noted in code: manual placement is taken from the screen's top left (Figma may
+  anchor it to the trigger layer, unchecked); the overlay's background dim is not drawn;
+  overlays do not animate in or out.
+- Native check (macOS release app, synthetic file from a public fixture: a click opens a
+  200 by 150 frame as a bottom-right overlay that closes on an outside click): the overlay
+  drew at the screen's bottom right corner, clipped to its frame, with the screen still the
+  current one; a click outside closed it. Not looked at natively: the other positions, manual
+  placement, a close link inside the overlay, stacked overlays and Back.
+- Tests: render `prototype` suite (open, placement, close link, click outside with and
+  without the setting, Back and Close, new screen, centred default) and
+  `an_overlay_link_draws_the_frame_over_the_screen_takes_the_pointer_and_closes`, which fails
+  when the overlay layers are dropped.

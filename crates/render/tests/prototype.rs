@@ -1164,3 +1164,82 @@ fn transitions_place_both_screens_as_figma_names_them() {
     let out = at("MOVE_OUT_TO_LEFT", 0.5);
     assert_eq!((out.old.dx, out.new.dx, out.old_on_top), (-0.5, 0.0, true));
 }
+
+#[test]
+fn an_overlay_link_opens_the_frame_over_the_screen_and_a_close_link_closes_it() {
+    use prototype::Pointer;
+    let doc = overlay_doc("BOTTOM_RIGHT", false);
+    let mut player = Player::new(FIRST);
+    assert!(click_link(&doc, &mut player, 1.0));
+    assert_eq!(player.screen(), FIRST, "the screen stays");
+    assert_eq!(player.overlay(), Some(SECOND));
+    click_link(&doc, &mut player, 1.5);
+    assert_eq!(player.overlay(), Some(SECOND), "opened once");
+
+    // Placed at the screen's bottom right corner.
+    let offset = prototype::overlay_offset(&doc, FIRST, SECOND).unwrap();
+    let screen = read(&doc, SECOND).moved(offset);
+    let base = figstudio_render::node_bounds(&doc, FIRST).unwrap();
+    assert!((screen.bounds.x1 - base.x1).abs() < 1e-6 && (screen.bounds.y1 - base.y1).abs() < 1e-6);
+
+    // A click on the overlay's close link, at its placed position, closes it.
+    let close = screen
+        .links
+        .iter()
+        .find(|l| l.layer == Layer::Node(BACK))
+        .unwrap();
+    assert_eq!(close.step, Some(Step::Close));
+    let at = close.bounds.center();
+    player.pointer(&screen, Pointer::Down(at), 2.0);
+    assert!(player.pointer(&screen, Pointer::Up(at), 2.0));
+    assert_eq!(player.overlay(), None);
+    assert!(!player.go(Step::Close), "nothing left to close");
+}
+
+#[test]
+fn a_click_outside_an_overlay_closes_it_only_when_its_settings_say_so() {
+    use prototype::Pointer;
+    for (close, stays) in [(true, false), (false, true)] {
+        let doc = overlay_doc("TOP_LEFT", close);
+        let mut player = Player::new(FIRST);
+        assert!(click_link(&doc, &mut player, 1.0));
+        let offset = prototype::overlay_offset(&doc, FIRST, SECOND).unwrap();
+        let screen = read(&doc, SECOND).moved(offset);
+        assert_eq!(screen.close_outside, close);
+        let outside = Point::new(screen.bounds.x1 + 50.0, screen.bounds.y1 + 50.0);
+        player.pointer(&screen, Pointer::Down(outside), 2.0);
+        let changed = player.pointer(&screen, Pointer::Up(outside), 2.0);
+        assert_eq!(
+            (changed, player.overlay().is_some()),
+            (!stays, stays),
+            "close on click outside = {close}"
+        );
+    }
+}
+
+#[test]
+fn back_closes_an_overlay_before_it_leaves_the_screen_and_a_new_screen_closes_overlays() {
+    let doc = overlay_doc("CENTER", false);
+    let mut player = Player::new(FIRST);
+    assert!(player.go(Step::Overlay(SECOND)));
+    assert!(!player.go(Step::Overlay(SECOND)), "already open");
+    assert!(player.go(Step::Back), "Back closes the overlay");
+    assert_eq!((player.screen(), player.overlay()), (FIRST, None));
+
+    player.go(Step::Overlay(SECOND));
+    assert!(player.go(Step::Navigate(SECOND)));
+    assert_eq!(
+        player.overlay(),
+        None,
+        "a new screen starts without overlays"
+    );
+    let centre = prototype::overlay_offset(&doc, FIRST, SECOND).unwrap();
+    let (base, own) = (
+        figstudio_render::node_bounds(&doc, FIRST).unwrap(),
+        figstudio_render::node_bounds(&doc, SECOND).unwrap(),
+    );
+    assert!(
+        ((own + centre).center().x - base.center().x).abs() < 1e-6,
+        "centred by default"
+    );
+}

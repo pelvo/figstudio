@@ -532,3 +532,51 @@ fn a_link_with_a_push_transition_slides_the_new_screen_in_and_then_settles() {
     );
     assert_eq!(tab.draw_layers()[0].shift, egui::Vec2::ZERO);
 }
+
+#[test]
+fn an_overlay_link_draws_the_frame_over_the_screen_takes_the_pointer_and_closes() {
+    let mut h = harness();
+    h.state_mut().tabs[0].doc = Arc::new(proto::overlay_doc("BOTTOM_RIGHT", true));
+    h.run_steps(4);
+    h.key_press_modifiers(Modifiers::SHIFT, Key::Space);
+    h.run_steps(4);
+    let link = super::centre_of(&h, LINK);
+    click(&mut h, link, Modifiers::NONE);
+    h.run_steps(2);
+
+    let tab = &h.state().tabs[0];
+    let player = &tab.preview.as_ref().unwrap().player;
+    assert_eq!((player.screen(), player.overlay()), (FIRST, Some(SECOND)));
+    let layers = tab.draw_layers();
+    let overlay = layers.last().unwrap();
+    assert_eq!(
+        overlay.root,
+        Some(SECOND),
+        "the overlay draws its own frame"
+    );
+    let base = figstudio_render::node_bounds(&tab.doc, FIRST).unwrap();
+    let clip = overlay.clip.unwrap();
+    assert!(
+        (f64::from(clip.max.x) - base.x1).abs() < 1e-3
+            && (f64::from(clip.max.y) - base.y1).abs() < 1e-3,
+        "placed at the screen's bottom right: {clip:?}"
+    );
+    assert_eq!(
+        tab.preview.as_ref().unwrap().screen.frame,
+        SECOND,
+        "the overlay's links take the pointer"
+    );
+    assert!(
+        tab.tile_requests.iter().any(|k| k.page == SECOND),
+        "its tiles are requested"
+    );
+
+    // A click outside the overlay (its settings close on that) closes it.
+    let outside = tab.canvas_rect.unwrap().left_top() + egui::vec2(4.0, 4.0);
+    click(&mut h, outside, Modifiers::NONE);
+    h.run_steps(2);
+    let tab = &h.state().tabs[0];
+    assert_eq!(tab.preview.as_ref().unwrap().player.overlay(), None);
+    assert_eq!(tab.draw_layers().len(), 1, "back to the screen alone");
+    assert_eq!(tab.preview.as_ref().unwrap().screen.frame, FIRST);
+}

@@ -197,3 +197,41 @@ pub fn scroll_proto_doc() -> Document {
     doc.set_nodes(nodes).unwrap();
     doc
 }
+
+/// [`prototype_doc`] where the first screen's link opens [`SECOND`] as an overlay with
+/// `position` and, if `close`, closes on a click outside; [`BACK`] closes it.
+pub fn overlay_doc(position: &str, close: bool) -> Document {
+    let mut doc = prototype_doc();
+    let mut nodes = doc.nodes.clone();
+    for node in &mut nodes {
+        match node.id {
+            LINK => node.data.set(
+                "prototypeInteractions",
+                interaction(
+                    "ON_CLICK",
+                    &[
+                        ("transitionNodeID", SECOND.to_val()),
+                        ("connectionType", name("INTERNAL_NODE")),
+                        ("navigationType", name("OVERLAY")),
+                    ],
+                ),
+            ),
+            BACK => node.data.set(
+                "prototypeInteractions",
+                interaction("ON_CLICK", &[("connectionType", name("CLOSE"))]),
+            ),
+            SECOND => {
+                node.data.set("overlayPositionType", name(position));
+                if close {
+                    node.data.set(
+                        "overlayBackgroundInteraction",
+                        name("CLOSE_ON_CLICK_OUTSIDE"),
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+    doc.set_nodes(nodes).unwrap();
+    doc
+}
