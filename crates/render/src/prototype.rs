@@ -1,7 +1,8 @@
 //! Prototype flows and links read from a document, and a player that follows them. Shared by
 //! the app's Preview, the CLI `prototype` command and the MCP `get_prototype` tool.
 //!
-//! Played: links that navigate to a frame, go back, swap a variant, open or close an overlay.
+//! Played: links that navigate to a frame, go back, change a variant, open, swap or close an
+//! overlay.
 //! Every other interaction (hover overlays, scroll to, URLs, variables) is listed with
 //! [`Link::step`] `None`, so each surface can count it instead of hiding it.
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -583,6 +584,13 @@ pub enum Step {
         to: Guid,
         at: Option<Point>,
     },
+    /// Figma's "Swap overlay": replace the newest overlay with `to` (placed as for
+    /// [`Step::Overlay`]); with none open, go to the frame as a screen (checked by playing a
+    /// file in Figma).
+    SwapOverlay {
+        to: Guid,
+        at: Option<Point>,
+    },
     /// Close the newest overlay.
     Close,
 }
@@ -787,16 +795,20 @@ impl Screen {
                         "CLOSE" => Some(Step::Close),
                         // A hover overlay lasts only while the pointer is over the layer; that
                         // is not played, so it stays listed and counted.
-                        "OVERLAY" if !HOVER.contains(&trigger) => {
+                        "OVERLAY" | "SWAP" if !HOVER.contains(&trigger) => {
                             let at = action.get("overlayRelativePosition").and_then(|p| {
                                 Some(Point::new(
                                     bounds.x0 + f64::from(p.num("x")?),
                                     bounds.y0 + f64::from(p.num("y")?),
                                 ))
                             });
-                            destination
-                                .filter(|d| shown(doc, *d))
-                                .map(|to| Step::Overlay { to, at })
+                            destination.filter(|d| shown(doc, *d)).map(|to| {
+                                if kind == "SWAP" {
+                                    Step::SwapOverlay { to, at }
+                                } else {
+                                    Step::Overlay { to, at }
+                                }
+                            })
                         }
                         "SWAP_STATE" => destination.and_then(|to| {
                             let (target, to) =
@@ -1222,6 +1234,14 @@ impl Player {
                 }
                 open
             }
+            Step::SwapOverlay { to, at } => match self.overlays.last_mut() {
+                Some(top) if top.0 == to => false,
+                Some(top) => {
+                    *top = (to, at);
+                    true
+                }
+                None => return self.go(Step::Navigate(to)),
+            },
             Step::Close | Step::Back if !self.overlays.is_empty() => {
                 self.overlays.pop();
                 true

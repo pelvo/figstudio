@@ -753,3 +753,23 @@ Engine first (E0–E3), then the controls (U1–U8). Stacked on PR #90 (`feat/ed
 - Not seen natively: the other prototype transitions (only push), overlays opened by
   triggers other than a click, a close link inside a manual or stacked overlay beyond the one
   tried, and the picker's other popups (gradient, image, variable).
+
+### 2026-12-08T075136Z editing-engine-swap-overlay-and-change-to
+- Looked again at what was called a `SWAP` / `SWAP_STATE` mismatch: they are two different
+  Figma actions. Figma's Action menu lists "Swap overlay" and "Change to" (greyed out for a
+  layer outside a component set); a file saved after choosing "Swap overlay" stored
+  `navigationType: SWAP`. `SWAP_STATE` is "Change to" (variants).
+- Gaps found: the spec could write `SWAP` but not `SWAP_STATE`, so `reactions_of` treated a
+  Figma "Change to" interaction as unknown and the panel could not edit it; Preview played
+  `SWAP_STATE` but not `SWAP`; the panel called swap overlay "Swap with".
+- `set_reactions` has a new `change_to` action (`SWAP_STATE`); `swap` stays as swap overlay.
+  The panel labels it "Swap overlay", shows and keeps an existing "Change to" (its destination
+  list is the variants beside the current one; a new one is not offered, as in Figma outside a
+  component set). Preview plays Swap overlay: it replaces the newest overlay, or goes to the
+  frame as a screen when none is open (played in Figma: with no overlay open it showed the
+  destination frame alone). Swapping with an overlay open was not played in Figma; replacing
+  it follows from the action's name.
+- Native check (macOS release app, synthetic file from a public fixture): a button opened a
+  centred overlay; its inner "swap" button replaced it with a second overlay at the top left
+  (the first gone); Backspace closed that one; with no overlay open, a "swap" button on the
+  screen showed the destination frame as the screen and Backspace returned. Gate passed.

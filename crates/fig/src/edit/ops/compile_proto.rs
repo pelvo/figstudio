@@ -114,7 +114,14 @@ pub enum Action {
         #[serde(with = "crate::edit::guid_wire")]
         to: Guid,
     },
+    /// Figma's "Swap overlay" (`SWAP`): replaces the open overlay with `to`.
     Swap {
+        #[serde(with = "crate::edit::guid_wire")]
+        to: Guid,
+    },
+    /// Figma's "Change to" (`SWAP_STATE`): shows variant `to` in place of the component
+    /// variant the layer is in.
+    ChangeTo {
         #[serde(with = "crate::edit::guid_wire")]
         to: Guid,
     },
@@ -450,6 +457,10 @@ fn reaction_val(doc: &Document, alloc: &mut GuidAlloc, r: &ReactionSpec) -> Resu
             action.insert("transitionNodeID", target(to)?);
             ("INTERNAL_NODE", Some("SWAP"))
         }
+        Action::ChangeTo { to } => {
+            action.insert("transitionNodeID", target(to)?);
+            ("INTERNAL_NODE", Some("SWAP_STATE"))
+        }
         Action::ScrollTo { to } => {
             action.insert("transitionNodeID", target(to)?);
             ("INTERNAL_NODE", Some("SCROLL_TO"))
@@ -539,6 +550,7 @@ pub fn reactions_of(doc: &Document, node: Guid) -> Option<Vec<ReactionSpec>> {
             ("INTERNAL_NODE", Some("NAVIGATE")) => Action::Navigate { to: to()? },
             ("INTERNAL_NODE", Some("OVERLAY")) => Action::Overlay { to: to()? },
             ("INTERNAL_NODE", Some("SWAP")) => Action::Swap { to: to()? },
+            ("INTERNAL_NODE", Some("SWAP_STATE")) => Action::ChangeTo { to: to()? },
             ("INTERNAL_NODE", Some("SCROLL_TO")) => Action::ScrollTo { to: to()? },
             ("BACK", _) => Action::Back,
             ("CLOSE", _) => Action::Close,

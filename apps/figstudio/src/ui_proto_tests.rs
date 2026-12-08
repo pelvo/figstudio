@@ -234,6 +234,53 @@ fn the_selection_connects_to_its_destination_on_the_canvas() {
 }
 
 #[test]
+fn a_change_to_interaction_is_kept_and_swap_overlay_is_offered_by_name() {
+    let mut h = harness();
+    let (A, _, F) = layout(&mut h);
+    select(&mut h, &[A]);
+    click(&mut h, "Add interaction");
+    // Figma's "Change to" is stored as SWAP_STATE; the panel used to treat it as unknown.
+    let tab = &mut h.state_mut().tabs[0];
+    let mut r = tab
+        .doc
+        .node(A)
+        .unwrap()
+        .data
+        .get("prototypeInteractions")
+        .unwrap()
+        .items()[0]
+        .clone()
+        .into_owned();
+    let mut act = r.get("actions").unwrap().items()[0].clone().into_owned();
+    act.set(
+        "navigationType",
+        figstudio_fig::Val::Enum(figstudio_fig::intern("SWAP_STATE")),
+    );
+    r.set("actions", figstudio_fig::Val::Arr(vec![act]));
+    let mut txn = figstudio_fig::edit::Txn::new("change to");
+    txn.set_field(A, "prototypeInteractions", figstudio_fig::Val::Arr(vec![r]));
+    let doc = std::sync::Arc::make_mut(&mut tab.doc);
+    tab.history.execute(doc, txn).unwrap();
+    h.run_steps(3);
+    let read = |h: &Harness<'_, App>| reactions_of(&h.state().tabs[0].doc, A).unwrap();
+    assert_eq!(read(&h)[0].action, Action::ChangeTo { to: F });
+    assert!(
+        h.query_by_label("Add interaction").is_some(),
+        "it can be edited"
+    );
+    click(&mut h, "Add interaction");
+    assert_eq!(read(&h).len(), 2);
+    assert_eq!(
+        read(&h)[0].action,
+        Action::ChangeTo { to: F },
+        "kept as it was"
+    );
+    click(&mut h, "Remove interaction 2");
+    pick(&mut h, "Interaction 1 action", "Swap overlay");
+    assert_eq!(read(&h)[0].action, Action::Swap { to: F });
+}
+
+#[test]
 fn interactions_the_panel_cannot_say_are_shown_and_kept() {
     let mut h = harness();
     let (A, _, F) = layout(&mut h);

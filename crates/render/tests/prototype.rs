@@ -1294,3 +1294,55 @@ fn an_overlays_background_dim_is_read_as_figma_stores_it() {
         Some([0.0, 0.0, 0.0, 0.25])
     );
 }
+
+#[test]
+fn swap_overlay_replaces_the_open_overlay_or_goes_to_the_frame_when_none_is_open() {
+    // Figma's "Swap overlay" (`SWAP`); with no overlay open it showed the destination frame
+    // as a screen when played in Figma.
+    let mut doc = overlay_doc("CENTER", false);
+    let mut nodes = doc.nodes.clone();
+    for node in &mut nodes {
+        if node.id == LINK {
+            node.data.set(
+                "prototypeInteractions",
+                proto::interaction(
+                    "ON_CLICK",
+                    &[
+                        ("transitionNodeID", SECOND.to_val()),
+                        ("connectionType", proto::name("INTERNAL_NODE")),
+                        ("navigationType", proto::name("SWAP")),
+                    ],
+                ),
+            );
+        }
+    }
+    doc.set_nodes(nodes).unwrap();
+    assert_eq!(
+        read(&doc, FIRST).links[0].step,
+        Some(Step::SwapOverlay {
+            to: SECOND,
+            at: None
+        })
+    );
+
+    let mut none_open = Player::new(FIRST);
+    assert!(click_link(&doc, &mut none_open, 1.0));
+    assert_eq!((none_open.screen(), none_open.overlay()), (SECOND, None));
+
+    let other = figstudio_fig::Guid(1, 99);
+    let mut open = Player::new(FIRST);
+    assert!(open.go(Step::Overlay {
+        to: other,
+        at: None
+    }));
+    assert!(click_link(&doc, &mut open, 2.0));
+    assert_eq!((open.screen(), open.overlay()), (FIRST, Some(SECOND)));
+    assert_eq!(open.overlays().len(), 1, "replaced, not stacked");
+    assert!(
+        !open.go(Step::SwapOverlay {
+            to: SECOND,
+            at: None
+        }),
+        "swapping to the overlay already shown changes nothing"
+    );
+}

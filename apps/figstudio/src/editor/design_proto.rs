@@ -148,6 +148,7 @@ fn action_key(a: &Action) -> String {
         Action::Navigate { .. } => "navigate",
         Action::Overlay { .. } => "overlay",
         Action::Swap { .. } => "swap",
+        Action::ChangeTo { .. } => "change_to",
         Action::ScrollTo { .. } => "scroll_to",
         Action::Back => "back",
         Action::Close => "close",
@@ -161,6 +162,7 @@ fn destination(a: &Action) -> Option<Guid> {
         Action::Navigate { to }
         | Action::Overlay { to }
         | Action::Swap { to }
+        | Action::ChangeTo { to }
         | Action::ScrollTo { to } => Some(*to),
         _ => None,
     }
@@ -204,6 +206,20 @@ fn destinations(tab: &Tab, id: Guid, scroll: bool) -> Vec<(Guid, String)> {
         .iter()
         .filter_map(|c| doc.node(*c))
         .filter(|n| navigation_frame(n))
+        .map(|n| (n.id, n.name.clone()))
+        .collect()
+}
+
+/// What "Change to" can show: the component variants beside `to` (its set's other variants).
+fn variants(tab: &Tab, to: Guid) -> Vec<(Guid, String)> {
+    let doc = &tab.doc;
+    let Some(parent) = doc.node(to).and_then(|n| n.parent) else {
+        return Vec::new();
+    };
+    doc.children(parent)
+        .iter()
+        .filter_map(|c| doc.node(*c))
+        .filter(|n| n.kind == "SYMBOL")
         .map(|n| (n.id, n.name.clone()))
         .collect()
 }
@@ -511,10 +527,10 @@ fn interaction(
         }
     });
     ui.horizontal(|ui| {
-        let actions: Vec<(String, String)> = [
+        let mut actions: Vec<(String, String)> = [
             ("navigate", "Navigate to"),
             ("overlay", "Open overlay"),
-            ("swap", "Swap with"),
+            ("swap", "Swap overlay"),
             ("scroll_to", "Scroll to"),
             ("back", "Back"),
             ("close", "Close overlay"),
@@ -523,6 +539,11 @@ fn interaction(
         .iter()
         .map(|(k, l)| (k.to_string(), l.to_string()))
         .collect();
+        // "Change to" needs the layer's component variants: kept where a file already has it,
+        // not offered for a new interaction (Figma greys it out outside a component set too).
+        if matches!(r.action, Action::ChangeTo { .. }) {
+            actions.insert(2, ("change_to".into(), "Change to".into()));
+        }
         let key = action_key(&r.action);
         if let Some(k) = pick(ui, &format!("Interaction {n} action"), Some(&key), &actions) {
             let first = destinations(tab, id, k == "scroll_to")
@@ -534,6 +555,7 @@ fn interaction(
                 ("navigate", Some(to)) => Action::Navigate { to },
                 ("overlay", Some(to)) => Action::Overlay { to },
                 ("swap", Some(to)) => Action::Swap { to },
+                ("change_to", Some(to)) => Action::ChangeTo { to },
                 ("scroll_to", Some(to)) => Action::ScrollTo { to },
                 ("close", _) => Action::Close,
                 ("url", _) => Action::Url {
@@ -570,7 +592,11 @@ fn interaction(
             }
             a => {
                 if let Some(to) = destination(a) {
-                    let opts = destinations(tab, id, matches!(a, Action::ScrollTo { .. }));
+                    let opts = if matches!(a, Action::ChangeTo { .. }) {
+                        variants(tab, to)
+                    } else {
+                        destinations(tab, id, matches!(a, Action::ScrollTo { .. }))
+                    };
                     if let Some(g) = pick(
                         ui,
                         &format!("Interaction {n} destination"),
@@ -581,6 +607,7 @@ fn interaction(
                             Action::Navigate { .. } => Action::Navigate { to: g },
                             Action::Overlay { .. } => Action::Overlay { to: g },
                             Action::Swap { .. } => Action::Swap { to: g },
+                            Action::ChangeTo { .. } => Action::ChangeTo { to: g },
                             _ => Action::ScrollTo { to: g },
                         };
                         write(

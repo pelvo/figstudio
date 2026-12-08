@@ -120,6 +120,37 @@ fn masks_grids_and_exports_are_written_and_checked() {
 }
 
 #[test]
+fn swap_overlay_and_change_to_are_separate_figma_actions() {
+    // Figma's Action menu has "Swap overlay" (stored `SWAP`) and "Change to" (`SWAP_STATE`);
+    // the menu entry was read back from a file Figma saved.
+    let mut f = Fx::new();
+    let (a, b) = (f.frame(0.0), f.frame(300.0));
+    f.json(serde_json::json!({ "op": "set_reactions", "target": a.to_string(), "reactions": [
+        { "trigger": { "type": "on_click" }, "action": { "type": "swap", "to": b.to_string() } },
+        { "trigger": { "type": "on_click" }, "action": { "type": "change_to", "to": b.to_string() } }
+    ]}))
+    .unwrap();
+    let rs = f.data(a).get("prototypeInteractions").unwrap().items();
+    let nav = |i: usize| {
+        rs[i].get("actions").unwrap().items()[0]
+            .text("navigationType")
+            .map(str::to_owned)
+    };
+    assert_eq!(
+        (nav(0).as_deref(), nav(1).as_deref()),
+        (Some("SWAP"), Some("SWAP_STATE"))
+    );
+    let read = figstudio_fig::edit::reactions_of(&f.doc, a).expect("both are readable");
+    assert_eq!(
+        (read[0].action.clone(), read[1].action.clone()),
+        (
+            figstudio_fig::edit::Action::Swap { to: b },
+            figstudio_fig::edit::Action::ChangeTo { to: b }
+        )
+    );
+}
+
+#[test]
 fn written_reactions_use_figmas_new_state_management() {
     // Figma shows "Old state management in use" (with an Update button) for an interaction
     // without `stateManagementVersion`; its Update also adds `transitionResetScrollPosition` to
