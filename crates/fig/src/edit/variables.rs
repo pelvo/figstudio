@@ -638,7 +638,12 @@ fn field_values(node: &Node, field: BindField, value: &Value) -> Result<Obj, Fig
 }
 
 /// The value of `variable` as seen from `node` (its collection's mode there).
-fn value_at(doc: &Document, tokens: &Tokens, node: Guid, variable: Guid) -> Option<Value> {
+pub(crate) fn value_at(
+    doc: &Document,
+    tokens: &Tokens,
+    node: Guid,
+    variable: Guid,
+) -> Option<Value> {
     let v = doc.node(variable)?;
     let mode = set_id_of(v).and_then(|set| resolve_effective_mode(doc, tokens, node, set));
     let alias = Val::Obj(Obj::from([(
@@ -726,11 +731,9 @@ pub fn refresh_bound(doc: &Document, txn: &mut Txn) -> Result<Vec<Guid>, FigErro
     let tokens = Tokens::new(doc);
     let mut touched = Vec::new();
     for n in &doc.nodes {
-        let Some(es) = n.data.path(&["variableConsumptionMap", "entries"]) else {
-            continue;
-        };
+        let es = n.data.path(&["variableConsumptionMap", "entries"]);
         let mut set = Obj::new();
-        for e in es.items() {
+        for e in es.map(Val::items).unwrap_or_default() {
             let (Some(field), Some(var)) = (
                 e.text("variableField").and_then(BindField::from_stored),
                 e.path(&["variableData", "value", "alias", "guid"])
@@ -751,10 +754,59 @@ pub fn refresh_bound(doc: &Document, txn: &mut Txn) -> Result<Vec<Guid>, FigErro
                 }
             }
         }
+        for field in ["fillPaints", "strokePaints"] {
+            if let Some(paints) = refreshed_paints(doc, &tokens, n, field) {
+                set.insert(field, paints);
+            }
+        }
         if !set.is_empty() {
             txn.modify(n.id, set, Vec::new());
             touched.push(n.id);
         }
     }
     Ok(touched)
+}
+
+/// `node`'s `field` paints with each colour-bound paint's stored colour set to what its
+/// variable resolves to there, or `None` when nothing changes. Figma shows the stored colour
+/// until the variable is next edited, so it must follow the variable.
+pub(crate) fn refreshed_paints(
+    doc: &Document,
+    tokens: &Tokens,
+    node: &Node,
+    field: &str,
+) -> Option<Val> {
+    let list = node.data.get(field)?;
+    let mut changed = false;
+    let paints: Vec<Val> = list
+        .items()
+        .iter()
+        .map(|p| {
+            let mut p = p.clone().into_owned();
+            let var = p
+                .path(&["colorVar", "value", "alias", "guid"])
+                .and_then(Val::as_guid);
+            if let Some(var) = var
+                && let Some(Value::Color(c)) = value_at(doc, tokens, node.id, var)
+                && let Val::Obj(o) = &mut p
+            {
+                // The paint's own opacity carries alpha, as Figma stores it.
+                let mut color = Obj::new();
+                for ch in ["r", "g", "b"] {
+                    if let Some(v) = c.get(ch) {
+                        color.insert(ch, v.clone());
+                    }
+                }
+                let alpha = o.get("color").and_then(|x| x.get("a")).cloned();
+                color.insert("a", alpha.unwrap_or(Val::Float(1.0)));
+                let new = Val::Obj(color);
+                if o.get("color") != Some(&new) {
+                    o.insert("color", new);
+                    changed = true;
+                }
+            }
+            p
+        })
+        .collect();
+    changed.then(|| Val::Arr(paints))
 }

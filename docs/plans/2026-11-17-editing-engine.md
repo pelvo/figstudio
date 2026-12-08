@@ -639,3 +639,26 @@ Engine first (E0–E3), then the controls (U1–U8). Stacked on PR #90 (`feat/ed
 - Not checked in Figma: the text style's line height beyond the "32/120" summary, vectors,
   booleans, components and instances, prototype links, and variables. Figma's import route
   was drag and drop only.
+
+### 2026-12-08T043000Z editing-engine-figma-features-check
+- Built a second edited copy of a public fixture through `EditOp`s and compared figstudio's
+  render with Figma Desktop after a drag-and-drop import: a union and a subtract boolean, a
+  star converted to a vector with a moved vertex, three text layers (default, 48 px and 200%
+  line height), a component with two instances (one text override), a colour and a number
+  variable in Light/Dark modes with a frame set to each mode, a click-to-navigate link
+  (dissolve, ease out, 0.4 s) and an overlay link (bottom right, close-on-outside off,
+  ease in and out, 0.3 s).
+- Matched in Figma: both booleans, the vector, the line heights (Figma shows 48 and a 96 px
+  box for two lines), the component, both instances and the override, the variables and their
+  values, the Light/Dark mode badges on the frames, the navigate and overlay interactions with
+  their transition, easing, duration and overlay settings.
+- Defect found: a paint bound to a colour variable kept its old stored colour, so Figma drew
+  black swatches while figstudio drew the variable's colour. Binding, a variable value edit
+  and a mode change now write the resolved colour into the paint (its alpha stays in the
+  paint opacity). Test `colour_bound_paints_store_the_resolved_colour_for_figma` fails at the
+  previous head and passes now. After the fix Figma showed the Light and Dark colours.
+- Figma shows "Old state management in use" with an Update button on both interactions. Pressing
+  Update was not tried; whether the stored reactions need extra fields is open.
+- Not checked in Figma: boolean intersect and exclude, flatten, outline stroke, component
+  properties and variants, swap and detach, string and boolean variables, aliases between
+  variables, playing the prototype, and overlay behaviour at run time.

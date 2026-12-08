@@ -497,6 +497,15 @@ pub fn bind_paint_color_variable(
             }
         }
     }
+    // Keep the stored colour in step with the variable, as Figma does.
+    let mut staged = node.clone();
+    staged.data.set(paint_list_field, Val::Arr(paints.clone()));
+    let tokens = crate::tokens::Tokens::new(doc);
+    if let Some(fresh) =
+        crate::edit::variables::refreshed_paints(doc, &tokens, &staged, paint_list_field)
+    {
+        paints = fresh.items().to_vec();
+    }
     txn.set_field(node_id, paint_list_field, Val::Arr(paints));
     Ok(())
 }

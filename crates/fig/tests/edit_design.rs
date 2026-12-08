@@ -192,6 +192,69 @@ fn effect_and_text_styles_apply_their_settings() {
 }
 
 #[test]
+fn colour_bound_paints_store_the_resolved_colour_for_figma() {
+    // Figma shows a bound paint's stored colour until the variable is next edited, so the
+    // stored colour must follow the variable's value and the layer's mode.
+    let mut f = Fx::new();
+    let a = f.rect();
+    let ids = f
+        .run(vec![EditOp::CreateVariableCollection {
+            name: "Theme".into(),
+            modes: vec!["Light".into(), "Dark".into()],
+        }])
+        .unwrap();
+    let (set, dark) = (ids[0], ids[2]);
+    let brand = f
+        .run(vec![EditOp::CreateVariable {
+            collection: set,
+            name: "brand".into(),
+            kind: VarType::Color,
+            value: VarValue::Color("#FF0000".into()),
+        }])
+        .unwrap()[0];
+    f.run(vec![EditOp::SetVariableValue {
+        variable: brand,
+        mode: dark,
+        value: VarValue::Color("#0000FF".into()),
+    }])
+    .unwrap();
+    let stored = |f: &Fx| {
+        let c = f.data(a).path(&["fillPaints"]).unwrap().items()[0]
+            .get("color")
+            .unwrap()
+            .clone();
+        (c.num("r").unwrap(), c.num("b").unwrap())
+    };
+    assert_eq!(stored(&f), (1.0, 1.0), "white until bound");
+    f.run(vec![EditOp::BindPaintVariable {
+        target: a,
+        field: "fillPaints".into(),
+        paint_index: 0,
+        variable: Some(brand),
+    }])
+    .unwrap();
+    assert_eq!(stored(&f), (1.0, 0.0), "bind writes the Light colour");
+    f.run(vec![EditOp::SetVariableMode {
+        container: a,
+        collection: set,
+        mode: Some(dark),
+    }])
+    .unwrap();
+    assert_eq!(
+        stored(&f),
+        (0.0, 1.0),
+        "the Dark mode writes the Dark colour"
+    );
+    f.run(vec![EditOp::SetVariableColor {
+        variable: brand,
+        mode: dark,
+        hex: "#00FF00".into(),
+    }])
+    .unwrap();
+    assert_eq!(stored(&f), (0.0, 0.0), "a value edit rewrites the paint");
+}
+
+#[test]
 fn variables_bind_to_fields_follow_modes_and_survive_deletion() {
     let mut f = Fx::new();
     let a = f.rect();
