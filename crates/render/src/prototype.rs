@@ -628,6 +628,10 @@ pub struct Link {
     pub url: Option<String>,
     /// Figma's transition type, such as `INSTANT_TRANSITION` or `SMART_ANIMATE`.
     pub transition: &'static str,
+    /// Seconds the transition takes (Figma's default, 0.3, when none is stored).
+    pub duration: f64,
+    /// Figma's easing type of the transition, such as `OUT_CUBIC` (default `OUT_CUBIC`).
+    pub easing: &'static str,
     /// What the player does on it; `None` when the link is not played.
     pub step: Option<Step>,
     /// Seconds before an `AFTER_TIMEOUT` link fires.
@@ -748,6 +752,14 @@ impl Screen {
                     url: action.text("connectionURL").map(str::to_owned),
                     transition: name_of(action.get("transitionType"))
                         .unwrap_or("INSTANT_TRANSITION"),
+                    duration: action
+                        .get("transitionDuration")
+                        .and_then(Val::as_f32)
+                        // Figma stores whole milliseconds; undo the f32 rounding.
+                        .map_or(DEFAULT_DURATION, |d| {
+                            (f64::from(d) * 1000.0).round().max(0.0) / 1000.0
+                        }),
+                    easing: name_of(action.get("easingType")).unwrap_or("OUT_CUBIC"),
                     step,
                     delay: interaction
                         .path(&["event", "transitionTimeout"])
@@ -828,6 +840,154 @@ pub enum Pointer {
     Scroll(Point, Vec2),
 }
 
+/// Seconds a transition takes when the file stores none (Figma's default).
+const DEFAULT_DURATION: f64 = 0.3;
+
+/// The cubic-bezier control points (`x1, y1, x2, y2`) of a stored easing type, as the rest of
+/// figstudio reads them; `None` for a straight line.
+fn curve(easing: &str) -> Option<[f64; 4]> {
+    Some(match easing {
+        "LINEAR" => return None,
+        "IN_CUBIC" | "EASE_IN" => [0.42, 0.0, 1.0, 1.0],
+        "INOUT_CUBIC" | "EASE_IN_AND_OUT" => [0.42, 0.0, 0.58, 1.0],
+        "IN_BACK_CUBIC" | "EASE_IN_BACK" => [0.3, -0.05, 0.7, -0.5],
+        "OUT_BACK_CUBIC" | "EASE_OUT_BACK" => [0.45, 1.45, 0.8, 1.0],
+        "INOUT_BACK_CUBIC" | "EASE_IN_AND_OUT_BACK" => [0.7, -0.4, 0.4, 1.4],
+        // shortcut: spring presets and custom curves play as ease out, since their physics or
+        // control points are not read; upgrade when a file needs them exact.
+        _ => [0.0, 0.0, 0.58, 1.0],
+    })
+}
+
+/// How far a transition has come at `t` (0 to 1 of its time) under the stored `easing`.
+pub fn ease(easing: &str, t: f64) -> f64 {
+    let t = t.clamp(0.0, 1.0);
+    let Some([x1, y1, x2, y2]) = curve(easing) else {
+        return t;
+    };
+    let bez = |a: f64, b: f64, s: f64| {
+        let u = 1.0 - s;
+        3.0 * u * u * s * a + 3.0 * u * s * s * b + s * s * s
+    };
+    // x rises with s for every curve above (x1, x2 within 0..=1), so bisect for the s at t.
+    let (mut lo, mut hi) = (0.0, 1.0);
+    for _ in 0..40 {
+        let mid = (lo + hi) / 2.0;
+        if bez(x1, x2, mid) < t {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    bez(y1, y2, (lo + hi) / 2.0)
+}
+
+/// A screen change in progress: the screen left, how it moves and how far along it is.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Transition {
+    /// The screen being left.
+    pub from: Guid,
+    /// Figma's transition type of the link, such as `DISSOLVE` or `PUSH`.
+    pub kind: &'static str,
+    /// Eased progress, 0 (all of `from`) to 1 (all of the new screen).
+    pub progress: f64,
+}
+
+/// Where one screen is during a transition: moved by (`dx`, `dy`) times its own width and
+/// height, drawn with `alpha`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Pose {
+    pub dx: f64,
+    pub dy: f64,
+    pub alpha: f64,
+}
+
+/// Both screens of a transition at its current progress.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Placement {
+    /// The screen being left.
+    pub old: Pose,
+    /// The screen being entered.
+    pub new: Pose,
+    /// Whether the old screen is drawn over the new one (the "out to" moves).
+    pub old_on_top: bool,
+}
+
+impl Transition {
+    /// How the two screens sit at this progress, following Figma's transition names:
+    /// `DISSOLVE` fades the new screen in over the old; `MOVE_FROM_x` and `SLIDE_FROM_x` bring
+    /// it in from side `x` over the old; `PUSH_FROM_x` also pushes the old one out the opposite
+    /// side; `MOVE_OUT_TO_x` and `SLIDE_OUT_TO_x` move the old one off towards `x`, uncovering
+    /// the new one.
+    pub fn placement(&self) -> Placement {
+        let still = Pose {
+            dx: 0.0,
+            dy: 0.0,
+            alpha: 1.0,
+        };
+        let p = self.progress;
+        let side = |name: &str| match name {
+            "LEFT" => (-1.0, 0.0),
+            "RIGHT" => (1.0, 0.0),
+            "TOP" => (0.0, -1.0),
+            _ => (0.0, 1.0),
+        };
+        let moved = |(x, y): (f64, f64), by: f64| Pose {
+            dx: x * by,
+            dy: y * by,
+            alpha: 1.0,
+        };
+        if let Some(from) = self
+            .kind
+            .strip_prefix("MOVE_FROM_")
+            .or_else(|| self.kind.strip_prefix("SLIDE_FROM_"))
+        {
+            // shortcut: a slide moves like a move (the old screen stays); Figma's slide also
+            // shifts the old screen a little, which is not read yet.
+            return Placement {
+                old: still,
+                new: moved(side(from), 1.0 - p),
+                old_on_top: false,
+            };
+        }
+        if let Some(from) = self.kind.strip_prefix("PUSH_FROM_") {
+            let d = side(from);
+            return Placement {
+                old: moved((-d.0, -d.1), p),
+                new: moved(d, 1.0 - p),
+                old_on_top: false,
+            };
+        }
+        if let Some(to) = self
+            .kind
+            .strip_prefix("MOVE_OUT_TO_")
+            .or_else(|| self.kind.strip_prefix("SLIDE_OUT_TO_"))
+        {
+            return Placement {
+                old: moved(side(to), p),
+                new: still,
+                old_on_top: true,
+            };
+        }
+        // Dissolve, fade, and (shortcut) smart animate, magic move and scroll animate, which
+        // would need the layers of both screens matched: all play as a cross-fade.
+        Placement {
+            old: still,
+            new: Pose { alpha: p, ..still },
+            old_on_top: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Running {
+    from: Guid,
+    kind: &'static str,
+    easing: &'static str,
+    started: f64,
+    duration: f64,
+}
+
 /// Runs a prototype: the screens visited (newest last, never empty), the variants instances
 /// show, and what the pointer is over or pressing. Time is in seconds, from the caller.
 #[derive(Clone, Debug, PartialEq)]
@@ -848,6 +1008,8 @@ pub struct Player {
     /// When the screen or the state last changed: "after delay" counts from here.
     since: f64,
     now: f64,
+    /// The animated screen change a played link started, until its time is up.
+    running: Option<Running>,
 }
 
 const HOVER: &[&str] = &[
@@ -870,7 +1032,46 @@ impl Player {
             scroll_rest: None,
             since: 0.0,
             now: 0.0,
+            running: None,
         }
+    }
+
+    /// The screen change in progress at `now`, if a played link's transition is animated and
+    /// its time is not up.
+    pub fn transition(&self, now: f64) -> Option<Transition> {
+        let r = self.running.as_ref()?;
+        let t = (now - r.started) / r.duration;
+        (0.0..1.0).contains(&t).then(|| Transition {
+            from: r.from,
+            kind: r.kind,
+            progress: ease(r.easing, t),
+        })
+    }
+
+    /// When the running transition ends, for a caller that repaints until then.
+    pub fn transition_end(&self) -> Option<f64> {
+        self.running.as_ref().map(|r| r.started + r.duration)
+    }
+
+    /// Follows `link`'s step as [`Self::go`] does, and starts its transition when it changes
+    /// the screen and is animated.
+    fn go_link(&mut self, link: &Link) -> bool {
+        let Some(step) = link.step.clone() else {
+            return false;
+        };
+        let from = self.screen();
+        let changed = self.go(step);
+        if changed && self.screen() != from {
+            self.running = (link.transition != "INSTANT_TRANSITION" && link.duration > 0.0)
+                .then_some(Running {
+                    from,
+                    kind: link.transition,
+                    easing: link.easing,
+                    started: self.now,
+                    duration: link.duration,
+                });
+        }
+        changed
     }
 
     /// The screen shown.
@@ -947,6 +1148,7 @@ impl Player {
     }
 
     fn left_screen(&mut self) {
+        self.running = None;
         // A new screen starts scrolled to the top, as Figma's do by default.
         self.state.scrolls.clear();
         self.hovered.clear();
@@ -1109,9 +1311,8 @@ impl Player {
             .links
             .iter()
             .filter(|l| l.trigger == "AFTER_TIMEOUT" && l.step.is_some())
-            .find(|l| now - self.since >= l.delay)
-            .and_then(|l| l.step.clone());
-        due.is_some_and(|step| self.go(step))
+            .find(|l| now - self.since >= l.delay);
+        due.is_some_and(|link| self.go_link(link))
     }
 
     /// When the next "after delay" link of `screen` is due, if it has any.
@@ -1133,15 +1334,14 @@ impl Player {
         trigger: &'static str,
         temporary: bool,
     ) -> bool {
-        let steps: Vec<Step> = screen
+        let links: Vec<&Link> = screen
             .links
             .iter()
-            .filter(|l| l.trigger == trigger && &l.layer == layer)
-            .filter_map(|l| l.step.clone())
+            .filter(|l| l.trigger == trigger && &l.layer == layer && l.step.is_some())
             .collect();
         let mut changed = false;
-        for step in steps {
-            if temporary && let Step::Swap { target, .. } = &step {
+        for link in links {
+            if temporary && let Some(Step::Swap { target, .. }) = &link.step {
                 let key = target.key();
                 if !self
                     .reverts
@@ -1152,7 +1352,7 @@ impl Player {
                     self.reverts.push((key, trigger, before));
                 }
             }
-            changed |= self.go(step);
+            changed |= self.go_link(link);
         }
         changed
     }

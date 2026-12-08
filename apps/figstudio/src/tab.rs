@@ -203,6 +203,15 @@ fn state_doc(doc: u64, state: &prototype::State) -> u64 {
     hasher.finish() | 1 << 63
 }
 
+/// Where a transition holds the entering screen this frame (page units).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Slide {
+    /// How far the entering screen is moved from its place.
+    pub shift: egui::Vec2,
+    /// The frame it shows through: its final place.
+    pub clip: egui::Rect,
+}
+
 /// Prototype Preview: the screens visited and the links of the one shown.
 pub struct Preview {
     pub player: Player,
@@ -227,6 +236,8 @@ pub struct Preview {
     /// When a scroll moved the links without reading them again (`Tab::preview_tick` reads
     /// them once the scroll has paused for [`SCROLL_SETTLE`]).
     pub stale_since: Option<f64>,
+    /// The entering screen's place while a transition runs; set each frame by `preview::show`.
+    pub slide: Option<Slide>,
 }
 
 impl Preview {
@@ -548,6 +559,7 @@ impl Tab {
             drawn: (self.doc.instance, Arc::default()),
             complete: std::collections::HashMap::new(),
             stale_since: None,
+            slide: None,
         });
         true
     }
@@ -697,6 +709,20 @@ impl Tab {
     /// frame's content (shifted by its scroll offset, clipped to the frame) and its pinned
     /// children. Scrolling changes only the shifts, so it re-renders nothing.
     pub fn draw_layers(&self) -> Vec<DrawLayer> {
+        let mut layers = self.draw_layers_in_place();
+        // A transition holds the entering screen away from its place, seen through its frame.
+        if let Some(slide) = self.preview.as_ref().and_then(|p| p.slide) {
+            for layer in &mut layers {
+                layer.shift += slide.shift;
+                layer.clip = Some(layer.clip.map_or(slide.clip, |c| {
+                    c.translate(slide.shift).intersect(slide.clip)
+                }));
+            }
+        }
+        layers
+    }
+
+    fn draw_layers_in_place(&self) -> Vec<DrawLayer> {
         let whole = |doc, state| DrawLayer {
             id: LayerId::Screen,
             doc,

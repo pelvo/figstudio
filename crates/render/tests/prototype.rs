@@ -1007,3 +1007,160 @@ fn retain_screens_prunes_history_dedups_consecutive_and_resets_dropped_active_sc
     assert!(!player.retain_screens(|_| false));
     assert_eq!(player.screen(), b);
 }
+
+/// [`prototype_doc`] with the first screen's link storing `transition`, `duration`, `easing`.
+fn timed_doc(transition: &str, duration: Option<f64>, easing: Option<&str>) -> Document {
+    let mut doc = prototype_doc();
+    let mut nodes = doc.nodes.clone();
+    let mut action = vec![
+        ("transitionNodeID", SECOND.to_val()),
+        ("connectionType", proto::name("INTERNAL_NODE")),
+        ("navigationType", proto::name("NAVIGATE")),
+        ("transitionType", proto::name(transition)),
+    ];
+    if let Some(d) = duration {
+        action.push(("transitionDuration", Val::Float(d)));
+    }
+    if let Some(e) = easing {
+        action.push(("easingType", proto::name(e)));
+    }
+    for node in &mut nodes {
+        if node.id == LINK {
+            node.data.set(
+                "prototypeInteractions",
+                proto::interaction("ON_CLICK", &action),
+            );
+        }
+    }
+    doc.set_nodes(nodes).unwrap();
+    doc
+}
+
+fn click_link(doc: &Document, player: &mut Player, now: f64) -> bool {
+    use prototype::Pointer;
+    let screen = read(doc, player.screen());
+    let at = screen.links[0].bounds.center();
+    player.pointer(&screen, Pointer::Down(at), now);
+    player.pointer(&screen, Pointer::Up(at), now)
+}
+
+#[test]
+fn easing_curves_start_at_0_end_at_1_and_lean_the_way_their_names_say() {
+    for name in [
+        "LINEAR",
+        "IN_CUBIC",
+        "OUT_CUBIC",
+        "INOUT_CUBIC",
+        "IN_BACK_CUBIC",
+        "OUT_BACK_CUBIC",
+        "INOUT_BACK_CUBIC",
+        "GENTLE_SPRING",
+    ] {
+        assert!(
+            prototype::ease(name, 0.0).abs() < 1e-9,
+            "{name} starts at 0"
+        );
+        assert!(
+            (prototype::ease(name, 1.0) - 1.0).abs() < 1e-9,
+            "{name} ends at 1"
+        );
+    }
+    assert!((prototype::ease("LINEAR", 0.25) - 0.25).abs() < 1e-12);
+    assert!(prototype::ease("OUT_CUBIC", 0.5) > 0.6, "ease out is ahead");
+    assert!(prototype::ease("IN_CUBIC", 0.5) < 0.4, "ease in is behind");
+    assert!((prototype::ease("INOUT_CUBIC", 0.5) - 0.5).abs() < 1e-6);
+    assert!(
+        prototype::ease("OUT_BACK_CUBIC", 0.8) > 1.0,
+        "a back curve overshoots"
+    );
+}
+
+#[test]
+fn a_played_link_runs_its_stored_transition_for_its_duration_with_its_easing() {
+    let doc = timed_doc("DISSOLVE", Some(0.4), Some("LINEAR"));
+    let mut player = Player::new(FIRST);
+    assert!(click_link(&doc, &mut player, 10.0));
+    assert_eq!(player.screen(), SECOND);
+    let t = player.transition(10.2).expect("a dissolve is animated");
+    assert_eq!((t.from, t.kind), (FIRST, "DISSOLVE"));
+    assert!(
+        (t.progress - 0.5).abs() < 1e-6,
+        "linear halfway: {}",
+        t.progress
+    );
+    assert_eq!(player.transition_end(), Some(10.4));
+    assert!(player.transition(10.4).is_none(), "done after its duration");
+
+    let doc = timed_doc("DISSOLVE", Some(0.4), Some("OUT_CUBIC"));
+    let mut player = Player::new(FIRST);
+    click_link(&doc, &mut player, 0.0);
+    assert!(
+        player.transition(0.2).unwrap().progress > 0.6,
+        "ease out is ahead at half time"
+    );
+}
+
+#[test]
+fn instant_links_and_zero_durations_do_not_animate_and_a_missing_duration_is_300_ms() {
+    for (transition, duration) in [("INSTANT_TRANSITION", Some(0.4)), ("DISSOLVE", Some(0.0))] {
+        let doc = timed_doc(transition, duration, None);
+        let mut player = Player::new(FIRST);
+        assert!(click_link(&doc, &mut player, 1.0));
+        assert!(
+            player.transition(1.1).is_none(),
+            "{transition} {duration:?}"
+        );
+    }
+    let doc = timed_doc("PUSH", None, None);
+    let link = &read(&doc, FIRST).links[0];
+    assert_eq!((link.duration, link.easing), (0.3, "OUT_CUBIC"));
+    let mut player = Player::new(FIRST);
+    click_link(&doc, &mut player, 2.0);
+    assert!(player.transition(2.29).is_some());
+    assert!(player.transition(2.31).is_none());
+    // Going on by another route (restart) drops what was running.
+    assert!(player.restart());
+    assert!(player.transition(2.1).is_none());
+}
+
+#[test]
+fn transitions_place_both_screens_as_figma_names_them() {
+    let at = |kind: &'static str, progress: f64| {
+        prototype::Transition {
+            from: FIRST,
+            kind,
+            progress,
+        }
+        .placement()
+    };
+    let fade = at("DISSOLVE", 0.25);
+    assert_eq!(
+        (fade.old.alpha, fade.new.alpha, fade.new.dx),
+        (1.0, 0.25, 0.0)
+    );
+    assert_eq!(
+        at("SMART_ANIMATE", 0.5).new.alpha,
+        0.5,
+        "plays as a cross-fade"
+    );
+
+    let move_in = at("MOVE_FROM_RIGHT", 0.25);
+    assert_eq!((move_in.new.dx, move_in.new.dy), (0.75, 0.0));
+    assert_eq!((move_in.old.dx, move_in.old_on_top), (0.0, false));
+    assert_eq!(
+        at("SLIDE_FROM_TOP", 0.0).new.dy,
+        -1.0,
+        "starts a screen above"
+    );
+    assert_eq!(at("MOVE_FROM_BOTTOM", 1.0).new.dy, 0.0, "ends in place");
+
+    let push = at("PUSH_FROM_LEFT", 0.25);
+    assert_eq!(
+        (push.new.dx, push.old.dx),
+        (-0.75, 0.25),
+        "pushed out the other side"
+    );
+
+    let out = at("MOVE_OUT_TO_LEFT", 0.5);
+    assert_eq!((out.old.dx, out.new.dx, out.old_on_top), (-0.5, 0.0, true));
+}

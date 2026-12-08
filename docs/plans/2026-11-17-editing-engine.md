@@ -662,3 +662,31 @@ Engine first (E0–E3), then the controls (U1–U8). Stacked on PR #90 (`feat/ed
 - Not checked in Figma: boolean intersect and exclude, flatten, outline stroke, component
   properties and variants, swap and detach, string and boolean variables, aliases between
   variables, playing the prototype, and overlay behaviour at run time.
+
+### 2026-12-08T051859Z editing-engine-transition-playback
+- Preview played every link as an instant cut and ignored the stored duration and easing.
+  `Link` now carries `duration` (whole milliseconds; 0.3 s when none is stored) and
+  `easing`. `Player` starts a `Transition` when a played link changes the screen and is not
+  `INSTANT_TRANSITION`; `Player::transition(now)` reports the eased progress and
+  `Transition::placement()` gives both screens' offsets and alpha for dissolve, move/slide
+  in, push and move/slide out. Ease in, ease out, ease in and out, linear and the back curves
+  use the same control points as the motion export.
+- Preview draws it: the entering screen is moved or faded through its frame's final place
+  (`DrawLayer` shift and clip, painter opacity), and the old screen is painted from the tiles
+  it left in the cache, so no screen re-renders.
+- Shortcuts, all noted in code: smart animate, magic move and scroll animate play as a
+  cross-fade (their layers are not matched); a slide moves like a move (the old screen stays);
+  spring presets and custom curves play as ease out. Overlay links are still not played, and
+  `SetOverlaySettings` only stores placement.
+- Native check (macOS release app, synthetic file made from a public fixture, a 12 s linear
+  push-from-right link): mid-transition the new screen was about 29% in from the right edge
+  and the old screen was pushed left by the same amount, both cut at the frame; the finished
+  state matched the instant result. Two defects found and fixed in this check: the old screen
+  was looked up under the canvas page instead of its frame, and the entering screen's tiles
+  carry the preview background, so they covered the old screen until cut to the moved frame.
+  Only push-from-right was looked at natively; dissolve, move, slide and move-out are covered
+  by tests alone.
+- Tests: the render `prototype` suite (curves, placement, a click through the pointer path,
+  instant and zero-duration links, the 300 ms default, restart) and
+  `a_link_with_a_push_transition_slides_the_new_screen_in_and_then_settles`, which fails when
+  the player stops starting transitions.

@@ -469,3 +469,66 @@ fn scrolling_moves_the_frames_layer_and_re_renders_nothing() {
         "the rest of the screen stays"
     );
 }
+
+#[test]
+fn a_link_with_a_push_transition_slides_the_new_screen_in_and_then_settles() {
+    use figstudio_fig::Val;
+    let mut doc = proto::prototype_doc();
+    let mut nodes = doc.nodes.clone();
+    for node in &mut nodes {
+        if node.id == LINK {
+            node.data.set(
+                "prototypeInteractions",
+                proto::interaction(
+                    "ON_CLICK",
+                    &[
+                        ("transitionNodeID", SECOND.to_val()),
+                        ("connectionType", proto::name("INTERNAL_NODE")),
+                        ("navigationType", proto::name("NAVIGATE")),
+                        ("transitionType", proto::name("PUSH_FROM_RIGHT")),
+                        ("transitionDuration", Val::Float(1.0)),
+                        ("easingType", proto::name("LINEAR")),
+                    ],
+                ),
+            );
+        }
+    }
+    doc.set_nodes(nodes).unwrap();
+    let mut h = harness();
+    h.state_mut().tabs[0].doc = Arc::new(doc);
+    h.run_steps(4);
+    h.key_press_modifiers(Modifiers::SHIFT, Key::Space);
+    h.run_steps(4);
+    let link = super::centre_of(&h, LINK);
+    click(&mut h, link, Modifiers::NONE);
+    h.run_steps(2);
+    assert_eq!(screen(&h), Some(SECOND));
+    let tab = &h.state().tabs[0];
+    let frame = figstudio_render::node_bounds(&tab.doc, SECOND).unwrap();
+    let slide = tab
+        .preview
+        .as_ref()
+        .and_then(|p| p.slide)
+        .expect("a push is animated");
+    assert!(
+        slide.shift.x > 0.0 && f64::from(slide.shift.x) < frame.width(),
+        "the new screen is on its way in from the right: {:?}",
+        slide.shift
+    );
+    assert_eq!(slide.shift.y, 0.0);
+    let layers = tab.draw_layers();
+    assert_eq!(layers[0].shift, slide.shift, "the picture is drawn moved");
+    assert_eq!(
+        layers[0].clip,
+        Some(slide.clip),
+        "and seen through the frame's final place"
+    );
+
+    h.run_steps(8);
+    let tab = &h.state().tabs[0];
+    assert!(
+        tab.preview.as_ref().unwrap().slide.is_none(),
+        "after its duration the screen is in place"
+    );
+    assert_eq!(tab.draw_layers()[0].shift, egui::Vec2::ZERO);
+}
