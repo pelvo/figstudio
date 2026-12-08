@@ -214,6 +214,22 @@ fn explicit_guid_in_create_ops_advances_allocator_past_collision() {
 }
 
 #[test]
+fn created_node_ids_use_a_session_figma_accepts() {
+    // Figma's importer refuses a file whose new node GUIDs have a session above i32::MAX
+    // ("Server temporarily unavailable"); the same edits imported once the session was lowered.
+    let (mut doc, page, mut history) = open_doc("structure.fig");
+    let id = create_box(&mut doc, &mut history, page, [0.0, 0.0, 40.0, 20.0]);
+    assert!(
+        i32::try_from(id.0).is_ok(),
+        "created node {id} has a session above i32::MAX"
+    );
+    assert!(
+        i32::try_from(GuidAlloc::for_document(&doc).next_guid().0).is_ok(),
+        "next allocation has a session above i32::MAX"
+    );
+}
+
+#[test]
 fn guid_allocator_never_collides_at_u32_max_session_boundary() {
     for (seeded, expected_next) in [
         (

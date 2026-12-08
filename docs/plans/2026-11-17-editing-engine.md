@@ -602,3 +602,19 @@ Engine first (E0–E3), then the controls (U1–U8). Stacked on PR #90 (`feat/ed
   inserts the converted text in one undo step. The Rust 1.99.0 gate passed in slices: lint,
   accessibility and release; workspace, GPU and MCP tests; then npm, browser-font and wasm.
   A first npm run timed out in launcher signal tests; all 12 npm tests passed on rerun.
+
+### 2026-12-08T023622Z editing-engine-figma-import-session-id
+- Figma Desktop imports a `.fig` dropped onto its Drafts page; the Select-location route
+  stays disabled for both edited and unedited files, so use drag and drop. An unedited public
+  fixture and a resave with no edits imported.
+- A bisect of eight single-edit variants of a public fixture found the cause. Property edits
+  (rename, layout grid) imported. Every variant that creates a node or style (rectangle, text
+  layer, effect, text and grid styles) was refused with "Server temporarily unavailable".
+  New nodes got session 3,000,000,000, above `i32::MAX`. With the base at 1,000,000 all eight
+  imported; with the fix at 2,000,000,000 all eight imported again.
+- Fix: `EDIT_SESSION_BASE` is now 2,000,000,000. Test
+  `created_node_ids_use_a_session_figma_accepts` failed at 3,000,000,000 and passes now.
+  Gotcha added to `docs/IMPLEMENTATION.md`.
+- Import was checked only for the import step (the file was accepted and listed in Drafts).
+  Not opened in the Figma editor, so the rendered result of the new layers and styles in
+  Figma is unchecked. Explicit client-supplied ids above `i32::MAX` are still not rejected.
