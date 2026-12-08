@@ -45,6 +45,38 @@ fn deep_hierarchy_delete_does_not_overflow_stack() {
 }
 
 #[test]
+fn created_page_has_figma_default_background() {
+    // Figma shows a transparent canvas unless all three background fields are stored.
+    let (mut doc, _page, mut history) = open_doc("structure.fig");
+    let page = run_ops(
+        &mut doc,
+        &mut history,
+        &[EditOp::CreatePage {
+            id: None,
+            name: "Page 2".into(),
+        }],
+    )[0];
+    let reopened = Document::from_bytes(&doc.to_bytes().unwrap()).unwrap();
+    let data = &reopened.node(page).unwrap().data;
+    assert_eq!(data.num("backgroundOpacity"), Some(1.0));
+    assert_eq!(data.flag("backgroundEnabled"), Some(true));
+    let bg = data.get("backgroundColor");
+    let ch = |c: &str| bg.and_then(|v| v.num(c));
+    for (c, want) in [
+        ("r", 245.0 / 255.0),
+        ("g", 245.0 / 255.0),
+        ("b", 245.0 / 255.0),
+        ("a", 1.0),
+    ] {
+        assert!(
+            ch(c).is_some_and(|v| (v - want).abs() < 1e-6),
+            "backgroundColor.{c} = {:?}",
+            ch(c)
+        );
+    }
+}
+
+#[test]
 fn page_hierarchy_rejects_invalid_document_and_canvas_parenting_atomically() {
     let (mut doc, page1, mut history) = open_doc("structure.fig");
     let root = doc.root.expect("DOCUMENT root");

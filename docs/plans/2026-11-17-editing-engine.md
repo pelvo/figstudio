@@ -618,3 +618,24 @@ Engine first (E0–E3), then the controls (U1–U8). Stacked on PR #90 (`feat/ed
 - Import was checked only for the import step (the file was accepted and listed in Drafts).
   Not opened in the Figma editor, so the rendered result of the new layers and styles in
   Figma is unchecked. Explicit client-supplied ids above `i32::MAX` are still not rejected.
+
+### 2026-12-08T032243Z editing-engine-figma-rendered-output
+- Built one edited copy of a public fixture through `EditOp`s: a new page with a frame, a
+  rounded rectangle, an ellipse with an inside stroke, a star, an Inter text layer and a
+  20 px layout grid, plus local paint, effect, text and grid styles; the ellipse fill and the
+  rectangle effect are bound to the paint and effect styles. figstudio-cli rendered it, then
+  Figma Desktop imported it by drag and drop and opened it in the editor.
+- Figma matched the figstudio render: positions, sizes, corner radius, colours, the stroke,
+  the drop shadow, the star, the text and the layer order. Figma listed all four styles and
+  showed the ellipse fill and rectangle effect as bound to them. The frame kept its Grid 20px
+  layout guide; it draws when Figma's own layout-guide toggle is on (that toggle was off and
+  was restored after the check). Page 1 was unchanged.
+- Defect found: a page made by `CreatePage` had no background fields, so Figma showed an
+  empty page colour and a transparent canvas. `CreatePage` now writes Figma's new-page
+  background (`backgroundColor` #F5F5F5, `backgroundOpacity` 1, `backgroundEnabled`).
+  With the colour alone Figma still showed a transparent canvas; with all three it showed
+  F5F5F5 at 100% like its own pages. Test `created_page_has_figma_default_background` fails
+  at the previous head and with the colour alone, and passes now.
+- Not checked in Figma: the text style's line height beyond the "32/120" summary, vectors,
+  booleans, components and instances, prototype links, and variables. Figma's import route
+  was drag and drop only.

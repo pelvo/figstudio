@@ -126,6 +126,11 @@ pub(super) fn compile_single_op(
                     ("type", Val::Enum(intern("CANVAS"))),
                     ("name", Val::Str(name.clone())),
                     ("visible", Val::Bool(true)),
+                    // Figma's new-page background. Without all three fields Figma shows a
+                    // transparent canvas.
+                    ("backgroundColor", crate::edit::specs::color_val("#F5F5F5")?),
+                    ("backgroundOpacity", Val::Float(1.0)),
+                    ("backgroundEnabled", Val::Bool(true)),
                     (
                         "parentIndex",
                         Val::Obj(Obj::from([
