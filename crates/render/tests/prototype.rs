@@ -1177,7 +1177,7 @@ fn an_overlay_link_opens_the_frame_over_the_screen_and_a_close_link_closes_it() 
     assert_eq!(player.overlay(), Some(SECOND), "opened once");
 
     // Placed at the screen's bottom right corner.
-    let offset = prototype::overlay_offset(&doc, FIRST, SECOND).unwrap();
+    let offset = prototype::overlay_offset(&doc, FIRST, SECOND, None).unwrap();
     let screen = read(&doc, SECOND).moved(offset);
     let base = figstudio_render::node_bounds(&doc, FIRST).unwrap();
     assert!((screen.bounds.x1 - base.x1).abs() < 1e-6 && (screen.bounds.y1 - base.y1).abs() < 1e-6);
@@ -1203,7 +1203,7 @@ fn a_click_outside_an_overlay_closes_it_only_when_its_settings_say_so() {
         let doc = overlay_doc("TOP_LEFT", close);
         let mut player = Player::new(FIRST);
         assert!(click_link(&doc, &mut player, 1.0));
-        let offset = prototype::overlay_offset(&doc, FIRST, SECOND).unwrap();
+        let offset = prototype::overlay_offset(&doc, FIRST, SECOND, None).unwrap();
         let screen = read(&doc, SECOND).moved(offset);
         assert_eq!(screen.close_outside, close);
         let outside = Point::new(screen.bounds.x1 + 50.0, screen.bounds.y1 + 50.0);
@@ -1221,19 +1221,31 @@ fn a_click_outside_an_overlay_closes_it_only_when_its_settings_say_so() {
 fn back_closes_an_overlay_before_it_leaves_the_screen_and_a_new_screen_closes_overlays() {
     let doc = overlay_doc("CENTER", false);
     let mut player = Player::new(FIRST);
-    assert!(player.go(Step::Overlay(SECOND)));
-    assert!(!player.go(Step::Overlay(SECOND)), "already open");
+    assert!(player.go(Step::Overlay {
+        to: SECOND,
+        at: None
+    }));
+    assert!(
+        !player.go(Step::Overlay {
+            to: SECOND,
+            at: None
+        }),
+        "already open"
+    );
     assert!(player.go(Step::Back), "Back closes the overlay");
     assert_eq!((player.screen(), player.overlay()), (FIRST, None));
 
-    player.go(Step::Overlay(SECOND));
+    player.go(Step::Overlay {
+        to: SECOND,
+        at: None,
+    });
     assert!(player.go(Step::Navigate(SECOND)));
     assert_eq!(
         player.overlay(),
         None,
         "a new screen starts without overlays"
     );
-    let centre = prototype::overlay_offset(&doc, FIRST, SECOND).unwrap();
+    let centre = prototype::overlay_offset(&doc, FIRST, SECOND, None).unwrap();
     let (base, own) = (
         figstudio_render::node_bounds(&doc, FIRST).unwrap(),
         figstudio_render::node_bounds(&doc, SECOND).unwrap(),
@@ -1241,5 +1253,44 @@ fn back_closes_an_overlay_before_it_leaves_the_screen_and_a_new_screen_closes_ov
     assert!(
         ((own + centre).center().x - base.center().x).abs() < 1e-6,
         "centred by default"
+    );
+}
+
+#[test]
+fn a_manual_overlay_opens_at_the_trigger_plus_the_links_stored_offset() {
+    // Checked by playing the same shape of file in Figma: the overlay's top left was the
+    // trigger layer's top left plus `overlayRelativePosition` stored on the link.
+    let doc = overlay_doc_at("MANUAL", false, Some((10.0, 6.0)));
+    let first = read(&doc, FIRST);
+    let link = &first.links[0];
+    let Some(Step::Overlay { to, at }) = link.step.clone() else {
+        panic!("not an overlay link: {:?}", link.step);
+    };
+    assert_eq!(to, SECOND);
+    let at = at.expect("a manual offset is read from the link");
+    assert_eq!(
+        (at.x, at.y),
+        (link.bounds.x0 + 10.0, link.bounds.y0 + 6.0),
+        "from the trigger's top left"
+    );
+    let offset = prototype::overlay_offset(&doc, FIRST, SECOND, Some(at)).unwrap();
+    let own = figstudio_render::node_bounds(&doc, SECOND).unwrap();
+    assert!(((own.x0 + offset.x) - at.x).abs() < 1e-6 && ((own.y0 + offset.y) - at.y).abs() < 1e-6);
+    // Without a stored offset a manual overlay centres.
+    let plain = overlay_doc_at("MANUAL", false, None);
+    let Some(Step::Overlay { at: None, .. }) = read(&plain, FIRST).links[0].step.clone() else {
+        panic!("no offset expected");
+    };
+}
+
+#[test]
+fn an_overlays_background_dim_is_read_as_figma_stores_it() {
+    assert_eq!(
+        prototype::overlay_dim(&overlay_doc("CENTER", false), SECOND),
+        None
+    );
+    assert_eq!(
+        prototype::overlay_dim(&with_dim(overlay_doc("CENTER", false)), SECOND),
+        Some([0.0, 0.0, 0.0, 0.25])
     );
 }

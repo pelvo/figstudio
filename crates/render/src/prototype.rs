@@ -567,7 +567,7 @@ impl fmt::Display for Layer {
 }
 
 /// What a played link does.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Step {
     Navigate(Guid),
     Back,
@@ -576,8 +576,13 @@ pub enum Step {
         target: Layer,
         to: Guid,
     },
-    /// Open frame `to` over the screen, placed as its overlay settings say.
-    Overlay(Guid),
+    /// Open frame `to` over the screen, placed as its overlay settings say. `at` is the page
+    /// point its top left goes to for a manual position: the trigger layer's top left plus
+    /// the link's stored offset.
+    Overlay {
+        to: Guid,
+        at: Option<Point>,
+    },
     /// Close the newest overlay.
     Close,
 }
@@ -783,7 +788,15 @@ impl Screen {
                         // A hover overlay lasts only while the pointer is over the layer; that
                         // is not played, so it stays listed and counted.
                         "OVERLAY" if !HOVER.contains(&trigger) => {
-                            destination.filter(|d| shown(doc, *d)).map(Step::Overlay)
+                            let at = action.get("overlayRelativePosition").and_then(|p| {
+                                Some(Point::new(
+                                    bounds.x0 + f64::from(p.num("x")?),
+                                    bounds.y0 + f64::from(p.num("y")?),
+                                ))
+                            });
+                            destination
+                                .filter(|d| shown(doc, *d))
+                                .map(|to| Step::Overlay { to, at })
                         }
                         "SWAP_STATE" => destination.and_then(|to| {
                             let (target, to) =
@@ -894,8 +907,14 @@ pub enum Pointer {
 }
 
 /// How far overlay frame `overlay` moves from its own place to where it opens over `base`,
-/// by its stored position (centred when none is stored). `None` when either has no bounds.
-pub fn overlay_offset(doc: &Document, base: Guid, overlay: Guid) -> Option<Vec2> {
+/// by its stored position (centred when none is stored). `at` is the point a manual position
+/// puts its top left on ([`Step::Overlay`]). `None` when either has no bounds.
+pub fn overlay_offset(
+    doc: &Document,
+    base: Guid,
+    overlay: Guid,
+    at: Option<Point>,
+) -> Option<Vec2> {
     let (b, o) = (node_bounds(doc, base)?, node_bounds(doc, overlay)?);
     let (w, h) = (o.width(), o.height());
     let data = &doc.node(overlay)?.data;
@@ -907,15 +926,23 @@ pub fn overlay_offset(doc: &Document, base: Guid, overlay: Guid) -> Option<Vec2>
         "BOTTOM_LEFT" => (b.x0, b.y1 - h),
         "BOTTOM_CENTER" => (centre.0, b.y1 - h),
         "BOTTOM_RIGHT" => (b.x1 - w, b.y1 - h),
-        // shortcut: manual placement reads the frame's relative position from the screen's top
-        // left; Figma may anchor it to the trigger layer, which is not checked.
-        "MANUAL" => data
-            .get("overlayRelativePosition")
-            .and_then(|p| Some((b.x0 + f64::from(p.num("x")?), b.y0 + f64::from(p.num("y")?))))
-            .unwrap_or(centre),
+        // Figma anchors a manual position to the trigger layer (checked by playing a file in
+        // Figma: top left = the trigger's top left + the link's `overlayRelativePosition`).
+        "MANUAL" => at.map_or(centre, |p| (p.x, p.y)),
         _ => centre,
     };
     Some(Vec2::new(x - o.x0, y - o.y0))
+}
+
+/// The colour (`r, g, b, a`, straight alpha) an overlay frame dims the screen under it with,
+/// from its "Background" setting; `None` when it has none.
+pub fn overlay_dim(doc: &Document, overlay: Guid) -> Option<[f32; 4]> {
+    let appearance = doc.node(overlay)?.data.get("overlayBackgroundAppearance")?;
+    if appearance.text("backgroundType")? != "SOLID_COLOR" {
+        return None;
+    }
+    let c = appearance.get("backgroundColor")?;
+    Some([c.num("r")?, c.num("g")?, c.num("b")?, c.num("a")?])
 }
 
 /// Seconds a transition takes when the file stores none (Figma's default).
@@ -1089,7 +1116,7 @@ pub struct Player {
     /// The animated screen change a played link started, until its time is up.
     running: Option<Running>,
     /// Frames open over the screen, newest last; a new screen closes them.
-    overlays: Vec<Guid>,
+    overlays: Vec<(Guid, Option<Point>)>,
 }
 
 const HOVER: &[&str] = &[
@@ -1117,14 +1144,19 @@ impl Player {
         }
     }
 
-    /// The open overlays, oldest first.
-    pub fn overlays(&self) -> &[Guid] {
+    /// The open overlays, oldest first, each with the point a manual position puts it on.
+    pub fn overlays(&self) -> &[(Guid, Option<Point>)] {
         &self.overlays
     }
 
     /// The newest open overlay, which takes the pointer.
     pub fn overlay(&self) -> Option<Guid> {
-        self.overlays.last().copied()
+        self.overlays.last().map(|(frame, _)| *frame)
+    }
+
+    /// Where the newest overlay's manual position puts its top left.
+    pub fn overlay_at(&self) -> Option<Point> {
+        self.overlays.last().and_then(|(_, at)| *at)
     }
 
     /// The screen change in progress at `now`, if a played link's transition is animated and
@@ -1183,10 +1215,10 @@ impl Player {
     /// Follows `step`; returns whether the screen or the state changed.
     pub fn go(&mut self, step: Step) -> bool {
         let changed = match step {
-            Step::Overlay(to) => {
-                let open = !self.overlays.contains(&to) && to != self.screen();
+            Step::Overlay { to, at } => {
+                let open = !self.overlays.iter().any(|(f, _)| *f == to) && to != self.screen();
                 if open {
-                    self.overlays.push(to);
+                    self.overlays.push((to, at));
                 }
                 open
             }

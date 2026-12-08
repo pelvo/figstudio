@@ -120,6 +120,31 @@ fn masks_grids_and_exports_are_written_and_checked() {
 }
 
 #[test]
+fn written_reactions_use_figmas_new_state_management() {
+    // Figma shows "Old state management in use" (with an Update button) for an interaction
+    // without `stateManagementVersion`; its Update also adds `transitionResetScrollPosition` to
+    // navigate and overlay actions. Both were read from a file Figma saved after Update.
+    let mut f = Fx::new();
+    let (a, b) = (f.frame(0.0), f.frame(300.0));
+    f.json(serde_json::json!({ "op": "set_reactions", "target": a.to_string(), "reactions": [
+        { "trigger": { "type": "on_click" }, "action": { "type": "navigate", "to": b.to_string() } },
+        { "trigger": { "type": "on_click" }, "action": { "type": "overlay", "to": b.to_string() } },
+        { "trigger": { "type": "on_click" }, "action": { "type": "back" } }
+    ]}))
+    .unwrap();
+    let rs = f.data(a).get("prototypeInteractions").unwrap().items();
+    for r in rs {
+        assert_eq!(r.get("stateManagementVersion"), Some(&Val::Int(1)));
+    }
+    let reset =
+        |i: usize| rs[i].get("actions").unwrap().items()[0].flag("transitionResetScrollPosition");
+    assert_eq!(
+        (reset(0), reset(1), reset(2)),
+        (Some(true), Some(true), None)
+    );
+}
+
+#[test]
 fn reactions_flow_starts_and_scrolling_are_written_and_checked() {
     let mut f = Fx::new();
     let (a, b) = (f.frame(0.0), f.frame(300.0));

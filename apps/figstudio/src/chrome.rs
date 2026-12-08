@@ -2262,7 +2262,7 @@ impl App {
              Figma. Click to see the shaders that need their code."
         } else if tab.preview.is_some() {
             "Parts of this page use features figstudio does not draw yet, so it may differ from \
-             Figma. Interactions Preview does not play yet (overlays, scroll to, links to a URL, \
+             Figma. Interactions Preview does not play yet (hover overlays, scroll to, links to a URL, \
              variables) are counted here."
         } else {
             "Parts of this page use features figstudio does not draw yet, so it may differ from \

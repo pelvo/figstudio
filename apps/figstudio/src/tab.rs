@@ -153,6 +153,8 @@ pub struct DrawLayer {
     pub clip: Option<egui::Rect>,
     /// The frame it draws instead of the tab's root (an open overlay).
     pub root: Option<Guid>,
+    /// Painted before it: the page rectangle an overlay's background dims, and its colour.
+    pub dim: Option<(egui::Rect, egui::Color32)>,
 }
 
 /// Which picture a [`DrawLayer`] is, kept across states (for its fallback).
@@ -737,9 +739,13 @@ impl Tab {
 
     /// Where an open overlay is placed over the screen: how far it moves from its own place,
     /// and its frame there.
-    fn overlay_place(&self, overlay: Guid) -> Option<(egui::Vec2, egui::Rect)> {
+    fn overlay_place(
+        &self,
+        overlay: Guid,
+        at: Option<figstudio_render::kurbo::Point>,
+    ) -> Option<(egui::Vec2, egui::Rect)> {
         let base = self.preview.as_ref()?.player.screen();
-        let by = prototype::overlay_offset(&self.doc, base, overlay)?;
+        let by = prototype::overlay_offset(&self.doc, base, overlay, at)?;
         let b = figstudio_render::node_bounds(&self.doc, overlay)? + by;
         let rect = egui::Rect::from_min_max(
             egui::pos2(b.x0 as f32, b.y0 as f32),
@@ -757,8 +763,19 @@ impl Tab {
             .player
             .overlays()
             .iter()
-            .filter_map(|&frame| {
-                let (shift, rect) = self.overlay_place(frame)?;
+            .filter_map(|&(frame, at)| {
+                let (shift, rect) = self.overlay_place(frame, at)?;
+                let dim = prototype::overlay_dim(&self.doc, frame).and_then(|[r, g, b, a]| {
+                    let screen = figstudio_render::node_bounds(&self.doc, preview.player.screen())?;
+                    let to8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+                    Some((
+                        egui::Rect::from_min_max(
+                            egui::pos2(screen.x0 as f32, screen.y0 as f32),
+                            egui::pos2(screen.x1 as f32, screen.y1 as f32),
+                        ),
+                        egui::Color32::from_rgba_unmultiplied(to8(r), to8(g), to8(b), to8(a)),
+                    ))
+                });
                 Some(DrawLayer {
                     id: LayerId::Overlay(frame),
                     doc: overlay_doc(self.doc.instance, frame),
@@ -766,6 +783,7 @@ impl Tab {
                     shift,
                     clip: Some(rect),
                     root: Some(frame),
+                    dim,
                 })
             })
             .collect()
@@ -779,6 +797,7 @@ impl Tab {
             shift: egui::Vec2::ZERO,
             clip: None,
             root: None,
+            dim: None,
         };
         let Some(preview) = &self.preview else {
             return vec![whole(self.doc.instance, Arc::default())];
@@ -821,6 +840,7 @@ impl Tab {
                 shift: egui::vec2(-offset.0 as f32, -offset.1 as f32),
                 clip: Some(clip),
                 root: None,
+                dim: None,
             });
             for (child, pin) in &scroller.pinned {
                 let (dx, dy) = pin.shift(offset);
@@ -832,6 +852,7 @@ impl Tab {
                     shift: egui::vec2(dx as f32, dy as f32),
                     clip: Some(clip),
                     root: None,
+                    dim: None,
                 });
             }
         }
@@ -879,8 +900,10 @@ impl Tab {
     /// The links of what takes the pointer: the newest open overlay, moved to where it is
     /// placed, else the screen.
     fn read_interactive(&self, screen: Guid) -> Screen {
-        let overlay = self.preview.as_ref().and_then(|p| p.player.overlay());
-        match overlay.and_then(|o| Some((o, self.overlay_place(o)?.0))) {
+        let player = self.preview.as_ref().map(|p| &p.player);
+        let overlay = player.and_then(|p| p.overlay());
+        let at = player.and_then(|p| p.overlay_at());
+        match overlay.and_then(|o| Some((o, self.overlay_place(o, at)?.0))) {
             Some((o, by)) => self
                 .read_screen(o)
                 .moved(figstudio_render::kurbo::Vec2::new(

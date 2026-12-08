@@ -580,3 +580,29 @@ fn an_overlay_link_draws_the_frame_over_the_screen_takes_the_pointer_and_closes(
     assert_eq!(tab.draw_layers().len(), 1, "back to the screen alone");
     assert_eq!(tab.preview.as_ref().unwrap().screen.frame, FIRST);
 }
+
+#[test]
+fn an_overlay_with_a_background_dims_the_screen_under_it() {
+    let mut h = harness();
+    h.state_mut().tabs[0].doc = Arc::new(proto::with_dim(proto::overlay_doc("CENTER", false)));
+    h.run_steps(4);
+    h.key_press_modifiers(Modifiers::SHIFT, Key::Space);
+    h.run_steps(4);
+    let link = super::centre_of(&h, LINK);
+    click(&mut h, link, Modifiers::NONE);
+    h.run_steps(2);
+    let tab = &h.state().tabs[0];
+    let layers = tab.draw_layers();
+    assert_eq!(layers.len(), 2);
+    assert_eq!(layers[0].dim, None, "the screen is not dimmed");
+    let (area, colour) = layers[1]
+        .dim
+        .expect("the overlay's background dims the screen");
+    let base = figstudio_render::node_bounds(&tab.doc, FIRST).unwrap();
+    assert_eq!(
+        (f64::from(area.min.x), f64::from(area.max.y)),
+        (base.x0, base.y1),
+        "over the whole screen"
+    );
+    assert_eq!(colour, egui::Color32::from_rgba_unmultiplied(0, 0, 0, 64));
+}

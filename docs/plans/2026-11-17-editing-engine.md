@@ -717,3 +717,39 @@ Engine first (E0–E3), then the controls (U1–U8). Stacked on PR #90 (`feat/ed
   without the setting, Back and Close, new screen, centred default) and
   `an_overlay_link_draws_the_frame_over_the_screen_takes_the_pointer_and_closes`, which fails
   when the overlay layers are dropped.
+
+### 2026-12-08T070028Z editing-engine-figma-state-and-overlay-details
+- "Old state management in use": pressed Update on both interactions of a file figstudio
+  wrote, saved a local copy from Figma, and read it back. Update adds
+  `stateManagementVersion: 1` to the interaction and `transitionResetScrollPosition: true` to
+  navigate and overlay actions. `set_reactions` now writes both, so Figma shows no Update
+  notice for a new interaction (checked in Figma: Manual, close on outside and the other
+  settings read back as set). Test `written_reactions_use_figmas_new_state_management` fails
+  at the previous head. Interactions written before this change still show the notice.
+- Manual overlay position: played a file in Figma with a trigger at (200, 150) and a stored
+  offset of (10, 10). The overlay's top left landed at the trigger's top left plus the offset,
+  not at the screen's. The offset lives on the link's action (`overlayRelativePosition`),
+  not on the frame, which is where Preview had read it. `Step::Overlay` now carries it and
+  `overlay_offset` places the frame there; a manual overlay with no stored offset centres.
+- The overlay's background: Figma stores it on the overlay frame as
+  `overlayBackgroundAppearance { backgroundType: SOLID_COLOR, backgroundColor }` (its default
+  is black at 25%). Preview now dims the screen under the overlay with it.
+- Navigation type `SWAP` (swap overlay) and `SWAP_STATE` (change to) are separate values in
+  the schema; `set_reactions` writes `SWAP` for its swap action while Preview plays
+  `SWAP_STATE`. Not changed here.
+- Native checks (macOS release app, synthetic files from a public fixture, one file with a
+  screen of eight overlay buttons): all six fixed positions (top left, top centre, top right,
+  bottom left, bottom centre, centre) opened where they should and closed on an outside
+  click; a manual overlay opened at its trigger plus (15, 40) with the screen dimmed to 60%
+  brightness (40% black) and the overlay itself undimmed; a stacked pair behaved as set:
+  the outside click left the unclosable overlay open, its Next button opened the second one
+  over it, Backspace closed only the newest and then the first, and its red Close button
+  closed it. Option-click on a vector segment added a vertex on the edge without moving it
+  (the layer's box then refit to the shape's true bounds); selecting a flat and a 30-degree
+  rotated rectangle with Command-A and dragging the right-middle handle left resized the
+  flat one and skewed the rotated one inside the new box, and one Undo restored both
+  ("Undid: Resize layers"); in text edit mode, a selected word took a colour from the fill
+  picker popup while the other words kept theirs.
+- Not seen natively: the other prototype transitions (only push), overlays opened by
+  triggers other than a click, a close link inside a manual or stacked overlay beyond the one
+  tried, and the picker's other popups (gradient, image, variable).

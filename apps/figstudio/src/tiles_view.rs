@@ -178,6 +178,15 @@ impl Tiles {
         for (i, layer) in layers.iter().enumerate() {
             // An overlay layer draws its own frame.
             let page = layer.root.unwrap_or(screen_root);
+            // An overlay's background dims the screen under it, over what is already drawn.
+            if let Some((area, colour)) = layer.dim {
+                let to = |p: egui::Pos2| tab.view.to_screen(rect.min, p);
+                painter.with_clip_rect(rect).rect_filled(
+                    Rect::from_min_max(to(area.min), to(area.max)),
+                    0.0,
+                    colour,
+                );
+            }
             // A layer drawn moved by `shift`: the view sees it at its page position + shift.
             let moved = |v: crate::tab::View| crate::tab::View {
                 zoom: v.zoom,

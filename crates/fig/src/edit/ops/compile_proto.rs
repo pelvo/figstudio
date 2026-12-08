@@ -465,6 +465,11 @@ fn reaction_val(doc: &Document, alloc: &mut GuidAlloc, r: &ReactionSpec) -> Resu
     if let Some(n) = navigation {
         action.insert("navigationType", Val::Enum(intern(n)));
     }
+    // What Figma's "Update" adds to a navigate or overlay action (it ships with the default
+    // "reset scroll position").
+    if matches!(navigation, Some("NAVIGATE" | "OVERLAY")) {
+        action.insert("transitionResetScrollPosition", Val::Bool(true));
+    }
     let transition = r
         .transition
         .as_deref()
@@ -492,6 +497,8 @@ fn reaction_val(doc: &Document, alloc: &mut GuidAlloc, r: &ReactionSpec) -> Resu
         ("event", Val::Obj(event)),
         ("actions", Val::Arr(vec![Val::Obj(action)])),
         ("isDeleted", Val::Bool(false)),
+        // Figma shows "Old state management in use" for an interaction without this.
+        ("stateManagementVersion", Val::Int(1)),
     ])))
 }
 
