@@ -865,3 +865,11 @@ Engine first (E0–E3), then the controls (U1–U8). Stacked on PR #90 (`feat/ed
 - Gate: `FIGSTUDIO_TOOLCHAIN=1.99.0 scripts/check.sh` ended `== all checks passed`, exit 0.
 - Native check (macOS release app, synthetic text layer, Japanese Romaji input): typing n i h o n in text edit mode drew \"にほん\" at the caret with the candidate list under it.
 - Limits: the composition is painted over the text that follows the caret rather than pushing it aside. Not checked: layers inside instances, other input methods.
+
+### 2026-12-09T072830Z editing-engine-preview-first-frame
+- A link that starts a screen transition drew one black frame in Preview. The click's frame started the transition with the view still on the old screen (the fit to the new screen ran at the top of `preview::show` before the pointer was handled), so the leaving screen was drawn at its new place, off the canvas, and the entering screen had no tiles yet.
+- Fix: the fit runs after the pointer handling, so the link's new screen is fitted on the frame that fires it (`preview.rs`).
+- Test: `a_link_fits_the_new_screen_in_the_frame_that_takes_it` steps the press and release one frame at a time and checks the view on the frame that starts the transition. It failed before the fix (view pan 88, settled −466) and passes now.
+- Gate: `FIGSTUDIO_TOOLCHAIN=1.99.0 scripts/check.sh` ended `== all checks passed`, exit 0.
+- Native check (macOS release app, public fixture, dissolve link, 10 s linear): the press on the link shows no black frame in a 4 s screen recording (lowest brightness of the preview area 0.88, against 0.93 before the press; no frame-to-frame drop over 0.1). The Groups screen stays visible while the Symbols screen fades in.
+- Not checked: other transition types natively, and a link fired from a scrolled or overlaid screen.

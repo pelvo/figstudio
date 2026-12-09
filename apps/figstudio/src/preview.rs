@@ -124,18 +124,6 @@ pub fn show(
     if resized && tab.fit_node.is_none() {
         tab.fit_node = tab.preview.as_ref().map(|p| p.player.screen());
     }
-    if rect.width() > 10.0
-        && let Some(id) = tab.fit_node.take()
-        && let Some(b) = figstudio_render::node_bounds(&tab.doc, id)
-    {
-        let screen = egui::Rect::from_min_max(
-            Pos2::new(b.x0 as f32, b.y0 as f32),
-            Pos2::new(b.x1 as f32, b.y1 as f32),
-        );
-        tab.view = view_for(screen, rect.size(), scaling);
-    }
-    tab.fit_pending = false;
-
     // A screen taller or wider than the window scrolls; pinch and ⌘-scroll zoom.
     if response.dragged() {
         tab.view.pan += response.drag_delta();
@@ -247,6 +235,20 @@ pub fn show(
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_secs_f64((due - now).max(0.0)));
     }
+    // After the pointer: a link that fires on this frame fits its new screen now, so the
+    // transition starts from the view it draws in.
+    if rect.width() > 10.0
+        && let Some(id) = tab.fit_node.take()
+        && let Some(b) = figstudio_render::node_bounds(&tab.doc, id)
+    {
+        let screen = egui::Rect::from_min_max(
+            Pos2::new(b.x0 as f32, b.y0 as f32),
+            Pos2::new(b.x1 as f32, b.y1 as f32),
+        );
+        tab.view = view_for(screen, rect.size(), scaling);
+    }
+    tab.fit_pending = false;
+
     let hit = |tab: &Tab| {
         let p = cursor?;
         let screen = &tab.preview.as_ref()?.screen;

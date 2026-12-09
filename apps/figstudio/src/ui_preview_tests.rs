@@ -676,3 +676,66 @@ fn a_dissolving_overlay_fades_and_takes_its_dim_with_it() {
     let (_, dim) = overlay.dim.expect("the dim is there");
     assert!(dim.a() <= 2, "and so is its dim: {dim:?}");
 }
+
+#[test]
+fn a_link_fits_the_new_screen_in_the_frame_that_takes_it() {
+    use egui::{Event, PointerButton};
+    use figstudio_fig::Val;
+    // The frame that fires the link starts the transition, and the view must already show the
+    // new screen there, or the leaving screen is placed off the canvas for that frame.
+    let mut doc = proto::prototype_doc();
+    let mut nodes = doc.nodes.clone();
+    for node in &mut nodes {
+        if node.id == LINK {
+            node.data.set(
+                "prototypeInteractions",
+                proto::interaction(
+                    "ON_CLICK",
+                    &[
+                        ("transitionNodeID", SECOND.to_val()),
+                        ("connectionType", proto::name("INTERNAL_NODE")),
+                        ("navigationType", proto::name("NAVIGATE")),
+                        ("transitionType", proto::name("DISSOLVE")),
+                        ("transitionDuration", Val::Float(1.0)),
+                        ("easingType", proto::name("LINEAR")),
+                    ],
+                ),
+            );
+        }
+    }
+    doc.set_nodes(nodes).unwrap();
+    let mut h = harness();
+    h.state_mut().tabs[0].doc = Arc::new(doc);
+    h.run_steps(4);
+    h.key_press_modifiers(Modifiers::SHIFT, Key::Space);
+    h.run_steps(60);
+    let at = super::centre_of(&h, LINK);
+    h.event(Event::PointerMoved(at));
+    h.step();
+    let mut on_transition_frame = None;
+    for pressed in [true, false] {
+        h.event(Event::PointerButton {
+            pos: at,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        });
+        h.step();
+        let tab = &h.state().tabs[0];
+        let running = tab
+            .preview
+            .as_ref()
+            .is_some_and(|p| p.player.transition(p.now).is_some());
+        if running && on_transition_frame.is_none() {
+            on_transition_frame = Some(tab.view);
+        }
+    }
+    h.run_steps(6);
+    assert_eq!(screen(&h), Some(SECOND), "the link fired");
+    let first = on_transition_frame.expect("the link starts a transition");
+    assert_eq!(
+        first,
+        h.state().tabs[0].view,
+        "the view already shows the new screen on the frame that starts the transition"
+    );
+}
