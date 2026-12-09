@@ -850,3 +850,10 @@ Engine first (E0–E3), then the controls (U1–U8). Stacked on PR #90 (`feat/ed
 - Gate: `FIGSTUDIO_TOOLCHAIN=1.99.0 scripts/check.sh` ended `== all checks passed`, exit 0.
 - Native check (macOS release app, public fixture, clipboard restored afterwards): (1) an HTML-only clipboard and ⌘V on an empty canvas pasted "Group 2"; (2) plain text and ⌘V in the Layers filter field left the text once in the field and pasted no layer; (3) plain text and ⌘V on the canvas created a text layer.
 - Not covered: Windows and Linux still miss ⌘V with an HTML-only clipboard and use the menu item only; the canvas-text case was covered by a test, not natively.
+
+### 2026-12-09T050748Z editing-engine-ime-candidate-window
+- The canvas text editor reported the whole canvas as the IME input area. egui-winit passes only that rectangle to macOS, which places the candidate window beside it, so with a Japanese input method the candidate list was off-screen.
+- Fix: the input area is the caret rectangle (`canvas_text.rs`). Test `canvas_ime_candidate_area_is_the_caret_not_the_whole_canvas` failed with the whole-canvas rect and passes now.
+- Gate: `FIGSTUDIO_TOOLCHAIN=1.99.0 scripts/check.sh` ended `== all checks passed`, exit 0.
+- Native check (macOS release app, a synthetic text layer, Japanese Romaji input selected via the input-source API): typing the romaji for a Japanese word in text edit mode opened the candidate list directly under the caret, with the expected entries. The older binary, built before the fix, showed no candidate list in the same steps. In that run no composition text appeared either, so the comparison is not fully controlled.
+- Not checked: the composition text itself on the canvas, the candidate window when the layer is inside an instance, and other input methods (Chinese, Korean).

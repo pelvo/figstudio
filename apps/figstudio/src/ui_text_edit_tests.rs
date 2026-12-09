@@ -389,3 +389,20 @@ fn menu_bar_paste_while_editing_text_goes_to_the_text_not_the_layers() {
     assert_eq!(characters(&h), "ABC");
     assert!(h.state().tabs[0].text_select.is_some(), "still editing");
 }
+
+#[test]
+fn canvas_ime_candidate_area_is_the_caret_not_the_whole_canvas() {
+    // egui-winit gives the OS only `ime.rect` as the input area (the candidate window opens
+    // beside it), so it must be the caret, not the canvas: a whole-canvas rect puts the
+    // Japanese candidate window at the canvas edge, out of sight.
+    let (mut h, mut c) = edit_text();
+    key(&mut h, &mut c, Key::End, Modifiers::NONE);
+    let ime = h.output().platform_output.ime.expect("canvas IME output");
+    let canvas = h.state().tabs[0].canvas_rect.unwrap();
+    assert!(
+        ime.rect.area() < canvas.area() / 1000.0,
+        "input area {:?} should be the caret, not the canvas {canvas:?}",
+        ime.rect
+    );
+    assert!(ime.rect.contains(ime.cursor_rect.center()));
+}

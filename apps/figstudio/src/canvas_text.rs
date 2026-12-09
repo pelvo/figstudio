@@ -121,7 +121,10 @@ pub fn overlay(painter: &egui::Painter, tab: &Tab, origin: Pos2) {
         painter.ctx().output_mut(|o| {
             o.ime = Some(egui::output::IMEOutput {
                 purpose: egui::IMEPurpose::Normal,
-                rect: painter.clip_rect(),
+                // The input area is the caret: egui-winit passes only `rect` to the OS, and
+                // the Japanese candidate window opens beside it (a canvas-sized rect puts it
+                // off-screen).
+                rect: cursor,
                 cursor_rect: cursor,
                 should_interrupt_composition: false,
             });
