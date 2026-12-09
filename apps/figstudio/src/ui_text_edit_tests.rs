@@ -368,3 +368,24 @@ fn the_panel_styles_only_the_selected_range() {
         .unwrap();
     assert_eq!(entry.num("fontSize"), Some(40.0));
 }
+
+#[test]
+fn menu_bar_paste_while_editing_text_goes_to_the_text_not_the_layers() {
+    // On macOS the menu bar owns Cmd+V. While a text layer is edited on the canvas (no egui
+    // field has focus) its paste must reach the text editor; the layer paste would replace the
+    // whole text, or make a new text layer when the selection is an instance.
+    let (mut h, mut c) = edit_text();
+    let nodes = h.state().tabs[0].doc.nodes.len();
+    let ctx = h.ctx.clone();
+    h.state_mut()
+        .apply_native(vec![crate::menu::Action::PasteFromFigma], &ctx);
+    step(&mut h, &mut c);
+    assert!(
+        h.state().toasts.is_empty(),
+        "the layer paste ran: {:?}",
+        h.state().toasts.iter().map(|t| &t.text).collect::<Vec<_>>()
+    );
+    assert_eq!(h.state().tabs[0].doc.nodes.len(), nodes);
+    assert_eq!(characters(&h), "ABC");
+    assert!(h.state().tabs[0].text_select.is_some(), "still editing");
+}

@@ -11,7 +11,6 @@ pub(crate) enum Action {
     CopyText,
     CopyForFigma,
     PasteFromFigma,
-    PasteAnyClipboard,
     DuplicateSelection,
     DeleteSelection,
     SelectAllText,
@@ -264,7 +263,12 @@ pub(crate) fn tree_for(app: &App, browser: bool) -> Vec<Item> {
             Action::CopyForFigma,
             selection && !browser,
         ),
-        Item::action("Paste from Figma", Action::PasteFromFigma, has_tab),
+        // Kept on while the menu bar owns ⌘V: a focused field takes its paste through it.
+        Item::action(
+            "Paste from Figma",
+            Action::PasteFromFigma,
+            has_tab || app.native_owns(Action::PasteFromFigma),
+        ),
         Item::action("Duplicate layer", Action::DuplicateSelection, selection),
         Item::action("Delete layer", Action::DeleteSelection, selection),
         Item::separator(),
@@ -445,7 +449,7 @@ impl App {
                     }
                 }
             }
-            Action::PasteFromFigma | Action::PasteAnyClipboard => {
+            Action::PasteFromFigma => {
                 let fallback = self.pending_paste_text.take();
                 if let Some(tab) = self.tabs.get_mut(self.active) {
                     match crate::editor::paste_from_clipboard_or_text(tab, fallback.as_deref()) {

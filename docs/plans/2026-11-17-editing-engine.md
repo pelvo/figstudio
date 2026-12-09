@@ -841,3 +841,12 @@ Engine first (E0–E3), then the controls (U1–U8). Stacked on PR #90 (`feat/ed
   same steps and its cause is unknown.
 - Not checked: a swap whose replaced overlay had a manual position, the replaced overlay's
   own exit animation (it goes at once), eased curves other than ease in and ease out.
+
+### 2026-12-09T045712Z editing-engine-menu-bar-paste
+- ⌘V did nothing when the clipboard held only HTML (what Figma's Copy writes). egui-winit turns ⌘V into `Event::Paste` only for a clipboard with text and sends no key event, so the app never saw it. The Paste from Figma menu item worked because it reads the system clipboard.
+- On attached macOS the Edit menu now owns ⌘V (`Action::PasteFromFigma` is native-owned). `menu_paste_reaches_canvas` routes it: with an egui field focused, or a text layer being edited on the canvas, the clipboard text goes to that field (as an `Event::Paste` this frame); otherwise it pastes layers, except in Preview or with a panel open. The menu item stays enabled with no file open so ⌘V reaches fields then.
+- Alt+Shift+P (added earlier) is removed; ⌥⇧V was taken and ⌃⇧V would collide on Windows and Linux.
+- Tests that failed first: `menu_bar_paste_pastes_layers_but_leaves_a_focused_field_and_preview_alone` and `menu_bar_paste_while_editing_text_goes_to_the_text_not_the_layers`, plus the native-owned list in `only_command_actions_are_native_owned_on_attached_macos`.
+- Gate: `FIGSTUDIO_TOOLCHAIN=1.99.0 scripts/check.sh` ended `== all checks passed`, exit 0.
+- Native check (macOS release app, public fixture, clipboard restored afterwards): (1) an HTML-only clipboard and ⌘V on an empty canvas pasted "Group 2"; (2) plain text and ⌘V in the Layers filter field left the text once in the field and pasted no layer; (3) plain text and ⌘V on the canvas created a text layer.
+- Not covered: Windows and Linux still miss ⌘V with an HTML-only clipboard and use the menu item only; the canvas-text case was covered by a test, not natively.

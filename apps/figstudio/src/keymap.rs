@@ -19,7 +19,6 @@ pub enum Binding {
     Copy,
     CopyForFigma,
     PasteFromFigma,
-    PasteAnyClipboard,
     DuplicateSelection,
     DeleteSelection,
     SelectAll,
@@ -165,7 +164,7 @@ const SPACE_LABELS: [&str; 9] = [
 ];
 
 impl Binding {
-    pub const ALL: [Binding; 68] = [
+    pub const ALL: [Binding; 67] = [
         Binding::CommandBar,
         Binding::Undo,
         Binding::Redo,
@@ -173,7 +172,6 @@ impl Binding {
         Binding::Copy,
         Binding::CopyForFigma,
         Binding::PasteFromFigma,
-        Binding::PasteAnyClipboard,
         Binding::DuplicateSelection,
         Binding::DeleteSelection,
         Binding::SelectAll,
@@ -253,7 +251,6 @@ impl Binding {
             Binding::Copy => "Copy the text of the selection",
             Binding::CopyForFigma => "Copy layer for Figma",
             Binding::PasteFromFigma => "Paste layer from Figma",
-            Binding::PasteAnyClipboard => "Paste layer from Figma (any clipboard)",
             Binding::DuplicateSelection => "Duplicate selected layer",
             Binding::DeleteSelection => "Delete selected layer",
             Binding::SelectAll => "Select all",
@@ -304,7 +301,6 @@ impl Binding {
             | Binding::Copy
             | Binding::CopyForFigma
             | Binding::PasteFromFigma
-            | Binding::PasteAnyClipboard
             | Binding::DuplicateSelection
             | Binding::DeleteSelection
             | Binding::SelectAll
@@ -352,8 +348,6 @@ impl Binding {
             Binding::Copy => k(cmd, Key::C),
             Binding::CopyForFigma => k(Modifiers::ALT | Modifiers::COMMAND, Key::C),
             Binding::PasteFromFigma => k(cmd, Key::V),
-            // ⌘V is not sent to the app when the clipboard holds no text, so this one is for those.
-            Binding::PasteAnyClipboard => k(Modifiers::ALT | Modifiers::SHIFT, Key::P),
             Binding::DuplicateSelection => k(cmd, Key::D),
             Binding::DeleteSelection => k(Modifiers::NONE, Key::Backspace),
             Binding::SelectAll => k(cmd, Key::A),
@@ -407,7 +401,6 @@ impl Binding {
             Binding::Copy => Action::CopyText,
             Binding::CopyForFigma => Action::CopyForFigma,
             Binding::PasteFromFigma => Action::PasteFromFigma,
-            Binding::PasteAnyClipboard => Action::PasteAnyClipboard,
             Binding::DuplicateSelection => Action::DuplicateSelection,
             Binding::DeleteSelection => Action::DeleteSelection,
             Binding::SelectAll => Action::SelectAllText,

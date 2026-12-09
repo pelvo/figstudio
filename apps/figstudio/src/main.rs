@@ -1439,7 +1439,6 @@ impl App {
                     | B::Redo
                     | B::CopyForFigma
                     | B::PasteFromFigma
-                    | B::PasteAnyClipboard
                     | B::DuplicateSelection
                     | B::DeleteSelection
                     | B::FrameTool
@@ -1453,16 +1452,11 @@ impl App {
             if (is_edit_or_create && in_preview)
                 || (matches!(binding, B::SelectChild | B::SelectParent)
                     && (quiet || self.find.is_open() || self.command.is_up(ctx)))
-                || (matches!(binding, B::PasteFromFigma | B::PasteAnyClipboard) && modal_open)
+                || (binding == B::PasteFromFigma && modal_open)
                 || ((plain
                     || matches!(
                         binding,
-                        B::Copy
-                            | B::PasteFromFigma
-                            | B::PasteAnyClipboard
-                            | B::Undo
-                            | B::Redo
-                            | B::DuplicateSelection
+                        B::Copy | B::PasteFromFigma | B::Undo | B::Redo | B::DuplicateSelection
                     ))
                     && quiet)
                 || (binding == B::SelectAll && quiet)
