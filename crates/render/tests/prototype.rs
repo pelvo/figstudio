@@ -1177,7 +1177,7 @@ fn an_overlay_link_opens_the_frame_over_the_screen_and_a_close_link_closes_it() 
     assert_eq!(player.overlay(), Some(SECOND), "opened once");
 
     // Placed at the screen's bottom right corner.
-    let offset = prototype::overlay_offset(&doc, FIRST, SECOND, None).unwrap();
+    let offset = prototype::overlay_offset(&doc, FIRST, SECOND, SECOND, None).unwrap();
     let screen = read(&doc, SECOND).moved(offset);
     let base = figstudio_render::node_bounds(&doc, FIRST).unwrap();
     assert!((screen.bounds.x1 - base.x1).abs() < 1e-6 && (screen.bounds.y1 - base.y1).abs() < 1e-6);
@@ -1203,7 +1203,7 @@ fn a_click_outside_an_overlay_closes_it_only_when_its_settings_say_so() {
         let doc = overlay_doc("TOP_LEFT", close);
         let mut player = Player::new(FIRST);
         assert!(click_link(&doc, &mut player, 1.0));
-        let offset = prototype::overlay_offset(&doc, FIRST, SECOND, None).unwrap();
+        let offset = prototype::overlay_offset(&doc, FIRST, SECOND, SECOND, None).unwrap();
         let screen = read(&doc, SECOND).moved(offset);
         assert_eq!(screen.close_outside, close);
         let outside = Point::new(screen.bounds.x1 + 50.0, screen.bounds.y1 + 50.0);
@@ -1245,7 +1245,7 @@ fn back_closes_an_overlay_before_it_leaves_the_screen_and_a_new_screen_closes_ov
         None,
         "a new screen starts without overlays"
     );
-    let centre = prototype::overlay_offset(&doc, FIRST, SECOND, None).unwrap();
+    let centre = prototype::overlay_offset(&doc, FIRST, SECOND, SECOND, None).unwrap();
     let (base, own) = (
         figstudio_render::node_bounds(&doc, FIRST).unwrap(),
         figstudio_render::node_bounds(&doc, SECOND).unwrap(),
@@ -1273,7 +1273,7 @@ fn a_manual_overlay_opens_at_the_trigger_plus_the_links_stored_offset() {
         (link.bounds.x0 + 10.0, link.bounds.y0 + 6.0),
         "from the trigger's top left"
     );
-    let offset = prototype::overlay_offset(&doc, FIRST, SECOND, Some(at)).unwrap();
+    let offset = prototype::overlay_offset(&doc, FIRST, SECOND, SECOND, Some(at)).unwrap();
     let own = figstudio_render::node_bounds(&doc, SECOND).unwrap();
     assert!(((own.x0 + offset.x) - at.x).abs() < 1e-6 && ((own.y0 + offset.y) - at.y).abs() < 1e-6);
     // Without a stored offset a manual overlay centres.
@@ -1348,7 +1348,7 @@ fn swap_overlay_replaces_the_open_overlay_or_goes_to_the_frame_when_none_is_open
 }
 
 #[test]
-fn an_overlay_plays_its_transition_in_and_the_same_one_backwards_when_it_closes() {
+fn an_overlay_plays_its_transition_in_and_the_same_one_mirrored_when_it_closes() {
     use prototype::Pointer;
     let doc = animated_overlay_doc("MOVE_FROM_BOTTOM", 1.0);
     let mut player = Player::new(FIRST);
@@ -1371,7 +1371,7 @@ fn an_overlay_plays_its_transition_in_and_the_same_one_backwards_when_it_closes(
     assert_eq!(player.motion_end(11.5), None);
 
     // A click outside closes it; it keeps drawing, going back out, and takes no pointer.
-    let offset = prototype::overlay_offset(&doc, FIRST, SECOND, None).unwrap();
+    let offset = prototype::overlay_offset(&doc, FIRST, SECOND, SECOND, None).unwrap();
     let screen = read(&doc, SECOND).moved(offset);
     let outside = Point::new(screen.bounds.x1 + 50.0, screen.bounds.y1 + 50.0);
     player.pointer(&screen, Pointer::Down(outside), 20.0);
@@ -1425,4 +1425,65 @@ fn overlay_poses_follow_figma_dissolve_in_place_and_slide_from_the_screen_edge()
     assert_eq!(pose("MOVE_FROM_TOP", 0.0).shift.y, -200.0);
     assert_eq!(pose("SLIDE_FROM_LEFT", 0.0).shift.x, -280.0);
     assert_eq!(pose("MOVE_FROM_RIGHT", 0.0).shift.x, 400.0 - 120.0);
+}
+
+#[test]
+fn a_closing_overlay_mirrors_its_opening_curve_as_figma_plays_it() {
+    // Figma closes an eased overlay with the opening curve played forward and mirrored: an ease
+    // out overlay closes at 1 - ease_out(t), not with the curve reversed in time (checked by
+    // playing a file in Figma with a 6 s ease out transition).
+    let doc = proto::animated_overlay_doc_easing("MOVE_FROM_BOTTOM", 1.0, "OUT_CUBIC");
+    let mut player = Player::new(FIRST);
+    assert!(click_link(&doc, &mut player, 10.0));
+    player.tick(&read(&doc, FIRST), 20.0);
+    assert!(player.go(Step::Close));
+    let progress = player.overlay_views(20.25)[0].progress;
+    let mirrored = 1.0 - prototype::ease("OUT_CUBIC", 0.25);
+    assert!(
+        (progress - mirrored).abs() < 1e-9,
+        "closing at 0.25 s: {progress}, expected {mirrored}"
+    );
+}
+
+#[test]
+fn a_swapped_in_overlay_is_placed_as_the_overlay_it_replaces() {
+    // Checked by playing files in Figma: a swap overlay opens where the overlay it replaces
+    // stands, by that overlay's position setting, whatever the new one stores.
+    // A smaller overlay than the screen (both frames are 500 wide), so centred and bottom right differ.
+    let mut doc = overlay_doc("BOTTOM_RIGHT", false);
+    let mut nodes = doc.nodes.clone();
+    for node in &mut nodes {
+        if node.id == SECOND {
+            node.data.set(
+                "size",
+                fields(&[("x", Val::Float(200.0)), ("y", Val::Float(100.0))]),
+            );
+        }
+    }
+    doc.set_nodes(nodes).unwrap();
+    let mut player = Player::new(FIRST);
+    assert!(player.go(Step::Overlay {
+        to: SECOND,
+        at: None
+    }));
+    let other = figstudio_fig::Guid(1, 99);
+    assert!(player.go(Step::SwapOverlay {
+        to: other,
+        at: None
+    }));
+    let view = player.overlay_views(0.0)[0];
+    assert_eq!(
+        (view.frame, view.style),
+        (other, SECOND),
+        "placed as SECOND"
+    );
+    // The placement itself: SECOND's bottom right setting puts an overlay at the screen's
+    // bottom right, FIRST has none (centred).
+    let base = figstudio_render::node_bounds(&doc, FIRST).unwrap();
+    let offset = prototype::overlay_offset(&doc, FIRST, SECOND, SECOND, None).unwrap();
+    let own = figstudio_render::node_bounds(&doc, SECOND).unwrap();
+    assert!(((own + offset).x1 - base.x1).abs() < 1e-6, "bottom right");
+    assert!(((own + offset).y1 - base.y1).abs() < 1e-6, "bottom right");
+    let centred = prototype::overlay_offset(&doc, FIRST, SECOND, FIRST, None).unwrap();
+    assert_ne!(offset, centred, "the style decides the placement");
 }

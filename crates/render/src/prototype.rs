@@ -919,19 +919,23 @@ pub enum Pointer {
 }
 
 /// How far overlay frame `overlay` moves from its own place to where it opens over `base`,
-/// by its stored position (centred when none is stored). `at` is the point a manual position
-/// puts its top left on ([`Step::Overlay`]). `None` when either has no bounds.
+/// by the stored position of `style`, the overlay whose placement applies (the frame itself,
+/// or the overlay a swap replaced; centred when none is stored). `at` is the point a manual
+/// position puts its top left on ([`Step::Overlay`]). `None` when either has no bounds.
 pub fn overlay_offset(
     doc: &Document,
     base: Guid,
     overlay: Guid,
+    style: Guid,
     at: Option<Point>,
 ) -> Option<Vec2> {
     let (b, o) = (node_bounds(doc, base)?, node_bounds(doc, overlay)?);
     let (w, h) = (o.width(), o.height());
-    let data = &doc.node(overlay)?.data;
+    let position = doc
+        .node(style)
+        .and_then(|n| n.data.text("overlayPositionType"));
     let centre = (b.center().x - w / 2.0, b.center().y - h / 2.0);
-    let (x, y) = match data.text("overlayPositionType").unwrap_or("CENTER") {
+    let (x, y) = match position.unwrap_or("CENTER") {
         "TOP_LEFT" => (b.x0, b.y0),
         "TOP_CENTER" => (centre.0, b.y0),
         "TOP_RIGHT" => (b.x1 - w, b.y0),
@@ -1097,7 +1101,7 @@ impl Transition {
 }
 
 /// How an overlay moves in and out: its opening link's transition (an overlay closes by
-/// playing it in reverse).
+/// mirroring it).
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Motion {
     kind: &'static str,
@@ -1109,6 +1113,8 @@ struct Motion {
 #[derive(Clone, Debug, PartialEq)]
 struct Open {
     frame: Guid,
+    /// The overlay whose placement setting applies: its own, or the one a swap replaced.
+    style: Guid,
     at: Option<Point>,
     motion: Option<Motion>,
     /// When it opened.
@@ -1126,6 +1132,8 @@ struct Closing {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct OverlayView {
     pub frame: Guid,
+    /// The overlay whose placement setting applies (see [`Open`]).
+    pub style: Guid,
     /// The point a manual position puts its top left on.
     pub at: Option<Point>,
     /// Figma's transition type it moves with, or `INSTANT_TRANSITION`.
@@ -1203,7 +1211,7 @@ pub struct Player {
     running: Option<Running>,
     /// Frames open over the screen, newest last; a new screen closes them.
     overlays: Vec<Open>,
-    /// Overlays closing with their transition played backwards.
+    /// Overlays closing with their transition mirrored.
     closing: Vec<Closing>,
 }
 
@@ -1243,6 +1251,11 @@ impl Player {
         self.overlays.last().map(|o| o.frame)
     }
 
+    /// The placement setting that applies to the newest overlay (see [`OverlayView::style`]).
+    pub fn overlay_style(&self) -> Option<Guid> {
+        self.overlays.last().map(|o| o.style)
+    }
+
     /// Where the newest overlay's manual position puts its top left.
     pub fn overlay_at(&self) -> Option<Point> {
         self.overlays.last().and_then(|o| o.at)
@@ -1252,6 +1265,7 @@ impl Player {
     pub fn overlay_views(&self, now: f64) -> Vec<OverlayView> {
         let view = |o: &Open, progress: f64, open: bool| OverlayView {
             frame: o.frame,
+            style: o.style,
             at: o.at,
             kind: o.motion.map_or("INSTANT_TRANSITION", |m| m.kind),
             progress,
@@ -1270,7 +1284,8 @@ impl Player {
             if let Some(m) = c.open.motion {
                 let t = (now - c.started) / m.duration;
                 if (0.0..1.0).contains(&t) {
-                    out.push(view(&c.open, ease(m.easing, 1.0 - t), false));
+                    // Figma closes with the curve played forward and mirrored, not reversed in time.
+                    out.push(view(&c.open, 1.0 - ease(m.easing, t), false));
                 }
             }
         }
@@ -1290,7 +1305,7 @@ impl Player {
         opening.chain(closing).reduce(f64::max)
     }
 
-    /// Closes the newest overlay: at once, or by playing its transition backwards.
+    /// Closes the newest overlay: at once, or by playing its transition mirrored.
     fn close_top(&mut self) -> bool {
         let Some(open) = self.overlays.pop() else {
             return false;
@@ -1378,6 +1393,7 @@ impl Player {
                 if open {
                     self.overlays.push(Open {
                         frame: to,
+                        style: to,
                         at,
                         motion: None,
                         since: self.now,
@@ -1388,9 +1404,13 @@ impl Player {
             Step::SwapOverlay { to, at } => match self.overlays.last_mut() {
                 Some(top) if top.frame == to => false,
                 Some(top) => {
+                    // Figma places the swapped-in overlay as the one it replaces (checked by
+                    // playing files in Figma: a bottom-right overlay swaps to a bottom-right one).
                     // shortcut: the overlay it replaces goes at once; Figma may animate it out.
+                    let style = top.style;
                     *top = Open {
                         frame: to,
+                        style,
                         at,
                         motion: None,
                         since: self.now,

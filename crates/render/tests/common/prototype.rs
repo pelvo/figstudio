@@ -274,6 +274,11 @@ pub fn with_dim(mut doc: Document) -> Document {
 /// [`overlay_doc`] ("CENTER", closes on an outside click) whose opening link stores a
 /// transition.
 pub fn animated_overlay_doc(transition: &str, duration: f64) -> Document {
+    animated_overlay_doc_easing(transition, duration, "LINEAR")
+}
+
+/// [`animated_overlay_doc`] with the stored easing type `easing` (`LINEAR`, `OUT_CUBIC`, …).
+pub fn animated_overlay_doc_easing(transition: &str, duration: f64, easing: &str) -> Document {
     let mut doc = overlay_doc("CENTER", true);
     let mut nodes = doc.nodes.clone();
     for node in &mut nodes {
@@ -288,7 +293,7 @@ pub fn animated_overlay_doc(transition: &str, duration: f64) -> Document {
                         ("navigationType", name("OVERLAY")),
                         ("transitionType", name(transition)),
                         ("transitionDuration", Val::Float(duration)),
-                        ("easingType", name("LINEAR")),
+                        ("easingType", name(easing)),
                     ],
                 ),
             );

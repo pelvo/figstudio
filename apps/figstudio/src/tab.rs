@@ -747,10 +747,11 @@ impl Tab {
     fn overlay_place(
         &self,
         overlay: Guid,
+        style: Guid,
         at: Option<figstudio_render::kurbo::Point>,
     ) -> Option<(egui::Vec2, egui::Rect)> {
         let base = self.preview.as_ref()?.player.screen();
-        let by = prototype::overlay_offset(&self.doc, base, overlay, at)?;
+        let by = prototype::overlay_offset(&self.doc, base, overlay, style, at)?;
         let b = figstudio_render::node_bounds(&self.doc, overlay)? + by;
         let rect = egui::Rect::from_min_max(
             egui::pos2(b.x0 as f32, b.y0 as f32),
@@ -781,7 +782,7 @@ impl Tab {
             .overlay_views(preview.now)
             .into_iter()
             .filter_map(|view| {
-                let (shift, rect) = self.overlay_place(view.frame, view.at)?;
+                let (shift, rect) = self.overlay_place(view.frame, view.style, view.at)?;
                 let placed = figstudio_render::node_bounds(&self.doc, view.frame)?
                     + figstudio_render::kurbo::Vec2::new(f64::from(shift.x), f64::from(shift.y));
                 let pose = prototype::overlay_pose(view.kind, view.progress, screen_box, placed);
@@ -933,7 +934,8 @@ impl Tab {
         let player = self.preview.as_ref().map(|p| &p.player);
         let overlay = player.and_then(|p| p.overlay());
         let at = player.and_then(|p| p.overlay_at());
-        match overlay.and_then(|o| Some((o, self.overlay_place(o, at)?.0))) {
+        let style = player.and_then(|p| p.overlay_style());
+        match overlay.and_then(|o| Some((o, self.overlay_place(o, style?, at)?.0))) {
             Some((o, by)) => self
                 .read_screen(o)
                 .moved(figstudio_render::kurbo::Vec2::new(

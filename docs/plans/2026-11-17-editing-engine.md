@@ -815,3 +815,29 @@ Engine first (E0–E3), then the controls (U1–U8). Stacked on PR #90 (`feat/ed
   binding existed. Native check (macOS release app, a public fixture, a clipboard holding only
   `public.html` from `figstudio-cli clip`): ⌘V did nothing, ⌥⇧P pasted the layer. ⌘V itself
   still cannot paste an HTML-only clipboard; that needs a change in egui-winit.
+
+### 2026-12-09T041653Z editing-engine-eased-close-and-swap-placement
+- Eased overlays in Figma: played a file with two 6 s move-from-bottom overlays (ease out,
+  ease in), captured timestamped frames and fitted the overlay's top edge. Opening matched
+  OUT_CUBIC and IN_CUBIC (rms 0.004 each). Closing matched `1 - ease(t)` (rms 0.005), not the
+  curve reversed in time `ease(1 - t)` (rms 0.26), which Preview played. Preview now closes
+  with `1 - ease(t)`. Test `a_closing_overlay_mirrors_its_opening_curve_as_figma_plays_it`
+  fails on the old code. Native check (macOS release app, same file, window kept frontmost):
+  opening fitted OUT_CUBIC (rms 0.005), closing fitted `1 - OUT(t)` (rms 0.0045; the old
+  reversed curve 0.16).
+- Swap overlay with an overlay open, played in Figma: the new overlay opened where the
+  replaced one stood (a centred overlay swapped to a centred one; a bottom-right one to a
+  bottom-right one), ignoring its own top-left setting. Open overlays now keep the placement
+  of the overlay they replaced (`style`), and `overlay_offset` takes it. Test
+  `a_swapped_in_overlay_is_placed_as_the_overlay_it_replaces` fails when the swap keeps its
+  own placement. Native check: a bottom-right overlay swapped to a bottom-right one.
+- Picker popups: the fill picker has no gradient or image popup (those rows are labels). The
+  colour picker was seen natively earlier; the variable-binding popup lists only the
+  variables that fit the field (a number variable for Opacity, not the colour one).
+- QA note: frames frozen mid-animation in earlier captures were the harness, not the app: macOS
+  stops redrawing the window while another app is in front. With figstudio frontmost the
+  animations ran to the end. Once, a selected frame was deleted between selecting it and
+  pressing Shift+Space ("Delete layer" in the undo toast); it did not happen again in the
+  same steps and its cause is unknown.
+- Not checked: a swap whose replaced overlay had a manual position, the replaced overlay's
+  own exit animation (it goes at once), eased curves other than ease in and ease out.
