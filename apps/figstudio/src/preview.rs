@@ -221,6 +221,9 @@ pub fn show(
     }
     let page_point = |p: Pos2| Point::new(f64::from(p.x), f64::from(p.y));
     let now = ui.input(|i| i.time);
+    if let Some(preview) = tab.preview.as_mut() {
+        preview.now = now;
+    }
     // The player gets the pointer as Figma's prototypes do: hover, press, release (a click is
     // a press and a release on the same layer), and leaving the screen.
     let (pressed, released) =
@@ -346,6 +349,13 @@ pub fn show(
     tiles.keep_drawn(&old_keys);
     if let Some(end) = tab.preview.as_ref().and_then(|p| p.player.transition_end())
         && now < end
+    {
+        ui.ctx().request_repaint();
+    }
+    if tab
+        .preview
+        .as_ref()
+        .is_some_and(|p| p.player.motion_end(now).is_some())
     {
         ui.ctx().request_repaint();
     }

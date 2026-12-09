@@ -199,10 +199,11 @@ impl Tiles {
                     view.to_screen(rect.min, c.max),
                 )
             });
-            let painter = match clip {
+            let mut painter = match clip {
                 Some(c) => painter.with_clip_rect(c.intersect(painter.clip_rect())),
                 None => painter.clone(),
             };
+            painter.multiply_opacity(layer.alpha);
             // Only what can show: a layer's tiles inside its clip, as the layer sees it.
             let in_layer = |r: figstudio_render::kurbo::Rect| match layer.clip {
                 Some(c) => {

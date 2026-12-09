@@ -155,6 +155,8 @@ pub struct DrawLayer {
     pub root: Option<Guid>,
     /// Painted before it: the page rectangle an overlay's background dims, and its colour.
     pub dim: Option<(egui::Rect, egui::Color32)>,
+    /// How opaque it is drawn (a fading overlay).
+    pub alpha: f32,
 }
 
 /// Which picture a [`DrawLayer`] is, kept across states (for its fallback).
@@ -252,6 +254,8 @@ pub struct Preview {
     pub stale_since: Option<f64>,
     /// The entering screen's place while a transition runs; set each frame by `preview::show`.
     pub slide: Option<Slide>,
+    /// The time (`egui` input time) of the frame being drawn, for animated overlays.
+    pub now: f64,
 }
 
 impl Preview {
@@ -574,6 +578,7 @@ impl Tab {
             complete: std::collections::HashMap::new(),
             stale_since: None,
             slide: None,
+            now: 0.0,
         });
         true
     }
@@ -754,36 +759,58 @@ impl Tab {
         Some((egui::vec2(by.x as f32, by.y as f32), rect))
     }
 
-    /// The pictures of the open overlays, oldest first, each drawn from its own frame.
+    /// The pictures of the overlays, oldest first, each drawn from its own frame: the open
+    /// ones and those closing, placed and faded as their transition has them at this frame's
+    /// time.
     fn overlay_layers(&self) -> Vec<DrawLayer> {
         let Some(preview) = &self.preview else {
             return Vec::new();
         };
+        let Some(screen_box) = figstudio_render::node_bounds(&self.doc, preview.player.screen())
+        else {
+            return Vec::new();
+        };
+        let to_egui = |r: figstudio_render::kurbo::Rect| {
+            egui::Rect::from_min_max(
+                egui::pos2(r.x0 as f32, r.y0 as f32),
+                egui::pos2(r.x1 as f32, r.y1 as f32),
+            )
+        };
         preview
             .player
-            .overlays()
-            .iter()
-            .filter_map(|&(frame, at)| {
-                let (shift, rect) = self.overlay_place(frame, at)?;
-                let dim = prototype::overlay_dim(&self.doc, frame).and_then(|[r, g, b, a]| {
-                    let screen = figstudio_render::node_bounds(&self.doc, preview.player.screen())?;
+            .overlay_views(preview.now)
+            .into_iter()
+            .filter_map(|view| {
+                let (shift, rect) = self.overlay_place(view.frame, view.at)?;
+                let placed = figstudio_render::node_bounds(&self.doc, view.frame)?
+                    + figstudio_render::kurbo::Vec2::new(f64::from(shift.x), f64::from(shift.y));
+                let pose = prototype::overlay_pose(view.kind, view.progress, screen_box, placed);
+                let moved = egui::vec2(pose.shift.x as f32, pose.shift.y as f32);
+                // Seen through the screen: a sliding overlay is cut at the screen's edge.
+                let clip = rect.translate(moved).intersect(to_egui(screen_box));
+                let dim = prototype::overlay_dim(&self.doc, view.frame).map(|[r, g, b, a]| {
                     let to8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
-                    Some((
-                        egui::Rect::from_min_max(
-                            egui::pos2(screen.x0 as f32, screen.y0 as f32),
-                            egui::pos2(screen.x1 as f32, screen.y1 as f32),
+                    // The dim comes in and goes out with the overlay.
+                    let fade = view.progress.clamp(0.0, 1.0) as f32;
+                    (
+                        to_egui(screen_box),
+                        egui::Color32::from_rgba_unmultiplied(
+                            to8(r),
+                            to8(g),
+                            to8(b),
+                            to8(a * fade),
                         ),
-                        egui::Color32::from_rgba_unmultiplied(to8(r), to8(g), to8(b), to8(a)),
-                    ))
+                    )
                 });
                 Some(DrawLayer {
-                    id: LayerId::Overlay(frame),
-                    doc: overlay_doc(self.doc.instance, frame),
+                    id: LayerId::Overlay(view.frame),
+                    doc: overlay_doc(self.doc.instance, view.frame),
                     state: preview.drawn.1.clone(),
-                    shift,
-                    clip: Some(rect),
-                    root: Some(frame),
+                    shift: shift + moved,
+                    clip: Some(clip),
+                    root: Some(view.frame),
                     dim,
+                    alpha: pose.alpha as f32,
                 })
             })
             .collect()
@@ -798,6 +825,7 @@ impl Tab {
             clip: None,
             root: None,
             dim: None,
+            alpha: 1.0,
         };
         let Some(preview) = &self.preview else {
             return vec![whole(self.doc.instance, Arc::default())];
@@ -841,6 +869,7 @@ impl Tab {
                 clip: Some(clip),
                 root: None,
                 dim: None,
+                alpha: 1.0,
             });
             for (child, pin) in &scroller.pinned {
                 let (dx, dy) = pin.shift(offset);
@@ -853,6 +882,7 @@ impl Tab {
                     clip: Some(clip),
                     root: None,
                     dim: None,
+                    alpha: 1.0,
                 });
             }
         }

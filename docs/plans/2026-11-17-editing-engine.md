@@ -773,3 +773,32 @@ Engine first (E0–E3), then the controls (U1–U8). Stacked on PR #90 (`feat/ed
   centred overlay; its inner "swap" button replaced it with a second overlay at the top left
   (the first gone); Backspace closed that one; with no overlay open, a "swap" button on the
   screen showed the destination frame as the screen and Backspace returned. Gate passed.
+
+### 2026-12-08T084431Z editing-engine-overlay-animation
+- Overlays opened and closed instantly whatever transition their link stored. Played two
+  files in Figma with 10 s linear transitions and captured frames: an overlay with
+  `MOVE_FROM_BOTTOM` came in from just below the screen's bottom edge (cut at the screen)
+  while the 50% black background faded in; closing played the same motion backwards and the
+  background faded out. A `DISSOLVE` overlay faded in place and faded out when closed. Closing
+  used the opening link's transition (the outside click carries none).
+- `Player` now keeps each open overlay's transition (`Motion`: kind, easing, duration) from
+  its opening link; closing (Close, Back, outside click) moves it to a closing list that plays
+  it with time reversed, and `overlay_views(now)` lists open and closing overlays with their
+  eased progress. `motion_end` tells the app when to stop repainting. `overlay_pose` gives
+  the pose: dissolve is an alpha; `MOVE_FROM_x` and `SLIDE_FROM_x` shift the frame from the
+  screen's edge `x` (the overlay is cut at the screen).
+- The app draws each as an overlay layer with its shift, a clip (the moved frame inside the
+  screen), an opacity (`DrawLayer::alpha`) and its dim scaled by the progress.
+- Shortcuts, noted in code: a slide moves like a move; smart animate and the other kinds play
+  as a dissolve; an overlay replaced by Swap overlay goes at once; closing plays the same
+  curve with time reversed (Figma's choice for an eased curve was not checked, as the files
+  were linear).
+- Tests: render `prototype` suite (lifecycle through the pointer path: opening progress,
+  closing progress, gone at the end, instant and dissolve cases, a new screen ends them; the
+  poses) and two app tests; the closing test fails when closing overlays are not drawn.
+- Native check (macOS release app, the 10 s fixture): the move overlay rose from just below the
+  screen's bottom edge, cut at the screen, while the 50% dim faded in; closing sank it back and
+  the dim faded out, and it was gone at the end. The dissolve overlay faded in place and out on
+  close. Both matched the Figma frames captured earlier. Not looked at natively: eased curves
+  (the fixture is linear), smart animate and other kinds, swap overlay while another overlay is
+  open, and the closing motion for a manual or stacked overlay.

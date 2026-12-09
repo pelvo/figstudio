@@ -1096,6 +1096,80 @@ impl Transition {
     }
 }
 
+/// How an overlay moves in and out: its opening link's transition (an overlay closes by
+/// playing it in reverse).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Motion {
+    kind: &'static str,
+    easing: &'static str,
+    duration: f64,
+}
+
+/// An open overlay.
+#[derive(Clone, Debug, PartialEq)]
+struct Open {
+    frame: Guid,
+    at: Option<Point>,
+    motion: Option<Motion>,
+    /// When it opened.
+    since: f64,
+}
+
+/// An overlay playing its way out; it takes no pointer.
+#[derive(Clone, Debug, PartialEq)]
+struct Closing {
+    open: Open,
+    started: f64,
+}
+
+/// An overlay as it is drawn now.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OverlayView {
+    pub frame: Guid,
+    /// The point a manual position puts its top left on.
+    pub at: Option<Point>,
+    /// Figma's transition type it moves with, or `INSTANT_TRANSITION`.
+    pub kind: &'static str,
+    /// How far in it is: 1 shown, 0 gone (eased; a back curve can pass 1).
+    pub progress: f64,
+    /// Whether it still takes the pointer (false while it closes).
+    pub open: bool,
+}
+
+/// Where an overlay sits at `progress` and how opaque it is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OverlayPose {
+    /// How far it is moved from its place, page units.
+    pub shift: Vec2,
+    pub alpha: f64,
+}
+
+/// The pose of an overlay `placed` over `screen` at `progress` (1: in place), following Figma
+/// (checked by playing files in Figma): a dissolve fades it in and out in place; a
+/// `MOVE_FROM_x` or `SLIDE_FROM_x` brings it in from just outside the screen's edge `x`
+/// (and back out to it).
+pub fn overlay_pose(kind: &str, progress: f64, screen: Rect, placed: Rect) -> OverlayPose {
+    let out = 1.0 - progress;
+    if let Some(from) = kind
+        .strip_prefix("MOVE_FROM_")
+        .or_else(|| kind.strip_prefix("SLIDE_FROM_"))
+    {
+        // shortcut: a slide moves like a move (the screen under it stays).
+        let shift = match from {
+            "LEFT" => Vec2::new(-(placed.x1 - screen.x0) * out, 0.0),
+            "RIGHT" => Vec2::new((screen.x1 - placed.x0) * out, 0.0),
+            "TOP" => Vec2::new(0.0, -(placed.y1 - screen.y0) * out),
+            _ => Vec2::new(0.0, (screen.y1 - placed.y0) * out),
+        };
+        return OverlayPose { shift, alpha: 1.0 };
+    }
+    OverlayPose {
+        shift: Vec2::ZERO,
+        // shortcut: smart animate, magic move and other kinds play as a dissolve.
+        alpha: progress.clamp(0.0, 1.0),
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct Running {
     from: Guid,
@@ -1128,7 +1202,9 @@ pub struct Player {
     /// The animated screen change a played link started, until its time is up.
     running: Option<Running>,
     /// Frames open over the screen, newest last; a new screen closes them.
-    overlays: Vec<(Guid, Option<Point>)>,
+    overlays: Vec<Open>,
+    /// Overlays closing with their transition played backwards.
+    closing: Vec<Closing>,
 }
 
 const HOVER: &[&str] = &[
@@ -1153,22 +1229,79 @@ impl Player {
             now: 0.0,
             running: None,
             overlays: Vec::new(),
+            closing: Vec::new(),
         }
     }
 
     /// The open overlays, oldest first, each with the point a manual position puts it on.
-    pub fn overlays(&self) -> &[(Guid, Option<Point>)] {
-        &self.overlays
+    pub fn overlays(&self) -> impl Iterator<Item = (Guid, Option<Point>)> + '_ {
+        self.overlays.iter().map(|o| (o.frame, o.at))
     }
 
     /// The newest open overlay, which takes the pointer.
     pub fn overlay(&self) -> Option<Guid> {
-        self.overlays.last().map(|(frame, _)| *frame)
+        self.overlays.last().map(|o| o.frame)
     }
 
     /// Where the newest overlay's manual position puts its top left.
     pub fn overlay_at(&self) -> Option<Point> {
-        self.overlays.last().and_then(|(_, at)| *at)
+        self.overlays.last().and_then(|o| o.at)
+    }
+
+    /// The overlays to draw at `now`, back to front: the open ones, then those still closing.
+    pub fn overlay_views(&self, now: f64) -> Vec<OverlayView> {
+        let view = |o: &Open, progress: f64, open: bool| OverlayView {
+            frame: o.frame,
+            at: o.at,
+            kind: o.motion.map_or("INSTANT_TRANSITION", |m| m.kind),
+            progress,
+            open,
+        };
+        let opening = |o: &Open| match o.motion {
+            Some(m) if now - o.since < m.duration => ease(m.easing, (now - o.since) / m.duration),
+            _ => 1.0,
+        };
+        let mut out: Vec<OverlayView> = self
+            .overlays
+            .iter()
+            .map(|o| view(o, opening(o), true))
+            .collect();
+        for c in &self.closing {
+            if let Some(m) = c.open.motion {
+                let t = (now - c.started) / m.duration;
+                if (0.0..1.0).contains(&t) {
+                    out.push(view(&c.open, ease(m.easing, 1.0 - t), false));
+                }
+            }
+        }
+        out
+    }
+
+    /// When the last overlay animation under way ends, for a caller that repaints until then.
+    pub fn motion_end(&self, now: f64) -> Option<f64> {
+        let opening = self.overlays.iter().filter_map(|o| {
+            let m = o.motion?;
+            (now < o.since + m.duration).then_some(o.since + m.duration)
+        });
+        let closing = self.closing.iter().filter_map(|c| {
+            let end = c.started + c.open.motion?.duration;
+            (now < end).then_some(end)
+        });
+        opening.chain(closing).reduce(f64::max)
+    }
+
+    /// Closes the newest overlay: at once, or by playing its transition backwards.
+    fn close_top(&mut self) -> bool {
+        let Some(open) = self.overlays.pop() else {
+            return false;
+        };
+        let now = self.now;
+        self.closing
+            .retain(|c| c.open.motion.is_some_and(|m| now < c.started + m.duration));
+        if open.motion.is_some() {
+            self.closing.push(Closing { open, started: now });
+        }
+        true
     }
 
     /// The screen change in progress at `now`, if a played link's transition is animated and
@@ -1195,7 +1328,20 @@ impl Player {
             return false;
         };
         let from = self.screen();
+        let opens = matches!(step, Step::Overlay { .. } | Step::SwapOverlay { .. });
         let changed = self.go(step);
+        if changed
+            && opens
+            && self.screen() == from
+            && let Some(open) = self.overlays.last_mut()
+        {
+            open.motion = (link.transition != "INSTANT_TRANSITION" && link.duration > 0.0)
+                .then_some(Motion {
+                    kind: link.transition,
+                    easing: link.easing,
+                    duration: link.duration,
+                });
+        }
         if changed && self.screen() != from {
             self.running = (link.transition != "INSTANT_TRANSITION" && link.duration > 0.0)
                 .then_some(Running {
@@ -1228,24 +1374,32 @@ impl Player {
     pub fn go(&mut self, step: Step) -> bool {
         let changed = match step {
             Step::Overlay { to, at } => {
-                let open = !self.overlays.iter().any(|(f, _)| *f == to) && to != self.screen();
+                let open = !self.overlays.iter().any(|o| o.frame == to) && to != self.screen();
                 if open {
-                    self.overlays.push((to, at));
+                    self.overlays.push(Open {
+                        frame: to,
+                        at,
+                        motion: None,
+                        since: self.now,
+                    });
                 }
                 open
             }
             Step::SwapOverlay { to, at } => match self.overlays.last_mut() {
-                Some(top) if top.0 == to => false,
+                Some(top) if top.frame == to => false,
                 Some(top) => {
-                    *top = (to, at);
+                    // shortcut: the overlay it replaces goes at once; Figma may animate it out.
+                    *top = Open {
+                        frame: to,
+                        at,
+                        motion: None,
+                        since: self.now,
+                    };
                     true
                 }
                 None => return self.go(Step::Navigate(to)),
             },
-            Step::Close | Step::Back if !self.overlays.is_empty() => {
-                self.overlays.pop();
-                true
-            }
+            Step::Close | Step::Back if !self.overlays.is_empty() => self.close_top(),
             Step::Close => false,
             Step::Navigate(to) if to != self.screen() => {
                 self.history.push(to);
@@ -1305,6 +1459,7 @@ impl Player {
     fn left_screen(&mut self) {
         self.running = None;
         self.overlays.clear();
+        self.closing.clear();
         // A new screen starts scrolled to the top, as Figma's do by default.
         self.state.scrolls.clear();
         self.hovered.clear();
@@ -1324,7 +1479,7 @@ impl Player {
             && screen.close_outside
             && !screen.bounds.contains(p)
         {
-            self.overlays.pop();
+            self.close_top();
             self.pressed = None;
             self.since = now;
             return true;

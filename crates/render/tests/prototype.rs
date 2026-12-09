@@ -1337,7 +1337,7 @@ fn swap_overlay_replaces_the_open_overlay_or_goes_to_the_frame_when_none_is_open
     }));
     assert!(click_link(&doc, &mut open, 2.0));
     assert_eq!((open.screen(), open.overlay()), (FIRST, Some(SECOND)));
-    assert_eq!(open.overlays().len(), 1, "replaced, not stacked");
+    assert_eq!(open.overlays().count(), 1, "replaced, not stacked");
     assert!(
         !open.go(Step::SwapOverlay {
             to: SECOND,
@@ -1345,4 +1345,84 @@ fn swap_overlay_replaces_the_open_overlay_or_goes_to_the_frame_when_none_is_open
         }),
         "swapping to the overlay already shown changes nothing"
     );
+}
+
+#[test]
+fn an_overlay_plays_its_transition_in_and_the_same_one_backwards_when_it_closes() {
+    use prototype::Pointer;
+    let doc = animated_overlay_doc("MOVE_FROM_BOTTOM", 1.0);
+    let mut player = Player::new(FIRST);
+    assert!(click_link(&doc, &mut player, 10.0));
+    let progress = |p: &Player, now: f64| {
+        let v = p.overlay_views(now);
+        (v.len(), v.first().map(|o| (o.kind, o.progress, o.open)))
+    };
+    assert_eq!(
+        progress(&player, 10.0),
+        (1, Some(("MOVE_FROM_BOTTOM", 0.0, true)))
+    );
+    assert_eq!(progress(&player, 10.25).1.map(|o| o.1), Some(0.25));
+    assert_eq!(
+        progress(&player, 11.5).1.map(|o| o.1),
+        Some(1.0),
+        "in place once done"
+    );
+    assert_eq!(player.motion_end(10.5), Some(11.0));
+    assert_eq!(player.motion_end(11.5), None);
+
+    // A click outside closes it; it keeps drawing, going back out, and takes no pointer.
+    let offset = prototype::overlay_offset(&doc, FIRST, SECOND, None).unwrap();
+    let screen = read(&doc, SECOND).moved(offset);
+    let outside = Point::new(screen.bounds.x1 + 50.0, screen.bounds.y1 + 50.0);
+    player.pointer(&screen, Pointer::Down(outside), 20.0);
+    assert!(player.pointer(&screen, Pointer::Up(outside), 20.0));
+    assert_eq!(player.overlay(), None, "no longer takes the pointer");
+    assert_eq!(
+        progress(&player, 20.25),
+        (1, Some(("MOVE_FROM_BOTTOM", 0.75, false)))
+    );
+    assert_eq!(progress(&player, 20.75).1.map(|o| o.1), Some(0.25));
+    assert_eq!(progress(&player, 21.5).0, 0, "gone when its time is up");
+    assert_eq!(player.motion_end(20.5), Some(21.0));
+
+    // Instant overlays, and screen changes, leave nothing behind.
+    let doc = animated_overlay_doc("INSTANT_TRANSITION", 1.0);
+    let mut instant = Player::new(FIRST);
+    click_link(&doc, &mut instant, 1.0);
+    assert!(instant.go(Step::Close));
+    assert_eq!(instant.overlay_views(1.1).len(), 0);
+    let doc = animated_overlay_doc("DISSOLVE", 1.0);
+    let mut leaving = Player::new(FIRST);
+    click_link(&doc, &mut leaving, 1.0);
+    leaving.go(Step::Close);
+    assert_eq!(leaving.overlay_views(1.1).len(), 1);
+    leaving.go(Step::Navigate(SECOND));
+    assert_eq!(
+        leaving.overlay_views(1.1).len(),
+        0,
+        "a new screen ends them"
+    );
+}
+
+#[test]
+fn overlay_poses_follow_figma_dissolve_in_place_and_slide_from_the_screen_edge() {
+    use figstudio_render::kurbo::Rect;
+    let screen = Rect::new(0.0, 0.0, 400.0, 300.0);
+    let placed = Rect::new(120.0, 100.0, 280.0, 200.0); // 160 x 100, centred
+    let pose = |kind: &str, p: f64| prototype::overlay_pose(kind, p, screen, placed);
+
+    let fade = pose("DISSOLVE", 0.25);
+    assert_eq!((fade.alpha, fade.shift.x, fade.shift.y), (0.25, 0.0, 0.0));
+    assert_eq!(pose("SMART_ANIMATE", 0.5).alpha, 0.5, "plays as a dissolve");
+    assert_eq!(pose("DISSOLVE", 1.3).alpha, 1.0, "never past opaque");
+
+    // From the bottom: starts with its top on the screen's bottom edge.
+    assert_eq!(pose("MOVE_FROM_BOTTOM", 0.0).shift.y, 300.0 - 100.0);
+    assert_eq!(pose("MOVE_FROM_BOTTOM", 0.5).shift.y, 100.0);
+    assert_eq!(pose("MOVE_FROM_BOTTOM", 1.0).shift.y, 0.0);
+    assert_eq!(pose("MOVE_FROM_BOTTOM", 0.5).alpha, 1.0);
+    // From the top and the sides: starts with the facing edge on the screen's edge.
+    assert_eq!(pose("MOVE_FROM_TOP", 0.0).shift.y, -200.0);
+    assert_eq!(pose("SLIDE_FROM_LEFT", 0.0).shift.x, -280.0);
+    assert_eq!(pose("MOVE_FROM_RIGHT", 0.0).shift.x, 400.0 - 120.0);
 }

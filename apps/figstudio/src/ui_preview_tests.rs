@@ -606,3 +606,73 @@ fn an_overlay_with_a_background_dims_the_screen_under_it() {
     );
     assert_eq!(colour, egui::Color32::from_rgba_unmultiplied(0, 0, 0, 64));
 }
+
+#[test]
+fn an_animated_overlay_slides_in_from_the_screen_edge_and_keeps_drawing_while_it_closes() {
+    // A long transition keeps the first frames at its start whatever the frame time is.
+    let mut h = harness();
+    h.state_mut().tabs[0].doc = Arc::new(proto::animated_overlay_doc("MOVE_FROM_BOTTOM", 1000.0));
+    h.run_steps(4);
+    h.key_press_modifiers(Modifiers::SHIFT, Key::Space);
+    h.run_steps(4);
+    let link = super::centre_of(&h, LINK);
+    click(&mut h, link, Modifiers::NONE);
+    h.run_steps(2);
+
+    let tab = &h.state().tabs[0];
+    let base = figstudio_render::node_bounds(&tab.doc, FIRST).unwrap();
+    let layers = tab.draw_layers();
+    let overlay = layers.last().unwrap();
+    assert_eq!(overlay.root, Some(SECOND));
+    assert_eq!(overlay.alpha, 1.0, "a slide does not fade");
+    let clip = overlay.clip.unwrap();
+    assert!(
+        f64::from(clip.min.y) >= base.y1 - 1.0,
+        "just starting: it is below the screen, cut at its edge, so nothing of it shows: {clip:?}"
+    );
+    assert!(
+        tab.preview
+            .as_ref()
+            .unwrap()
+            .player
+            .motion_end(1.0)
+            .is_some(),
+        "the app keeps repainting while it moves"
+    );
+
+    // Closing: no pointer, but still drawn on its way out.
+    let outside = tab.canvas_rect.unwrap().left_top() + egui::vec2(4.0, 4.0);
+    click(&mut h, outside, Modifiers::NONE);
+    h.run_steps(2);
+    let tab = &h.state().tabs[0];
+    assert_eq!(tab.preview.as_ref().unwrap().player.overlay(), None);
+    assert_eq!(
+        tab.draw_layers().len(),
+        2,
+        "the closing overlay is still drawn"
+    );
+    assert_eq!(tab.preview.as_ref().unwrap().screen.frame, FIRST);
+}
+
+#[test]
+fn a_dissolving_overlay_fades_and_takes_its_dim_with_it() {
+    let mut h = harness();
+    h.state_mut().tabs[0].doc = Arc::new(proto::with_dim(proto::animated_overlay_doc(
+        "DISSOLVE", 1000.0,
+    )));
+    h.run_steps(4);
+    h.key_press_modifiers(Modifiers::SHIFT, Key::Space);
+    h.run_steps(4);
+    let link = super::centre_of(&h, LINK);
+    click(&mut h, link, Modifiers::NONE);
+    h.run_steps(2);
+    let layers = h.state().tabs[0].draw_layers();
+    let overlay = layers.last().unwrap();
+    assert!(
+        overlay.alpha < 0.05,
+        "just starting: nearly transparent, not {}",
+        overlay.alpha
+    );
+    let (_, dim) = overlay.dim.expect("the dim is there");
+    assert!(dim.a() <= 2, "and so is its dim: {dim:?}");
+}
