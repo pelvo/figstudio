@@ -153,6 +153,24 @@ fn cmd_v_paste_event_creates_text_layer_or_pastes_figma_html() {
     assert!(h.state().tabs[0].doc.nodes.len() > before_figma_paste);
 }
 
+#[test]
+fn alt_shift_p_runs_paste_from_figma_when_the_clipboard_has_no_text() {
+    // An HTML-only clipboard sends no `Event::Paste`, so ⌘V cannot see it; the key binding
+    // must run the paste itself, which reads the system clipboard (skipped in tests, so the
+    // error toast is what shows that the paste ran).
+    let mut h = crate::ui_tests::harness();
+    h.key_press_modifiers(egui::Modifiers::ALT | egui::Modifiers::SHIFT, egui::Key::P);
+    h.run_steps(2);
+    assert!(
+        h.state()
+            .toasts
+            .iter()
+            .any(|t| t.error && t.text.contains("Clipboard")),
+        "no paste ran: {:?}",
+        h.state().toasts.iter().map(|t| &t.text).collect::<Vec<_>>()
+    );
+}
+
 #[cfg(feature = "mcp")]
 #[test]
 fn live_mcp_save_copy_enforces_path_safety_and_keeps_tab_unsaved() {

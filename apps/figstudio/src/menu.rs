@@ -11,6 +11,7 @@ pub(crate) enum Action {
     CopyText,
     CopyForFigma,
     PasteFromFigma,
+    PasteAnyClipboard,
     DuplicateSelection,
     DeleteSelection,
     SelectAllText,
@@ -444,7 +445,7 @@ impl App {
                     }
                 }
             }
-            Action::PasteFromFigma => {
+            Action::PasteFromFigma | Action::PasteAnyClipboard => {
                 let fallback = self.pending_paste_text.take();
                 if let Some(tab) = self.tabs.get_mut(self.active) {
                     match crate::editor::paste_from_clipboard_or_text(tab, fallback.as_deref()) {

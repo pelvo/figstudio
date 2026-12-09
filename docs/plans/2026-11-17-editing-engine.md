@@ -802,3 +802,16 @@ Engine first (E0–E3), then the controls (U1–U8). Stacked on PR #90 (`feat/ed
   close. Both matched the Figma frames captured earlier. Not looked at natively: eased curves
   (the fixture is linear), smart animate and other kinds, swap overlay while another overlay is
   open, and the closing motion for a manual or stacked overlay.
+
+### 2026-12-09T041629Z editing-engine-paste-any-clipboard
+- ⌘V did nothing when the clipboard held only HTML (what Figma's Copy writes): egui-winit
+  turns ⌘V into `Event::Paste` only when the clipboard has text, and sends no key event, so
+  the app never saw it. The menu item worked because it reads the system clipboard itself.
+- Added the binding "Paste layer from Figma (any clipboard)", default ⌥⇧P, with its own
+  `Action::PasteAnyClipboard` running the same paste (system HTML clipboard first). It is off
+  in text fields, modals and Preview, like ⌘V. ⌥⇧V was taken (⌥V aligns vertical centres and
+  shortcuts match logically); ⌃⇧V would be paste on Windows and Linux.
+- Test `alt_shift_p_runs_paste_from_figma_when_the_clipboard_has_no_text` failed before the
+  binding existed. Native check (macOS release app, a public fixture, a clipboard holding only
+  `public.html` from `figstudio-cli clip`): ⌘V did nothing, ⌥⇧P pasted the layer. ⌘V itself
+  still cannot paste an HTML-only clipboard; that needs a change in egui-winit.
