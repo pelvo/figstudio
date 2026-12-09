@@ -1161,8 +1161,10 @@ fn transitions_place_both_screens_as_figma_names_them() {
         "pushed out the other side"
     );
 
+    // Figma's "Move out to left" (saved by Figma as MOVE_OUT_TO_LEFT): the new screen comes in
+    // from the left, so the old one moves off to the right, under nothing.
     let out = at("MOVE_OUT_TO_LEFT", 0.5);
-    assert_eq!((out.old.dx, out.new.dx, out.old_on_top), (-0.5, 0.0, true));
+    assert_eq!((out.old.dx, out.new.dx, out.old_on_top), (0.5, 0.0, true));
 }
 
 #[test]

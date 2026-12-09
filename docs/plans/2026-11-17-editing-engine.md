@@ -873,3 +873,11 @@ Engine first (E0–E3), then the controls (U1–U8). Stacked on PR #90 (`feat/ed
 - Gate: `FIGSTUDIO_TOOLCHAIN=1.99.0 scripts/check.sh` ended `== all checks passed`, exit 0.
 - Native check (macOS release app, public fixture, dissolve link, 10 s linear): the press on the link shows no black frame in a 4 s screen recording (lowest brightness of the preview area 0.88, against 0.93 before the press; no frame-to-frame drop over 0.1). The Groups screen stays visible while the Symbols screen fades in.
 - Not checked: other transition types natively, and a link fired from a scrolled or overlaid screen.
+
+### 2026-12-09T083255Z editing-engine-move-out-direction
+- Preview moved the leaving screen of a Move out link toward the named side (`MOVE_OUT_TO_LEFT` moved it left). Figma does the opposite.
+- Evidence from Figma: a link set to Move out with the direction ← was saved by Figma as `MOVE_OUT_TO_RIGHT`. The imported `MOVE_OUT_TO_LEFT` link played in Figma's presentation with the old screen moving right at 100 px/s over a 1000 px frame (a 10 s linear move). The suffix names the side the new screen comes from.
+- Fix: `Transition::placement` moves the old screen toward the side opposite the named one, for `MOVE_OUT_TO_x` and `SLIDE_OUT_TO_x` (`prototype.rs`).
+- Test: `transitions_place_both_screens_as_figma_names_them` now expects the old screen to move right for `MOVE_OUT_TO_LEFT`. It failed before the fix (left (-0.5, 0.0, true), right (0.5, 0.0, true)) and passes now.
+- Gate: `FIGSTUDIO_TOOLCHAIN=1.99.0 scripts/check.sh` ended `== all checks passed`, exit 0.
+- Not checked: `SLIDE_OUT_TO_x` in Figma (the same rule is applied without a Figma recording); the Figma move-out playback after the fix.

@@ -1038,8 +1038,8 @@ impl Transition {
     /// How the two screens sit at this progress, following Figma's transition names:
     /// `DISSOLVE` fades the new screen in over the old; `MOVE_FROM_x` and `SLIDE_FROM_x` bring
     /// it in from side `x` over the old; `PUSH_FROM_x` also pushes the old one out the opposite
-    /// side; `MOVE_OUT_TO_x` and `SLIDE_OUT_TO_x` move the old one off towards `x`, uncovering
-    /// the new one.
+    /// side; `MOVE_OUT_TO_x` and `SLIDE_OUT_TO_x` move the old one off towards the side opposite
+    /// `x`, uncovering the new one (Figma names the side the new screen comes from).
     pub fn placement(&self) -> Placement {
         let still = Pose {
             dx: 0.0,
@@ -1084,8 +1084,9 @@ impl Transition {
             .strip_prefix("MOVE_OUT_TO_")
             .or_else(|| self.kind.strip_prefix("SLIDE_OUT_TO_"))
         {
+            let (x, y) = side(to);
             return Placement {
-                old: moved(side(to), p),
+                old: moved((-x, -y), p),
                 new: still,
                 old_on_top: true,
             };
