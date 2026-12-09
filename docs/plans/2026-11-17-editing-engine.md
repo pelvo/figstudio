@@ -857,3 +857,11 @@ Engine first (E0–E3), then the controls (U1–U8). Stacked on PR #90 (`feat/ed
 - Gate: `FIGSTUDIO_TOOLCHAIN=1.99.0 scripts/check.sh` ended `== all checks passed`, exit 0.
 - Native check (macOS release app, a synthetic text layer, Japanese Romaji input selected via the input-source API): typing the romaji for a Japanese word in text edit mode opened the candidate list directly under the caret, with the expected entries. The older binary, built before the fix, showed no candidate list in the same steps. In that run no composition text appeared either, so the comparison is not fully controlled.
 - Not checked: the composition text itself on the canvas, the candidate window when the layer is inside an instance, and other input methods (Chinese, Korean).
+
+### 2026-12-09T063627Z editing-engine-ime-composition
+- While a Japanese input method composed text on a canvas text layer, macOS showed the candidate list at the caret but the composition itself was not drawn; it appeared only after a candidate was committed.
+- Fix: `text_edit::preedit` tracks the input method's uncommitted text from the frame's IME events; `canvas_text::overlay` paints it at the caret with an underline and moves the candidate area after it.
+- Tests: `canvas_composition_is_tracked_while_typing_and_cleared_on_commit_and_escape` (fails with the tracking call disabled, passes with it), plus the caret-area test from the previous commit.
+- Gate: `FIGSTUDIO_TOOLCHAIN=1.99.0 scripts/check.sh` ended `== all checks passed`, exit 0.
+- Native check (macOS release app, synthetic text layer, Japanese Romaji input): typing n i h o n in text edit mode drew \"にほん\" at the caret with the candidate list under it.
+- Limits: the composition is painted over the text that follows the caret rather than pushing it aside. Not checked: layers inside instances, other input methods.

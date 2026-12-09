@@ -406,3 +406,32 @@ fn canvas_ime_candidate_area_is_the_caret_not_the_whole_canvas() {
     );
     assert!(ime.rect.contains(ime.cursor_rect.center()));
 }
+
+#[test]
+fn canvas_composition_is_tracked_while_typing_and_cleared_on_commit_and_escape() {
+    let (mut h, mut c) = edit_text();
+    key(&mut h, &mut c, Key::End, Modifiers::NONE);
+    let ctx = h.ctx.clone();
+    h.event(Event::Ime(egui::ImeEvent::Preedit {
+        text: "にほん".into(),
+        active_range_chars: Some(0..3),
+    }));
+    h.run_steps(2);
+    assert_eq!(crate::text_edit::preedit(&ctx), "にほん");
+    let after = h.output().platform_output.ime.expect("ime").cursor_rect;
+    h.event(Event::Ime(egui::ImeEvent::Commit("日本".into())));
+    h.run_steps(2);
+    assert_eq!(crate::text_edit::preedit(&ctx), "");
+    let caret = h.output().platform_output.ime.expect("ime").cursor_rect;
+    assert!(
+        after.min.x > caret.min.x - 1.0,
+        "candidates sit after the composed text"
+    );
+    h.event(Event::Ime(egui::ImeEvent::Preedit {
+        text: "に".into(),
+        active_range_chars: Some(0..1),
+    }));
+    h.run_steps(2);
+    key(&mut h, &mut c, Key::Escape, Modifiers::NONE);
+    assert_eq!(crate::text_edit::preedit(&ctx), "");
+}

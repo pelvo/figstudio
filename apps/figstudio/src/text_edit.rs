@@ -19,9 +19,34 @@ pub(crate) fn editing(tab: &Tab) -> Option<Selection> {
     editable.then_some(sel)
 }
 
+/// The input method's uncommitted text (macOS draws none itself), shown at the caret.
+pub(crate) fn preedit(ctx: &egui::Context) -> String {
+    ctx.data(|d| d.get_temp(egui::Id::new("canvas-text-preedit")))
+        .unwrap_or_default()
+}
+
+fn track_preedit(ctx: &egui::Context, editing: bool) {
+    let latest = ctx.input(|i| {
+        i.events.iter().rev().find_map(|e| match e {
+            Event::Ime(egui::ImeEvent::Preedit { text, .. }) => Some(text.clone()),
+            Event::Ime(_) => Some(String::new()),
+            _ => None,
+        })
+    });
+    if latest.is_some() || !editing {
+        let text = if editing {
+            latest.unwrap_or_default()
+        } else {
+            String::new()
+        };
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new("canvas-text-preedit"), text));
+    }
+}
+
 /// Takes this frame's text keys before the app's shortcuts see them (Backspace would delete
 /// the layer, ⌘V would paste layers). Returns whether text was being edited.
 pub(crate) fn keys(ctx: &egui::Context, tab: &mut Tab) -> bool {
+    track_preedit(ctx, editing(tab).is_some());
     if editing(tab).is_none() || ctx.egui_wants_keyboard_input() {
         return false;
     }

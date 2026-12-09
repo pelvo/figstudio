@@ -117,7 +117,21 @@ pub fn overlay(painter: &egui::Painter, tab: &Tab, origin: Pos2) {
         if selection.anchor == selection.head {
             painter.line_segment([a, b], Stroke::new(1.5, theme::ACCENT));
         }
-        let cursor = egui::Rect::from_two_pos(a, b).expand2(egui::vec2(1.0, 0.0));
+        let mut cursor = egui::Rect::from_two_pos(a, b).expand2(egui::vec2(1.0, 0.0));
+        let preedit = crate::text_edit::preedit(painter.ctx());
+        if !preedit.is_empty() {
+            let font = egui::FontId::proportional((b.y - a.y) * 0.8);
+            let galley = painter.layout_no_wrap(preedit, font, egui::Color32::BLACK);
+            let area = egui::Rect::from_min_size(a, galley.size());
+            painter.rect_filled(area, 0.0, egui::Color32::WHITE);
+            painter.line_segment(
+                [area.left_bottom(), area.right_bottom()],
+                Stroke::new(1.5, theme::ACCENT),
+            );
+            painter.galley(a, galley, egui::Color32::BLACK);
+            // Candidates open after the composed text, not over it.
+            cursor = cursor.translate(egui::vec2(area.width(), 0.0));
+        }
         painter.ctx().output_mut(|o| {
             o.ime = Some(egui::output::IMEOutput {
                 purpose: egui::IMEPurpose::Normal,
