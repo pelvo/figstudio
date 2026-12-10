@@ -1161,10 +1161,39 @@ fn transitions_place_both_screens_as_figma_names_them() {
         "pushed out the other side"
     );
 
-    // Figma's "Move out to left" (saved by Figma as MOVE_OUT_TO_LEFT): the new screen comes in
-    // from the left, so the old one moves off to the right, under nothing.
+    // Figma shows MOVE_OUT_TO_LEFT as "Move out" with the direction right: the old screen
+    // moves off to the right over the new one, which stays put.
     let out = at("MOVE_OUT_TO_LEFT", 0.5);
     assert_eq!((out.old.dx, out.new.dx, out.old_on_top), (0.5, 0.0, true));
+    assert_eq!(
+        (out.old.dim, out.new.dim),
+        (0.0, 0.0),
+        "a move darkens nothing"
+    );
+
+    // Measured in Figma's presentation: a slide also moves the screen underneath a quarter of
+    // the way, the same way, and darkens it by up to half.
+    let slide_in = at("SLIDE_FROM_RIGHT", 0.5);
+    assert_eq!((slide_in.new.dx, slide_in.new.dim), (0.5, 0.0));
+    assert_eq!(
+        (slide_in.old.dx, slide_in.old.dim, slide_in.old_on_top),
+        (-0.125, 0.25, false),
+        "the old screen drifts left and darkens"
+    );
+    assert_eq!(
+        at("SLIDE_FROM_TOP", 1.0).old.dy,
+        0.25,
+        "ends a quarter down"
+    );
+    let slide_out = at("SLIDE_OUT_TO_RIGHT", 0.5);
+    assert_eq!((slide_out.old.dx, slide_out.old.dim), (-0.5, 0.0));
+    assert_eq!(
+        (slide_out.new.dx, slide_out.new.dim, slide_out.old_on_top),
+        (0.125, 0.25, true),
+        "the new screen comes the last quarter in from the right and lightens"
+    );
+    let start = at("SLIDE_OUT_TO_RIGHT", 0.0).new;
+    assert_eq!((start.dx, start.dim), (0.25, 0.5));
 }
 
 #[test]

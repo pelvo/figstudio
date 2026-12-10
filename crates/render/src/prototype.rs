@@ -1015,12 +1015,13 @@ pub struct Transition {
 }
 
 /// Where one screen is during a transition: moved by (`dx`, `dy`) times its own width and
-/// height, drawn with `alpha`.
+/// height, drawn with `alpha`, under black at `dim` opacity.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Pose {
     pub dx: f64,
     pub dy: f64,
     pub alpha: f64,
+    pub dim: f64,
 }
 
 /// Both screens of a transition at its current progress.
@@ -1039,12 +1040,18 @@ impl Transition {
     /// `DISSOLVE` fades the new screen in over the old; `MOVE_FROM_x` and `SLIDE_FROM_x` bring
     /// it in from side `x` over the old; `PUSH_FROM_x` also pushes the old one out the opposite
     /// side; `MOVE_OUT_TO_x` and `SLIDE_OUT_TO_x` move the old one off towards the side opposite
-    /// `x`, uncovering the new one (Figma names the side the new screen comes from).
+    /// `x`, uncovering the new one (Figma names the side the new screen comes from). A slide
+    /// also moves the screen underneath a quarter of the way and darkens it, as Figma does.
     pub fn placement(&self) -> Placement {
+        // Measured from Figma's presentation: the screen under a slide travels a quarter of
+        // the frame and is darkened by up to half.
+        const UNDER_TRAVEL: f64 = 0.25;
+        const UNDER_DIM: f64 = 0.5;
         let still = Pose {
             dx: 0.0,
             dy: 0.0,
             alpha: 1.0,
+            dim: 0.0,
         };
         let p = self.progress;
         let side = |name: &str| match name {
@@ -1056,18 +1063,23 @@ impl Transition {
         let moved = |(x, y): (f64, f64), by: f64| Pose {
             dx: x * by,
             dy: y * by,
-            alpha: 1.0,
+            ..still
         };
-        if let Some(from) = self
-            .kind
-            .strip_prefix("MOVE_FROM_")
-            .or_else(|| self.kind.strip_prefix("SLIDE_FROM_"))
-        {
-            // shortcut: a slide moves like a move (the old screen stays); Figma's slide also
-            // shifts the old screen a little, which is not read yet.
+        if let Some(from) = self.kind.strip_prefix("MOVE_FROM_") {
             return Placement {
                 old: still,
                 new: moved(side(from), 1.0 - p),
+                old_on_top: false,
+            };
+        }
+        if let Some(from) = self.kind.strip_prefix("SLIDE_FROM_") {
+            let (x, y) = side(from);
+            return Placement {
+                old: Pose {
+                    dim: UNDER_DIM * p,
+                    ..moved((-x, -y), UNDER_TRAVEL * p)
+                },
+                new: moved((x, y), 1.0 - p),
                 old_on_top: false,
             };
         }
@@ -1079,15 +1091,22 @@ impl Transition {
                 old_on_top: false,
             };
         }
-        if let Some(to) = self
-            .kind
-            .strip_prefix("MOVE_OUT_TO_")
-            .or_else(|| self.kind.strip_prefix("SLIDE_OUT_TO_"))
-        {
+        if let Some(to) = self.kind.strip_prefix("MOVE_OUT_TO_") {
             let (x, y) = side(to);
             return Placement {
                 old: moved((-x, -y), p),
                 new: still,
+                old_on_top: true,
+            };
+        }
+        if let Some(to) = self.kind.strip_prefix("SLIDE_OUT_TO_") {
+            let (x, y) = side(to);
+            return Placement {
+                old: moved((-x, -y), p),
+                new: Pose {
+                    dim: UNDER_DIM * (1.0 - p),
+                    ..moved((x, y), UNDER_TRAVEL * (1.0 - p))
+                },
                 old_on_top: true,
             };
         }

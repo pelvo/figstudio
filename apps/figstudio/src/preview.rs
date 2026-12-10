@@ -334,6 +334,9 @@ pub fn show(
         workers,
         ui.pixels_per_point(),
     );
+    if let Some((_, pl, _)) = &transition {
+        darken(&tiles_painter, pl.new.dim);
+    }
     if let (Some((t, pl, new)), Some(frame)) = (&transition, frame)
         && pl.old_on_top
     {
@@ -439,12 +442,22 @@ fn paint_old(
     );
     let mut painter = painter.with_clip_rect(frame.intersect(old_frame).intersect(rect));
     painter.set_opacity(placement.old.alpha as f32);
-    tiles.paint_cached(
+    let drawn = tiles.paint_cached(
         &painter,
         (rect, radius),
         // Preview keys a screen's tiles by the screen frame itself.
         (tab.tile_doc(), transition.from),
         moved,
         ui.pixels_per_point(),
-    )
+    );
+    darken(&painter, placement.old.dim);
+    drawn
+}
+
+/// Lays black at `dim` opacity over what `painter` shows: the screen a slide passes over.
+fn darken(painter: &egui::Painter, dim: f64) {
+    if dim > 0.0 {
+        let black = egui::Color32::from_black_alpha((dim.min(1.0) * 255.0).round() as u8);
+        painter.rect_filled(painter.clip_rect(), 0.0, black);
+    }
 }

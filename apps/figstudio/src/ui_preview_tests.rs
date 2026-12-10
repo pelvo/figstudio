@@ -534,6 +534,66 @@ fn a_link_with_a_push_transition_slides_the_new_screen_in_and_then_settles() {
 }
 
 #[test]
+fn a_slide_darkens_the_screen_it_passes_over_and_a_move_does_not() {
+    use figstudio_fig::Val;
+    // A translucent black fill laid exactly over a clip: the darkened screen.
+    let darkened = |kind: &str| {
+        let mut doc = proto::prototype_doc();
+        let mut nodes = doc.nodes.clone();
+        for node in &mut nodes {
+            if node.id == LINK {
+                node.data.set(
+                    "prototypeInteractions",
+                    proto::interaction(
+                        "ON_CLICK",
+                        &[
+                            ("transitionNodeID", SECOND.to_val()),
+                            ("connectionType", proto::name("INTERNAL_NODE")),
+                            ("navigationType", proto::name("NAVIGATE")),
+                            ("transitionType", proto::name(kind)),
+                            ("transitionDuration", Val::Float(1.0)),
+                            ("easingType", proto::name("LINEAR")),
+                        ],
+                    ),
+                );
+            }
+        }
+        doc.set_nodes(nodes).unwrap();
+        let mut h = harness();
+        h.state_mut().tabs[0].doc = Arc::new(doc);
+        h.run_steps(4);
+        h.key_press_modifiers(Modifiers::SHIFT, Key::Space);
+        h.run_steps(4);
+        let link = super::centre_of(&h, LINK);
+        click(&mut h, link, Modifiers::NONE);
+        h.run_steps(2);
+        assert_eq!(screen(&h), Some(SECOND));
+        assert!(
+            h.state().tabs[0].preview.as_ref().unwrap().slide.is_some(),
+            "still on its way"
+        );
+        h.output().shapes.iter().any(|shape| {
+            matches!(&shape.shape, egui::Shape::Rect(r)
+                if r.rect == shape.clip_rect
+                    && r.fill.r() == 0 && r.fill.g() == 0 && r.fill.b() == 0
+                    && r.fill.a() > 0 && r.fill.a() <= 128)
+        })
+    };
+    assert!(
+        darkened("SLIDE_FROM_RIGHT"),
+        "the old screen, under the new"
+    );
+    assert!(
+        darkened("SLIDE_OUT_TO_RIGHT"),
+        "the new screen, under the old"
+    );
+    assert!(
+        !darkened("MOVE_FROM_RIGHT"),
+        "a move leaves both screens as they are"
+    );
+}
+
+#[test]
 fn an_overlay_link_draws_the_frame_over_the_screen_takes_the_pointer_and_closes() {
     let mut h = harness();
     h.state_mut().tabs[0].doc = Arc::new(proto::overlay_doc("BOTTOM_RIGHT", true));
