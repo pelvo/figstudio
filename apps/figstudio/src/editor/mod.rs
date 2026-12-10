@@ -27,7 +27,9 @@ pub use canvas_gizmos::{
     end_edit_drag,
 };
 pub(crate) use canvas_select::nudge;
-pub use clipboard_io::{clipboard_text, copy_selection_for_figma, paste_from_clipboard_or_text};
+#[cfg(any(target_os = "macos", windows, test))]
+pub use clipboard_io::clipboard_text;
+pub use clipboard_io::{copy_selection_for_figma, paste_from_clipboard_or_text};
 pub use design::design_sections;
 pub(crate) use design_component::local_components;
 #[cfg(test)]

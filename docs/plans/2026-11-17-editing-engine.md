@@ -898,3 +898,11 @@ Engine first (E0–E3), then the controls (U1–U8). Stacked on PR #90 (`feat/ed
 - Overlays: Figma offers only Instant, Dissolve and Move in for an overlay (Slide in, Move out, Push and Slide out are greyed out), so a slide on an overlay cannot be made in Figma. With a Move in overlay the screen underneath neither moves nor darkens, as Preview draws it. A stored `SLIDE_FROM_x` on an overlay (from another tool) keeps playing as a move.
 - Static render: all ten fixtures render byte for byte the same with the CLI built before and after the slide change (scale 0.25), and the `scripts/thumb-sheet.py` sheet shows no difference. The default scale 1 fails in Pillow on the largest fixture (decompression-bomb limit), so the sheet was made at scale 0.25.
 - Not checked: back easings, slide out up and down, `SLIDE_OUT_TO` on a non-linear curve in Figma, and the stored name of slide in down.
+
+### 2026-12-10T043352Z editing-engine-linux-ci
+- CI had failed on every run of this branch. Two causes, both fixed here.
+- `fmt + clippy` (Linux): `clipboard_text` was re-exported from `editor/mod.rs` on every platform but only used on macOS and Windows, so clippy with `-D warnings` rejected the unused import. The re-export is now gated like its definition.
+- `build + test` (Linux): `overridden_text_with_stale_glyphs_uses_fallback_carets` and `missing_glyphs_are_laid_out_again_and_non_text_never_fits` double-clicked the node centre. Whether that lands inside the text depends on the platform's fallback font width. Both now aim at the middle of a laid-out character, from `Renderer::text_glyphs` (the layout the app uses when stored glyphs are missing). They still check the same things.
+- Proof, in an Ubuntu 24.04 container with clippy and the two tests: the new tests pass with the full font set (295 faces) and with DejaVu only (27 faces). The old `missing_glyphs` test fails with both (selection head 3, the CI failure). The old `overridden_text` test passes with the full set and fails with DejaVu only.
+- Gate on macOS: `FIGSTUDIO_TOOLCHAIN=1.99.0 scripts/check.sh` ended `== all checks passed`, exit 0.
+- Not checked: the GitHub run for this commit at the time of writing.
