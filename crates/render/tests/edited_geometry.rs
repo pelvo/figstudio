@@ -47,8 +47,8 @@ fn combine(
         history,
         &[EditOp::BooleanCombine {
             operation,
-            a,
-            b,
+            targets: vec![a, b],
+            ordered: true,
             name: None,
         }],
     )[0]
@@ -125,6 +125,7 @@ fn boolean_combine_off_origin_rotated_operands_renders_and_hits_at_actual_bounds
         &mut doc,
         &mut history,
         &[EditOp::Rotate {
+            pivot: Default::default(),
             target: a,
             degrees: 90.0,
         }],
@@ -524,6 +525,7 @@ fn boolean_combine_holes_curves_rotated_parent_and_odd_vector_render_accurately(
                 hex: None,
             },
             EditOp::Rotate {
+                pivot: Default::default(),
                 target: frame,
                 degrees: 30.0,
             },
@@ -559,6 +561,7 @@ fn boolean_combine_holes_curves_rotated_parent_and_odd_vector_render_accurately(
         &mut doc_c,
         &mut hist_c,
         &[EditOp::Rotate {
+            pivot: Default::default(),
             target: star,
             degrees: 35.0,
         }],

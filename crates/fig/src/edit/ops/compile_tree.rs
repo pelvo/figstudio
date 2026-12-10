@@ -126,6 +126,11 @@ pub(super) fn compile_single_op(
                     ("type", Val::Enum(intern("CANVAS"))),
                     ("name", Val::Str(name.clone())),
                     ("visible", Val::Bool(true)),
+                    // Figma's new-page background. Without all three fields Figma shows a
+                    // transparent canvas.
+                    ("backgroundColor", crate::edit::specs::color_val("#F5F5F5")?),
+                    ("backgroundOpacity", Val::Float(1.0)),
+                    ("backgroundEnabled", Val::Bool(true)),
                     (
                         "parentIndex",
                         Val::Obj(Obj::from([
@@ -169,6 +174,7 @@ pub(super) fn compile_single_op(
             opacity,
             blend_mode,
             clip_content,
+            proportions_locked,
         } => {
             let node = ensure_exists(doc, *target)?;
             let mut set = Obj::new();
@@ -195,6 +201,9 @@ pub(super) fn compile_single_op(
             }
             if let Some(clip) = clip_content {
                 set.insert("frameMaskDisabled", Val::Bool(!*clip));
+            }
+            if let Some(lock) = proportions_locked {
+                set.insert("proportionsConstrained", Val::Bool(*lock));
             }
             txn.modify(*target, set, Vec::new());
         }
@@ -248,9 +257,20 @@ pub(super) fn compile_single_op(
                 }
             }
         }
-        EditOp::Rotate { target, degrees } => {
+        EditOp::Rotate {
+            target,
+            degrees,
+            pivot,
+        } => {
             let node = ensure_exists(doc, *target)?;
-            let next_tf = rotate_transform(node.data.get("transform"), *degrees)?;
+            let pivot = match pivot {
+                super::Pivot::TopLeft => (0.0, 0.0),
+                super::Pivot::Center => {
+                    let (w, h) = crate::edit::space::size(&node.data);
+                    (w * 0.5, h * 0.5)
+                }
+            };
+            let next_tf = rotate_transform(node.data.get("transform"), *degrees, pivot)?;
             txn.set_field(*target, "transform", next_tf);
             if let Some(p) = node.parent {
                 layout_touched.push(p);
@@ -260,6 +280,7 @@ pub(super) fn compile_single_op(
             target,
             new_parent,
             index,
+            keep_position,
         } => {
             let node = ensure_exists(doc, *target)?;
             let parent = ensure_exists(doc, *new_parent)?;
@@ -284,36 +305,35 @@ pub(super) fn compile_single_op(
                 layout_touched.push(old_p);
             }
             layout_touched.push(*new_parent);
-            let siblings: Vec<Guid> = doc
+            let others = doc
                 .children(*new_parent)
                 .iter()
-                .copied()
-                .filter(|&id| id != *target)
-                .collect();
-            let idx = index.unwrap_or(siblings.len()).min(siblings.len());
-            let prev = idx
-                .checked_sub(1)
-                .and_then(|i| siblings.get(i))
-                .and_then(|id| doc.node(*id))
-                .map(|n| n.position.as_str());
-            let next = siblings
-                .get(idx)
-                .and_then(|id| doc.node(*id))
-                .map(|n| n.position.as_str());
-            let pos = fractional::try_between(prev, next).ok_or_else(|| {
-                FigError::malformed(format!(
-                    "cannot place {target} at index {idx}: the sibling positions there are out of order or malformed"
-                ))
-            })?;
-            txn.set_field(
-                *target,
-                "parentIndex",
-                Val::Obj(Obj::from([
-                    ("guid", new_parent.to_val()),
-                    ("position", Val::Str(pos)),
-                ])),
-            );
+                .filter(|&&id| id != *target)
+                .count();
+            super::compile_arrange::place(doc, txn, *target, *new_parent, index.unwrap_or(others))?;
+            if *keep_position && node.parent != Some(*new_parent) {
+                let world = crate::edit::space::world_transform(doc, *target);
+                let local = crate::edit::space::world_transform(doc, *new_parent)
+                    .inverse()
+                    .ok_or_else(|| FigError::malformed(format!("{new_parent} cannot be inverted")))?
+                    .compose(world);
+                txn.set_field(*target, "transform", local.to_val());
+            }
         }
+        EditOp::Group { .. }
+        | EditOp::FrameSelection { .. }
+        | EditOp::Ungroup { .. }
+        | EditOp::Align { .. }
+        | EditOp::Distribute { .. }
+        | EditOp::Flip { .. }
+        | EditOp::Reorder { .. } => super::compile_arrange::compile_arrange_op(
+            doc,
+            txn,
+            alloc,
+            op,
+            created_ids,
+            layout_touched,
+        )?,
         other => compile_prop_op(doc, txn, alloc, other, created_ids, layout_touched)?,
     }
     Ok(())

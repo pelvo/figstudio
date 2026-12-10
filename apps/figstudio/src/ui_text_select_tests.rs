@@ -1,6 +1,9 @@
 use super::*;
 use egui::{Key, Modifiers};
-use figstudio_render::{absolute_transform, kurbo::Point};
+use figstudio_render::{
+    Renderer, absolute_transform,
+    kurbo::{Affine, Point},
+};
 
 const TEXT: Guid = Guid(1, 5);
 
@@ -24,6 +27,34 @@ pub(super) fn glyph_at(h: &Harness<'_, App>, index: usize) -> Pos2 {
         f64::from(p.num("y").expect("y") - glyph.num("fontSize").expect("size") * 0.5),
     );
     let page = absolute_transform(&tab.doc, TEXT) * local;
+    tab.view.to_screen(
+        tab.canvas_rect.expect("canvas").min,
+        Pos2::new(page.x as f32, page.y as f32),
+    )
+}
+
+/// Screen position over the middle of character `index` of the single-line text `data`, laid
+/// out with the installed fonts as the app does when a node has no usable stored glyphs.
+/// `to_page` is the node's node-to-page transform. Aiming from the layout keeps a test from
+/// depending on how wide one platform's fallback font is.
+pub(super) fn laid_out_char_at(
+    h: &Harness<'_, App>,
+    to_page: Affine,
+    data: &figstudio_fig::Val,
+    index: usize,
+) -> Pos2 {
+    let tab = &h.state().tabs[0];
+    let glyphs = Renderer::new()
+        .text_glyphs(data)
+        .expect("a usable installed font");
+    let glyph = &glyphs.items()[index];
+    let p = glyph.get("position").expect("position");
+    let size = glyph.num("fontSize").expect("size");
+    let local = Point::new(
+        f64::from(p.num("x").expect("x") + glyph.num("advance").expect("advance") * size * 0.5),
+        f64::from(p.num("y").expect("y") - size * 0.5),
+    );
+    let page = to_page * local;
     tab.view.to_screen(
         tab.canvas_rect.expect("canvas").min,
         Pos2::new(page.x as f32, page.y as f32),
@@ -131,13 +162,21 @@ fn escape_exits_mode_before_clearing_the_layer() {
 }
 
 #[test]
-fn missing_glyphs_select_all_and_non_text_never_fits() {
+fn missing_glyphs_are_laid_out_again_and_non_text_never_fits() {
     let (mut h, mut c) = (harness_fixture(FIXTURE, 1.0 / 60.0), Vec::new());
     let text = Guid(1, 42);
-    let at = centre_of(&h, text);
+    let at = {
+        let tab = &h.state().tabs[0];
+        let data = &tab.doc.node(text).expect("text node").data;
+        laid_out_char_at(&h, absolute_transform(&tab.doc, text), data, 1)
+    };
     double_click(&mut h, &mut c, at);
-    let selection = h.state().tabs[0].text_select.expect("whole-text fallback");
-    assert_eq!((selection.anchor, selection.head), (0, 3));
+    // No stored glyphs: the text is laid out with installed fonts, so the caret lands where
+    // the double-click was (over "B"), inside "ABC".
+    let selection = h.state().tabs[0].text_select.expect("text mode");
+    assert_eq!(selection.anchor, selection.head);
+    assert!((1..=2).contains(&selection.head), "{selection:?}");
+    key(&mut h, &mut c, Key::A, Modifiers::COMMAND);
     key(&mut h, &mut c, Key::C, Modifiers::COMMAND);
     assert_eq!(c, ["ABC"]);
     let before = h.state().tabs[0].view;

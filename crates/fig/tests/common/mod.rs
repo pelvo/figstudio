@@ -327,6 +327,7 @@ pub fn set_chars(
         doc,
         history,
         &[EditOp::SetInstanceOverride {
+            fields: None,
             instance,
             override_path: path.to_vec(),
             characters: Some(chars.into()),
@@ -667,8 +668,8 @@ pub fn create_union(
         history,
         &[EditOp::BooleanCombine {
             operation: BooleanOp::Union,
-            a,
-            b,
+            targets: vec![a, b],
+            ordered: true,
             name: None,
         }],
     )[0]

@@ -8,6 +8,7 @@ use crate::edit::autolayout::try_append_auto_layout_patches_for_touched;
 use crate::edit::geometry::{
     SHAPE_GEOMETRY_INPUTS, TEXT_LAYOUT_INPUTS, patch_touches_any, sync_derived_caches_in_txn,
 };
+use crate::edit::groups::{is_group, refit};
 use crate::edit::styles_vars::import_image_bytes;
 use crate::edit::{Dirty, GuidAlloc, History, NodePatch, Txn};
 use crate::{Document, FigError, Guid, Obj};
@@ -48,6 +49,7 @@ pub fn execute_edit_ops(
 
     let mut created_ids = Vec::new();
     let mut touched_for_layout: Vec<Guid> = Vec::new();
+    let mut groups_to_refit = HashSet::new();
 
     for op in ops {
         let mut step_txn = Txn::new("step");
@@ -60,17 +62,47 @@ pub fn execute_edit_ops(
             &mut touched_for_layout,
         )?;
         if !step_txn.is_empty() {
-            apply_step_and_repair_booleans(
+            apply_step(
                 &mut staged,
                 &mut batch_txn,
                 step_txn,
                 &mut touched_for_layout,
+                Some(&mut groups_to_refit),
             )?;
+        }
+        if matches!(
+            op,
+            EditOp::SetVariableValue { .. }
+                | EditOp::SetVariableColor { .. }
+                | EditOp::SetVariableMode { .. }
+                | EditOp::RemoveVariableMode { .. }
+        ) {
+            // The next op can read geometry or layout fields supplied by a binding.
+            let mut refresh = Txn::new("variables");
+            touched_for_layout.extend(crate::edit::variables::refresh_bound(
+                &staged,
+                &mut refresh,
+            )?);
+            if !refresh.is_empty() {
+                apply_step(
+                    &mut staged,
+                    &mut batch_txn,
+                    refresh,
+                    &mut touched_for_layout,
+                    Some(&mut groups_to_refit),
+                )?;
+            }
         }
     }
 
-    // Derive Pass: solve Auto-Layout strictly on the topmost Auto-Layout ancestors of touched
-    // nodes, repairing any booleans affected by layout updates and re-solving if needed.
+    // Refitting shifts the group's local origin. Keep it stable until all batch ops have run.
+    repair_containers(
+        &mut staged,
+        &mut batch_txn,
+        &groups_to_refit,
+        &mut touched_for_layout,
+        None,
+    )?;
     let al_adjustments = run_autolayout_pass(&mut staged, &mut batch_txn, &touched_for_layout)?;
 
     if dry_run {
@@ -159,14 +191,16 @@ pub fn execute_paste_html(
     staged.apply_txn(&batch_txn)?;
     let mut layout_touched = vec![target_parent];
     let mut paste_dirty = HashSet::new();
+    collect_group_ancestors(&staged, target_parent, &mut paste_dirty);
     for &root in &roots {
         collect_visible_boolean_ancestors(&staged, root, false, &mut paste_dirty);
     }
-    recompute_dirty_booleans(
+    repair_containers(
         &mut staged,
         &mut batch_txn,
         &paste_dirty,
         &mut layout_touched,
+        None,
     )?;
     run_autolayout_pass(&mut staged, &mut batch_txn, &layout_touched)?;
     let dirty = history.execute(doc, batch_txn)?;
@@ -213,13 +247,39 @@ fn collect_visible_boolean_ancestors(
     }
 }
 
-fn collect_step_booleans(
+fn collect_group_ancestors(doc: &Document, start: Guid, out: &mut HashSet<Guid>) {
+    let mut cur = Some(start);
+    let mut seen = HashSet::new();
+    while let Some(node) = cur.and_then(|id| doc.node(id)) {
+        if !seen.insert(node.id) {
+            break;
+        }
+        if is_group(node) {
+            out.insert(node.id);
+        }
+        cur = node.parent;
+    }
+}
+
+fn collect_dirty_containers(
     doc: &Document,
     step_txn: &Txn,
     after: bool,
     out: &mut HashSet<Guid>,
 ) -> Result<(), FigError> {
     for (id, patch) in &step_txn.patches {
+        let bounds_changed = match patch {
+            NodePatch::Create { .. } => after,
+            NodePatch::Delete => !after,
+            NodePatch::Modify { set, unset } => patch_touches_any(
+                set,
+                unset,
+                &["parentIndex", "type", "resizeToFit", "transform", "size"],
+            ),
+        };
+        if bounds_changed {
+            collect_group_ancestors(doc, *id, out);
+        }
         match patch {
             NodePatch::Delete if !after => collect_visible_boolean_ancestors(doc, *id, false, out),
             NodePatch::Create { .. } if after => {
@@ -278,19 +338,20 @@ fn collect_step_booleans(
     Ok(())
 }
 
-fn apply_step_and_repair_booleans(
+fn apply_step(
     staged: &mut Document,
     batch_txn: &mut Txn,
     mut step_txn: Txn,
     touched_for_layout: &mut Vec<Guid>,
+    groups_to_refit: Option<&mut HashSet<Guid>>,
 ) -> Result<(), FigError> {
     sync_derived_caches_in_txn(staged, &mut step_txn);
     let mut dirty = HashSet::new();
-    collect_step_booleans(staged, &step_txn, false, &mut dirty)?;
+    collect_dirty_containers(staged, &step_txn, false, &mut dirty)?;
     staged.apply_txn(&step_txn)?;
 
     let mut after = HashSet::new();
-    collect_step_booleans(staged, &step_txn, true, &mut after)?;
+    collect_dirty_containers(staged, &step_txn, true, &mut after)?;
     let created: HashSet<Guid> = step_txn
         .patches
         .iter()
@@ -299,21 +360,31 @@ fn apply_step_and_repair_booleans(
     dirty.extend(after.into_iter().filter(|id| !created.contains(id)));
 
     merge_step_into_batch(batch_txn, step_txn);
-    recompute_dirty_booleans(staged, batch_txn, &dirty, touched_for_layout)
+    repair_containers(
+        staged,
+        batch_txn,
+        &dirty,
+        touched_for_layout,
+        groups_to_refit,
+    )
 }
 
-fn recompute_dirty_booleans(
+fn repair_containers(
     staged: &mut Document,
     batch_txn: &mut Txn,
-    dirty_booleans: &HashSet<Guid>,
+    dirty: &HashSet<Guid>,
     touched_for_layout: &mut Vec<Guid>,
+    mut groups_to_refit: Option<&mut HashSet<Guid>>,
 ) -> Result<(), FigError> {
-    if dirty_booleans.is_empty() {
-        return Ok(());
-    }
-    let mut closed = HashSet::new();
-    for &id in dirty_booleans {
-        collect_visible_boolean_ancestors(staged, id, true, &mut closed);
+    let mut closed = dirty.clone();
+    for &id in dirty {
+        collect_group_ancestors(staged, id, &mut closed);
+        if staged
+            .node(id)
+            .is_some_and(|n| n.kind == "BOOLEAN_OPERATION")
+        {
+            collect_visible_boolean_ancestors(staged, id, true, &mut closed);
+        }
     }
     let depth_of = |mut cur: Option<Guid>| -> usize {
         let (mut d, mut seen) = (0usize, HashSet::new());
@@ -331,19 +402,28 @@ fn recompute_dirty_booleans(
         .filter(|&id| {
             staged
                 .node(id)
-                .is_some_and(|n| n.kind == "BOOLEAN_OPERATION")
+                .is_some_and(|n| is_group(n) || n.kind == "BOOLEAN_OPERATION")
         })
         .map(|id| (depth_of(Some(id)), id))
         .collect();
     ordered.sort_by_key(|&(depth, id)| (Reverse(depth), id));
 
-    for (_, bool_id) in ordered {
-        let mut bool_txn = Txn::new("recompute boolean");
-        recompute_boolean_node(staged, bool_id, &mut bool_txn)?;
-        if !bool_txn.is_empty() {
-            staged.apply_txn(&bool_txn)?;
-            merge_step_into_batch(batch_txn, bool_txn);
-            touched_for_layout.push(bool_id);
+    for (_, id) in ordered {
+        let mut derived = Txn::new("update container geometry");
+        if staged.node(id).is_some_and(is_group) {
+            if let Some(groups) = groups_to_refit.as_deref_mut() {
+                groups.insert(id);
+                continue;
+            }
+            refit(staged, id, &mut derived);
+            sync_derived_caches_in_txn(staged, &mut derived);
+        } else {
+            recompute_boolean_node(staged, id, &mut derived)?;
+        }
+        if !derived.is_empty() {
+            staged.apply_txn(&derived)?;
+            merge_step_into_batch(batch_txn, derived);
+            touched_for_layout.push(id);
         }
     }
     Ok(())
@@ -370,14 +450,14 @@ fn run_autolayout_pass(
                 &mut al_txn,
             )?;
             if !al_txn.is_empty() {
-                apply_step_and_repair_booleans(staged, batch_txn, al_txn, &mut next_pending)?;
+                apply_step(staged, batch_txn, al_txn, &mut next_pending, None)?;
             }
         }
         pending = next_pending;
     }
     if !pending.is_empty() {
         return Err(FigError::malformed(
-            "auto-layout and boolean recomputation did not converge",
+            "auto-layout and container geometry updates did not converge",
         ));
     }
     Ok(al_adjustments)
@@ -430,7 +510,7 @@ fn topmost_autolayout_ancestors(doc: &Document, touched: &[Guid]) -> Vec<Guid> {
     roots
 }
 
-pub(super) fn merge_step_into_batch(batch: &mut Txn, step: Txn) {
+pub(crate) fn merge_step_into_batch(batch: &mut Txn, step: Txn) {
     batch.patches.extend(step.patches);
     batch.add_blobs.extend(step.add_blobs);
     for (h, b) in step.add_images {
@@ -473,11 +553,17 @@ pub fn describe_edit_ops_markdown() -> &'static str {
         "- `delete_node`: `{ target }`\n",
         "- `duplicate_node`: `{ target, dx?, dy? }`\n",
         "- `rename`: `{ target, name }`\n",
-        "- `set_layer_props`: `{ target, visible?, locked?, opacity?, blend_mode?, clip_content? }`\n",
+        "- `set_layer_props`: `{ target, visible?, locked?, opacity?, blend_mode?, clip_content?, proportions_locked? }`\n",
         "- `move`: `{ target, x, y, relative? }`\n",
         "- `resize`: `{ target, width, height }` (propagates constraints & rebuilds geometry)\n",
-        "- `rotate`: `{ target, degrees }` (clockwise-positive in screen space)\n",
-        "- `reparent`: `{ target, new_parent, index? }`\n",
+        "- `rotate`: `{ target, degrees }` (clockwise-positive in screen space; optional `pivot`: `top_left` (default) or `center`)\n",
+        "- `reparent`: `{ target, new_parent, index?, keep_position? }` (keep_position: stays put on the page)\n",
+        "- `group` / `frame_selection`: `{ targets: [sibling ids], name? }` (wraps in place; groups refit to their children after every edit)\n",
+        "- `ungroup`: `{ target }`\n",
+        "- `align`: `{ targets, edge: left|h_center|right|top|v_center|bottom, to?: selection|parent }` (one target aligns to its parent)\n",
+        "- `distribute`: `{ targets, axis: horizontal|vertical, spacing? }` (equal gaps, or a fixed gap)\n",
+        "- `flip`: `{ target, axis: horizontal|vertical }`\n",
+        "- `reorder`: `{ target, to: front|back|forward|backward }`\n",
         "- `set_corner_radii`: `{ target, radii: [tl, tr, br, bl], smoothing? }`\n",
         "- `set_constraints`: `{ target, horizontal?: MIN|CENTER|MAX|STRETCH|SCALE, vertical? }`\n",
         "- `set_auto_layout`: `{ target, mode: NONE|HORIZONTAL|VERTICAL|GRID, spacing?, counter_spacing?, padding?: [top,right,bottom,left], primary_sizing?: FIXED|HUG, counter_sizing?: FIXED|HUG, primary_align?: MIN|CENTER|MAX|SPACE_BETWEEN, counter_align?: MIN|CENTER|MAX|BASELINE, wrap? }`\n",
@@ -485,12 +571,21 @@ pub fn describe_edit_ops_markdown() -> &'static str {
         "- `set_solid_fill`: `{ target, hex: \"#RRGGBB\" | null }`\n",
         "- `set_image_fill`: `{ target, sha1_hex, scale_mode?: FILL|FIT|CROP|TILE, opacity? }`\n",
         "- `set_stroke`: `{ target, hex: \"#RRGGBB\" | null, weight?, align?: INSIDE|CENTER|OUTSIDE }`\n",
-        "- `set_effects`: `{ target, drop_shadow?: { inner?, rgba:[r,g,b,a], offset:[x,y], radius, spread? }, blur_radius?, background_blur? }`\n",
+        "- `set_effects`: `{ target, effects?: [effect], drop_shadow?: { inner?, rgba:[r,g,b,a], offset:[x,y], radius, spread? }, blur_radius?, background_blur? }` (`effects` replaces the whole list)\n",
+        "- `add_effect`: `{ target, effect, index? }` / `update_effect`: `{ target, index, patch: { visible?, hex?, offset?, radius?, spread?, show_behind?, blend_mode? } }` / `remove_effect`: `{ target, index }` / `move_effect`: `{ target, from, to }`\n",
+        "  - effect: `{ type: drop_shadow|inner_shadow, hex?: \"#RRGGBBAA\", offset?: [x,y], radius?, spread?, show_behind?, visible?, blend_mode? }` or `{ type: layer_blur|background_blur, radius, visible? }`\n",
+        "- `set_paints`: `{ target, slot: fill|stroke, paints: [paint] }` / `add_paint`: `{ target, slot, paint, index? }` / `update_paint`: `{ target, slot, index, patch: { visible?, opacity?, blend_mode?, hex?, stops?, handles?: [[x,y],[x,y]], scale?, rotation?, filters? } }` / `remove_paint`: `{ target, slot, index }` / `move_paint`: `{ target, slot, from, to }` (editing a styled list detaches the style)\n",
+        "  - paint: `{ type: solid, hex, opacity?, visible?, blend_mode? }`, `{ type: gradient, kind: linear|radial|angular|diamond, stops: [{ position, hex }], from?: [x,y], to?: [x,y], ... }` (handles in the layer's unit square), or `{ type: image, hash, scale?: fill|fit|crop|tile, rotation?, tile_scale?, filters?: { exposure, contrast, saturation, temperature, tint, highlights, shadows } }`\n",
+        "- `set_stroke_style`: `{ target, weight?, align?: INSIDE|CENTER|OUTSIDE, cap?: NONE|ROUND|SQUARE|..., join?: MITER|BEVEL|ROUND, miter_limit?, dashes?: [dash, gap, ...] ([] = solid), sides?: [top, right, bottom, left] }`\n",
         "- `set_text`: `{ target, characters }`\n",
         "- `splice_text`: `{ target, utf16_start, utf16_delete_len, insert }`\n",
         "- `style_text_range`: `{ target, utf16_start, utf16_end, style: { font_family?, font_style?, font_size?, fill_hex?, text_decoration?, text_case?, letter_spacing_px?, line_height_px? } }`\n",
-        "- `set_typography`: `{ target, font_family?, font_style?, font_size?, align_horizontal?, auto_resize? }` (text edits require a `TEXT` target; outline-changing edits on a `TEXT` operand inside a visible `BOOLEAN_OPERATION` are rejected without replacement `fillGeometry`)\n",
-        "- `set_instance_override`: `{ instance, override_path: [\"1:2\", ...], characters?, visible?, fill_hex?, opacity? }`\n",
+        "- `set_typography`: `{ target, font_family?, font_style?, font_size?, align_horizontal?, auto_resize?, line_height?: \"auto\" | { px } | { percent }, letter_spacing?: { px } | { percent }, paragraph_spacing?, paragraph_indent?, align_vertical?: TOP|CENTER|BOTTOM, decoration?: NONE|UNDERLINE|STRIKETHROUGH, case?: ORIGINAL|UPPER|LOWER|TITLE|SMALL_CAPS|SMALL_CAPS_FORCED, truncate?, max_lines? }` (text edits require a `TEXT` target; whole-text settings clear the same setting on character runs; outline-changing edits on a `TEXT` operand inside a visible `BOOLEAN_OPERATION` are rejected without replacement `fillGeometry`)\n",
+        "  - Text edits require a `TEXT` target. Outline-changing edits on a `TEXT` operand inside a visible `BOOLEAN_OPERATION` require replacement `fillGeometry`.\n",
+        "- `set_instance_override`: `{ instance, override_path: [\"1:2\", ...], characters?, visible?, fill_hex?, opacity?, fields?: { field: value } }` (`fields` in the `patch_raw` value form, schema-checked; structural fields refused)\n",
+        "- `add_component_prop`: `{ component, name, kind: bool|text|instance_swap, default: { kind, value } }` (id in `created_ids`) / `edit_component_prop`: `{ component, prop, name?, default? }` / `remove_component_prop`: `{ component, prop }`\n",
+        "- `bind_component_prop`: `{ node, prop }` (bool → visibility, text → characters of a TEXT layer, instance_swap → a nested instance) / `unbind_component_prop`: `{ node, kind }`\n",
+        "- `combine_as_variants`: `{ components: [sibling component ids], name? }` (names like `Size=Large, State=Hover` become variant properties) / `add_variant`: `{ from }`\n",
         "- `reset_instance_override`: `{ instance, override_path?, field? }`\n",
         "- `set_component_prop`: `{ instance, prop, kind: bool|text|instance_swap, value }`\n",
         "- `switch_variant`: `{ instance, variants: [[\"Size\", \"Large\"]] }`\n",
@@ -501,7 +596,20 @@ pub fn describe_edit_ops_markdown() -> &'static str {
         "- `bind_paint_variable`: `{ target, field?: fillPaints|strokePaints, paint_index?, variable: \"1:2\" | null }`\n",
         "- `set_variable_mode`: `{ container, collection, mode: \"1:2\" | null }`\n",
         "- `set_variable_color`: `{ variable, mode, hex }`\n",
-        "- `set_vector_network`: `{ target, network }` / `boolean_combine`: `{ operation: Union|Subtract|Intersect|Exclude, a, b, name? }`\n",
+        "- `set_vector_network`: `{ target, network }` / `edit_vector_network`: `{ target, edits: [{ edit: move_vertex, index, x, y } | { edit: add_vertex, x, y } | { edit: remove_vertex, index } | { edit: set_handles, segment, start: [dx,dy], end: [dx,dy] } | { edit: add_segment, start, end } | { edit: remove_segment, index } | { edit: add_region, loops: [[segment ids]], even_odd? } | { edit: remove_region, index }] }`\n",
+        "- `boolean_combine`: `{ operation: Union|Subtract|Intersect|Exclude, targets: [2+ sibling ids], name? }` (operand order follows sibling order)\n",
+        "  - `boolean_combine`: `{ operation: Union|Subtract|Intersect|Exclude, a, b, name? }` (ordered pair)\n",
+        "- `convert_to_vector`: `{ target }` (rectangle, ellipse, polygon, star, line) / `flatten`: `{ targets, name? }` / `outline_stroke`: `{ target }`\n",
+        "- `create_style`: `{ kind: paint|text|effect|grid, name, from_node?, paints?: [paint], effects?: [effect] }` (id in `created_ids`) / `update_style`: `{ style, name?, from_node?, paints?, effects? }` (every layer using it updates) / `delete_style`: `{ style }` (layers keep the look, detached)\n",
+        "- `create_variable_collection`: `{ name, modes?: [names] }` (`created_ids`: collection, then modes) / `add_variable_mode`: `{ collection, name }` / `rename_variable_mode`: `{ collection, mode, name }` / `remove_variable_mode`: `{ collection, mode }`\n",
+        "- `create_variable`: `{ collection, name, kind: color|number|string|bool, value: { color: \"#hex\" } | { number } | { string } | { bool } | { alias: \"id\" } }` / `set_variable_value`: `{ variable, mode, value }` (also accepts `\"use_resolved\"` to replace that mode's alias with its resolved value; bound layers update) / `rename_variable`: `{ variable, name }` / `delete_variable`: `{ variable }` (users keep their values)\n",
+        "- `bind_variable`: `{ target, field: corner_radius|opacity|stroke_weight|item_spacing|padding_left|padding_top|padding_right|padding_bottom|width|height|font_size|paragraph_spacing|visible|characters, variable: \"id\" | null }` (colours bind to paints with `bind_paint_variable`)\n",
+        "- `set_mask`: `{ target, mask: alpha|outline|luminance|null }` (masks the layers above it in its parent)\n",
+        "- `set_layout_grids`: `{ target (frame), grids: [{ pattern: columns|rows, count?, align?: min|center|stretch|max, gutter?, offset?, size?, hex?, visible? } | { pattern: grid, size?, hex?, visible? }] }`\n",
+        "- `set_export_settings`: `{ target, settings: [{ format: png|jpg|svg|pdf, scale? | width? | height?, suffix? }] }`\n",
+        "- `set_reactions`: `{ target, reactions: [{ trigger: { type: on_click|on_hover|on_press|on_drag|mouse_enter|mouse_leave|mouse_down|mouse_up } | { type: after_timeout, ms }, action: { type: navigate|overlay|swap (swap overlay)|change_to (variant)|scroll_to, to } | { type: back|close } | { type: url, url }, transition?: instant|dissolve|smart_animate|slide_from_left|push_from_right|..., duration? (s), easing?: linear|ease_in|ease_out|ease_in_and_out|... }] }`\n",
+        "- `set_flow_start`: `{ frame (top-level), name: \"Flow\" | null }` / `set_scroll_behavior`: `{ target, overflow?: none|horizontal|vertical|both, behavior?: scrolls|fixed|sticky }`\n",
+        "- `set_overlay_settings`: `{ target (frame), position?: center|top_left|top_center|top_right|bottom_left|bottom_center|bottom_right|manual, close_on_click_outside?: bool }`\n",
         "- `patch_raw`: `{ target, set: {...}, unset: [...] }`\n"
     )
 }

@@ -107,7 +107,6 @@ fn job(doc: &std::sync::Arc<figstudio_fig::Document>, tiles: &[Key]) -> RenderJo
         tab: 1,
         doc: doc.clone(),
         source: None,
-        root: doc.pages[0],
         background: Some(figstudio_render::page_background(doc, doc.pages[0])),
         images: 0,
         tiles: tiles.iter().copied().collect(),

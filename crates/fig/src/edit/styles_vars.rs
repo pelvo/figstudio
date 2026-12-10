@@ -110,10 +110,19 @@ pub fn import_image_bytes(txn: &mut Txn, bytes: Vec<u8>) -> Result<String, FigEr
     Ok(hash)
 }
 
+/// Figma stores the Crop image scale mode as `STRETCH`.
+pub(crate) fn image_scale_mode(mode: &str) -> &str {
+    if mode.eq_ignore_ascii_case("CROP") {
+        "STRETCH"
+    } else {
+        mode
+    }
+}
+
 /// Builds an `IMAGE` paint referencing a 40-character lowercase hex SHA-1 hash.
 pub fn image_paint(sha1_hex: &str, scale_mode: &str, opacity: f64) -> Result<Val, FigError> {
-    let mode = match scale_mode {
-        "STRETCH" | "FIT" | "FILL" | "TILE" | "CROP" => Val::Enum(intern(scale_mode)),
+    let mode = match image_scale_mode(scale_mode) {
+        mode @ ("STRETCH" | "FIT" | "FILL" | "TILE") => Val::Enum(intern(mode)),
         other => {
             return Err(FigError::malformed(format!(
                 "unsupported imageScaleMode {other:?}"
@@ -334,6 +343,18 @@ pub fn bind_style(
             {
                 set.insert(dst_f, cached.clone());
             }
+            if slot == "text" {
+                // A layer stores the style's text settings itself, as Figma does.
+                for (k, v) in crate::edit::styles::text_fields(doc, sid)?.iter() {
+                    set.insert(k, v.clone());
+                }
+                if doc
+                    .node(node_id)
+                    .is_some_and(|n| n.data.get("derivedTextData").is_some())
+                {
+                    unset.push("derivedTextData".into());
+                }
+            }
         }
         None => {
             if node.data.get(style_field).is_some() {
@@ -476,6 +497,15 @@ pub fn bind_paint_color_variable(
             }
         }
     }
+    // Keep the stored colour in step with the variable, as Figma does.
+    let mut staged = node.clone();
+    staged.data.set(paint_list_field, Val::Arr(paints.clone()));
+    let tokens = crate::tokens::Tokens::new(doc);
+    if let Some(fresh) =
+        crate::edit::variables::refreshed_paints(doc, &tokens, &staged, paint_list_field)
+    {
+        paints = fresh.items().to_vec();
+    }
     txn.set_field(node_id, paint_list_field, Val::Arr(paints));
     Ok(())
 }
@@ -576,6 +606,8 @@ mod tests {
         assert_eq!(h, "a9993e364706816aba3e25717850c26c9cd0d89d");
         let ip = image_paint(&h, "FILL", 1.0).expect("image paint");
         assert_eq!(ip.text("type"), Some("IMAGE"));
+        let crop = image_paint(&h, "CROP", 1.0).expect("crop paint");
+        assert_eq!(crop.text("imageScaleMode"), Some("STRETCH"));
         assert_eq!(
             ip.path(&["image", "hash"])
                 .unwrap()

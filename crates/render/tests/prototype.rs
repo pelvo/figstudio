@@ -1007,3 +1007,514 @@ fn retain_screens_prunes_history_dedups_consecutive_and_resets_dropped_active_sc
     assert!(!player.retain_screens(|_| false));
     assert_eq!(player.screen(), b);
 }
+
+/// [`prototype_doc`] with the first screen's link storing `transition`, `duration`, `easing`.
+fn timed_doc(transition: &str, duration: Option<f64>, easing: Option<&str>) -> Document {
+    let mut doc = prototype_doc();
+    let mut nodes = doc.nodes.clone();
+    let mut action = vec![
+        ("transitionNodeID", SECOND.to_val()),
+        ("connectionType", proto::name("INTERNAL_NODE")),
+        ("navigationType", proto::name("NAVIGATE")),
+        ("transitionType", proto::name(transition)),
+    ];
+    if let Some(d) = duration {
+        action.push(("transitionDuration", Val::Float(d)));
+    }
+    if let Some(e) = easing {
+        action.push(("easingType", proto::name(e)));
+    }
+    for node in &mut nodes {
+        if node.id == LINK {
+            node.data.set(
+                "prototypeInteractions",
+                proto::interaction("ON_CLICK", &action),
+            );
+        }
+    }
+    doc.set_nodes(nodes).unwrap();
+    doc
+}
+
+fn click_link(doc: &Document, player: &mut Player, now: f64) -> bool {
+    use prototype::Pointer;
+    let screen = read(doc, player.screen());
+    let at = screen.links[0].bounds.center();
+    player.pointer(&screen, Pointer::Down(at), now);
+    player.pointer(&screen, Pointer::Up(at), now)
+}
+
+#[test]
+fn easing_curves_start_at_0_end_at_1_and_lean_the_way_their_names_say() {
+    for name in [
+        "LINEAR",
+        "IN_CUBIC",
+        "OUT_CUBIC",
+        "INOUT_CUBIC",
+        "IN_BACK_CUBIC",
+        "OUT_BACK_CUBIC",
+        "INOUT_BACK_CUBIC",
+        "GENTLE_SPRING",
+    ] {
+        assert!(
+            prototype::ease(name, 0.0).abs() < 1e-9,
+            "{name} starts at 0"
+        );
+        assert!(
+            (prototype::ease(name, 1.0) - 1.0).abs() < 1e-9,
+            "{name} ends at 1"
+        );
+    }
+    assert!((prototype::ease("LINEAR", 0.25) - 0.25).abs() < 1e-12);
+    assert!(prototype::ease("OUT_CUBIC", 0.5) > 0.6, "ease out is ahead");
+    assert!(prototype::ease("IN_CUBIC", 0.5) < 0.4, "ease in is behind");
+    assert!((prototype::ease("INOUT_CUBIC", 0.5) - 0.5).abs() < 1e-6);
+    assert!(
+        prototype::ease("OUT_BACK_CUBIC", 0.8) > 1.0,
+        "a back curve overshoots"
+    );
+}
+
+#[test]
+fn a_played_link_runs_its_stored_transition_for_its_duration_with_its_easing() {
+    let doc = timed_doc("DISSOLVE", Some(0.4), Some("LINEAR"));
+    let mut player = Player::new(FIRST);
+    assert!(click_link(&doc, &mut player, 10.0));
+    assert_eq!(player.screen(), SECOND);
+    let t = player.transition(10.2).expect("a dissolve is animated");
+    assert_eq!((t.from, t.kind), (FIRST, "DISSOLVE"));
+    assert!(
+        (t.progress - 0.5).abs() < 1e-6,
+        "linear halfway: {}",
+        t.progress
+    );
+    assert_eq!(player.transition_end(), Some(10.4));
+    assert!(player.transition(10.4).is_none(), "done after its duration");
+
+    let doc = timed_doc("DISSOLVE", Some(0.4), Some("OUT_CUBIC"));
+    let mut player = Player::new(FIRST);
+    click_link(&doc, &mut player, 0.0);
+    assert!(
+        player.transition(0.2).unwrap().progress > 0.6,
+        "ease out is ahead at half time"
+    );
+}
+
+#[test]
+fn instant_links_and_zero_durations_do_not_animate_and_a_missing_duration_is_300_ms() {
+    for (transition, duration) in [("INSTANT_TRANSITION", Some(0.4)), ("DISSOLVE", Some(0.0))] {
+        let doc = timed_doc(transition, duration, None);
+        let mut player = Player::new(FIRST);
+        assert!(click_link(&doc, &mut player, 1.0));
+        assert!(
+            player.transition(1.1).is_none(),
+            "{transition} {duration:?}"
+        );
+    }
+    let doc = timed_doc("PUSH", None, None);
+    let link = &read(&doc, FIRST).links[0];
+    assert_eq!((link.duration, link.easing), (0.3, "OUT_CUBIC"));
+    let mut player = Player::new(FIRST);
+    click_link(&doc, &mut player, 2.0);
+    assert!(player.transition(2.29).is_some());
+    assert!(player.transition(2.31).is_none());
+    // Going on by another route (restart) drops what was running.
+    assert!(player.restart());
+    assert!(player.transition(2.1).is_none());
+}
+
+#[test]
+fn transitions_place_both_screens_as_figma_names_them() {
+    let at = |kind: &'static str, progress: f64| {
+        prototype::Transition {
+            from: FIRST,
+            kind,
+            progress,
+        }
+        .placement()
+    };
+    let fade = at("DISSOLVE", 0.25);
+    assert_eq!(
+        (fade.old.alpha, fade.new.alpha, fade.new.dx),
+        (1.0, 0.25, 0.0)
+    );
+    assert_eq!(
+        at("SMART_ANIMATE", 0.5).new.alpha,
+        0.5,
+        "plays as a cross-fade"
+    );
+
+    let move_in = at("MOVE_FROM_RIGHT", 0.25);
+    assert_eq!((move_in.new.dx, move_in.new.dy), (0.75, 0.0));
+    assert_eq!((move_in.old.dx, move_in.old_on_top), (0.0, false));
+    assert_eq!(
+        at("SLIDE_FROM_TOP", 0.0).new.dy,
+        -1.0,
+        "starts a screen above"
+    );
+    assert_eq!(at("MOVE_FROM_BOTTOM", 1.0).new.dy, 0.0, "ends in place");
+
+    let push = at("PUSH_FROM_LEFT", 0.25);
+    assert_eq!(
+        (push.new.dx, push.old.dx),
+        (-0.75, 0.25),
+        "pushed out the other side"
+    );
+
+    // Figma shows MOVE_OUT_TO_LEFT as "Move out" with the direction right: the old screen
+    // moves off to the right over the new one, which stays put.
+    let out = at("MOVE_OUT_TO_LEFT", 0.5);
+    assert_eq!((out.old.dx, out.new.dx, out.old_on_top), (0.5, 0.0, true));
+    assert_eq!(
+        (out.old.dim, out.new.dim),
+        (0.0, 0.0),
+        "a move darkens nothing"
+    );
+
+    // Measured in Figma's presentation: a slide also moves the screen underneath a quarter of
+    // the way, the same way, and darkens it by up to half.
+    let slide_in = at("SLIDE_FROM_RIGHT", 0.5);
+    assert_eq!((slide_in.new.dx, slide_in.new.dim), (0.5, 0.0));
+    assert_eq!(
+        (slide_in.old.dx, slide_in.old.dim, slide_in.old_on_top),
+        (-0.125, 0.25, false),
+        "the old screen drifts left and darkens"
+    );
+    assert_eq!(
+        at("SLIDE_FROM_TOP", 1.0).old.dy,
+        0.25,
+        "ends a quarter down"
+    );
+    let slide_out = at("SLIDE_OUT_TO_RIGHT", 0.5);
+    assert_eq!((slide_out.old.dx, slide_out.old.dim), (-0.5, 0.0));
+    assert_eq!(
+        (slide_out.new.dx, slide_out.new.dim, slide_out.old_on_top),
+        (0.125, 0.25, true),
+        "the new screen comes the last quarter in from the right and lightens"
+    );
+    let start = at("SLIDE_OUT_TO_RIGHT", 0.0).new;
+    assert_eq!((start.dx, start.dim), (0.25, 0.5));
+}
+
+#[test]
+fn an_overlay_link_opens_the_frame_over_the_screen_and_a_close_link_closes_it() {
+    use prototype::Pointer;
+    let doc = overlay_doc("BOTTOM_RIGHT", false);
+    let mut player = Player::new(FIRST);
+    assert!(click_link(&doc, &mut player, 1.0));
+    assert_eq!(player.screen(), FIRST, "the screen stays");
+    assert_eq!(player.overlay(), Some(SECOND));
+    click_link(&doc, &mut player, 1.5);
+    assert_eq!(player.overlay(), Some(SECOND), "opened once");
+
+    // Placed at the screen's bottom right corner.
+    let offset = prototype::overlay_offset(&doc, FIRST, SECOND, SECOND, None).unwrap();
+    let screen = read(&doc, SECOND).moved(offset);
+    let base = figstudio_render::node_bounds(&doc, FIRST).unwrap();
+    assert!((screen.bounds.x1 - base.x1).abs() < 1e-6 && (screen.bounds.y1 - base.y1).abs() < 1e-6);
+
+    // A click on the overlay's close link, at its placed position, closes it.
+    let close = screen
+        .links
+        .iter()
+        .find(|l| l.layer == Layer::Node(BACK))
+        .unwrap();
+    assert_eq!(close.step, Some(Step::Close));
+    let at = close.bounds.center();
+    player.pointer(&screen, Pointer::Down(at), 2.0);
+    assert!(player.pointer(&screen, Pointer::Up(at), 2.0));
+    assert_eq!(player.overlay(), None);
+    assert!(!player.go(Step::Close), "nothing left to close");
+}
+
+#[test]
+fn a_click_outside_an_overlay_closes_it_only_when_its_settings_say_so() {
+    use prototype::Pointer;
+    for (close, stays) in [(true, false), (false, true)] {
+        let doc = overlay_doc("TOP_LEFT", close);
+        let mut player = Player::new(FIRST);
+        assert!(click_link(&doc, &mut player, 1.0));
+        let offset = prototype::overlay_offset(&doc, FIRST, SECOND, SECOND, None).unwrap();
+        let screen = read(&doc, SECOND).moved(offset);
+        assert_eq!(screen.close_outside, close);
+        let outside = Point::new(screen.bounds.x1 + 50.0, screen.bounds.y1 + 50.0);
+        player.pointer(&screen, Pointer::Down(outside), 2.0);
+        let changed = player.pointer(&screen, Pointer::Up(outside), 2.0);
+        assert_eq!(
+            (changed, player.overlay().is_some()),
+            (!stays, stays),
+            "close on click outside = {close}"
+        );
+    }
+}
+
+#[test]
+fn back_closes_an_overlay_before_it_leaves_the_screen_and_a_new_screen_closes_overlays() {
+    let doc = overlay_doc("CENTER", false);
+    let mut player = Player::new(FIRST);
+    assert!(player.go(Step::Overlay {
+        to: SECOND,
+        at: None
+    }));
+    assert!(
+        !player.go(Step::Overlay {
+            to: SECOND,
+            at: None
+        }),
+        "already open"
+    );
+    assert!(player.go(Step::Back), "Back closes the overlay");
+    assert_eq!((player.screen(), player.overlay()), (FIRST, None));
+
+    player.go(Step::Overlay {
+        to: SECOND,
+        at: None,
+    });
+    assert!(player.go(Step::Navigate(SECOND)));
+    assert_eq!(
+        player.overlay(),
+        None,
+        "a new screen starts without overlays"
+    );
+    let centre = prototype::overlay_offset(&doc, FIRST, SECOND, SECOND, None).unwrap();
+    let (base, own) = (
+        figstudio_render::node_bounds(&doc, FIRST).unwrap(),
+        figstudio_render::node_bounds(&doc, SECOND).unwrap(),
+    );
+    assert!(
+        ((own + centre).center().x - base.center().x).abs() < 1e-6,
+        "centred by default"
+    );
+}
+
+#[test]
+fn a_manual_overlay_opens_at_the_trigger_plus_the_links_stored_offset() {
+    // Checked by playing the same shape of file in Figma: the overlay's top left was the
+    // trigger layer's top left plus `overlayRelativePosition` stored on the link.
+    let doc = overlay_doc_at("MANUAL", false, Some((10.0, 6.0)));
+    let first = read(&doc, FIRST);
+    let link = &first.links[0];
+    let Some(Step::Overlay { to, at }) = link.step.clone() else {
+        panic!("not an overlay link: {:?}", link.step);
+    };
+    assert_eq!(to, SECOND);
+    let at = at.expect("a manual offset is read from the link");
+    assert_eq!(
+        (at.x, at.y),
+        (link.bounds.x0 + 10.0, link.bounds.y0 + 6.0),
+        "from the trigger's top left"
+    );
+    let offset = prototype::overlay_offset(&doc, FIRST, SECOND, SECOND, Some(at)).unwrap();
+    let own = figstudio_render::node_bounds(&doc, SECOND).unwrap();
+    assert!(((own.x0 + offset.x) - at.x).abs() < 1e-6 && ((own.y0 + offset.y) - at.y).abs() < 1e-6);
+    // Without a stored offset a manual overlay centres.
+    let plain = overlay_doc_at("MANUAL", false, None);
+    let Some(Step::Overlay { at: None, .. }) = read(&plain, FIRST).links[0].step.clone() else {
+        panic!("no offset expected");
+    };
+}
+
+#[test]
+fn an_overlays_background_dim_is_read_as_figma_stores_it() {
+    assert_eq!(
+        prototype::overlay_dim(&overlay_doc("CENTER", false), SECOND),
+        None
+    );
+    assert_eq!(
+        prototype::overlay_dim(&with_dim(overlay_doc("CENTER", false)), SECOND),
+        Some([0.0, 0.0, 0.0, 0.25])
+    );
+}
+
+#[test]
+fn swap_overlay_replaces_the_open_overlay_or_goes_to_the_frame_when_none_is_open() {
+    // Figma's "Swap overlay" (`SWAP`); with no overlay open it showed the destination frame
+    // as a screen when played in Figma.
+    let mut doc = overlay_doc("CENTER", false);
+    let mut nodes = doc.nodes.clone();
+    for node in &mut nodes {
+        if node.id == LINK {
+            node.data.set(
+                "prototypeInteractions",
+                proto::interaction(
+                    "ON_CLICK",
+                    &[
+                        ("transitionNodeID", SECOND.to_val()),
+                        ("connectionType", proto::name("INTERNAL_NODE")),
+                        ("navigationType", proto::name("SWAP")),
+                    ],
+                ),
+            );
+        }
+    }
+    doc.set_nodes(nodes).unwrap();
+    assert_eq!(
+        read(&doc, FIRST).links[0].step,
+        Some(Step::SwapOverlay {
+            to: SECOND,
+            at: None
+        })
+    );
+
+    let mut none_open = Player::new(FIRST);
+    assert!(click_link(&doc, &mut none_open, 1.0));
+    assert_eq!((none_open.screen(), none_open.overlay()), (SECOND, None));
+
+    let other = figstudio_fig::Guid(1, 99);
+    let mut open = Player::new(FIRST);
+    assert!(open.go(Step::Overlay {
+        to: other,
+        at: None
+    }));
+    assert!(click_link(&doc, &mut open, 2.0));
+    assert_eq!((open.screen(), open.overlay()), (FIRST, Some(SECOND)));
+    assert_eq!(open.overlays().count(), 1, "replaced, not stacked");
+    assert!(
+        !open.go(Step::SwapOverlay {
+            to: SECOND,
+            at: None
+        }),
+        "swapping to the overlay already shown changes nothing"
+    );
+}
+
+#[test]
+fn an_overlay_plays_its_transition_in_and_the_same_one_mirrored_when_it_closes() {
+    use prototype::Pointer;
+    let doc = animated_overlay_doc("MOVE_FROM_BOTTOM", 1.0);
+    let mut player = Player::new(FIRST);
+    assert!(click_link(&doc, &mut player, 10.0));
+    let progress = |p: &Player, now: f64| {
+        let v = p.overlay_views(now);
+        (v.len(), v.first().map(|o| (o.kind, o.progress, o.open)))
+    };
+    assert_eq!(
+        progress(&player, 10.0),
+        (1, Some(("MOVE_FROM_BOTTOM", 0.0, true)))
+    );
+    assert_eq!(progress(&player, 10.25).1.map(|o| o.1), Some(0.25));
+    assert_eq!(
+        progress(&player, 11.5).1.map(|o| o.1),
+        Some(1.0),
+        "in place once done"
+    );
+    assert_eq!(player.motion_end(10.5), Some(11.0));
+    assert_eq!(player.motion_end(11.5), None);
+
+    // A click outside closes it; it keeps drawing, going back out, and takes no pointer.
+    let offset = prototype::overlay_offset(&doc, FIRST, SECOND, SECOND, None).unwrap();
+    let screen = read(&doc, SECOND).moved(offset);
+    let outside = Point::new(screen.bounds.x1 + 50.0, screen.bounds.y1 + 50.0);
+    player.pointer(&screen, Pointer::Down(outside), 20.0);
+    assert!(player.pointer(&screen, Pointer::Up(outside), 20.0));
+    assert_eq!(player.overlay(), None, "no longer takes the pointer");
+    assert_eq!(
+        progress(&player, 20.25),
+        (1, Some(("MOVE_FROM_BOTTOM", 0.75, false)))
+    );
+    assert_eq!(progress(&player, 20.75).1.map(|o| o.1), Some(0.25));
+    assert_eq!(progress(&player, 21.5).0, 0, "gone when its time is up");
+    assert_eq!(player.motion_end(20.5), Some(21.0));
+
+    // Instant overlays, and screen changes, leave nothing behind.
+    let doc = animated_overlay_doc("INSTANT_TRANSITION", 1.0);
+    let mut instant = Player::new(FIRST);
+    click_link(&doc, &mut instant, 1.0);
+    assert!(instant.go(Step::Close));
+    assert_eq!(instant.overlay_views(1.1).len(), 0);
+    let doc = animated_overlay_doc("DISSOLVE", 1.0);
+    let mut leaving = Player::new(FIRST);
+    click_link(&doc, &mut leaving, 1.0);
+    leaving.go(Step::Close);
+    assert_eq!(leaving.overlay_views(1.1).len(), 1);
+    leaving.go(Step::Navigate(SECOND));
+    assert_eq!(
+        leaving.overlay_views(1.1).len(),
+        0,
+        "a new screen ends them"
+    );
+}
+
+#[test]
+fn overlay_poses_follow_figma_dissolve_in_place_and_slide_from_the_screen_edge() {
+    use figstudio_render::kurbo::Rect;
+    let screen = Rect::new(0.0, 0.0, 400.0, 300.0);
+    let placed = Rect::new(120.0, 100.0, 280.0, 200.0); // 160 x 100, centred
+    let pose = |kind: &str, p: f64| prototype::overlay_pose(kind, p, screen, placed);
+
+    let fade = pose("DISSOLVE", 0.25);
+    assert_eq!((fade.alpha, fade.shift.x, fade.shift.y), (0.25, 0.0, 0.0));
+    assert_eq!(pose("SMART_ANIMATE", 0.5).alpha, 0.5, "plays as a dissolve");
+    assert_eq!(pose("DISSOLVE", 1.3).alpha, 1.0, "never past opaque");
+
+    // From the bottom: starts with its top on the screen's bottom edge.
+    assert_eq!(pose("MOVE_FROM_BOTTOM", 0.0).shift.y, 300.0 - 100.0);
+    assert_eq!(pose("MOVE_FROM_BOTTOM", 0.5).shift.y, 100.0);
+    assert_eq!(pose("MOVE_FROM_BOTTOM", 1.0).shift.y, 0.0);
+    assert_eq!(pose("MOVE_FROM_BOTTOM", 0.5).alpha, 1.0);
+    // From the top and the sides: starts with the facing edge on the screen's edge.
+    assert_eq!(pose("MOVE_FROM_TOP", 0.0).shift.y, -200.0);
+    assert_eq!(pose("SLIDE_FROM_LEFT", 0.0).shift.x, -280.0);
+    assert_eq!(pose("MOVE_FROM_RIGHT", 0.0).shift.x, 400.0 - 120.0);
+}
+
+#[test]
+fn a_closing_overlay_mirrors_its_opening_curve_as_figma_plays_it() {
+    // Figma closes an eased overlay with the opening curve played forward and mirrored: an ease
+    // out overlay closes at 1 - ease_out(t), not with the curve reversed in time (checked by
+    // playing a file in Figma with a 6 s ease out transition).
+    let doc = proto::animated_overlay_doc_easing("MOVE_FROM_BOTTOM", 1.0, "OUT_CUBIC");
+    let mut player = Player::new(FIRST);
+    assert!(click_link(&doc, &mut player, 10.0));
+    player.tick(&read(&doc, FIRST), 20.0);
+    assert!(player.go(Step::Close));
+    let progress = player.overlay_views(20.25)[0].progress;
+    let mirrored = 1.0 - prototype::ease("OUT_CUBIC", 0.25);
+    assert!(
+        (progress - mirrored).abs() < 1e-9,
+        "closing at 0.25 s: {progress}, expected {mirrored}"
+    );
+}
+
+#[test]
+fn a_swapped_in_overlay_is_placed_as_the_overlay_it_replaces() {
+    // Checked by playing files in Figma: a swap overlay opens where the overlay it replaces
+    // stands, by that overlay's position setting, whatever the new one stores.
+    // A smaller overlay than the screen (both frames are 500 wide), so centred and bottom right differ.
+    let mut doc = overlay_doc("BOTTOM_RIGHT", false);
+    let mut nodes = doc.nodes.clone();
+    for node in &mut nodes {
+        if node.id == SECOND {
+            node.data.set(
+                "size",
+                fields(&[("x", Val::Float(200.0)), ("y", Val::Float(100.0))]),
+            );
+        }
+    }
+    doc.set_nodes(nodes).unwrap();
+    let mut player = Player::new(FIRST);
+    assert!(player.go(Step::Overlay {
+        to: SECOND,
+        at: None
+    }));
+    let other = figstudio_fig::Guid(1, 99);
+    assert!(player.go(Step::SwapOverlay {
+        to: other,
+        at: None
+    }));
+    let view = player.overlay_views(0.0)[0];
+    assert_eq!(
+        (view.frame, view.style),
+        (other, SECOND),
+        "placed as SECOND"
+    );
+    // The placement itself: SECOND's bottom right setting puts an overlay at the screen's
+    // bottom right, FIRST has none (centred).
+    let base = figstudio_render::node_bounds(&doc, FIRST).unwrap();
+    let offset = prototype::overlay_offset(&doc, FIRST, SECOND, SECOND, None).unwrap();
+    let own = figstudio_render::node_bounds(&doc, SECOND).unwrap();
+    assert!(((own + offset).x1 - base.x1).abs() < 1e-6, "bottom right");
+    assert!(((own + offset).y1 - base.y1).abs() < 1e-6, "bottom right");
+    let centred = prototype::overlay_offset(&doc, FIRST, SECOND, FIRST, None).unwrap();
+    assert_ne!(offset, centred, "the style decides the placement");
+}

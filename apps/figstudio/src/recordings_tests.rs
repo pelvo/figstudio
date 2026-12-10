@@ -13,7 +13,6 @@ fn job(doc: &Arc<Document>, tiles: &[Key], images: u64) -> RenderJob {
         tab: 1,
         doc: doc.clone(),
         source: None,
-        root: doc.pages[0],
         background: Some(figstudio_render::page_background(doc, doc.pages[0])),
         images,
         tiles: tiles.iter().copied().collect::<VecDeque<_>>(),

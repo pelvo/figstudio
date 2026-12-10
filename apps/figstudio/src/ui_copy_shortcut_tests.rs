@@ -236,3 +236,52 @@ fn context_copy_uses_the_canvas_range_and_resolved_inner_text() {
     assert_eq!(copied(tab, Guid(1, 38)), tab.selected_text());
     assert_eq!(copied(tab, Guid(1, 38)), Some("YZ".into()));
 }
+
+#[test]
+fn menu_bar_paste_pastes_layers_but_leaves_a_focused_field_and_preview_alone() {
+    // On macOS the menu bar owns Cmd+V, because egui sends no paste for a clipboard holding only
+    // Figma's HTML. Its paste must leave a focused field and Preview to themselves, as the egui
+    // shortcut does.
+    #[cfg(target_os = "macos")]
+    assert_eq!(
+        crate::menu_native::accelerator(
+            Action::PasteFromFigma,
+            Some(&crate::keymap::Keymap::default())
+        ),
+        Some(muda::accelerator::Accelerator::new(
+            muda::accelerator::Modifiers::META,
+            muda::accelerator::Code::KeyV
+        ))
+    );
+    let (mut h, mut c) = (selected(), Vec::new());
+    let ctx = h.ctx.clone();
+    let paste_errors = |h: &Harness<'_, App>| {
+        h.state()
+            .toasts
+            .iter()
+            .filter(|t| t.error && t.text.contains("Clipboard"))
+            .count()
+    };
+    h.state_mut()
+        .apply_native(vec![Action::PasteFromFigma], &ctx);
+    step(&mut h, &mut c);
+    assert_eq!(
+        paste_errors(&h),
+        1,
+        "no field focused: the layer paste runs (the test clipboard is empty)"
+    );
+    focus_find(&mut h, &mut c);
+    h.state_mut()
+        .apply_native(vec![Action::PasteFromFigma], &ctx);
+    step(&mut h, &mut c);
+    assert_eq!(paste_errors(&h), 1, "the focused field takes the paste");
+    h.state_mut().find.hide();
+    h.run_steps(3);
+    h.state_mut().apply(Action::Preview, &ctx);
+    h.run_steps(4);
+    assert!(h.state().tabs[0].preview.is_some());
+    h.state_mut()
+        .apply_native(vec![Action::PasteFromFigma], &ctx);
+    step(&mut h, &mut c);
+    assert_eq!(paste_errors(&h), 1, "Preview pastes nothing");
+}

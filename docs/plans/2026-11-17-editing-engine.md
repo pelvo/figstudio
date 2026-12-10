@@ -1,0 +1,908 @@
+---
+branch: feat/editing-engine
+pr: 91
+title: feat(edit): complete the editing engine and its controls
+---
+
+## P6 — Editing (plan in `docs/EDITING-PLAN.md`)
+Engine first (E0–E3), then the controls (U1–U8). Stacked on PR #90 (`feat/editing`).
+- [x] E0 world geometry in `crates/fig`, groups as `FRAME resizeToFit`, group fitting pass (typed specs move to E1 with their ops)
+- [x] E1 Group/Ungroup, Frame selection, Align, Distribute, Flip, Rotate pivot, Reorder
+- [x] E1 fills/strokes as paint lists (solid, gradients, image), stroke style, effects list
+- [x] E1 node-level typography
+- [x] E2 component properties, variants, generic instance overrides
+- [x] E2 styles (all kinds), variables (collections, modes, all types, binding)
+- [x] E3 vertex editing, convert/flatten/outline stroke, N-operand exact booleans
+- [x] E3 masks, layout grids, export settings, prototype reactions
+- [x] U1 multi-selection model and box select
+- [x] U2 canvas interaction (multi-move/resize, rotate handle, nudge, Alt-duplicate, snapping)
+- [x] U3 right-click menus and shortcuts for every op family
+- [x] U4 design panel sections and widget kit
+- [x] U5 layers panel editing
+- [x] U6 text editing on canvas
+- [x] U7 components and assets UI
+- [x] U8 vector edit mode, prototype and export UI
+
+## Progress
+
+### 2026-11-17T113000Z editing-engine-e0
+- What changed and how it was checked: `edit::space` (Xform, world transform, layer bounds)
+  agrees with the renderer's `absolute_transform` on every fixture node
+  (`crates/render/tests/edit_space.rs`). `create_shape GROUP` writes a `FRAME` with
+  `resizeToFit: true`, as Figma saves groups. `edit::groups::fit_groups` refits every group above a
+  touched node after a batch or paste, inner first, keeping page positions, in the same undo
+  entry (`crates/fig/tests/edit_groups.rs`; both behaviour tests seen failing with the change
+  reverted). Gate: `FIGSTUDIO_TOOLCHAIN=1.99.0 scripts/check.sh` passed.
+- Not verified: that Figma reopens a group made here (no Figma run); groups with rotated or
+  flipped children were reasoned, not tested.
+
+### 2026-11-18T020000Z editing-engine-e1-arrange
+- What changed and how it was checked: new ops `group`, `frame_selection`, `ungroup`, `align`,
+  `distribute`, `flip`, `reorder` and a `pivot` on `rotate` (`compile_arrange.rs`); `reparent`
+  now shares the placement helper. Engine tests in `crates/fig/tests/edit_arrange.rs` (page
+  positions kept, z order, refusals, JSON forms), a pixel test in
+  `crates/render/tests/edit_arrange.rs` (grouping draws the same, flip mirrors, align moves) and
+  one MCP batch using every op (`apps/figstudio-mcp/tests/editing.rs`). Gate:
+  `FIGSTUDIO_TOOLCHAIN=1.99.0 scripts/check.sh` passed (a first run failed only because the
+  build cache evicted rlibs mid-link).
+- Not verified: align/distribute across layers with different rotated parents beyond the
+  page-space maths; Figma reopening the results.
+
+### 2026-11-18T040000Z editing-engine-e1-style
+- What changed and how it was checked: `edit::specs` (PaintSpec solid/gradient/image, PaintPatch,
+  EffectSpec, EffectPatch, TextLength, TypographyExtra). New ops `set_paints`, `add_paint`,
+  `update_paint`, `remove_paint`, `move_paint`, `set_stroke_style`, `add_effect`,
+  `update_effect`, `remove_effect`, `move_effect`; `set_effects` takes a full list; whole-node
+  typography on `set_typography`. Editing a styled list detaches its style. The renderer
+  restrokes a VECTOR from its network when its stored stroke geometry was dropped. Image "Crop"
+  is stored as Figma's `STRETCH` (was an invalid `CROP`). Tests:
+  `crates/fig/tests/edit_style.rs`, pixel tests `crates/render/tests/edit_style.rs` (gradient
+  direction, dash gaps, drop shadow, vector restroke), one MCP batch; the vector restroke, the
+  crop mapping and the run-clearing typography tests fail with their change reverted. Gate:
+  `FIGSTUDIO_TOOLCHAIN=1.99.0 scripts/check.sh` passed.
+- Not verified: Figma reopening edited paints/effects; image crop transforms and filters drawn
+  by the renderer (stored only); per-side stroke weights on non-box shapes.
+
+### 2026-11-18T060000Z editing-engine-e2-components
+- What changed and how it was checked: `edit::component_props` and ops `add_component_prop`,
+  `edit_component_prop`, `remove_component_prop` (drops bindings and instance assignments),
+  `bind_component_prop` / `unbind_component_prop` (BOOL → visible, TEXT → characters,
+  INSTANCE_SWAP → nested instance), `combine_as_variants` (a `FRAME isStateGroup` with VARIANT
+  definitions and `variantPropSpecs`; names only for files whose schema has neither),
+  `add_variant`; `set_instance_override` takes schema-checked `fields` and refuses structural
+  ones. Tests `crates/fig/tests/edit_components.rs` (instances resolved through
+  `resolve_instance`, the renderer's merge) on an old and a new schema, and an MCP batch; the
+  binding removal, structural-field refusal and old-schema handling fail when reverted. Gate:
+  `FIGSTUDIO_TOOLCHAIN=1.99.0 scripts/check.sh` passed.
+- Not verified: Figma reopening a set or properties made here; NUMBER/COLOR and other newer
+  property kinds (not offered yet).
+
+### 2026-11-18T090000Z editing-engine-e2-design
+- What changed and how it was checked: `edit::styles` (create from specs or a layer, update
+  propagated to every user for fill, stroke, effect, grid and text styles, delete detaches with
+  the look kept; text-style binding copies its text fields) and `edit::variables` (collections,
+  modes add/rename/remove, COLOR/FLOAT/STRING/BOOLEAN variables with literal or alias values,
+  rename, delete keeping users' values, `bind_variable` for radius, opacity, stroke weight,
+  gaps, padding, size, font size, paragraph spacing, visibility and characters). Value and mode
+  changes refresh bound layers in the same undo entry. Unhandled ops now fail instead of being
+  ignored. Tests `crates/fig/tests/edit_design.rs` and an MCP batch; propagation, text-style
+  fields, the refresh and alias-keeping fail when reverted. Gate:
+  `FIGSTUDIO_TOOLCHAIN=1.99.0 scripts/check.sh` passed.
+- Not verified: Figma reopening files with collections or styles made here; published
+  (library) styles and variables are read-only to these ops.
+
+### 2026-11-18T130000Z editing-engine-e3-vectors
+- What changed and how it was checked: `edit::outline` (layer outlines as kurbo paths, stroke
+  outlines with align/caps/joins/dashes, path → vector network) and `edit::vector_ops`. Ops
+  `boolean_combine` on 2+ siblings (live: the group-fitting pass refits the box and recomputes
+  the result when an operand changes; a text operand drops the stored result so the renderer
+  draws the operands and counts it), `convert_to_vector` (shape's own vertex order),
+  `flatten`, `outline_stroke`, `edit_vector_network`. Decision: exact curve booleans use
+  `linesweeper` 0.5 (Linebender, MIT/Apache, no unsafe, on the kurbo 0.13 already in the
+  tree); `i_overlay` was rejected because it flattens curves. The hand-rolled 16-segment
+  boolean is removed. Fix: Exclude is stored as the file format's `XOR` (was `EXCLUDE`, which
+  failed schema validation). Tests `crates/fig/tests/edit_vectors.rs` (areas on stored
+  geometry), pixel test `crates/render/tests/edit_vectors.rs`, MCP batch; live refresh, XOR,
+  vertex order and inside-stroke clipping fail when reverted. Gate:
+  `FIGSTUDIO_TOOLCHAIN=1.99.0 scripts/check.sh` passed, plus `--test-one wasm32`.
+- Not verified: Figma reopening booleans made here; outline of text (refused: needs fonts);
+  vertex corner radii in networks.
+
+### 2026-11-24T110000Z editing-engine-e3-proto
+- What changed and how it was checked: `compile_proto.rs` ops `set_mask` (alpha, outline,
+  luminance; clearing drops `maskType`), `set_layout_grids` (columns, rows, square grid; frames
+  only; detaches a grid style), `set_export_settings` (png, jpg, svg, pdf by scale, width or
+  height), `set_reactions` (triggers incl. after-timeout in seconds, navigate/overlay/swap/
+  scroll-to/back/close/URL, transition, duration, easing; destinations must exist),
+  `set_flow_start` (top-level frames only), `set_scroll_behavior`. Tests
+  `crates/fig/tests/edit_proto.rs`, `crates/render/tests/edit_proto.rs` (the prototype player
+  lists the flow and plays the link), MCP batch; four behaviours fail when reverted. Gate:
+  `FIGSTUDIO_TOOLCHAIN=1.99.0 scripts/check.sh` passed incl. wasm32. The engine phase E0–E3 is
+  complete.
+- Not verified: Figma reopening reactions or grids made here; variable-driven reactions
+  (set variable, conditionals) are not offered.
+
+### 2026-11-27T010000Z editing-engine-u1-selection
+- What changed and how it was checked: `Tab.also` holds the layers selected besides the
+  primary `selection` (which every existing reader keeps using); `selected()`,
+  `toggle_selected()`, `select_all_of()` and `prune_selection()` (after edits and undo).
+  Shift-click adds or removes a layer; a marquee drag also selects the top-level layers it
+  encloses (sections looked into, hidden and locked skipped) and keeps the region menu; ⌘A
+  outside text editing selects the page's layers; delete and duplicate act on the whole
+  selection in one undo step. The canvas outlines every selected layer and the box around
+  them. The Live MCP snapshot carries every selected id (`list_tabs.selectionIds`,
+  `get_selection.nodes`). kittest tests in `ui_multi_select_tests.rs` (real pointer and key
+  events) each fail when their behaviour is reverted; existing copy/pick/marquee/menu tests
+  pass. Gate: `FIGSTUDIO_TOOLCHAIN=1.99.0 scripts/check.sh` passed.
+- Not verified: the multi-selection outlines in a real window. (Correction, 2026-11-27: the
+  computer-use run had driven the installed figstudio.app, to which the test build handed the
+  file, not the new build; on a separately bundled build, accessibility clicks still carry no
+  Shift.) Figma-style "touch" box select
+  (this selects only fully enclosed layers).
+
+### 2026-11-27T050000Z editing-engine-u3-menus
+- What changed and how it was checked: `editor::commands` (one `EditCmd` per command, with
+  label, enabled-for-selection and a single-batch `run`); `Action::Edit`; the Edit menu gains
+  Group, Ungroup, Frame selection and Arrange (z-order, flip, rotate 90°), Align (six edges,
+  distribute), Show/Hide, Lock, Create component, Detach, Boolean (four ops, flatten, outline
+  stroke, use as mask) submenus. The canvas and layer-row right-click menus show Duplicate,
+  Delete and the same items above the Copy items; a right-click on a selected layer keeps the
+  selection, one on another row selects it. Rebindable shortcuts in a new "Arrange" section:
+  Figma's defaults except group ⌥⌘G / ungroup ⇧⌥⌘G (⌘G is Find next here) and lock ⇧⌥L
+  (⇧⌘L is Open Figma link); they wait while a text field has focus (⌥A types å). kittest tests
+  in `ui_multi_select_tests.rs`; keep-selection, row select, the text-field guard and
+  ungroup selecting its children fail when reverted; all 738 app tests pass. Gate:
+  `FIGSTUDIO_TOOLCHAIN=1.99.0 scripts/check.sh` passed.
+- Not verified: the submenus in the native macOS menu bar and the menus in a real window.
+
+### 2026-11-27T090000Z editing-engine-u4a-design
+- What changed and how it was checked: `editor::widgets` (number field with a scrubbing label,
+  typed numbers and one-operator expressions, `Mixed` for differing values; colour row with
+  swatch picker, draft-keeping hex and opacity) and `editor::design`: Position (six align
+  buttons, X/Y, rotation, flip), Layout (W/H with aspect lock, clip content), Appearance
+  (opacity, visibility, blend mode, corner radius with per-corner split), Fill and Stroke
+  lists (top paint first; colour or gradient/image label, opacity, show/hide, remove, add in the
+  title row; stroke position and weight), Effects list (blur, show/hide, remove; shadow offset,
+  spread and colour). They replace the read-only Layout, Layer, Fill, Stroke and Effects
+  sections; "Edit Layer" is now a collapsed "More" (rename, auto layout, text, components).
+  Each control edits every selected layer as one undo step (scrubbing coalesces).
+  `SetLayerProps` gains `proportions_locked`. kittest tests `ui_design_tests.rs`; editing
+  every selected layer, Mixed, the aspect lock and top-first order fail when reverted; the
+  shared test helper scrolls a control into view before clicking. Screenshot of a bundled
+  build reviewed (section + buttons moved into the title row, "-0" fixed). Gate:
+  `FIGSTUDIO_TOOLCHAIN=1.99.0 scripts/check.sh` passed.
+- Not verified: the colour picker popup and the blend menu opened in a real window; gradient
+  stops and image settings are shown but not editable yet (U4b).
+
+### 2026-11-27T120000Z editing-engine-u4b-sections
+- What changed and how it was checked: `editor::design_more`: a name field; Auto layout ("+"
+  adds Figma's default: vertical, 10 gap and padding, hug; direction, wrap, remove, gap, four
+  paddings, alignment per axis, Fixed/Hug per axis); "In auto layout" (fill container,
+  stretch, absolute) or Constraints for a child; Text (font, style, size, line height with an
+  Auto hint, letter spacing, horizontal and vertical alignment, resizing, decoration, case,
+  characters); Instance (reset, detach); Export (settings list, scale and format, an export
+  button that runs the app's PNG/SVG export). The collapsed "More" block and
+  `inspector_sections.rs` are gone. Title-row "+" buttons now clear the floating scroll bar
+  (a click could land on the bar). kittest tests in `ui_design_tests.rs`; the export button,
+  padding kept per side, the scroll-bar gap and the Constraints section fail when reverted.
+  Screenshots of a bundled build reviewed: the gap icon follows the direction, the
+  alignment/sizing/constraint menus got axis tags, and Auto line height no longer reads
+  "Mixed". Gate: `FIGSTUDIO_TOOLCHAIN=1.99.0 scripts/check.sh` passed.
+- Not verified: the colour picker popup, the blend menu and the combo popups opened in a real
+  window; the Auto line-height hint has no test (seen in a screenshot); the export button test
+  covers PNG only.
+
+### 2026-11-27T150000Z editing-engine-u2-canvas
+- What changed and how it was checked: `editor::canvas_select` takes over the Select tool's
+  gestures from `canvas_gizmos`: dragging moves every selected layer (an unselected one is
+  selected once its drag starts; a top-level frame or section with layers still draws a box);
+  Alt-drag moves copies (one undo step); the handles resize one layer along its own axes or
+  several inside their page box (Shift or the aspect lock keeps the ratio); just outside a
+  corner rotates about the centre (several about their shared centre; Shift: 15° steps);
+  one rotated layer gets its own turned box; moves snap edges and centres to siblings and the
+  parent frame within 5 points, with red guides and distances (⌘/Ctrl moves freely; Settings
+  → Canvas → Snapping); arrow keys nudge by 1, Shift by 10. The inspector leaves a canvas
+  gesture's undo step to the gesture (it sealed an Alt-drag midway when the copies became
+  selected). Tests: `canvas_select_tests.rs` (box resize, snap, gaps, multi resize, shared
+  rotation, the turned box) and `ui_canvas_gesture_tests.rs` (seven gestures driven frame by
+  frame on the app); twelve reverts each fail. Screenshot of a bundled build: the turned box
+  and handles on a rotated layer. Gate: `FIGSTUDIO_TOOLCHAIN=1.99.0 scripts/check.sh` passed.
+- Not verified: drags in a real window (computer use does not deliver drags to the background
+  app; the UI tests drive them). Not done: resize does not snap; Alt-resize from the centre.
+
+### 2026-12-02T001100Z editing-engine-rotated-multiselect-resize
+- Non-uniform shared-box resize now applies the page-space affine transform to rotated layers,
+  and resizes their geometry in the same atomic batch. Single-layer and axis-aligned multi-layer
+  resize keep their existing behavior.
+- The baseline left a rotated corner unmoved. All 13 canvas gesture tests passed, including
+  all four rotated corners and one-step undo; the Rust 1.99.0 full gate passed. Ten public
+  fixtures and both large fixtures were rendered and inspected.
+- Not verified in the native app: modified clicks did not retain both selected layers, so the
+  multi-selection resize gesture was not exercised there.
+
+### 2026-11-27T180000Z editing-engine-u5-layers
+- What changed and how it was checked: `layers_edit` and the rows in `panels.rs`: Cmd/Ctrl-click
+  adds or removes a row, Shift-click selects the rows between the primary layer and the one
+  clicked; double-click renames in place (Enter or clicking away keeps it, Escape drops it;
+  the global Escape waits while a rename is open); eye and lock buttons on hover, and always
+  on a hidden or locked layer; dragging rows reorders and reparents (top/bottom quarter of a
+  container row: above/below, middle: inside at the top; below an open container: inside),
+  several keep their order, never into themselves or an instance. `EditOp::Reparent` gains
+  `keep_position` (opt-in, serde default false): the layer stays put on the page.
+  Tests: `layers_edit_tests.rs`, `ui_layers_edit_tests.rs`, and an engine test in
+  `edit_arrange.rs`; ten reverts each fail. Real window (bundled build): the eye-off and lock
+  icons on a hidden, locked row; a double-click opens the name field and Escape keeps the
+  name. Gate: `FIGSTUDIO_TOOLCHAIN=1.99.0 scripts/check.sh` passed.
+- Not verified: dragging rows in a real window (computer use cannot drag the background app).
+  Not done: a collapsed frame does not open while hovered during a drag; no autoscroll at the
+  list edges; rows do not drag in the filtered list.
+
+### 2026-11-27T210000Z editing-engine-u6-text
+- What changed and how it was checked: `text_edit`: in text mode on a plain text layer,
+  typing and IME commits insert, Backspace/Delete remove whole characters, Enter breaks the
+  line, arrows move (Shift extends; ⌘←/→, Home/End: line ends; ↑/↓: lines), ⌘A selects all,
+  ⌘C/⌘X/⌘V use the text, Escape leaves the text; all as `SpliceText`, one undo step per
+  typing run (a caret move ends it). These keys reach the text before the app's shortcuts
+  (letters no longer pick tools, Backspace no longer deletes the layer). The caret is drawn
+  and the IME output set. `Renderer::text_glyphs` (render, via `SystemFonts::carets`) lays the
+  text out again when an edit dropped `derivedTextData`, so carets and hit tests keep working;
+  text without stored glyphs now gets a caret where clicked instead of a whole selection.
+  Line breaks end the cluster before them in `text_select`. The Design panel's Text section
+  styles a selected range with `StyleTextRange` (font, size, line height, letter spacing,
+  decoration, case). Tests: `text_edit_tests.rs`, `ui_text_edit_tests.rs`, the updated
+  `ui_text_select_tests.rs`; nine reverts each fail. Real window (bundled build): typing
+  appended to a text layer on the canvas and in the panel. Gate:
+  `FIGSTUDIO_TOOLCHAIN=1.99.0 scripts/check.sh` passed.
+- Not verified: the caret drawing and the IME candidate window in a real window. Not done:
+  word-wise moves (⌥←/→) and double-click to select a word; with a range selected the panel
+  shows the layer's values, and a range's fill colour is not wired; text inside instances
+  stays read-only.
+
+### 2026-11-28T000000Z editing-engine-u7-components
+- What changed and how it was checked: fig `component_props::{component_props,
+  instance_props}` read a component's or instance's properties (values, variant options) and
+  `Tokens` gains `collections()`/`styles()`. Design panel: Instance (swap the main component,
+  go to it, variant drop-downs, boolean/text/instance-swap values, reset, detach), Component
+  properties (rename, default, remove; add boolean/text/swap; add a variant), Combine as
+  variants for several components, and Component property bindings (visibility, text, swap)
+  for a layer inside a component. Sidebar: a Layers | Assets switch; Assets lists components
+  (click: place in the middle of the view; drag onto the canvas), styles (click applies; a
+  colour style with Shift goes to the stroke) and variables (a table per collection with a
+  column per mode: edit values, rename, delete, add variables, modes and collections), built
+  once per document revision. Tests: an engine test in `edit_components.rs`,
+  `assets_tests.rs`, `ui_components_tests.rs`; ten reverts each fail; the accessibility test
+  caught the new tab labels without a focus ring (fixed). Real window (bundled build): the
+  Assets tab, an instance's section, the variables table (columns widened after a look).
+  Gate: `FIGSTUDIO_TOOLCHAIN=1.99.0 scripts/check.sh` passed.
+- Not verified: dragging a component onto the canvas in a real window; the colour picker
+  popups. Not done: a dropped component lands on the page, not in the frame under the
+  pointer; aliases are shown read-only; no variable binding on layer fields; text, effect
+  and grid styles have no preview; creating a style from the selection.
+
+### 2026-11-28T030000Z editing-engine-u8a-vectors
+- What changed and how it was checked: `editor::vector_edit`. Vector edit mode (double-click
+  a vector, or Enter): drag points and the selected point's curve handles (a straight point's
+  handles sit on it and are hidden, so it stays draggable); Delete removes a point, arrows
+  nudge it (Shift: 10); Enter, Escape or a click away leaves; canvas clicks do not pick other
+  layers meanwhile. Pen tool (P): click adds a point, dragging pulls out mirrored handles,
+  clicking the first point closes the path (with a region), Enter or Escape finishes it
+  open, another tool keeps what was drawn; one undo step; a 1 pt black centred stroke, no
+  fill. fig: `EditVectorNetwork` refits the layer to its curves (size and transform, the
+  network re-expressed in layer units) so nothing moves on the page. Tests:
+  `vector_edit_tests.rs`, `ui_vector_tests.rs`, an `edit_vectors.rs` refit test; ten reverts
+  each fail (two tests strengthened after a revert passed). Real window (bundled build): the
+  points of a logo vector in edit mode, the Pen tool in the toolbar. Gate:
+  `FIGSTUDIO_TOOLCHAIN=1.99.0 scripts/check.sh` passed.
+- Not verified: dragging points in a real window (computer use cannot drag the background
+  app). Not done: adding a point on a segment; Alt-dragging a straight point into a curve;
+  the pen's new layer is sized to its points, not its curves. U8 stays open (U8b: boolean and
+  mask buttons, prototype).
+
+### 2026-11-28T060000Z editing-engine-u8b-prototype
+- What changed and how it was checked: fig `reactions_of` reads stored reactions back as
+  specs, `None` when one holds several actions or an unknown kind, so the panel never
+  rewrites (and loses) what it cannot say. Design panel: Boolean & mask (union, subtract,
+  intersect, exclude; mask with the bottom layer; mask type; stop masking) and Prototype
+  (add and remove interactions; trigger, delay, action, destination or link, animation,
+  duration; flow start with its name; overflow scrolling; position when scrolling; a
+  read-only note for interactions it cannot edit). The canvas draws the selected layer's
+  connections between the sides facing each other, with an arrow. Tests: an `edit_proto.rs`
+  round trip and `ui_proto_tests.rs`; eleven reverts each fail (the add test strengthened
+  after a revert passed). Real window (bundled build): the Prototype section and a
+  connection to a frame on the left (first drawn looping across the canvas; fixed). Gate:
+  `FIGSTUDIO_TOOLCHAIN=1.99.0 scripts/check.sh` passed. With this the controls phase
+  (U1–U8) is done.
+- Not verified: the drop-down popups in a real window. Not done: dragging out a connection on
+  the canvas; overlay settings (position, close when clicking outside); choosing the easing
+  in the panel (a written easing is kept).
+
+### 2026-11-28T120000Z editing-engine-real-window-qa
+- What changed and how it was checked: a real-window pass on a bundled build, with slow
+  window-scoped drags from a native automation driver (computer use sent drags too fast for
+  the app to see the button held). Launched directly with a fresh HOME and a copy of a public
+  fixture, so no saved workspace was read. Seen working: move and Alt-drag copy (each one undo
+  step), Shift-resize keeping a square, Shift-rotate snapping to 45°, a box select of two
+  layers then moving both (one undo), snapping a move to a neighbour's edge, a row dragged
+  into a frame keeping its page position and a sibling reorder (each one undo), a component
+  dragged from Assets onto the canvas, a vertex dragged in point edit mode (the box grows to
+  fit), the blend menu, the colour picker, and the text caret at high zoom.
+  Fixed from what it showed, each with a test that fails when its fix is reverted:
+  - Layers listed rows bottom first (they now follow paint order, reverse stacks included),
+    and drops into a reverse-stack frame land where the line shows.
+  - A group (a fit-to-content frame) offered Clip content, Auto layout and Overflow
+    scrolling, and its children "When scrolling".
+  - Closing a pen path with a real click (press and release in separate frames) let the
+    release pick the frame under it, so the new path lost the selection.
+  Gate: `FIGSTUDIO_TOOLCHAIN=1.99.0 scripts/check.sh` passed (a first run ran out of disk in
+  the tests; rerun after clearing build caches).
+- Not verified: Japanese IME candidate placement (the automated input arrived as Latin
+  text); snapping guides and distance labels mid-gesture; the final reverse-stack drop
+  adjustment in a real window (unit test only). Seen but left: a vertex can be dragged
+  outside a clipping parent.
+
+### 2026-11-30T120000Z editing-engine-real-window-qa-2
+- What changed and how it was checked: a second real-window pass on a bundled build (fresh
+  HOME, a public fixture plus a test-made reverse-stack frame, slow window-scoped drags from a
+  native automation driver). Two bugs found and fixed, each with a test that fails when its fix
+  is reverted:
+  - The canvas went blank during a drag: every drag tick is an edit, which gives the document
+    a new number with no rendered tiles yet. The last complete picture now stays drawn under
+    the edited document's tiles until they arrive, as Preview already did for its states.
+  - A vector point drag took two undos: the inspector sealed the undo step when egui marked
+    the canvas as dragged, after the drag's first edit. It no longer seals during a vector
+    gesture.
+  Seen working in the window, each undone by one ⌘Z: a row dragged to the top of a
+  reverse-stack frame (paints in front, list and canvas agree), a snapped move (guide and
+  distance label captured mid-drag), Shift-resize (square and 3:2), Shift-rotate to 45°, a
+  component dropped from Assets, blend mode, a colour from the picker, typing at the canvas
+  caret, and a vector point drag (all four bounds restored exactly).
+  Gate: `FIGSTUDIO_TOOLCHAIN=1.99.0 scripts/check.sh` passed on this source, run as the lint
+  half, the release slice and the test half with task-owned target directories (the disk
+  filled on single runs).
+- Not verified: the input method's candidate window at the canvas caret. Japanese composition
+  showed (marked text) in the Design panel's text field only.
+
+### 2026-12-01T000000Z editing-engine-rebase-on-pr90
+- What changed and how it was checked: the branch was rebased onto PR #90's head (`933e45d`).
+  The 20 commits were replayed as they were, followed by one commit that reconciles the code
+  where the two branches overlapped:
+  - Booleans: #91's exact curve booleans keep #90's input checks. A shape is refused if its
+    coordinates are not finite or don't fit in f32, or if it is a frame with children. A
+    boolean with a stroke or a corner radius still refuses to recompute. The old
+    `{operation, a, b}` request form is still accepted: `a` stays the bottom layer and only
+    its fill is copied. A new `ordered` field (only written when true) records this.
+  - Edits in a batch: groups now refit once, after every op in the batch has run. Refitting
+    between ops moved the group's origin, so later ops in the same batch landed in the wrong
+    place. Booleans still recompute after each op. Rotating about the centre keeps scale,
+    shear and mirroring. The `fit_groups` path was removed because it skipped #90's boolean
+    checks.
+  - Text: drawing and carets share one layout pass, keeping #90's per-run fills and
+    decorations.
+  - App: #90's hit testing, drag anchoring, focus guards and undo boundaries apply to #91's
+    canvas gestures and Design panel. The native ⌘V shortcut for HTML-only clipboards is
+    still deferred, as decided on #90.
+  #90's regression suites were updated for #91's new op fields and pass (98 tests in 11
+  suites). The full repository gate passed on Rust 1.99.0 after the group origin fix. All ten
+  public fixture renders were inspected alongside their stored thumbnails. The two large
+  community fixtures were rendered at quarter scale.
+- Not verified: the 20 replayed commits were not built or tested one by one; only the final
+  head was. No real-window pass was done after the rebase.
+
+### 2026-12-01T021512Z editing-engine-centred-resize
+- Alt-resize keeps the starting centre for a single layer or a multi-selection. Shift and
+  the single-layer aspect lock still constrain proportions. Both new gesture tests failed
+  on the rebased app and passed after the change. All 22 focused canvas tests passed.
+- In the macOS release app, an Option-drag widened a test rectangle from 180 to 205 while
+  its centre stayed at (190, 170). One Command-Z restored its original position and size.
+  Multi-selection with Shift was checked in the gesture harness. The full repository gate
+  passed on Rust 1.99.0, and all ten public fixture renders were inspected.
+
+### 2026-12-01T030000Z editing-engine-resize-snapping
+- Resize handles snap to sibling and parent guides. The resize follows the handle's axes,
+  keeps the opposite edge or Alt centre anchored, and respects Shift and the aspect lock.
+  Command or Control bypasses snapping, as does the Canvas setting.
+- The two new gesture tests failed before the change. All 26 focused canvas tests passed,
+  including the rotated-handle and aspect tests. The full gate passed on Rust 1.99.0, and
+  all ten public fixture renders were inspected.
+- In the macOS release app, a rectangle at X 100 snapped to a neighbour at X 340, making
+  its width 240. One Command-Z restored width 180 at the same position. Live guide
+  pixels were not captured during the drag; guide coordinates were checked in tests.
+
+### 2026-12-01T040000Z editing-engine-component-drop
+- Dragging a component from Assets places the instance in the deepest frame under the pointer.
+  The placement uses the frame’s local coordinates. Clicking an asset still places it on the page.
+- The app test reproduced placement on the page before the fix. It now checks the rotated
+  nested parent, the page-space centre, and one-step undo. All seven focused tests and the full
+  Rust 1.99.0 gate passed. All ten public fixture renders were inspected.
+- In the macOS release app, the dropped instance appeared under the rotated nested frame in
+  the canvas accessibility tree. One Command-Z removed the instance. The live check covered
+  a regular frame. Placement in Auto Layout uses the existing layout solver.
+
+### 2026-12-01T034151Z editing-engine-layers-autoscroll
+- Holding a dragged row near either vertical edge scrolls the Layers list. The speed follows
+  the pointer’s distance into the edge zone. Releasing outside the viewport cancels the drop.
+- The Layers gesture test failed before the change and now checks both edges and an unchanged
+  document revision after the outside release. All 12 focused Layers tests and the full gate
+  passed on Rust 1.99.0.
+- In the macOS release app, dragging near the bottom scrolled the 48-row fixture down and
+  dragging near the top returned it to the start. Both releases were outside the list. The
+  accessibility tree kept all rows in their original order and no undo entry appeared.
+
+### 2026-12-01T035212Z editing-engine-layers-open-on-hover
+- Holding a row over the centre of an eligible collapsed container for 500 ms opens it.
+  Leaving the target resets the timer. Opening changes the Layers list and leaves the document
+  and undo history untouched.
+- The expansion assertion failed before the fix. All 13 focused Layers tests and the full
+  Rust 1.99.0 gate passed, including the timer reset and one-step drop undo.
+- In the macOS release app, a drag opened a frame and revealed its child before an outside
+  release canceled the drop without an undo entry. A subsequent drop was undone in one step.
+
+### 2026-12-01T042603Z editing-engine-filtered-layers-drag
+- Dragging works in the filtered Layers list. Targets use the full document hierarchy, so
+  layers omitted by the filter keep their relative order. The filtered list stays flat.
+- The reorder assertion failed before the fix. All 14 focused Layers tests and the full
+  Rust 1.99.0 gate passed, including one-step undo.
+- In the macOS release app, dragging a matching row above the other result reordered both
+  in the full list after clearing the filter. The omitted sibling was preserved, and one
+  Command-Z restored the original order. Native verification covered sibling reorder.
+
+### 2026-12-01T044740Z editing-engine-word-caret
+- Option on Mac and Control on other platforms move the canvas text caret by Unicode word.
+  Shift extends the selection. The editor uses the existing Unicode segmentation library.
+- Native testing exposed an undo crash when restored text put the old caret offset inside a
+  multibyte character. The app now repairs selection offsets after edits and undo or redo.
+- Both regressions failed before their fixes. All 33 focused text tests and the full Rust 1.99.0
+  gate passed. The macOS release app verified Option-Left insertion, Shift-Option-Left word
+  replacement, and undo of both. The Control chord was verified in the app harness.
+
+### 2026-12-01T050600Z editing-engine-double-click-word
+- In text mode, double-click selects the Unicode word under the clicked glyph. The first
+  double-click enters text mode. Selection ends the typing run so replacing the word has
+  its own undo entry.
+- The gesture failed with an empty selection before the fix. A second regression caught
+  the replacement undo rolling back earlier typing. All 35 focused text tests and the full
+  Rust 1.99.0 gate passed. The gesture harness verified selection, replacement and undo.
+- Native pointer automation reached the text caret but did not confirm the second click
+  pair, so live word selection remains unverified.
+
+### 2026-12-01T053644Z editing-engine-text-range-fill
+- The Fill hex field and picker apply a solid fill to the selected characters. The layer
+  fill and unselected characters keep their existing paints. A range with different fill
+  lists displays Mixed with a blank hex field.
+- The baseline changed the base fill and failed the range assertion. The fixed test covers
+  the unchanged base fill, the run override, the Mixed display and one-step undo. All 35
+  text and Design-focused tests and the full Rust 1.99.0 gate passed.
+- In the macOS release app, using the picker coloured only the selected word. One Command-Z
+  restored its original colour. The hex field was verified in the app harness.
+
+### 2026-12-01T055548Z editing-engine-selected-run-typography
+- The Text panel reads run-capable typography from the selected characters. Font family,
+  style, size, line height, letter spacing, decoration and case show Mixed by property when
+  values differ. Alignment, resizing and text content still read from the layer.
+- The baseline showed the layer size instead of the selected run size. All 36 focused tests
+  and the full Rust 1.99.0 gate passed. Invalid or missing run IDs fall back to layer values.
+- In the macOS release app, layer selection showed Regular and 28. The styled word showed
+  Bold, size 40 and line height 50. Selecting both words showed Mixed for all three fields.
+
+### 2026-12-01T061724Z editing-engine-instance-text
+- Canvas typing inside an instance writes a character override on its nested path. The main
+  component and sibling instances keep their text. A typing run shares one undo entry.
+- Resolved text paths regenerate carets after stored glyphs become stale. Undo clamps the
+  range to the restored text. Shift-Enter still navigates to the parent inside an instance.
+- The baseline ignored typing. All 54 focused tests and the full Rust 1.99.0 gate passed.
+  Tests exercised a saved and reopened override, sibling and component isolation, and undo.
+- In the macOS release app, editing the first instance updated only its text. One Command-Z
+  restored it. This slice implements character overrides. Range styling stays on plain layers.
+
+### 2026-12-01T090510Z editing-engine-option-split-segment
+- In vector edit mode, Option-click splits the nearest segment within the handle hit distance.
+  Double-click still enters edit mode or drills into the current selection. The split keeps the
+  straight or cubic path, appends the point and second half, and preserves fill-loop traversal.
+- The Option-click regression failed with the handler removed. Seven vector gesture tests,
+  eleven engine and renderer tests, and the full Rust 1.99.0 gate passed. The tests check one
+  undo, both fill-loop directions and sampled cubic geometry. All ten fixture renders were inspected.
+- The macOS release app reached vector edit mode. The native input service stopped before
+  the insertion could be verified. The gesture and undo are covered by the app harness.
+
+### 2026-12-01T101009Z editing-engine-option-bend-vertex
+- In vector edit mode, Option-drag at a straight vertex pulls out handles and leaves the
+  vertex anchored. A simple interior point gets opposite handles, an endpoint gets one,
+  and a branched junction is left unchanged. Each drag is one undo step.
+- The baseline moved the point and failed the anchor assertion. All eleven focused vector
+  tests and the full Rust 1.99.0 gate passed. All ten fixture renders were inspected.
+- In the macOS release app, Option-drag curved the edges around the anchored tip. One
+  Command-Z restored the straight edges. Endpoint and junction cases were checked in tests.
+
+### 2026-12-01T140200Z editing-engine-pen-curve-bounds
+- New Pen paths fit the actual curve extrema. Rebasing the network keeps the vertices in
+  the same page positions. Creating and styling the path is one atomic undo entry.
+- The old code missed the curve origin and could leave an empty layer after a rejected path.
+  Both cases failed before the fix. The closed-curve regression now checks the calculated
+  cubic minimum. All 13 focused vector tests and the full Rust 1.99.0 gate passed.
+- All ten public fixture renders were inspected. In the macOS release app, a new open path's
+  box reached the curve between the endpoints. One Command-Z removed the entire path.
+
+### 2026-12-01T141952Z editing-engine-drag-prototype-connection
+- A selected layer has a canvas connection handle. Dragging previews the connection and
+  dropping on an eligible frame appends On Click → Navigate in one undo step. Invalid targets
+  leave the document and selection unchanged. Unreadable actions keep the handle hidden.
+- The baseline drag created no reaction. All 21 focused prototype and canvas tests and the
+  full Rust 1.99.0 gate passed.
+- In the macOS release app, dragging from the source to the destination produced a visible
+  connection and the expected panel settings. One Command-Z removed it. The native check
+  covered editing the connection.
+
+### 2026-12-01T143536Z editing-engine-prototype-easing
+- Animated interactions offer Default, Linear, Ease in, Ease out and Ease in and out.
+  Changing the choice preserves the other reaction settings and is one undo step.
+- The missing chooser failed the baseline test; all ten focused prototype tests and the
+  full Rust 1.99.0 gate passed. The test checks saving, reopening and undo.
+- In the macOS release app, Ease in and out appeared after selection, and one Command-Z
+  restored Default. The preview's playback of easing was not verified.
+
+### 2026-12-02T000339Z editing-engine-prototype-overlay-settings
+- A destination frame's Prototype section exposes overlay placement and outside-click
+  dismissal. Each control updates only its field and takes one undo step. The shared
+  `set_overlay_settings` operation preserves existing coordinates and incoming reactions.
+- The overlay position control was missing on the baseline. Four engine and eleven
+  prototype UI tests passed, covering invalid edits, coordinate preservation, save/reopen
+  and undo. The full Rust 1.99.0 gate passed.
+- In the macOS release app, the overlay destination showed Top left with dismissal checked.
+  One Command-Z cleared the checkbox and a second restored Center. Manual coordinate editing
+  and overlay playback were outside this check.
+
+### 2026-12-02T024619Z editing-engine-layer-variable-binding
+- The Design panel binds compatible number, boolean, or text variables to supported fields on
+  a single selected layer. It uses the cached Assets catalog and shows the collection with
+  each variable name. Unbinding keeps the resolved value.
+- The opacity picker was missing on the baseline. All six focused component tests passed,
+  including save/reopen and separate undo steps for binding and unbinding.
+- In the macOS release app, binding opacity changed 100% to 40%, unbinding kept 40%, and two
+  Command-Z presses restored the binding and then the original 100%. The full Rust 1.99.0
+  gate passed after rebuilding the missing build artifacts.
+
+### 2026-12-02T043338Z editing-engine-variable-mode-aliases
+- Each variable mode in Assets can point to a compatible variable from a local collection.
+  Choosing Use literal value stores the value resolved in that mode and keeps the other modes intact.
+- The baseline lacked the alias chooser. All seven focused component tests passed. The pointer
+  test opened the picker in a widened sidebar, saved and reopened the alias, rejected a circular
+  reference, converted the alias to a literal, and undid the conversion.
+- The full Rust 1.99.0 gate passed. In the macOS release app, Light displayed the alias,
+  converting it produced the resolved value while Dark stayed unchanged, and one Command-Z
+  restored the alias. Save/reopen was covered by the focused test.
+
+### 2026-12-02T062600Z editing-engine-create-styles
+- Assets offers Fill, Text, Effect and Grid style creation for one selected layer when it
+  has the relevant properties. Styles use the layer name and kind; creation is one undo step.
+- The fill control was absent on the baseline. Eight focused component tests and the full
+  Rust 1.99.0 gate passed. The regression checks the copied paints, save/reopen and undo.
+- In the macOS release app, creating a fill style added it to Assets and one Command-Z removed
+  it. Text, effect and grid creation were not separately checked in the native app.
+
+### 2026-12-02T064224Z editing-engine-style-previews
+- Assets shows stored text font and size, the first effect and radius, or grid pattern and
+  size/count below each style; additional entries are counted. Apply controls remain available.
+- The text preview was missing on the baseline. All nine focused component tests and the
+  full Rust 1.99.0 gate passed. The test covers text, blur and square-grid summaries.
+- The macOS release app displayed all three summaries in the Assets list. The preview describes
+  stored settings; it does not render a sample of the actual font, effect or grid.
+
+### 2026-12-02T071705Z editing-engine-figma-and-ime-verification
+- Generated an edited copy of a public fixture with the fig decoder/writer at `b71cd67`.
+  It contains a new text layer, a layout grid, and local text, effect and grid styles.
+  Verified the file hash and a byte-identical figstudio CLI reopen and resave. Figma Desktop
+  displayed its import location picker, but Select stayed disabled with Drafts focused. The
+  same step blocked an unedited public fixture. Import and reopening in Figma remain unverified.
+- With the Japanese input source active in the macOS release app, automated keys produced
+  Latin text in the canvas editor. The Design panel text field showed Japanese composition
+  and accepted the converted text with the same input source. No canvas candidate window was
+  observed. The test run restored the original keyboard input source.
+- All eight focused text-editing tests passed. The harness checks that the caret is inside
+  the canvas, preedit leaves the document and undo history intact, and the Japanese commit
+  inserts the converted text in one undo step. The Rust 1.99.0 gate passed in slices: lint,
+  accessibility and release; workspace, GPU and MCP tests; then npm, browser-font and wasm.
+  A first npm run timed out in launcher signal tests; all 12 npm tests passed on rerun.
+
+### 2026-12-08T023622Z editing-engine-figma-import-session-id
+- Figma Desktop imports a `.fig` dropped onto its Drafts page; the Select-location route
+  stays disabled for both edited and unedited files, so use drag and drop. An unedited public
+  fixture and a resave with no edits imported.
+- A bisect of eight single-edit variants of a public fixture found the cause. Property edits
+  (rename, layout grid) imported. Every variant that creates a node or style (rectangle, text
+  layer, effect, text and grid styles) was refused with "Server temporarily unavailable".
+  New nodes got session 3,000,000,000, above `i32::MAX`. With the base at 1,000,000 all eight
+  imported; with the fix at 2,000,000,000 all eight imported again.
+- Fix: `EDIT_SESSION_BASE` is now 2,000,000,000. Test
+  `created_node_ids_use_a_session_figma_accepts` failed at 3,000,000,000 and passes now.
+  Gotcha added to `docs/IMPLEMENTATION.md`.
+- Import was checked only for the import step (the file was accepted and listed in Drafts).
+  Not opened in the Figma editor, so the rendered result of the new layers and styles in
+  Figma is unchecked. Explicit client-supplied ids above `i32::MAX` are still not rejected.
+
+### 2026-12-08T032243Z editing-engine-figma-rendered-output
+- Built one edited copy of a public fixture through `EditOp`s: a new page with a frame, a
+  rounded rectangle, an ellipse with an inside stroke, a star, an Inter text layer and a
+  20 px layout grid, plus local paint, effect, text and grid styles; the ellipse fill and the
+  rectangle effect are bound to the paint and effect styles. figstudio-cli rendered it, then
+  Figma Desktop imported it by drag and drop and opened it in the editor.
+- Figma matched the figstudio render: positions, sizes, corner radius, colours, the stroke,
+  the drop shadow, the star, the text and the layer order. Figma listed all four styles and
+  showed the ellipse fill and rectangle effect as bound to them. The frame kept its Grid 20px
+  layout guide; it draws when Figma's own layout-guide toggle is on (that toggle was off and
+  was restored after the check). Page 1 was unchanged.
+- Defect found: a page made by `CreatePage` had no background fields, so Figma showed an
+  empty page colour and a transparent canvas. `CreatePage` now writes Figma's new-page
+  background (`backgroundColor` #F5F5F5, `backgroundOpacity` 1, `backgroundEnabled`).
+  With the colour alone Figma still showed a transparent canvas; with all three it showed
+  F5F5F5 at 100% like its own pages. Test `created_page_has_figma_default_background` fails
+  at the previous head and with the colour alone, and passes now.
+- Not checked in Figma: the text style's line height beyond the "32/120" summary, vectors,
+  booleans, components and instances, prototype links, and variables. Figma's import route
+  was drag and drop only.
+
+### 2026-12-08T043000Z editing-engine-figma-features-check
+- Built a second edited copy of a public fixture through `EditOp`s and compared figstudio's
+  render with Figma Desktop after a drag-and-drop import: a union and a subtract boolean, a
+  star converted to a vector with a moved vertex, three text layers (default, 48 px and 200%
+  line height), a component with two instances (one text override), a colour and a number
+  variable in Light/Dark modes with a frame set to each mode, a click-to-navigate link
+  (dissolve, ease out, 0.4 s) and an overlay link (bottom right, close-on-outside off,
+  ease in and out, 0.3 s).
+- Matched in Figma: both booleans, the vector, the line heights (Figma shows 48 and a 96 px
+  box for two lines), the component, both instances and the override, the variables and their
+  values, the Light/Dark mode badges on the frames, the navigate and overlay interactions with
+  their transition, easing, duration and overlay settings.
+- Defect found: a paint bound to a colour variable kept its old stored colour, so Figma drew
+  black swatches while figstudio drew the variable's colour. Binding, a variable value edit
+  and a mode change now write the resolved colour into the paint (its alpha stays in the
+  paint opacity). Test `colour_bound_paints_store_the_resolved_colour_for_figma` fails at the
+  previous head and passes now. After the fix Figma showed the Light and Dark colours.
+- Figma shows "Old state management in use" with an Update button on both interactions. Pressing
+  Update was not tried; whether the stored reactions need extra fields is open.
+- Not checked in Figma: boolean intersect and exclude, flatten, outline stroke, component
+  properties and variants, swap and detach, string and boolean variables, aliases between
+  variables, playing the prototype, and overlay behaviour at run time.
+
+### 2026-12-08T051859Z editing-engine-transition-playback
+- Preview played every link as an instant cut and ignored the stored duration and easing.
+  `Link` now carries `duration` (whole milliseconds; 0.3 s when none is stored) and
+  `easing`. `Player` starts a `Transition` when a played link changes the screen and is not
+  `INSTANT_TRANSITION`; `Player::transition(now)` reports the eased progress and
+  `Transition::placement()` gives both screens' offsets and alpha for dissolve, move/slide
+  in, push and move/slide out. Ease in, ease out, ease in and out, linear and the back curves
+  use the same control points as the motion export.
+- Preview draws it: the entering screen is moved or faded through its frame's final place
+  (`DrawLayer` shift and clip, painter opacity), and the old screen is painted from the tiles
+  it left in the cache, so no screen re-renders.
+- Shortcuts, all noted in code: smart animate, magic move and scroll animate play as a
+  cross-fade (their layers are not matched); a slide moves like a move (the old screen stays);
+  spring presets and custom curves play as ease out. Overlay links are still not played, and
+  `SetOverlaySettings` only stores placement.
+- Native check (macOS release app, synthetic file made from a public fixture, a 12 s linear
+  push-from-right link): mid-transition the new screen was about 29% in from the right edge
+  and the old screen was pushed left by the same amount, both cut at the frame; the finished
+  state matched the instant result. Two defects found and fixed in this check: the old screen
+  was looked up under the canvas page instead of its frame, and the entering screen's tiles
+  carry the preview background, so they covered the old screen until cut to the moved frame.
+  Only push-from-right was looked at natively; dissolve, move, slide and move-out are covered
+  by tests alone.
+- Tests: the render `prototype` suite (curves, placement, a click through the pointer path,
+  instant and zero-duration links, the 300 ms default, restart) and
+  `a_link_with_a_push_transition_slides_the_new_screen_in_and_then_settles`, which fails when
+  the player stops starting transitions.
+
+### 2026-12-08T060836Z editing-engine-overlay-playback
+- Preview listed overlay links but never played them. `Step::Overlay` and `Step::Close` are
+  now played for every trigger except hover (a hover overlay lasts only while the pointer is
+  over the layer; it stays listed and counted). `Player` keeps a stack of open overlays: Back
+  and Close pop the newest, opening one already open does nothing, a new screen closes them
+  all, and a click outside the newest overlay closes it when its frame stores
+  `CLOSE_ON_CLICK_OUTSIDE`; the click never reaches the screen below.
+- `overlay_offset` places the frame over its screen from `overlayPositionType` (centre by
+  default, the corners and edge centres, or manual from the frame's `overlayRelativePosition`).
+  `Screen::moved` carries its links to where it is placed, and Preview reads those as the
+  screen that takes the pointer while an overlay is open.
+- Preview draws an overlay as one more `DrawLayer` with its own tile document number and root
+  frame (`DrawLayer::root`). The worker now renders the frame its tile key names, so
+  `RenderJob::root` is gone.
+- Shortcuts, noted in code: manual placement is taken from the screen's top left (Figma may
+  anchor it to the trigger layer, unchecked); the overlay's background dim is not drawn;
+  overlays do not animate in or out.
+- Native check (macOS release app, synthetic file from a public fixture: a click opens a
+  200 by 150 frame as a bottom-right overlay that closes on an outside click): the overlay
+  drew at the screen's bottom right corner, clipped to its frame, with the screen still the
+  current one; a click outside closed it. Not looked at natively: the other positions, manual
+  placement, a close link inside the overlay, stacked overlays and Back.
+- Tests: render `prototype` suite (open, placement, close link, click outside with and
+  without the setting, Back and Close, new screen, centred default) and
+  `an_overlay_link_draws_the_frame_over_the_screen_takes_the_pointer_and_closes`, which fails
+  when the overlay layers are dropped.
+
+### 2026-12-08T070028Z editing-engine-figma-state-and-overlay-details
+- "Old state management in use": pressed Update on both interactions of a file figstudio
+  wrote, saved a local copy from Figma, and read it back. Update adds
+  `stateManagementVersion: 1` to the interaction and `transitionResetScrollPosition: true` to
+  navigate and overlay actions. `set_reactions` now writes both, so Figma shows no Update
+  notice for a new interaction (checked in Figma: Manual, close on outside and the other
+  settings read back as set). Test `written_reactions_use_figmas_new_state_management` fails
+  at the previous head. Interactions written before this change still show the notice.
+- Manual overlay position: played a file in Figma with a trigger at (200, 150) and a stored
+  offset of (10, 10). The overlay's top left landed at the trigger's top left plus the offset,
+  not at the screen's. The offset lives on the link's action (`overlayRelativePosition`),
+  not on the frame, which is where Preview had read it. `Step::Overlay` now carries it and
+  `overlay_offset` places the frame there; a manual overlay with no stored offset centres.
+- The overlay's background: Figma stores it on the overlay frame as
+  `overlayBackgroundAppearance { backgroundType: SOLID_COLOR, backgroundColor }` (its default
+  is black at 25%). Preview now dims the screen under the overlay with it.
+- Navigation type `SWAP` (swap overlay) and `SWAP_STATE` (change to) are separate values in
+  the schema; `set_reactions` writes `SWAP` for its swap action while Preview plays
+  `SWAP_STATE`. Not changed here.
+- Native checks (macOS release app, synthetic files from a public fixture, one file with a
+  screen of eight overlay buttons): all six fixed positions (top left, top centre, top right,
+  bottom left, bottom centre, centre) opened where they should and closed on an outside
+  click; a manual overlay opened at its trigger plus (15, 40) with the screen dimmed to 60%
+  brightness (40% black) and the overlay itself undimmed; a stacked pair behaved as set:
+  the outside click left the unclosable overlay open, its Next button opened the second one
+  over it, Backspace closed only the newest and then the first, and its red Close button
+  closed it. Option-click on a vector segment added a vertex on the edge without moving it
+  (the layer's box then refit to the shape's true bounds); selecting a flat and a 30-degree
+  rotated rectangle with Command-A and dragging the right-middle handle left resized the
+  flat one and skewed the rotated one inside the new box, and one Undo restored both
+  ("Undid: Resize layers"); in text edit mode, a selected word took a colour from the fill
+  picker popup while the other words kept theirs.
+- Not seen natively: the other prototype transitions (only push), overlays opened by
+  triggers other than a click, a close link inside a manual or stacked overlay beyond the one
+  tried, and the picker's other popups (gradient, image, variable).
+
+### 2026-12-08T075136Z editing-engine-swap-overlay-and-change-to
+- Looked again at what was called a `SWAP` / `SWAP_STATE` mismatch: they are two different
+  Figma actions. Figma's Action menu lists "Swap overlay" and "Change to" (greyed out for a
+  layer outside a component set); a file saved after choosing "Swap overlay" stored
+  `navigationType: SWAP`. `SWAP_STATE` is "Change to" (variants).
+- Gaps found: the spec could write `SWAP` but not `SWAP_STATE`, so `reactions_of` treated a
+  Figma "Change to" interaction as unknown and the panel could not edit it; Preview played
+  `SWAP_STATE` but not `SWAP`; the panel called swap overlay "Swap with".
+- `set_reactions` has a new `change_to` action (`SWAP_STATE`); `swap` stays as swap overlay.
+  The panel labels it "Swap overlay", shows and keeps an existing "Change to" (its destination
+  list is the variants beside the current one; a new one is not offered, as in Figma outside a
+  component set). Preview plays Swap overlay: it replaces the newest overlay, or goes to the
+  frame as a screen when none is open (played in Figma: with no overlay open it showed the
+  destination frame alone). Swapping with an overlay open was not played in Figma; replacing
+  it follows from the action's name.
+- Native check (macOS release app, synthetic file from a public fixture): a button opened a
+  centred overlay; its inner "swap" button replaced it with a second overlay at the top left
+  (the first gone); Backspace closed that one; with no overlay open, a "swap" button on the
+  screen showed the destination frame as the screen and Backspace returned. Gate passed.
+
+### 2026-12-08T084431Z editing-engine-overlay-animation
+- Overlays opened and closed instantly whatever transition their link stored. Played two
+  files in Figma with 10 s linear transitions and captured frames: an overlay with
+  `MOVE_FROM_BOTTOM` came in from just below the screen's bottom edge (cut at the screen)
+  while the 50% black background faded in; closing played the same motion backwards and the
+  background faded out. A `DISSOLVE` overlay faded in place and faded out when closed. Closing
+  used the opening link's transition (the outside click carries none).
+- `Player` now keeps each open overlay's transition (`Motion`: kind, easing, duration) from
+  its opening link; closing (Close, Back, outside click) moves it to a closing list that plays
+  it with time reversed, and `overlay_views(now)` lists open and closing overlays with their
+  eased progress. `motion_end` tells the app when to stop repainting. `overlay_pose` gives
+  the pose: dissolve is an alpha; `MOVE_FROM_x` and `SLIDE_FROM_x` shift the frame from the
+  screen's edge `x` (the overlay is cut at the screen).
+- The app draws each as an overlay layer with its shift, a clip (the moved frame inside the
+  screen), an opacity (`DrawLayer::alpha`) and its dim scaled by the progress.
+- Shortcuts, noted in code: a slide moves like a move; smart animate and the other kinds play
+  as a dissolve; an overlay replaced by Swap overlay goes at once; closing plays the same
+  curve with time reversed (Figma's choice for an eased curve was not checked, as the files
+  were linear).
+- Tests: render `prototype` suite (lifecycle through the pointer path: opening progress,
+  closing progress, gone at the end, instant and dissolve cases, a new screen ends them; the
+  poses) and two app tests; the closing test fails when closing overlays are not drawn.
+- Native check (macOS release app, the 10 s fixture): the move overlay rose from just below the
+  screen's bottom edge, cut at the screen, while the 50% dim faded in; closing sank it back and
+  the dim faded out, and it was gone at the end. The dissolve overlay faded in place and out on
+  close. Both matched the Figma frames captured earlier. Not looked at natively: eased curves
+  (the fixture is linear), smart animate and other kinds, swap overlay while another overlay is
+  open, and the closing motion for a manual or stacked overlay.
+
+### 2026-12-09T041629Z editing-engine-paste-any-clipboard
+- ⌘V did nothing when the clipboard held only HTML (what Figma's Copy writes): egui-winit
+  turns ⌘V into `Event::Paste` only when the clipboard has text, and sends no key event, so
+  the app never saw it. The menu item worked because it reads the system clipboard itself.
+- Added the binding "Paste layer from Figma (any clipboard)", default ⌥⇧P, with its own
+  `Action::PasteAnyClipboard` running the same paste (system HTML clipboard first). It is off
+  in text fields, modals and Preview, like ⌘V. ⌥⇧V was taken (⌥V aligns vertical centres and
+  shortcuts match logically); ⌃⇧V would be paste on Windows and Linux.
+- Test `alt_shift_p_runs_paste_from_figma_when_the_clipboard_has_no_text` failed before the
+  binding existed. Native check (macOS release app, a public fixture, a clipboard holding only
+  `public.html` from `figstudio-cli clip`): ⌘V did nothing, ⌥⇧P pasted the layer. ⌘V itself
+  still cannot paste an HTML-only clipboard; that needs a change in egui-winit.
+
+### 2026-12-09T041653Z editing-engine-eased-close-and-swap-placement
+- Eased overlays in Figma: played a file with two 6 s move-from-bottom overlays (ease out,
+  ease in), captured timestamped frames and fitted the overlay's top edge. Opening matched
+  OUT_CUBIC and IN_CUBIC (rms 0.004 each). Closing matched `1 - ease(t)` (rms 0.005), not the
+  curve reversed in time `ease(1 - t)` (rms 0.26), which Preview played. Preview now closes
+  with `1 - ease(t)`. Test `a_closing_overlay_mirrors_its_opening_curve_as_figma_plays_it`
+  fails on the old code. Native check (macOS release app, same file, window kept frontmost):
+  opening fitted OUT_CUBIC (rms 0.005), closing fitted `1 - OUT(t)` (rms 0.0045; the old
+  reversed curve 0.16).
+- Swap overlay with an overlay open, played in Figma: the new overlay opened where the
+  replaced one stood (a centred overlay swapped to a centred one; a bottom-right one to a
+  bottom-right one), ignoring its own top-left setting. Open overlays now keep the placement
+  of the overlay they replaced (`style`), and `overlay_offset` takes it. Test
+  `a_swapped_in_overlay_is_placed_as_the_overlay_it_replaces` fails when the swap keeps its
+  own placement. Native check: a bottom-right overlay swapped to a bottom-right one.
+- Picker popups: the fill picker has no gradient or image popup (those rows are labels). The
+  colour picker was seen natively earlier; the variable-binding popup lists only the
+  variables that fit the field (a number variable for Opacity, not the colour one).
+- QA note: frames frozen mid-animation in earlier captures were the harness, not the app: macOS
+  stops redrawing the window while another app is in front. With figstudio frontmost the
+  animations ran to the end. Once, a selected frame was deleted between selecting it and
+  pressing Shift+Space ("Delete layer" in the undo toast); it did not happen again in the
+  same steps and its cause is unknown.
+- Not checked: a swap whose replaced overlay had a manual position, the replaced overlay's
+  own exit animation (it goes at once), eased curves other than ease in and ease out.
+
+### 2026-12-09T045712Z editing-engine-menu-bar-paste
+- ⌘V did nothing when the clipboard held only HTML (what Figma's Copy writes). egui-winit turns ⌘V into `Event::Paste` only for a clipboard with text and sends no key event, so the app never saw it. The Paste from Figma menu item worked because it reads the system clipboard.
+- On attached macOS the Edit menu now owns ⌘V (`Action::PasteFromFigma` is native-owned). `menu_paste_reaches_canvas` routes it: with an egui field focused, or a text layer being edited on the canvas, the clipboard text goes to that field (as an `Event::Paste` this frame); otherwise it pastes layers, except in Preview or with a panel open. The menu item stays enabled with no file open so ⌘V reaches fields then.
+- Alt+Shift+P (added earlier) is removed; ⌥⇧V was taken and ⌃⇧V would collide on Windows and Linux.
+- Tests that failed first: `menu_bar_paste_pastes_layers_but_leaves_a_focused_field_and_preview_alone` and `menu_bar_paste_while_editing_text_goes_to_the_text_not_the_layers`, plus the native-owned list in `only_command_actions_are_native_owned_on_attached_macos`.
+- Gate: `FIGSTUDIO_TOOLCHAIN=1.99.0 scripts/check.sh` ended `== all checks passed`, exit 0.
+- Native check (macOS release app, public fixture, clipboard restored afterwards): (1) an HTML-only clipboard and ⌘V on an empty canvas pasted "Group 2"; (2) plain text and ⌘V in the Layers filter field left the text once in the field and pasted no layer; (3) plain text and ⌘V on the canvas created a text layer.
+- Not covered: Windows and Linux still miss ⌘V with an HTML-only clipboard and use the menu item only; the canvas-text case was covered by a test, not natively.
+
+### 2026-12-09T050748Z editing-engine-ime-candidate-window
+- The canvas text editor reported the whole canvas as the IME input area. egui-winit passes only that rectangle to macOS, which places the candidate window beside it, so with a Japanese input method the candidate list was off-screen.
+- Fix: the input area is the caret rectangle (`canvas_text.rs`). Test `canvas_ime_candidate_area_is_the_caret_not_the_whole_canvas` failed with the whole-canvas rect and passes now.
+- Gate: `FIGSTUDIO_TOOLCHAIN=1.99.0 scripts/check.sh` ended `== all checks passed`, exit 0.
+- Native check (macOS release app, a synthetic text layer, Japanese Romaji input selected via the input-source API): typing the romaji for a Japanese word in text edit mode opened the candidate list directly under the caret, with the expected entries. The older binary, built before the fix, showed no candidate list in the same steps. In that run no composition text appeared either, so the comparison is not fully controlled.
+- Not checked: the composition text itself on the canvas, the candidate window when the layer is inside an instance, and other input methods (Chinese, Korean).
+
+### 2026-12-09T063627Z editing-engine-ime-composition
+- While a Japanese input method composed text on a canvas text layer, macOS showed the candidate list at the caret but the composition itself was not drawn; it appeared only after a candidate was committed.
+- Fix: `text_edit::preedit` tracks the input method's uncommitted text from the frame's IME events; `canvas_text::overlay` paints it at the caret with an underline and moves the candidate area after it.
+- Tests: `canvas_composition_is_tracked_while_typing_and_cleared_on_commit_and_escape` (fails with the tracking call disabled, passes with it), plus the caret-area test from the previous commit.
+- Gate: `FIGSTUDIO_TOOLCHAIN=1.99.0 scripts/check.sh` ended `== all checks passed`, exit 0.
+- Native check (macOS release app, synthetic text layer, Japanese Romaji input): typing n i h o n in text edit mode drew \"にほん\" at the caret with the candidate list under it.
+- Limits: the composition is painted over the text that follows the caret rather than pushing it aside. Not checked: layers inside instances, other input methods.
+
+### 2026-12-09T072830Z editing-engine-preview-first-frame
+- A link that starts a screen transition drew one black frame in Preview. The click's frame started the transition with the view still on the old screen (the fit to the new screen ran at the top of `preview::show` before the pointer was handled), so the leaving screen was drawn at its new place, off the canvas, and the entering screen had no tiles yet.
+- Fix: the fit runs after the pointer handling, so the link's new screen is fitted on the frame that fires it (`preview.rs`).
+- Test: `a_link_fits_the_new_screen_in_the_frame_that_takes_it` steps the press and release one frame at a time and checks the view on the frame that starts the transition. It failed before the fix (view pan 88, settled −466) and passes now.
+- Gate: `FIGSTUDIO_TOOLCHAIN=1.99.0 scripts/check.sh` ended `== all checks passed`, exit 0.
+- Native check (macOS release app, public fixture, dissolve link, 10 s linear): the press on the link shows no black frame in a 4 s screen recording (lowest brightness of the preview area 0.88, against 0.93 before the press; no frame-to-frame drop over 0.1). The Groups screen stays visible while the Symbols screen fades in.
+- Not checked: other transition types natively, and a link fired from a scrolled or overlaid screen.
+
+### 2026-12-09T083255Z editing-engine-move-out-direction
+- Preview moved the leaving screen of a Move out link toward the named side (`MOVE_OUT_TO_LEFT` moved it left). Figma does the opposite.
+- Evidence from Figma: a link set to Move out with the direction ← was saved by Figma as `MOVE_OUT_TO_RIGHT`. The imported `MOVE_OUT_TO_LEFT` link played in Figma's presentation with the old screen moving right at 100 px/s over a 1000 px frame (a 10 s linear move). The suffix names the side the new screen comes from.
+- Fix: `Transition::placement` moves the old screen toward the side opposite the named one, for `MOVE_OUT_TO_x` and `SLIDE_OUT_TO_x` (`prototype.rs`).
+- Test: `transitions_place_both_screens_as_figma_names_them` now expects the old screen to move right for `MOVE_OUT_TO_LEFT`. It failed before the fix (left (-0.5, 0.0, true), right (0.5, 0.0, true)) and passes now.
+- Gate: `FIGSTUDIO_TOOLCHAIN=1.99.0 scripts/check.sh` ended `== all checks passed`, exit 0.
+- Not checked: `SLIDE_OUT_TO_x` in Figma (the same rule is applied without a Figma recording); the Figma move-out playback after the fix.
+
+### 2026-12-10T024945Z editing-engine-slide-under
+- Checked against Figma's presentation (timed window stills of a 10 s linear link, decoded from local copies Figma saved): "Slide in" with the direction left is stored as `SLIDE_FROM_RIGHT` and brings the new screen in from the right; "Slide out" with the direction left is stored as `SLIDE_OUT_TO_RIGHT` and moves the old screen off to the left (the rule of the move-out fix). The fixed build plays `MOVE_OUT_TO_LEFT` with the old screen leaving to the right, as Figma does.
+- Found: a Figma slide also moves the screen underneath a quarter of the frame, the same way (slide in: the old screen to -0.25 p; slide out: the new screen in from +0.25 (1 - p)), and darkens it with black up to half (0.5 p over the old screen, 0.5 (1 - p) over the new one). Preview drew that screen still and undarkened.
+- Fix: `Pose` gains `dim`; `Transition::placement` moves and darkens the screen under `SLIDE_FROM_x` and `SLIDE_OUT_TO_x` (moves are unchanged); Preview lays black at that opacity over each screen it draws (`preview.rs`, `darken`).
+- Tests: `transitions_place_both_screens_as_figma_names_them` checks both slides and that a move darkens nothing; it failed with the travel and dim set to 0. `a_slide_darkens_the_screen_it_passes_over_and_a_move_does_not` (app) checks the painted dim; it failed with `darken` disabled.
+- Native check (release build, same stills method): slide in measured old dx -0.036/-0.120/-0.234 and dim 0.078/0.243/0.475 at p 0.15/0.49/0.95 (expected -0.038/-0.122/-0.236 and 0.077/0.244/0.473); slide out measured dim 0.424/0.294/0.141/0.027 and new dx 0.028/0.014 where the expected values are 0.423/0.296/0.142/0.027 and 0.028/0.013. No black or missing frame in the stills.
+- Gate: `FIGSTUDIO_TOOLCHAIN=1.99.0 scripts/check.sh` ended `== all checks passed`, exit 0.
+- Not checked: up and down slides in Figma; eased (non-linear) slides, where the dim is assumed to follow the same eased progress; overlays opened with a slide, which keep their own motion and do not darken.
+
+### 2026-12-10T040045Z editing-engine-slide-checks
+- Follow-up checks of the slide change, against Figma's presentation (timed window stills, 10 s links) and the release build.
+- Up and down: Figma saved "Slide in" with the direction up as `SLIDE_FROM_BOTTOM`. Slide in up and down moved the new screen as named, moved the old one a quarter of the frame the other way (measured -0.142 at 0.55 progress against -0.1375) and darkened it by half the progress (0.275 at 0.55). Slide in down saw the old screen only at the start (+0.013 at 0.054 progress, expected +0.0135), as the new screen covers it. The build matched on both: dim within 0.002 of half the progress and the old screen within 0.006 of a quarter of it, with the progress taken from the new screen's offset. The down name was not read back from a saved file (mirror of up).
+- Eased: with "Ease in and out" (saved as `INOUT_CUBIC`) the old screen's shift and the dim follow the eased progress (progress 0.570: old -0.141, dim 0.286; progress 0.928: old -0.230, dim 0.463), so the existing code, which places both screens from the eased progress, is right. The build matched at four progress values (within 0.003 on the dim). Back easings, whose progress passes outside 0 to 1, were not played in Figma.
+- Overlays: Figma offers only Instant, Dissolve and Move in for an overlay (Slide in, Move out, Push and Slide out are greyed out), so a slide on an overlay cannot be made in Figma. With a Move in overlay the screen underneath neither moves nor darkens, as Preview draws it. A stored `SLIDE_FROM_x` on an overlay (from another tool) keeps playing as a move.
+- Static render: all ten fixtures render byte for byte the same with the CLI built before and after the slide change (scale 0.25), and the `scripts/thumb-sheet.py` sheet shows no difference. The default scale 1 fails in Pillow on the largest fixture (decompression-bomb limit), so the sheet was made at scale 0.25.
+- Not checked: back easings, slide out up and down, `SLIDE_OUT_TO` on a non-linear curve in Figma, and the stored name of slide in down.
+
+### 2026-12-10T043352Z editing-engine-linux-ci
+- CI had failed on every run of this branch. Two causes, both fixed here.
+- `fmt + clippy` (Linux): `clipboard_text` was re-exported from `editor/mod.rs` on every platform but only used on macOS and Windows, so clippy with `-D warnings` rejected the unused import. The re-export is now gated like its definition.
+- `build + test` (Linux): `overridden_text_with_stale_glyphs_uses_fallback_carets` and `missing_glyphs_are_laid_out_again_and_non_text_never_fits` double-clicked the node centre. Whether that lands inside the text depends on the platform's fallback font width. Both now aim at the middle of a laid-out character, from `Renderer::text_glyphs` (the layout the app uses when stored glyphs are missing). They still check the same things.
+- Proof, in an Ubuntu 24.04 container with clippy and the two tests: the new tests pass with the full font set (295 faces) and with DejaVu only (27 faces). The old `missing_glyphs` test fails with both (selection head 3, the CI failure). The old `overridden_text` test passes with the full set and fails with DejaVu only.
+- Gate on macOS: `FIGSTUDIO_TOOLCHAIN=1.99.0 scripts/check.sh` ended `== all checks passed`, exit 0.
+- Not checked: the GitHub run for this commit at the time of writing.

@@ -469,3 +469,333 @@ fn scrolling_moves_the_frames_layer_and_re_renders_nothing() {
         "the rest of the screen stays"
     );
 }
+
+#[test]
+fn a_link_with_a_push_transition_slides_the_new_screen_in_and_then_settles() {
+    use figstudio_fig::Val;
+    let mut doc = proto::prototype_doc();
+    let mut nodes = doc.nodes.clone();
+    for node in &mut nodes {
+        if node.id == LINK {
+            node.data.set(
+                "prototypeInteractions",
+                proto::interaction(
+                    "ON_CLICK",
+                    &[
+                        ("transitionNodeID", SECOND.to_val()),
+                        ("connectionType", proto::name("INTERNAL_NODE")),
+                        ("navigationType", proto::name("NAVIGATE")),
+                        ("transitionType", proto::name("PUSH_FROM_RIGHT")),
+                        ("transitionDuration", Val::Float(1.0)),
+                        ("easingType", proto::name("LINEAR")),
+                    ],
+                ),
+            );
+        }
+    }
+    doc.set_nodes(nodes).unwrap();
+    let mut h = harness();
+    h.state_mut().tabs[0].doc = Arc::new(doc);
+    h.run_steps(4);
+    h.key_press_modifiers(Modifiers::SHIFT, Key::Space);
+    h.run_steps(4);
+    let link = super::centre_of(&h, LINK);
+    click(&mut h, link, Modifiers::NONE);
+    h.run_steps(2);
+    assert_eq!(screen(&h), Some(SECOND));
+    let tab = &h.state().tabs[0];
+    let frame = figstudio_render::node_bounds(&tab.doc, SECOND).unwrap();
+    let slide = tab
+        .preview
+        .as_ref()
+        .and_then(|p| p.slide)
+        .expect("a push is animated");
+    assert!(
+        slide.shift.x > 0.0 && f64::from(slide.shift.x) < frame.width(),
+        "the new screen is on its way in from the right: {:?}",
+        slide.shift
+    );
+    assert_eq!(slide.shift.y, 0.0);
+    let layers = tab.draw_layers();
+    assert_eq!(layers[0].shift, slide.shift, "the picture is drawn moved");
+    assert_eq!(
+        layers[0].clip,
+        Some(slide.clip),
+        "and seen through the frame's final place"
+    );
+
+    h.run_steps(8);
+    let tab = &h.state().tabs[0];
+    assert!(
+        tab.preview.as_ref().unwrap().slide.is_none(),
+        "after its duration the screen is in place"
+    );
+    assert_eq!(tab.draw_layers()[0].shift, egui::Vec2::ZERO);
+}
+
+#[test]
+fn a_slide_darkens_the_screen_it_passes_over_and_a_move_does_not() {
+    use figstudio_fig::Val;
+    // A translucent black fill laid exactly over a clip: the darkened screen.
+    let darkened = |kind: &str| {
+        let mut doc = proto::prototype_doc();
+        let mut nodes = doc.nodes.clone();
+        for node in &mut nodes {
+            if node.id == LINK {
+                node.data.set(
+                    "prototypeInteractions",
+                    proto::interaction(
+                        "ON_CLICK",
+                        &[
+                            ("transitionNodeID", SECOND.to_val()),
+                            ("connectionType", proto::name("INTERNAL_NODE")),
+                            ("navigationType", proto::name("NAVIGATE")),
+                            ("transitionType", proto::name(kind)),
+                            ("transitionDuration", Val::Float(1.0)),
+                            ("easingType", proto::name("LINEAR")),
+                        ],
+                    ),
+                );
+            }
+        }
+        doc.set_nodes(nodes).unwrap();
+        let mut h = harness();
+        h.state_mut().tabs[0].doc = Arc::new(doc);
+        h.run_steps(4);
+        h.key_press_modifiers(Modifiers::SHIFT, Key::Space);
+        h.run_steps(4);
+        let link = super::centre_of(&h, LINK);
+        click(&mut h, link, Modifiers::NONE);
+        h.run_steps(2);
+        assert_eq!(screen(&h), Some(SECOND));
+        assert!(
+            h.state().tabs[0].preview.as_ref().unwrap().slide.is_some(),
+            "still on its way"
+        );
+        h.output().shapes.iter().any(|shape| {
+            matches!(&shape.shape, egui::Shape::Rect(r)
+                if r.rect == shape.clip_rect
+                    && r.fill.r() == 0 && r.fill.g() == 0 && r.fill.b() == 0
+                    && r.fill.a() > 0 && r.fill.a() <= 128)
+        })
+    };
+    assert!(
+        darkened("SLIDE_FROM_RIGHT"),
+        "the old screen, under the new"
+    );
+    assert!(
+        darkened("SLIDE_OUT_TO_RIGHT"),
+        "the new screen, under the old"
+    );
+    assert!(
+        !darkened("MOVE_FROM_RIGHT"),
+        "a move leaves both screens as they are"
+    );
+}
+
+#[test]
+fn an_overlay_link_draws_the_frame_over_the_screen_takes_the_pointer_and_closes() {
+    let mut h = harness();
+    h.state_mut().tabs[0].doc = Arc::new(proto::overlay_doc("BOTTOM_RIGHT", true));
+    h.run_steps(4);
+    h.key_press_modifiers(Modifiers::SHIFT, Key::Space);
+    h.run_steps(4);
+    let link = super::centre_of(&h, LINK);
+    click(&mut h, link, Modifiers::NONE);
+    h.run_steps(2);
+
+    let tab = &h.state().tabs[0];
+    let player = &tab.preview.as_ref().unwrap().player;
+    assert_eq!((player.screen(), player.overlay()), (FIRST, Some(SECOND)));
+    let layers = tab.draw_layers();
+    let overlay = layers.last().unwrap();
+    assert_eq!(
+        overlay.root,
+        Some(SECOND),
+        "the overlay draws its own frame"
+    );
+    let base = figstudio_render::node_bounds(&tab.doc, FIRST).unwrap();
+    let clip = overlay.clip.unwrap();
+    assert!(
+        (f64::from(clip.max.x) - base.x1).abs() < 1e-3
+            && (f64::from(clip.max.y) - base.y1).abs() < 1e-3,
+        "placed at the screen's bottom right: {clip:?}"
+    );
+    assert_eq!(
+        tab.preview.as_ref().unwrap().screen.frame,
+        SECOND,
+        "the overlay's links take the pointer"
+    );
+    assert!(
+        tab.tile_requests.iter().any(|k| k.page == SECOND),
+        "its tiles are requested"
+    );
+
+    // A click outside the overlay (its settings close on that) closes it.
+    let outside = tab.canvas_rect.unwrap().left_top() + egui::vec2(4.0, 4.0);
+    click(&mut h, outside, Modifiers::NONE);
+    h.run_steps(2);
+    let tab = &h.state().tabs[0];
+    assert_eq!(tab.preview.as_ref().unwrap().player.overlay(), None);
+    assert_eq!(tab.draw_layers().len(), 1, "back to the screen alone");
+    assert_eq!(tab.preview.as_ref().unwrap().screen.frame, FIRST);
+}
+
+#[test]
+fn an_overlay_with_a_background_dims_the_screen_under_it() {
+    let mut h = harness();
+    h.state_mut().tabs[0].doc = Arc::new(proto::with_dim(proto::overlay_doc("CENTER", false)));
+    h.run_steps(4);
+    h.key_press_modifiers(Modifiers::SHIFT, Key::Space);
+    h.run_steps(4);
+    let link = super::centre_of(&h, LINK);
+    click(&mut h, link, Modifiers::NONE);
+    h.run_steps(2);
+    let tab = &h.state().tabs[0];
+    let layers = tab.draw_layers();
+    assert_eq!(layers.len(), 2);
+    assert_eq!(layers[0].dim, None, "the screen is not dimmed");
+    let (area, colour) = layers[1]
+        .dim
+        .expect("the overlay's background dims the screen");
+    let base = figstudio_render::node_bounds(&tab.doc, FIRST).unwrap();
+    assert_eq!(
+        (f64::from(area.min.x), f64::from(area.max.y)),
+        (base.x0, base.y1),
+        "over the whole screen"
+    );
+    assert_eq!(colour, egui::Color32::from_rgba_unmultiplied(0, 0, 0, 64));
+}
+
+#[test]
+fn an_animated_overlay_slides_in_from_the_screen_edge_and_keeps_drawing_while_it_closes() {
+    // A long transition keeps the first frames at its start whatever the frame time is.
+    let mut h = harness();
+    h.state_mut().tabs[0].doc = Arc::new(proto::animated_overlay_doc("MOVE_FROM_BOTTOM", 1000.0));
+    h.run_steps(4);
+    h.key_press_modifiers(Modifiers::SHIFT, Key::Space);
+    h.run_steps(4);
+    let link = super::centre_of(&h, LINK);
+    click(&mut h, link, Modifiers::NONE);
+    h.run_steps(2);
+
+    let tab = &h.state().tabs[0];
+    let base = figstudio_render::node_bounds(&tab.doc, FIRST).unwrap();
+    let layers = tab.draw_layers();
+    let overlay = layers.last().unwrap();
+    assert_eq!(overlay.root, Some(SECOND));
+    assert_eq!(overlay.alpha, 1.0, "a slide does not fade");
+    let clip = overlay.clip.unwrap();
+    assert!(
+        f64::from(clip.min.y) >= base.y1 - 1.0,
+        "just starting: it is below the screen, cut at its edge, so nothing of it shows: {clip:?}"
+    );
+    assert!(
+        tab.preview
+            .as_ref()
+            .unwrap()
+            .player
+            .motion_end(1.0)
+            .is_some(),
+        "the app keeps repainting while it moves"
+    );
+
+    // Closing: no pointer, but still drawn on its way out.
+    let outside = tab.canvas_rect.unwrap().left_top() + egui::vec2(4.0, 4.0);
+    click(&mut h, outside, Modifiers::NONE);
+    h.run_steps(2);
+    let tab = &h.state().tabs[0];
+    assert_eq!(tab.preview.as_ref().unwrap().player.overlay(), None);
+    assert_eq!(
+        tab.draw_layers().len(),
+        2,
+        "the closing overlay is still drawn"
+    );
+    assert_eq!(tab.preview.as_ref().unwrap().screen.frame, FIRST);
+}
+
+#[test]
+fn a_dissolving_overlay_fades_and_takes_its_dim_with_it() {
+    let mut h = harness();
+    h.state_mut().tabs[0].doc = Arc::new(proto::with_dim(proto::animated_overlay_doc(
+        "DISSOLVE", 1000.0,
+    )));
+    h.run_steps(4);
+    h.key_press_modifiers(Modifiers::SHIFT, Key::Space);
+    h.run_steps(4);
+    let link = super::centre_of(&h, LINK);
+    click(&mut h, link, Modifiers::NONE);
+    h.run_steps(2);
+    let layers = h.state().tabs[0].draw_layers();
+    let overlay = layers.last().unwrap();
+    assert!(
+        overlay.alpha < 0.05,
+        "just starting: nearly transparent, not {}",
+        overlay.alpha
+    );
+    let (_, dim) = overlay.dim.expect("the dim is there");
+    assert!(dim.a() <= 2, "and so is its dim: {dim:?}");
+}
+
+#[test]
+fn a_link_fits_the_new_screen_in_the_frame_that_takes_it() {
+    use egui::{Event, PointerButton};
+    use figstudio_fig::Val;
+    // The frame that fires the link starts the transition, and the view must already show the
+    // new screen there, or the leaving screen is placed off the canvas for that frame.
+    let mut doc = proto::prototype_doc();
+    let mut nodes = doc.nodes.clone();
+    for node in &mut nodes {
+        if node.id == LINK {
+            node.data.set(
+                "prototypeInteractions",
+                proto::interaction(
+                    "ON_CLICK",
+                    &[
+                        ("transitionNodeID", SECOND.to_val()),
+                        ("connectionType", proto::name("INTERNAL_NODE")),
+                        ("navigationType", proto::name("NAVIGATE")),
+                        ("transitionType", proto::name("DISSOLVE")),
+                        ("transitionDuration", Val::Float(1.0)),
+                        ("easingType", proto::name("LINEAR")),
+                    ],
+                ),
+            );
+        }
+    }
+    doc.set_nodes(nodes).unwrap();
+    let mut h = harness();
+    h.state_mut().tabs[0].doc = Arc::new(doc);
+    h.run_steps(4);
+    h.key_press_modifiers(Modifiers::SHIFT, Key::Space);
+    h.run_steps(60);
+    let at = super::centre_of(&h, LINK);
+    h.event(Event::PointerMoved(at));
+    h.step();
+    let mut on_transition_frame = None;
+    for pressed in [true, false] {
+        h.event(Event::PointerButton {
+            pos: at,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        });
+        h.step();
+        let tab = &h.state().tabs[0];
+        let running = tab
+            .preview
+            .as_ref()
+            .is_some_and(|p| p.player.transition(p.now).is_some());
+        if running && on_transition_frame.is_none() {
+            on_transition_frame = Some(tab.view);
+        }
+    }
+    h.run_steps(6);
+    assert_eq!(screen(&h), Some(SECOND), "the link fired");
+    let first = on_transition_frame.expect("the link starts a transition");
+    assert_eq!(
+        first,
+        h.state().tabs[0].view,
+        "the view already shows the new screen on the frame that starts the transition"
+    );
+}

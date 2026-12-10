@@ -214,6 +214,22 @@ fn explicit_guid_in_create_ops_advances_allocator_past_collision() {
 }
 
 #[test]
+fn created_node_ids_use_a_session_figma_accepts() {
+    // Figma's importer refuses a file whose new node GUIDs have a session above i32::MAX
+    // ("Server temporarily unavailable"); the same edits imported once the session was lowered.
+    let (mut doc, page, mut history) = open_doc("structure.fig");
+    let id = create_box(&mut doc, &mut history, page, [0.0, 0.0, 40.0, 20.0]);
+    assert!(
+        i32::try_from(id.0).is_ok(),
+        "created node {id} has a session above i32::MAX"
+    );
+    assert!(
+        i32::try_from(GuidAlloc::for_document(&doc).next_guid().0).is_ok(),
+        "next allocation has a session above i32::MAX"
+    );
+}
+
+#[test]
 fn guid_allocator_never_collides_at_u32_max_session_boundary() {
     for (seeded, expected_next) in [
         (
@@ -307,6 +323,7 @@ fn non_finite_f32_edits_fail_atomically_while_preexisting_nan_survives_delete_un
             height: 10.0,
         },
         EditOp::SetLayerProps {
+            proportions_locked: None,
             target: rect,
             visible: None,
             locked: None,
@@ -315,6 +332,7 @@ fn non_finite_f32_edits_fail_atomically_while_preexisting_nan_survives_delete_un
             clip_content: None,
         },
         EditOp::Rotate {
+            pivot: Default::default(),
             target: rect,
             degrees: f64::NAN,
         },
@@ -731,6 +749,7 @@ fn height_auto_resize_text_preserves_fixed_width_across_text_edits() {
         &mut history,
         &[
             EditOp::SetTypography {
+                extra: Default::default(),
                 target: text_id,
                 font_family: None,
                 font_style: None,
@@ -751,6 +770,7 @@ fn height_auto_resize_text_preserves_fixed_width_across_text_edits() {
         &mut doc,
         &mut history,
         &[EditOp::SetTypography {
+            extra: Default::default(),
             target: text_id,
             font_family: None,
             font_style: None,
@@ -827,6 +847,7 @@ fn text_edit_ops_and_commit_text_data_reject_non_text_targets_atomically() {
                 },
             },
             EditOp::SetTypography {
+                extra: Default::default(),
                 target,
                 font_family: None,
                 font_style: None,
@@ -866,6 +887,7 @@ fn dry_run_reports_same_dirty_pages_as_commit_for_cross_page_moves() {
 
     // 1. Cross-page reparent must mark both source and destination pages dirty in dry_run.
     let move_ops = [EditOp::Reparent {
+        keep_position: false,
         target: rect,
         new_parent: page2,
         index: None,
@@ -967,6 +989,53 @@ fn edit_help_documents_boolean_operation_field_and_text_restrictions() {
         SetVectorNetwork => "set_vector_network",
         BooleanCombine => "boolean_combine",
         PatchRaw => "patch_raw",
+        Group => "group",
+        FrameSelection => "frame_selection",
+        Ungroup => "ungroup",
+        Align => "align",
+        Distribute => "distribute",
+        Flip => "flip",
+        Reorder => "reorder",
+        AddEffect => "add_effect",
+        UpdateEffect => "update_effect",
+        RemoveEffect => "remove_effect",
+        MoveEffect => "move_effect",
+        SetPaints => "set_paints",
+        AddPaint => "add_paint",
+        UpdatePaint => "update_paint",
+        RemovePaint => "remove_paint",
+        MovePaint => "move_paint",
+        SetStrokeStyle => "set_stroke_style",
+        AddComponentProp => "add_component_prop",
+        EditComponentProp => "edit_component_prop",
+        RemoveComponentProp => "remove_component_prop",
+        BindComponentProp => "bind_component_prop",
+        UnbindComponentProp => "unbind_component_prop",
+        CombineAsVariants => "combine_as_variants",
+        AddVariant => "add_variant",
+        ConvertToVector => "convert_to_vector",
+        Flatten => "flatten",
+        OutlineStroke => "outline_stroke",
+        EditVectorNetwork => "edit_vector_network",
+        CreateStyle => "create_style",
+        UpdateStyle => "update_style",
+        DeleteStyle => "delete_style",
+        CreateVariableCollection => "create_variable_collection",
+        AddVariableMode => "add_variable_mode",
+        RenameVariableMode => "rename_variable_mode",
+        RemoveVariableMode => "remove_variable_mode",
+        CreateVariable => "create_variable",
+        SetVariableValue => "set_variable_value",
+        RenameVariable => "rename_variable",
+        DeleteVariable => "delete_variable",
+        BindVariable => "bind_variable",
+        SetMask => "set_mask",
+        SetLayoutGrids => "set_layout_grids",
+        SetExportSettings => "set_export_settings",
+        SetReactions => "set_reactions",
+        SetFlowStart => "set_flow_start",
+        SetScrollBehavior => "set_scroll_behavior",
+        SetOverlaySettings => "set_overlay_settings",
     }
     assert_eq!(
         serde_json::to_value(&valid).unwrap()["op"].as_str(),

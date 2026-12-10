@@ -348,6 +348,7 @@ fn wrap_counter_hug_with_hidden_absolute_or_deleted_last_child_converges() {
     );
 
     let set_vis = |visible: bool| EditOp::SetLayerProps {
+        proportions_locked: None,
         target: flow,
         visible: Some(visible),
         locked: None,
@@ -433,6 +434,7 @@ fn explicit_grid_frame_allows_move_rotate_and_cell_rename_while_rejecting_interi
         &mut doc,
         &mut history,
         &[EditOp::Rotate {
+            pivot: Default::default(),
             target: grid,
             degrees: 30.0,
         }],
@@ -453,6 +455,7 @@ fn explicit_grid_frame_allows_move_rotate_and_cell_rename_while_rejecting_interi
             relative: false,
         },
         EditOp::Rotate {
+            pivot: Default::default(),
             target: cell,
             degrees: 15.0,
         },
@@ -1005,6 +1008,7 @@ fn explicit_grid_sibling_does_not_block_unrelated_layout_edits() {
         &mut doc,
         &mut history,
         &[EditOp::Rotate {
+            pivot: Default::default(),
             target: abs_grid,
             degrees: 45.0,
         }],

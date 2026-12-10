@@ -21,6 +21,8 @@ html-escape = { workspace = true }
 html5ever = { workspace = true }
 sha1 = { workspace = true }
 same-file = { workspace = true }
+kurbo = { workspace = true }
+linesweeper = { workspace = true }
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 
 # Atomic no-overwrite rename (`RENAME_NOREPLACE` / `RENAME_EXCL`) in `write.rs`.

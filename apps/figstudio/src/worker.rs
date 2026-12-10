@@ -43,10 +43,11 @@ pub struct RenderJob {
     pub doc: Arc<Document>,
     /// Where unread images come from (lazily opened documents).
     pub source: Option<Source>,
-    pub root: Guid,
     pub background: Option<AlphaColor<Srgb>>,
     /// `Workers::images_arrived` when requested, echoed back (see `tiles::Entry::images`).
     pub images: u64,
+    /// The tiles to render; each draws the frame its key's `page` names (the screen, or an
+    /// overlay in Preview).
     pub tiles: VecDeque<tiles::Key>,
     /// Prototype state drawn on top of the document (Preview); empty otherwise. Tiles of a
     /// state have their own document number (`Tab::tile_doc`).

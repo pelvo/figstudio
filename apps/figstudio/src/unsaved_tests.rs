@@ -299,20 +299,29 @@ fn unsaved_modal_stays_above_foreground_overlays_and_buttons_are_clickable() {
 
 #[test]
 fn unsaved_modal_blocks_background_text_edit_and_welcome_keys() {
-    // 1. Previously focused Edit Layer TextEdit must not accept typing on the first frame
+    // 1. A previously focused Design text field must not accept typing on the first frame
     // or subsequent frames while unsaved-edits is up.
     {
         let mut h = crate::ui_tests::harness();
         let ctx = h.ctx.clone();
         let target = Guid(1, 34);
+        // Layer name commits on Enter or blur, so the unsaved edit is made directly.
+        crate::editor::apply_tab_ops(
+            &mut h.state_mut().tabs[0],
+            &[figstudio_fig::edit::EditOp::Rename {
+                target,
+                name: "Renamed".into(),
+            }],
+            None,
+            None,
+        )
+        .unwrap();
         h.state_mut().tabs[0].select(Some(target));
         h.run_steps(3);
-        h.get_by_label("Edit Layer").click();
-        h.run_steps(3);
+        crate::ui_tests::reveal(&mut h, "Layer name");
         h.get_by_label("Layer name").click();
-        h.step();
-        h.get_by_label("Layer name").type_text("A");
         h.run_steps(2);
+        assert!(h.get_by_label("Layer name").is_focused());
         assert!(h.state().tabs[0].dirty_unsaved);
         let name_before = h.state().tabs[0].doc.node(target).unwrap().name.clone();
         let rev_before = h.state().tabs[0].doc.revision;
@@ -327,6 +336,10 @@ fn unsaved_modal_blocks_background_text_edit_and_welcome_keys() {
             "typing behind unsaved-edits must not edit the previously focused Layer name field"
         );
         assert_eq!(h.state().tabs[0].doc.revision, rev_before);
+        // Nor leave the text as a draft that a later blur would commit.
+        if let Some(field) = h.query_by_label("Layer name") {
+            assert!(!field.value().unwrap_or_default().contains('Z'));
+        }
     }
 
     // 2. Welcome tour keys (ArrowRight / Enter) must not advance behind unsaved-edits.
