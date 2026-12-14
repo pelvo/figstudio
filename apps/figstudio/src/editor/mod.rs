@@ -10,6 +10,8 @@ mod design;
 mod design_component;
 mod design_more;
 mod design_proto;
+mod font_list;
+mod history_view;
 mod inspector;
 mod mcp_dispatch;
 mod vector_edit;
@@ -30,14 +32,15 @@ pub(crate) use canvas_select::nudge;
 #[cfg(any(target_os = "macos", windows, test))]
 pub use clipboard_io::clipboard_text;
 pub use clipboard_io::{copy_selection_for_figma, paste_from_clipboard_or_text};
-pub use design::design_sections;
+pub use design::{design_header, design_sections, design_tab};
 pub(crate) use design_component::local_components;
 #[cfg(test)]
 pub(crate) use design_proto::connections as proto_connections;
 pub(crate) use design_proto::{
     connection_input as proto_connection_input, noodles as proto_noodles,
 };
-pub use inspector::{properties_edit_controls, properties_history_bar};
+pub use history_view::card as history_card;
+pub use inspector::properties_edit_controls;
 #[cfg(all(feature = "mcp", not(target_arch = "wasm32")))]
 pub use mcp_dispatch::handle_live_mutation;
 #[cfg(any(test, target_arch = "wasm32"))]

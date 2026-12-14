@@ -2,7 +2,9 @@
 //! hex, opacity), and small helpers. Values from several selected layers that differ show as
 //! `Mixed`; editing one sets them all.
 
-use egui::{Color32, Id, Response, RichText, Sense, TextEdit, Ui, vec2};
+use egui::{
+    Color32, CornerRadius, Frame, Id, Margin, Response, RichText, Sense, Stroke, TextEdit, Ui, vec2,
+};
 
 /// The one value every selected layer has, or `None` when they differ (`Mixed`).
 pub(crate) fn shared(values: &[f64]) -> Option<f64> {
@@ -67,9 +69,46 @@ fn has_draft_focus(ui: &Ui, id: Id) -> bool {
     ui.memory(|m| m.has_focus(id) || m.had_focus_last_frame(id))
 }
 
+/// The Design panel's one field style: a rounded well holding a badge and the value, with an
+/// accent outline while it is typed in. It fills the width it is given.
+pub(crate) fn field_frame<R>(ui: &mut Ui, focused: bool, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let p = crate::theme::of(ui);
+    // Exactly one height, whatever sits inside, so fields side by side share their edges.
+    let (rect, _) = ui.allocate_exact_size(
+        vec2(ui.available_width(), crate::kit::FIELD_H),
+        Sense::hover(),
+    );
+    let radius = CornerRadius::same(crate::kit::FIELD_RADIUS);
+    ui.painter()
+        .rect_filled(rect, radius, crate::kit::field_fill(&p));
+    if focused {
+        ui.painter().rect_stroke(
+            rect,
+            radius,
+            Stroke::new(1.5, crate::theme::accent(ui.ctx())),
+            egui::StrokeKind::Inside,
+        );
+    }
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .max_rect(rect.shrink2(vec2(8.0, 0.0)))
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        add,
+    )
+    .inner
+}
+
+/// What labels a number field: a letter or a small icon. Dragging it scrubs the value.
+#[derive(Clone, Copy)]
+pub(crate) enum Badge<'a> {
+    Text(&'a str),
+    Icon(crate::icons::Icon),
+}
+
 /// A number field: `label` (one or two characters) scrubs the value when dragged; the text
 /// box takes a number or a small expression and commits on Enter or when it loses focus.
-/// `None` shows `Mixed`. Returns the new value while scrubbing or once committed.
+/// `None` shows `Mixed`. Returns the new value while scrubbing or once committed. It fills the
+/// width it is given: put fields side by side with [`pair`].
 pub(crate) fn num_field(
     ui: &mut Ui,
     label: &str,
@@ -91,12 +130,40 @@ pub(crate) fn num_field_or(
     width: f32,
     hint: &str,
 ) -> Option<f64> {
+    num_field_badge(ui, Badge::Text(label), name, value, speed, width, hint)
+}
+
+/// [`num_field_or`] with a [`Badge`]. `_width` is kept for the callers that still pass one.
+pub(crate) fn num_field_badge(
+    ui: &mut Ui,
+    badge: Badge<'_>,
+    name: &str,
+    value: Option<f64>,
+    speed: f64,
+    _width: f32,
+    hint: &str,
+) -> Option<f64> {
     let p = crate::theme::of(ui);
     let mut out = None;
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        let scrub =
-            ui.add(egui::Label::new(RichText::new(label).color(p.text_faint)).sense(Sense::drag()));
+    let field_id = ui.make_persistent_id(("design-field", name));
+    let focused = has_draft_focus(ui, field_id);
+    field_frame(ui, focused, |ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let scrub = match badge {
+            Badge::Text(text) => ui.add(
+                egui::Label::new(
+                    RichText::new(text)
+                        .font(crate::theme::semibold(12.0))
+                        .color(p.text_faint),
+                )
+                .sense(Sense::drag()),
+            ),
+            Badge::Icon(icon) => {
+                let (rect, r) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::drag());
+                crate::icons::paint(ui.painter(), icon, rect, p.text_faint);
+                r
+            }
+        };
         let scrub = scrub.on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
         crate::a11y::name_field(&scrub, &format!("{name} scrub"));
         crate::a11y::author(&scrub, format!("design.{}.scrub", crate::a11y::slug(name)));
@@ -106,7 +173,6 @@ pub(crate) fn num_field_or(
                 out = Some(value.unwrap_or(0.0) + d);
             }
         }
-        let field_id = ui.make_persistent_id(("design-field", name));
         let draft_id = field_id.with("draft");
         let shown = value.map(fmt).unwrap_or_default();
         let mut text: String = has_draft_focus(ui, field_id)
@@ -116,7 +182,8 @@ pub(crate) fn num_field_or(
         let edit = ui.add(
             TextEdit::singleline(&mut text)
                 .id(field_id)
-                .desired_width(width)
+                .frame(Frame::NONE)
+                .desired_width(ui.available_width())
                 .hint_text(if value.is_none() { hint } else { "" }),
         );
         crate::a11y::name_field(&edit, name);
@@ -141,6 +208,17 @@ pub(crate) fn num_field_or(
 /// A one-line text field showing `current` that keeps a draft while focused and returns the
 /// new text on Enter or when it loses focus (unchanged or blank text returns nothing).
 pub(crate) fn text_field(ui: &mut Ui, name: &str, current: &str, width: f32) -> Option<String> {
+    text_field_with(ui, name, current, width, Margin::symmetric(10, 5))
+}
+
+/// [`text_field`] with its own inner `margin` (none for a title that lines up with its caption).
+pub(crate) fn text_field_with(
+    ui: &mut Ui,
+    name: &str,
+    current: &str,
+    width: f32,
+    margin: Margin,
+) -> Option<String> {
     let field_id = ui.make_persistent_id(("design-text", name));
     let draft_id = field_id.with("draft");
     let mut text: String = has_draft_focus(ui, field_id)
@@ -150,6 +228,7 @@ pub(crate) fn text_field(ui: &mut Ui, name: &str, current: &str, width: f32) -> 
     let edit = ui.add(
         TextEdit::singleline(&mut text)
             .id(field_id)
+            .margin(margin)
             .desired_width(width),
     );
     crate::a11y::name_field(&edit, name);
@@ -190,56 +269,49 @@ pub(crate) enum ColourChange {
     Opacity(f64),
 }
 
-/// Swatch (opens a picker), hex field (kept as a draft while typed, committed when complete)
-/// and opacity %. `name` labels the controls for screen readers.
+/// A colour well (a round swatch that opens a picker, then the hex) and the opacity %, side by
+/// side across the width given. `name` labels the controls for screen readers.
 pub(crate) fn colour_row(
     ui: &mut Ui,
     name: &str,
     rgba: [u8; 4],
     revision: u64,
 ) -> Option<ColourChange> {
-    let mut out = colour_hex(ui, name, Some(rgba), revision).map(ColourChange::Hex);
     let pct = f64::from(rgba[3]) / 255.0 * 100.0;
-    if let Some(v) = num_field(
-        ui,
-        "%",
-        &format!("{name} opacity"),
-        Some(pct.round()),
-        1.0,
-        34.0,
-    ) {
-        out = Some(ColourChange::Opacity((v / 100.0).clamp(0.0, 1.0)));
-    }
+    let total = ui.available_width();
+    let gap = ui.spacing().item_spacing.x;
+    let mut out = None;
+    ui.horizontal(|ui| {
+        ui.allocate_ui(vec2(total - 52.0 - gap, crate::kit::FIELD_H), |ui| {
+            out = colour_hex(ui, name, Some(rgba), revision).map(ColourChange::Hex);
+        });
+        ui.allocate_ui(vec2(52.0, crate::kit::FIELD_H), |ui| {
+            if let Some(v) = num_field(
+                ui,
+                "%",
+                &format!("{name} opacity"),
+                Some(pct.round()),
+                1.0,
+                34.0,
+            ) {
+                out = Some(ColourChange::Opacity((v / 100.0).clamp(0.0, 1.0)));
+            }
+        });
+    });
     out
 }
 
-/// The solid-colour picker and hex field. A range with no common solid colour starts blank.
+/// The solid-colour well: a round swatch that opens a picker, and the hex field. A range with
+/// no common solid colour starts blank.
 pub(super) fn colour_hex(
     ui: &mut Ui,
     name: &str,
     rgba: Option<[u8; 4]>,
     revision: u64,
 ) -> Option<String> {
+    let p = crate::theme::of(ui);
     let mut out = None;
     let mut colour = rgba.map_or(Color32::GRAY, |c| Color32::from_rgb(c[0], c[1], c[2]));
-    let swatch = egui::color_picker::color_edit_button_srgba(
-        ui,
-        &mut colour,
-        egui::color_picker::Alpha::Opaque,
-    );
-    crate::a11y::name_field(&swatch, &format!("{name} colour"));
-    crate::a11y::author(
-        &swatch,
-        format!("design.{}.swatch", crate::a11y::slug(name)),
-    );
-    if swatch.changed() {
-        out = Some(format!(
-            "#{:02X}{:02X}{:02X}",
-            colour.r(),
-            colour.g(),
-            colour.b()
-        ));
-    }
     // Discard stale drafts when the document changes under the focused field.
     let field_id = ui.make_persistent_id(("design-hex", name));
     let draft_id = field_id.with("draft");
@@ -249,11 +321,40 @@ pub(super) fn colour_hex(
         .flatten()
         .filter(|(rev, _)| *rev == revision)
         .map_or_else(|| rgba.map(hex_of).unwrap_or_default(), |(_, text)| text);
-    let field = ui.add(
-        TextEdit::singleline(&mut hex)
-            .id(field_id)
-            .desired_width(64.0),
-    );
+    let focused = ui.memory(|m| m.has_focus(field_id));
+    let field = field_frame(ui, focused, |ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let (rect, swatch) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::click());
+        ui.painter().circle_filled(rect.center(), 8.0, colour);
+        ui.painter()
+            .circle_stroke(rect.center(), 8.0, Stroke::new(1.0, p.separator));
+        crate::a11y::name_field(&swatch, &format!("{name} colour"));
+        crate::a11y::author(
+            &swatch,
+            format!("design.{}.swatch", crate::a11y::slug(name)),
+        );
+        let mut changed = false;
+        egui::Popup::from_toggle_button_response(&swatch)
+            .style(crate::theme::menu_style)
+            .width(232.0)
+            .show(|ui| {
+                changed = crate::kit::colour_picker(ui, &mut colour);
+            });
+        if changed {
+            out = Some(format!(
+                "#{:02X}{:02X}{:02X}",
+                colour.r(),
+                colour.g(),
+                colour.b()
+            ));
+        }
+        ui.add(
+            TextEdit::singleline(&mut hex)
+                .id(field_id)
+                .frame(Frame::NONE)
+                .desired_width(ui.available_width()),
+        )
+    });
     crate::a11y::name_field(&field, &format!("{name} colour hex"));
     crate::a11y::author(&field, format!("design.{}.hex", crate::a11y::slug(name)));
     if field.has_focus() {

@@ -765,7 +765,12 @@ fn variable_literal_cell(
         }
         Some(VarType::Number) => {
             let current = value.and_then(|x| x.num("floatValue")).map(f64::from);
-            crate::editor::num_field(ui, "#", name, current, 0.1, 48.0).map(VarValue::Number)
+            // A table cell: the field is as wide as its number, not the table.
+            ui.allocate_ui(egui::vec2(84.0, 28.0), |ui| {
+                crate::editor::num_field(ui, "#", name, current, 0.1, 48.0)
+            })
+            .inner
+            .map(VarValue::Number)
         }
         Some(VarType::String) => {
             let current = value.and_then(|x| x.text("textValue")).unwrap_or("");

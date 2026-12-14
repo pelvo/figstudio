@@ -1493,9 +1493,24 @@ impl App {
         };
         self.card_rect = Some(card);
         let radius = CornerRadius::same(corner);
+        // With the Properties panel open the canvas and the panel share one container (painted
+        // by `update`, in the page's colour); the canvas card then paints no shadow of its own.
+        let joined = (!present)
+            .then_some(self.props_rect)
+            .flatten()
+            .zip(self.tabs.get(self.active));
+        self.joined_rect = joined
+            .map(|(props, _)| Rect::from_min_max(card.min, pos2(props.max.x - GAP, card.max.y)));
         let painter = ui.painter();
-        painter.add(card_shadow(&p, 16).as_shape(card, radius));
-        painter.rect_filled(card, radius, p.card);
+        match joined {
+            Some((_, tab)) => {
+                painter.rect_filled(card, radius, canvas::to_color32(tab.background()));
+            }
+            None => {
+                painter.add(card_shadow(&p, 16).as_shape(card, radius));
+                painter.rect_filled(card, radius, p.card);
+            }
+        }
         let mut actions = Vec::new();
         let mut cursor = None;
         let mut open_clicked = false;
@@ -2573,13 +2588,7 @@ mod pager_tests {
     fn the_zoom_shown_is_the_picture_s_while_it_eases() {
         let bytes = include_bytes!("../../../tests/fixtures/structure.fig");
         let doc = figstudio_fig::Document::from_bytes(bytes).expect("fixture");
-        let mut tab = crate::tab::Tab::new(
-            1,
-            "a.fig".into(),
-            std::sync::Arc::new(doc),
-            None,
-            std::time::Duration::ZERO,
-        );
+        let mut tab = crate::tab::Tab::new(1, "a.fig".into(), std::sync::Arc::new(doc), None);
         tab.shown.zoom = 1.0;
         tab.view.zoom = 2.0;
         assert_eq!(zoom_percent(Some(&tab)), 100.0, "on its way to 200%");

@@ -6,13 +6,14 @@ use figstudio_fig::edit::vector_net::BooleanOp;
 use figstudio_fig::edit::{Action, EditOp, MaskKind, ReactionSpec, Trigger, reactions_of};
 use figstudio_fig::{Document, Guid};
 
-use crate::panels::section;
+use crate::panels::design_section;
 use crate::tab::Tab;
 
 use super::commands::{EditCmd, run};
-use super::design_component::pick;
+use super::design_component::{pick, pick_w};
 use super::widgets::{button, num_field, text_field};
 use super::{apply_tab_ops_ui, record_tab_error};
+use crate::icons::Icon;
 
 fn run_op(tab: &mut Tab, op: EditOp, label: &str) {
     let _ = apply_tab_ops_ui(tab, &[op], Some(label), None);
@@ -37,9 +38,9 @@ pub(super) fn boolean_mask(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
     if ids.len() < 2 && mask.is_none() {
         return;
     }
-    section(ui, "Boolean & mask", |ui| {
+    design_section(ui, "Boolean & mask", |ui| {
         if ids.len() >= 2 {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 for (text, op) in [
                     ("Union", BooleanOp::Union),
                     ("Subtract", BooleanOp::Subtract),
@@ -78,7 +79,7 @@ pub(super) fn boolean_mask(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
         }
         if let (Some(kind), [id]) = (mask, ids) {
             let id = *id;
-            ui.horizontal(|ui| {
+            ui.vertical(|ui| {
                 let kinds = [
                     ("alpha".to_string(), "Alpha".to_string()),
                     ("outline".to_string(), "Outline".to_string()),
@@ -276,30 +277,7 @@ pub(super) fn prototype(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
     let close_on_click_outside =
         node.data.text("overlayBackgroundInteraction") == Some("CLOSE_ON_CLICK_OUTSIDE");
     let add = reactions.is_some().then_some("Add interaction");
-    if crate::panels::section_title(ui, "Prototype", add) {
-        let to = destinations(tab, id, false)
-            .into_iter()
-            .map(|(g, _)| g)
-            .find(|g| Some(*g) != top_frame(&tab.doc, id));
-        let mut list = reactions.clone().unwrap_or_default();
-        list.push(ReactionSpec {
-            trigger: Trigger::OnClick,
-            action: to.map_or(Action::Back, |to| Action::Navigate { to }),
-            transition: Some("instant".into()),
-            duration: None,
-            easing: None,
-        });
-        run_op(
-            tab,
-            EditOp::SetReactions {
-                target: id,
-                reactions: list,
-            },
-            "Add interaction",
-        );
-        return;
-    }
-    crate::panels::section_body(ui, |ui| {
+    let clicked = crate::kit::card(ui, "Prototype", add, true, |ui| {
         match &reactions {
             Some(list) => {
                 for (i, r) in list.iter().enumerate() {
@@ -316,9 +294,9 @@ pub(super) fn prototype(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
             }
         }
         if top_level {
-            ui.horizontal(|ui| {
+            ui.vertical(|ui| {
                 let mut on = flow.is_some();
-                let r = ui.checkbox(&mut on, "Flow starting point");
+                let r = crate::kit::switch(ui, "Flow starting point", &mut on);
                 crate::a11y::author(&r, "design.flow-start");
                 if r.changed() {
                     let name = on.then(|| "Flow 1".to_string());
@@ -373,7 +351,8 @@ pub(super) fn prototype(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
                 }
             });
             let mut close = close_on_click_outside;
-            let response = ui.checkbox(&mut close, "Close overlay when clicking outside");
+            let response =
+                crate::kit::switch(ui, "Close overlay when clicking outside", &mut close);
             crate::a11y::author(&response, "design.close-overlay-outside");
             if response.changed() {
                 run_op(
@@ -440,6 +419,28 @@ pub(super) fn prototype(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
             });
         }
     });
+    if clicked {
+        let to = destinations(tab, id, false)
+            .into_iter()
+            .map(|(g, _)| g)
+            .find(|g| Some(*g) != top_frame(&tab.doc, id));
+        let mut list = reactions.clone().unwrap_or_default();
+        list.push(ReactionSpec {
+            trigger: Trigger::OnClick,
+            action: to.map_or(Action::Back, |to| Action::Navigate { to }),
+            transition: Some("instant".into()),
+            duration: None,
+            easing: None,
+        });
+        run_op(
+            tab,
+            EditOp::SetReactions {
+                target: id,
+                reactions: list,
+            },
+            "Add interaction",
+        );
+    }
 }
 
 /// One interaction: trigger, action and destination, transition and duration, remove.
@@ -479,11 +480,18 @@ fn interaction(
         .iter()
         .map(|(k, l)| (k.to_string(), l.to_string()))
         .collect();
-        if let Some(k) = pick(
+        let gap = ui.spacing().item_spacing.x;
+        let delay = matches!(r.trigger, Trigger::AfterTimeout { .. });
+        let width = ui.available_width()
+            - crate::kit::FIELD_H
+            - gap * 2.0
+            - if delay { 72.0 + gap } else { 0.0 };
+        if let Some(k) = pick_w(
             ui,
             &format!("Interaction {n} trigger"),
             Some(&trigger_key(&r.trigger)),
             &triggers,
+            width,
         ) {
             write(
                 tab,
@@ -495,14 +503,18 @@ fn interaction(
             );
         }
         if let Trigger::AfterTimeout { ms } = r.trigger
-            && let Some(v) = num_field(
-                ui,
-                "ms",
-                &format!("Interaction {n} delay"),
-                Some(ms),
-                10.0,
-                44.0,
-            )
+            && let Some(v) = ui
+                .allocate_ui(vec2(72.0, crate::kit::FIELD_H), |ui| {
+                    num_field(
+                        ui,
+                        "ms",
+                        &format!("Interaction {n} delay"),
+                        Some(ms),
+                        10.0,
+                        44.0,
+                    )
+                })
+                .inner
         {
             write(
                 tab,
@@ -513,7 +525,7 @@ fn interaction(
                 "Interaction delay",
             );
         }
-        if button(ui, "−", &format!("Remove interaction {n}")).clicked() {
+        if crate::kit::icon_action(ui, Icon::Minus, &format!("Remove interaction {n}")).clicked() {
             let mut all = list.to_vec();
             all.remove(i);
             run_op(
@@ -526,7 +538,7 @@ fn interaction(
             );
         }
     });
-    ui.horizontal(|ui| {
+    ui.vertical(|ui| {
         let mut actions: Vec<(String, String)> = [
             ("navigate", "Navigate to"),
             ("overlay", "Open overlay"),
@@ -636,11 +648,19 @@ fn interaction(
         .iter()
         .map(|(k, l)| (k.to_string(), l.to_string()))
         .collect();
-        if let Some(t) = pick(
+        let gap = ui.spacing().item_spacing.x;
+        let width = ui.available_width()
+            - if current != "instant" {
+                72.0 + gap
+            } else {
+                0.0
+            };
+        if let Some(t) = pick_w(
             ui,
             &format!("Interaction {n} animation"),
             Some(&current),
             &transitions,
+            width,
         ) {
             let duration = if t == "instant" {
                 None
@@ -658,14 +678,18 @@ fn interaction(
             );
         }
         if current != "instant"
-            && let Some(ms) = num_field(
-                ui,
-                "ms",
-                &format!("Interaction {n} duration"),
-                r.duration.map(|d| d * 1000.0),
-                10.0,
-                44.0,
-            )
+            && let Some(ms) = ui
+                .allocate_ui(vec2(72.0, crate::kit::FIELD_H), |ui| {
+                    num_field(
+                        ui,
+                        "ms",
+                        &format!("Interaction {n} duration"),
+                        r.duration.map(|d| d * 1000.0),
+                        10.0,
+                        44.0,
+                    )
+                })
+                .inner
         {
             write(
                 tab,

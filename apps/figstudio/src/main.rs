@@ -46,6 +46,7 @@ mod instance_pick;
 #[cfg(any(windows, test))]
 mod jump_list;
 mod keymap;
+mod kit;
 mod labels;
 mod layers_edit;
 mod link_open;
@@ -522,6 +523,10 @@ struct App {
     shown_file: Option<u64>,
     /// The canvas card from the last frame (toasts and the drop overlay sit on it).
     card_rect: Option<egui::Rect>,
+    /// The Properties panel's rect this frame, and the rect of the container that holds it and
+    /// the canvas card (`canvas_card` sets it for the next frame to paint).
+    props_rect: Option<egui::Rect>,
+    joined_rect: Option<egui::Rect>,
     /// What the canvas showed, so another file or page fades in over it (`chrome.rs`).
     crossfade: chrome::Crossfade,
     /// Closed files whose tiles a fade may still paint; dropped once none does.
@@ -684,6 +689,8 @@ impl App {
             preview_scaling: preview::Scaling::default(),
             shown_file: None,
             card_rect: None,
+            props_rect: None,
+            joined_rect: None,
             crossfade: chrome::Crossfade::default(),
             tiles_closed: Vec::new(),
             peek: false,
@@ -1103,7 +1110,6 @@ impl App {
                     doc_key,
                     real_path,
                     source,
-                    elapsed,
                     cjk,
                     shaders,
                 } => {
@@ -1128,7 +1134,7 @@ impl App {
                     web::bind_upload(&path, id);
                     #[cfg(target_arch = "wasm32")]
                     self.web.load_cjk_for(ctx, cjk, id);
-                    let mut tab = Tab::new(id, path.clone(), doc, source, elapsed)
+                    let mut tab = Tab::new(id, path.clone(), doc, source)
                         .with_doc_key(doc_key)
                         .with_real_path(real_path);
                     tab.shaders.beside = shaders;
@@ -1852,39 +1858,64 @@ impl App {
         let has_tab = self.tabs.get(self.active).is_some();
         let mut show_right = has_tab && self.show_right && !present;
         // The Properties card follows the space's colour, crossfading with the window.
-        let card_p = p.on_tint(self.tint_now(&ctx));
-        let card = egui::Frame::new()
+        let space_tint = self.tint_now(&ctx);
+        let card_p = p.on_tint(space_tint);
+        // The kit's active states (tabs, sliders, hovered menu rows) read the space's accent.
+        theme::set_accent(&ctx, space_tint.accent);
+        // The Properties card sits inside the canvas card, as an element sits inside its page:
+        // one container (the page's colour) holds the canvas and, inset at its right, the panel.
+        // It is painted first, from last frame's rect, so both draw over it.
+        if show_right
+            && let Some(rect) = self.joined_rect
+            && let Some(tab) = self.tabs.get(self.active)
+        {
+            let radius = egui::CornerRadius::same(theme::CARD_RADIUS);
+            ui.painter()
+                .add(chrome::card_shadow(&p, 16).as_shape(rect, radius));
+            ui.painter()
+                .rect_filled(rect, radius, canvas::to_color32(tab.background()));
+        }
+        let gap = theme::GAP as i8;
+        let frame = egui::Frame::new()
+            .inner_margin(egui::Margin::same(gap))
+            .outer_margin(egui::Margin {
+                left: 0,
+                right: gap,
+                top: gap,
+                bottom: gap,
+            });
+        let inspector = egui::Frame::new()
             .fill(card_p.card)
             .corner_radius(egui::CornerRadius::same(theme::CARD_RADIUS))
             .stroke(egui::Stroke::new(1.0, p.card_stroke))
-            .shadow(chrome::card_shadow(&p, 16))
-            .inner_margin(egui::Margin::same(14))
-            .outer_margin(egui::Margin {
-                left: 0,
-                right: theme::GAP as i8,
-                top: theme::GAP as i8,
-                bottom: theme::GAP as i8,
-            });
-        egui::Panel::right("properties")
-            .frame(card)
+            .inner_margin(egui::Margin::same(14));
+        let panel = egui::Panel::right("properties")
+            .frame(frame)
             .resizable(true)
             .show_separator_line(false)
-            .default_size(276.0)
-            .size_range(220.0..=560.0)
+            .default_size((ctx.content_rect().width() * 0.26).clamp(256.0, 312.0))
+            .size_range(240.0..=560.0)
             .show_collapsible(ui, &mut show_right, |ui| {
-                // The section wells (`panels::section`) read this.
-                ui.visuals_mut().faint_bg_color = card_p.well;
-                if let Some(tab) = self.tabs.get_mut(self.active) {
-                    // Another selection's properties fade in.
-                    ui.multiply_opacity(anim::arrive(
-                        ui.ctx(),
-                        egui::Id::new("properties-in"),
-                        (tab.id, tab.selection),
-                        0.15,
-                    ));
-                    tab.pending_copy = panels::properties(ui, tab).or(tab.pending_copy.take());
-                }
+                // The card fills the panel's height.
+                let room = ui.available_size();
+                inspector.show(ui, |ui| {
+                    // Height only: the panel reports its widest width on the first frame.
+                    ui.set_min_height(room.y - 28.0);
+                    // The section wells (`panels::section`) read this.
+                    ui.visuals_mut().faint_bg_color = card_p.well;
+                    if let Some(tab) = self.tabs.get_mut(self.active) {
+                        // Another selection's properties fade in.
+                        ui.multiply_opacity(anim::arrive(
+                            ui.ctx(),
+                            egui::Id::new("properties-in"),
+                            (tab.id, tab.selection),
+                            0.15,
+                        ));
+                        tab.pending_copy = panels::properties(ui, tab).or(tab.pending_copy.take());
+                    }
+                });
             });
+        self.props_rect = panel.map(|p| p.response.rect);
         if has_tab && !present {
             self.show_right = show_right;
         }

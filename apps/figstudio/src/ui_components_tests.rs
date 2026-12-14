@@ -49,6 +49,8 @@ fn a_design_field_binds_and_unbinds_a_variable_in_one_undo_step() {
     )[0];
     h.state_mut().tabs[0].select(Some(target));
     h.run_steps(3);
+    // Variable binding starts folded.
+    click(&mut h, "Variable binding");
     click(&mut h, "Variable for Opacity");
     h.get_by_label("Theme / Opacity token").click();
     h.run_steps(3);
@@ -357,6 +359,9 @@ fn a_variable_mode_can_use_an_alias_and_return_to_a_literal() {
     use figstudio_fig::edit::variables::{VarType, VarValue};
 
     let mut h = harness();
+    // Tall enough that the table's rows clear the sidebar's footer.
+    h.set_size(egui::vec2(1200.0, 1000.0));
+    h.run_steps(3);
     let ids = ops(
         &mut h,
         &[EditOp::CreateVariableCollection {

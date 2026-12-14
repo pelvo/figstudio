@@ -1,7 +1,6 @@
 //! The Pen tool's network and finished layer, and the vector edit keys.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use egui::{Event, Modifiers};
 use figstudio_fig::Document;
@@ -16,7 +15,6 @@ fn tab() -> Tab {
         "t.fig".into(),
         Arc::new(Document::open(path).unwrap()),
         None,
-        Duration::ZERO,
     )
 }
 

@@ -1,12 +1,11 @@
 //! Inspector edits: a new edit session starts a new undo step.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use egui_kittest::Harness;
 use figstudio_fig::{Document, Guid};
 
-use crate::editor::{apply_tab_ops, local_xywh};
+use crate::editor::{apply_tab_ops, local_xywh, undo_tab};
 
 use super::*;
 
@@ -29,7 +28,7 @@ fn a_changed_edit_session_seals_the_coalesced_undo_step() {
     let path =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/structure.fig");
     let doc = Arc::new(Document::open(&path).unwrap());
-    let mut tab = Tab::new(1, path, doc, None, Duration::ZERO);
+    let mut tab = Tab::new(1, path, doc, None);
     tab.select(Some(Guid(1, 25)));
     rename(&mut tab, "a");
     rename(&mut tab, "ab");
@@ -58,6 +57,8 @@ fn a_partial_fill_hex_is_kept_while_its_field_has_focus() {
     let before = first_solid_srgba(&h.state().tabs[0].doc.node(target).unwrap().data).unwrap();
     h.state_mut().tabs[0].select(Some(target));
     h.run_steps(3);
+    // The Fill card is below the fold of the 800 point window until the ones above are folded.
+    crate::ui_tests::fold(&mut h, &["Position", "Layout", "Appearance"]);
     let hex = format!("#{:02X}{:02X}{:02X}", before[0], before[1], before[2]);
     let value =
         |h: &egui_kittest::Harness<'_, crate::App>| h.get_by_label("Fill colour hex").value();
@@ -104,11 +105,12 @@ fn fixture_tab(id: u64) -> Tab {
     let path =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/structure.fig");
     let doc = Arc::new(Document::open(&path).unwrap());
-    Tab::new(id, path, doc, None, Duration::ZERO)
+    Tab::new(id, path, doc, None)
 }
 
 /// The Properties panel's editing parts as the app draws them: Design sections, then history.
 fn panel(ui: &mut egui::Ui, tab: &mut Tab) {
+    crate::editor::design_header(ui, tab);
     crate::editor::design_sections(ui, tab);
     properties_edit_controls(ui, tab);
 }

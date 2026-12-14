@@ -2,15 +2,18 @@
 //! constraints, text, instance and export. Like `design.rs`, every control builds `EditOp`s
 //! for each selected layer as one undo step.
 
-use egui::Ui;
+use egui::{Ui, vec2};
 use figstudio_fig::edit::{EditOp, ExportSpec, TextLength, TypographyExtra};
 use figstudio_fig::{Guid, Val};
 
-use crate::panels::{section, section_body, section_title};
+use crate::panels::design_section;
 use crate::tab::Tab;
 
 use super::apply_tab_ops_ui;
-use super::widgets::{button, num_field, num_field_or, shared, text_field, toggle};
+use super::widgets::{
+    Badge, button, num_field, num_field_badge, num_field_or, shared, text_field_with, toggle,
+};
+use crate::icons::Icon;
 
 /// The value every target has for `f`, or `None` when they differ.
 fn same<T: PartialEq + Clone>(tab: &Tab, ids: &[Guid], f: impl Fn(&Val) -> T) -> Option<T> {
@@ -46,12 +49,7 @@ fn each(tab: &mut Tab, ids: &[Guid], label: &str, key: Option<&str>, op: impl Fn
     }
 }
 
-/// A faint axis tag before a combo box.
-fn tag(ui: &mut Ui, text: &str) {
-    ui.label(egui::RichText::new(text).color(crate::theme::of(ui).text_faint));
-}
-
-/// A combo box of `(stored, label)` options; returns the stored value picked.
+/// A select of `(stored, label)` options; returns the stored value picked.
 fn combo(
     ui: &mut Ui,
     name: &str,
@@ -62,20 +60,27 @@ fn combo(
     let shown = current
         .and_then(|c| options.iter().find(|(k, _)| *k == c))
         .map_or("Mixed", |(_, l)| *l);
-    let mut picked = None;
-    let r = egui::ComboBox::from_id_salt(("design-combo", name))
-        .selected_text(shown)
-        .width(width)
-        .show_ui(ui, |ui| {
-            for (k, l) in options {
-                if ui.selectable_label(current == Some(*k), *l).clicked() {
-                    picked = Some(*k);
-                }
-            }
-        });
-    crate::a11y::name_field(&r.response, name);
-    crate::a11y::author(&r.response, format!("design.{}", crate::a11y::slug(name)));
-    picked.filter(|p| Some(*p) != current)
+    let list: Vec<(&'static str, String)> = options
+        .iter()
+        .map(|(k, l)| (*k, (*l).to_string()))
+        .collect();
+    let chosen = current
+        .and_then(|c| options.iter().find(|(k, _)| *k == c))
+        .map(|(k, _)| k);
+    let badge = axis_badge(name);
+    crate::kit::select_badged(ui, name, badge, shown, chosen, &list, Some(width.max(64.0)))
+}
+
+/// The axis tag a select shows before its value.
+fn axis_badge(name: &str) -> Option<&'static str> {
+    match name {
+        "Width sizing" => Some("W"),
+        "Height sizing" => Some("H"),
+        "Main axis alignment" => Some("\u{2195}"),
+        "Cross axis alignment" | "Horizontal constraint" => Some("\u{2194}"),
+        "Vertical constraint" => Some("\u{2195}"),
+        _ => None,
+    }
 }
 
 /// The sections that depend on what the selected layers are: auto layout, how they sit in
@@ -120,7 +125,14 @@ pub(super) fn name(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
     let id = *id;
     let current = tab.doc.node(id).map(|n| n.name.clone()).unwrap_or_default();
     // Scoped by tab and selection (`design_sections` pushes both), so drafts do not leak.
-    if let Some(name) = text_field(ui, "Layer name", &current, f32::INFINITY) {
+    // No inset: the name lines up with the caption under it.
+    if let Some(name) = text_field_with(
+        ui,
+        "Layer name",
+        &current,
+        f32::INFINITY,
+        egui::Margin::ZERO,
+    ) {
         let _ = apply_tab_ops_ui(
             tab,
             &[EditOp::Rename { target: id, name }],
@@ -128,7 +140,6 @@ pub(super) fn name(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
             None,
         );
     }
-    ui.add_space(4.0);
 }
 
 fn stack_mode(d: &Val) -> String {
@@ -218,47 +229,36 @@ fn auto_layout(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
     let mode = same(tab, ids, stack_mode);
     let on = mode.as_deref().is_some_and(|m| m != "NONE");
     let add = if on { None } else { Some("Add auto layout") };
-    if section_title(ui, "Auto layout", add) {
-        // New layouts start vertical with a gap, padding, and hugging on both axes.
-        set_stack(
-            tab,
-            ids,
-            "Add auto layout",
-            None,
-            Stack {
-                add_defaults: true,
-                mode: Some("VERTICAL".into()),
-                ..Stack::default()
-            },
-        );
-        return;
-    }
-    if !on {
-        ui.add_space(6.0);
-        return;
-    }
-    section_body(ui, |ui| {
+    let clicked = crate::kit::card(ui, "Auto layout", add, on, |ui| {
+        let modes = [
+            (Icon::ArrowDown, "VERTICAL", "Vertical layout"),
+            (Icon::ArrowRight, "HORIZONTAL", "Horizontal layout"),
+            (Icon::Grid, "GRID", "Grid layout"),
+        ];
+        let wrap = same(tab, ids, |d| d.text("stackWrap") == Some("WRAP")).unwrap_or(false);
         ui.horizontal(|ui| {
-            for (text, m, name) in [
-                ("↓", "VERTICAL", "Vertical layout"),
-                ("→", "HORIZONTAL", "Horizontal layout"),
-                ("⊞", "GRID", "Grid layout"),
-            ] {
-                if toggle(ui, text, name, mode.as_deref() == Some(m)).clicked() {
+            let gap = ui.spacing().item_spacing.x;
+            let width = ui.available_width() - 2.0 * (crate::kit::FIELD_H + gap);
+            ui.allocate_ui(vec2(width, crate::kit::FIELD_H + 2.0), |ui| {
+                let list: Vec<(Icon, &str, bool)> =
+                    modes.iter().map(|(i, _, n)| (*i, *n, true)).collect();
+                let selected = modes
+                    .iter()
+                    .position(|(_, m, _)| mode.as_deref() == Some(*m));
+                if let Some(k) = crate::kit::icon_group(ui, &list, selected) {
                     set_stack(
                         tab,
                         ids,
                         "Auto layout direction",
                         None,
                         Stack {
-                            mode: Some(m.into()),
+                            mode: Some(modes[k].1.into()),
                             ..Stack::default()
                         },
                     );
                 }
-            }
-            let wrap = same(tab, ids, |d| d.text("stackWrap") == Some("WRAP")).unwrap_or(false);
-            if toggle(ui, "↩", "Wrap", wrap).clicked() {
+            });
+            if crate::kit::icon_toggle(ui, Icon::Wrap, "Wrap", wrap).clicked() {
                 set_stack(
                     tab,
                     ids,
@@ -270,7 +270,7 @@ fn auto_layout(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
                     },
                 );
             }
-            if button(ui, "−", "Remove auto layout").clicked() {
+            if crate::kit::icon_action(ui, Icon::Minus, "Remove auto layout").clicked() {
                 set_stack(
                     tab,
                     ids,
@@ -292,14 +292,23 @@ fn auto_layout(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
             };
             d.num(field).map_or(0.0, f64::from)
         });
-        ui.horizontal(|ui| {
+        let rows = nums(tab, ids, |d| d.num("gridRowGap").map_or(0.0, f64::from));
+        ui.columns(2, |cols| {
             let icon = if mode.as_deref() == Some("VERTICAL") {
-                "↕"
+                Icon::ArrowDown
             } else {
-                "↔"
+                Icon::ArrowRight
             };
             let name = if grid { "Column gap" } else { "Gap" };
-            if let Some(v) = num_field(ui, icon, name, gap, 1.0, 44.0) {
+            if let Some(v) = num_field_badge(
+                &mut cols[0],
+                Badge::Icon(icon),
+                name,
+                gap,
+                1.0,
+                44.0,
+                "Mixed",
+            ) {
                 set_stack(
                     tab,
                     ids,
@@ -311,53 +320,61 @@ fn auto_layout(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
                     },
                 );
             }
-            if grid {
-                let rows = nums(tab, ids, |d| d.num("gridRowGap").map_or(0.0, f64::from));
-                if let Some(v) = num_field(ui, "↕", "Row gap", rows, 1.0, 44.0) {
-                    set_stack(
-                        tab,
-                        ids,
-                        "Auto layout row gap",
-                        Some("design:row-gap"),
-                        Stack {
-                            counter_spacing: Some(v.max(0.0)),
-                            ..Stack::default()
-                        },
-                    );
-                }
+            if grid
+                && let Some(v) = num_field_badge(
+                    &mut cols[1],
+                    Badge::Icon(Icon::ArrowDown),
+                    "Row gap",
+                    rows,
+                    1.0,
+                    44.0,
+                    "Mixed",
+                )
+            {
+                set_stack(
+                    tab,
+                    ids,
+                    "Auto layout row gap",
+                    Some("design:row-gap"),
+                    Stack {
+                        counter_spacing: Some(v.max(0.0)),
+                        ..Stack::default()
+                    },
+                );
             }
         });
         let pads: Vec<[f64; 4]> = ids
             .iter()
             .filter_map(|id| tab.doc.node(*id).map(|n| padding_of(&n.data)))
             .collect();
-        ui.horizontal(|ui| {
-            for (i, (label, name)) in [
-                ("T", "Top padding"),
-                ("R", "Right padding"),
-                ("B", "Bottom padding"),
-                ("L", "Left padding"),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let v = shared(&pads.iter().map(|p| p[i]).collect::<Vec<_>>());
-                if let Some(nv) = num_field(ui, label, name, v, 1.0, 28.0) {
-                    let mut p = [None; 4];
-                    p[i] = Some(nv.max(0.0));
-                    set_stack(
-                        tab,
-                        ids,
-                        "Auto layout padding",
-                        Some("design:padding"),
-                        Stack {
-                            padding: Some(p),
-                            ..Stack::default()
-                        },
-                    );
+        let sides = [
+            ("T", "Top padding"),
+            ("R", "Right padding"),
+            ("B", "Bottom padding"),
+            ("L", "Left padding"),
+        ];
+        for pair in [[0usize, 1], [2, 3]] {
+            ui.columns(2, |cols| {
+                for (col, i) in cols.iter_mut().zip(pair) {
+                    let (label, name) = sides[i];
+                    let v = shared(&pads.iter().map(|p| p[i]).collect::<Vec<_>>());
+                    if let Some(nv) = num_field(col, label, name, v, 1.0, 28.0) {
+                        let mut p = [None; 4];
+                        p[i] = Some(nv.max(0.0));
+                        set_stack(
+                            tab,
+                            ids,
+                            "Auto layout padding",
+                            Some("design:padding"),
+                            Stack {
+                                padding: Some(p),
+                                ..Stack::default()
+                            },
+                        );
+                    }
                 }
-            }
-        });
+            });
+        }
         // Alignment and sizing are tagged by screen axis; the file stores them per layout axis.
         let vertical = mode.as_deref() == Some("VERTICAL");
         let aligns: [(&str, &str); 4] = [
@@ -367,14 +384,20 @@ fn auto_layout(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
             ("SPACE_BETWEEN", "Space between"),
         ];
         let counter: [(&str, &str); 3] = [("MIN", "Start"), ("CENTER", "Center"), ("MAX", "End")];
-        ui.horizontal(|ui| {
+        ui.columns(2, |cols| {
             let pa = same(tab, ids, |d| {
                 d.text("stackPrimaryAlignItems")
                     .unwrap_or("MIN")
                     .to_string()
             });
-            tag(ui, if vertical { "↕" } else { "↔" });
-            if let Some(v) = combo(ui, "Main axis alignment", pa.as_deref(), &aligns, 92.0) {
+            let width = cols[0].available_width();
+            if let Some(v) = combo(
+                &mut cols[0],
+                "Main axis alignment",
+                pa.as_deref(),
+                &aligns,
+                width,
+            ) {
                 set_stack(
                     tab,
                     ids,
@@ -391,8 +414,14 @@ fn auto_layout(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
                     .unwrap_or("MIN")
                     .to_string()
             });
-            tag(ui, if vertical { "↔" } else { "↕" });
-            if let Some(v) = combo(ui, "Cross axis alignment", ca.as_deref(), &counter, 70.0) {
+            let width = cols[1].available_width();
+            if let Some(v) = combo(
+                &mut cols[1],
+                "Cross axis alignment",
+                ca.as_deref(),
+                &counter,
+                width,
+            ) {
                 set_stack(
                     tab,
                     ids,
@@ -405,36 +434,52 @@ fn auto_layout(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
                 );
             }
         });
+        let _ = vertical;
         // Width and height: Figma names them by axis; the file by primary/counter.
         let sizes: [(&str, &str); 2] = [("FIXED", "Fixed"), ("HUG", "Hug")];
-        ui.horizontal(|ui| {
-            let (w_field, h_field) = if vertical {
-                ("stackCounterSizing", "stackPrimarySizing")
-            } else {
-                ("stackPrimarySizing", "stackCounterSizing")
-            };
-            let w = same(tab, ids, |d| sizing(d, w_field));
-            let h = same(tab, ids, |d| sizing(d, h_field));
-            tag(ui, "W");
-            let pw = combo(ui, "Width sizing", w, &sizes, 64.0);
-            tag(ui, "H");
-            let ph = combo(ui, "Height sizing", h, &sizes, 64.0);
-            let (primary, counter) = if vertical { (ph, pw) } else { (pw, ph) };
-            if primary.is_some() || counter.is_some() {
-                set_stack(
-                    tab,
-                    ids,
-                    "Auto layout sizing",
-                    None,
-                    Stack {
-                        primary_sizing: primary,
-                        counter_sizing: counter,
-                        ..Stack::default()
-                    },
-                );
-            }
+        let (w_field, h_field) = if vertical {
+            ("stackCounterSizing", "stackPrimarySizing")
+        } else {
+            ("stackPrimarySizing", "stackCounterSizing")
+        };
+        let w = same(tab, ids, |d| sizing(d, w_field));
+        let h = same(tab, ids, |d| sizing(d, h_field));
+        let (mut pw, mut ph) = (None, None);
+        ui.columns(2, |cols| {
+            let width = cols[0].available_width();
+            pw = combo(&mut cols[0], "Width sizing", w, &sizes, width);
+            let width = cols[1].available_width();
+            ph = combo(&mut cols[1], "Height sizing", h, &sizes, width);
         });
+        let (primary, counter) = if vertical { (ph, pw) } else { (pw, ph) };
+        if primary.is_some() || counter.is_some() {
+            set_stack(
+                tab,
+                ids,
+                "Auto layout sizing",
+                None,
+                Stack {
+                    primary_sizing: primary,
+                    counter_sizing: counter,
+                    ..Stack::default()
+                },
+            );
+        }
     });
+    if clicked {
+        // New layouts start vertical with a gap, padding, and hugging on both axes.
+        set_stack(
+            tab,
+            ids,
+            "Add auto layout",
+            None,
+            Stack {
+                add_defaults: true,
+                mode: Some("VERTICAL".into()),
+                ..Stack::default()
+            },
+        );
+    }
 }
 
 /// How each layer sits in its parent: inside auto layout (fill, absolute), else constraints.
@@ -455,7 +500,7 @@ fn child(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
         m == "NONE" && matches!(k.as_str(), "FRAME" | "SYMBOL" | "INSTANCE" | "SECTION")
     });
     if in_stack {
-        section(ui, "In auto layout", |ui| {
+        design_section(ui, "In auto layout", |ui| {
             ui.horizontal(|ui| {
                 let fill = same(tab, ids, |d| {
                     d.num("stackChildPrimaryGrow").unwrap_or(0.0) > 0.0
@@ -506,42 +551,55 @@ fn child(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
             });
         });
     } else if in_frame {
-        section(ui, "Constraints", |ui| {
-            ui.horizontal(|ui| {
-                let h = same(tab, ids, |d| {
-                    d.text("horizontalConstraint").unwrap_or("MIN").to_string()
-                });
-                let v = same(tab, ids, |d| {
-                    d.text("verticalConstraint").unwrap_or("MIN").to_string()
-                });
-                let horizontal = [
-                    ("MIN", "Left"),
-                    ("MAX", "Right"),
-                    ("STRETCH", "Left & right"),
-                    ("CENTER", "Center"),
-                    ("SCALE", "Scale"),
-                ];
-                let vertical = [
-                    ("MIN", "Top"),
-                    ("MAX", "Bottom"),
-                    ("STRETCH", "Top & bottom"),
-                    ("CENTER", "Center"),
-                    ("SCALE", "Scale"),
-                ];
-                tag(ui, "↔");
-                let nh = combo(ui, "Horizontal constraint", h.as_deref(), &horizontal, 96.0);
-                tag(ui, "↕");
-                let nv = combo(ui, "Vertical constraint", v.as_deref(), &vertical, 96.0);
-                if nh.is_some() || nv.is_some() {
-                    each(tab, ids, "Set constraints", None, |id| {
-                        EditOp::SetConstraints {
-                            target: id,
-                            horizontal: nh.map(str::to_string),
-                            vertical: nv.map(str::to_string),
-                        }
-                    });
-                }
+        design_section(ui, "Constraints", |ui| {
+            let h = same(tab, ids, |d| {
+                d.text("horizontalConstraint").unwrap_or("MIN").to_string()
             });
+            let v = same(tab, ids, |d| {
+                d.text("verticalConstraint").unwrap_or("MIN").to_string()
+            });
+            let horizontal = [
+                ("MIN", "Left"),
+                ("MAX", "Right"),
+                ("STRETCH", "Left & right"),
+                ("CENTER", "Center"),
+                ("SCALE", "Scale"),
+            ];
+            let vertical = [
+                ("MIN", "Top"),
+                ("MAX", "Bottom"),
+                ("STRETCH", "Top & bottom"),
+                ("CENTER", "Center"),
+                ("SCALE", "Scale"),
+            ];
+            let (mut nh, mut nv) = (None, None);
+            ui.columns(2, |cols| {
+                let width = cols[0].available_width();
+                nh = combo(
+                    &mut cols[0],
+                    "Horizontal constraint",
+                    h.as_deref(),
+                    &horizontal,
+                    width,
+                );
+                let width = cols[1].available_width();
+                nv = combo(
+                    &mut cols[1],
+                    "Vertical constraint",
+                    v.as_deref(),
+                    &vertical,
+                    width,
+                );
+            });
+            if nh.is_some() || nv.is_some() {
+                each(tab, ids, "Set constraints", None, |id| {
+                    EditOp::SetConstraints {
+                        target: id,
+                        horizontal: nh.map(str::to_string),
+                        vertical: nv.map(str::to_string),
+                    }
+                });
+            }
         });
     }
 }
@@ -757,58 +815,97 @@ fn text_fields(ui: &mut Ui, tab: &mut Tab, ids: &[Guid], range: Option<(Guid, us
             .unwrap_or("ORIGINAL")
             .to_owned()
     });
-    section(ui, "Text", |ui| {
-        for (label, value, is_family) in [("Font", family, true), ("Font style", style, false)] {
-            let id = ui.make_persistent_id(("design-font", label));
-            let shown = value.clone().unwrap_or_default();
-            let mut t: String = ui.data(|d| d.get_temp(id)).unwrap_or(shown.clone());
-            let r = ui.add(
-                egui::TextEdit::singleline(&mut t)
-                    .hint_text(if value.is_none() { "Mixed" } else { "" })
-                    .desired_width(f32::INFINITY),
-            );
-            crate::a11y::name_field(&r, label);
-            crate::a11y::author(&r, format!("design.{}", crate::a11y::slug(label)));
-            let commit =
-                r.lost_focus() || (r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
-            if r.has_focus() && !commit {
-                ui.data_mut(|d| d.insert_temp(id, t.clone()));
-            } else {
-                ui.data_mut(|d| d.remove::<String>(id));
-            }
-            if commit && !t.trim().is_empty() && t.trim() != shown {
-                let v = t.trim().to_string();
-                each_text(tab, ids, label, None, |id| {
-                    type_with(id, |op| {
-                        if let EditOp::SetTypography {
-                            font_family,
-                            font_style,
-                            ..
-                        } = op
-                        {
-                            if is_family {
-                                *font_family = Some(v.clone());
-                            } else {
-                                *font_style = Some(v.clone());
-                            }
-                        }
-                    })
-                });
-            }
+    design_section(ui, "Text", |ui| {
+        // Family: a searchable list of what is installed (and the layer's own font).
+        let mut family_names = super::font_list::families();
+        if let Some(f) = &family
+            && !family_names.iter().any(|n| n == f)
+        {
+            family_names.insert(0, f.clone());
         }
-        ui.horizontal(|ui| {
-            if let Some(v) = num_field(ui, "Aa", "Font size", size, 0.5, 36.0) {
-                each_text(tab, ids, "Font size", Some("design:font-size"), |id| {
-                    type_with(id, |op| {
-                        if let EditOp::SetTypography { font_size, .. } = op {
-                            *font_size = Some(v.clamp(1.0, 1000.0));
+        let family_options: Vec<(String, String)> = family_names
+            .iter()
+            .map(|n| (n.clone(), n.clone()))
+            .collect();
+        let family_label = family.clone().unwrap_or_else(|| "Mixed".into());
+        let picked_family = crate::kit::select_badged(
+            ui,
+            "Font",
+            None,
+            &family_label,
+            family.as_ref(),
+            &family_options,
+            None,
+        );
+        if let Some(v) = picked_family {
+            // A style the new family lacks falls back to its first one.
+            let keep = style
+                .clone()
+                .filter(|s| super::font_list::styles(&v).iter().any(|n| n == s));
+            let fallback = keep
+                .is_none()
+                .then(|| super::font_list::styles(&v).first().cloned());
+            each_text(tab, ids, "Font", None, |id| {
+                type_with(id, |op| {
+                    if let EditOp::SetTypography {
+                        font_family,
+                        font_style,
+                        ..
+                    } = op
+                    {
+                        *font_family = Some(v.clone());
+                        if let Some(Some(first)) = &fallback {
+                            *font_style = Some(first.clone());
                         }
-                    })
-                });
-            }
+                    }
+                })
+            });
+        }
+        let style_options: Vec<(String, String)> =
+            super::font_list::style_options(family.as_deref(), style.as_deref())
+                .into_iter()
+                .map(|n| (n.clone(), n))
+                .collect();
+        let style_label = style.clone().unwrap_or_else(|| "Mixed".into());
+        let size_field = |ui: &mut Ui| num_field(ui, "Aa", "Font size", size, 0.5, 36.0);
+        let (mut new_style, mut new_size) = (None, None);
+        ui.columns(2, |cols| {
+            let width = cols[0].available_width();
+            new_style = crate::kit::select_badged(
+                &mut cols[0],
+                "Font style",
+                None,
+                &style_label,
+                style.as_ref(),
+                &style_options,
+                Some(width),
+            );
+            new_size = size_field(&mut cols[1]);
+        });
+        if let Some(v) = new_style {
+            each_text(tab, ids, "Font style", None, |id| {
+                type_with(id, |op| {
+                    if let EditOp::SetTypography { font_style, .. } = op {
+                        *font_style = Some(v.clone());
+                    }
+                })
+            });
+        }
+        if let Some(v) = new_size {
+            each_text(tab, ids, "Font size", Some("design:font-size"), |id| {
+                type_with(id, |op| {
+                    if let EditOp::SetTypography { font_size, .. } = op {
+                        *font_size = Some(v.clamp(1.0, 1000.0));
+                    }
+                })
+            });
+        }
+        ui.columns(2, |cols| {
+            let cols = &mut cols[..];
             let shown = line.filter(|v| *v >= 0.0);
             let hint = if line.is_some() { "Auto" } else { "Mixed" };
-            if let Some(v) = num_field_or(ui, "↕", "Line height", shown, 0.5, 36.0, hint) {
+            if let Some(v) = num_field_or(&mut cols[0], "↕", "Line height", shown, 0.5, 36.0, hint)
+            {
                 each_text(tab, ids, "Line height", Some("design:line-height"), |id| {
                     type_with(id, |op| {
                         if let EditOp::SetTypography { extra, .. } = op {
@@ -817,7 +914,7 @@ fn text_fields(ui: &mut Ui, tab: &mut Tab, ids: &[Guid], range: Option<(Guid, us
                     })
                 });
             }
-            if let Some(v) = num_field(ui, "|A|", "Letter spacing", spacing, 0.1, 36.0) {
+            if let Some(v) = num_field(&mut cols[1], "|A|", "Letter spacing", spacing, 0.1, 36.0) {
                 each_text(
                     tab,
                     ids,
@@ -833,58 +930,80 @@ fn text_fields(ui: &mut Ui, tab: &mut Tab, ids: &[Guid], range: Option<(Guid, us
                 );
             }
         });
-        ui.horizontal(|ui| {
-            let align = same(tab, ids, |d| {
-                d.text("textAlignHorizontal").unwrap_or("LEFT").to_string()
-            });
-            for (text, a, name) in [
-                ("⇤", "LEFT", "Align text left"),
-                ("≡", "CENTER", "Align text center"),
-                ("⇥", "RIGHT", "Align text right"),
-                ("☰", "JUSTIFIED", "Justify text"),
-            ] {
-                if toggle(ui, text, name, align.as_deref() == Some(a)).clicked() {
-                    each_text(tab, ids, "Text alignment", None, |id| {
-                        type_with(id, |op| {
-                            if let EditOp::SetTypography {
-                                align_horizontal, ..
-                            } = op
-                            {
-                                *align_horizontal = Some(a.into());
-                            }
-                        })
-                    });
-                }
+        let align = same(tab, ids, |d| {
+            d.text("textAlignHorizontal").unwrap_or("LEFT").to_string()
+        });
+        let valign = same(tab, ids, |d| {
+            d.text("textAlignVertical").unwrap_or("TOP").to_string()
+        });
+        let h_items = [
+            (Icon::TextLeft, "LEFT", "Align text left"),
+            (Icon::TextCenter, "CENTER", "Align text center"),
+            (Icon::TextRight, "RIGHT", "Align text right"),
+            (Icon::TextJustify, "JUSTIFIED", "Justify text"),
+        ];
+        let v_items = [
+            (Icon::AlignTop, "TOP", "Align text top"),
+            (Icon::AlignVCenter, "CENTER", "Align text middle"),
+            (Icon::AlignBottom, "BOTTOM", "Align text bottom"),
+        ];
+        ui.columns(2, |cols| {
+            let list: Vec<(Icon, &str, bool)> =
+                h_items.iter().map(|(i, _, n)| (*i, *n, true)).collect();
+            let sel = h_items
+                .iter()
+                .position(|(_, a, _)| align.as_deref() == Some(*a));
+            if let Some(k) = crate::kit::icon_group(&mut cols[0], &list, sel) {
+                let a = h_items[k].1;
+                each_text(tab, ids, "Text alignment", None, |id| {
+                    type_with(id, |op| {
+                        if let EditOp::SetTypography {
+                            align_horizontal, ..
+                        } = op
+                        {
+                            *align_horizontal = Some(a.into());
+                        }
+                    })
+                });
             }
-            let valign = same(tab, ids, |d| {
-                d.text("textAlignVertical").unwrap_or("TOP").to_string()
-            });
-            for (text, a, name) in [
-                ("⤒", "TOP", "Align text top"),
-                ("⇕", "CENTER", "Align text middle"),
-                ("⤓", "BOTTOM", "Align text bottom"),
-            ] {
-                if toggle(ui, text, name, valign.as_deref() == Some(a)).clicked() {
-                    each_text(tab, ids, "Text alignment", None, |id| {
-                        type_with(id, |op| {
-                            if let EditOp::SetTypography { extra, .. } = op {
-                                extra.align_vertical = Some(a.into());
-                            }
-                        })
-                    });
-                }
+            let list: Vec<(Icon, &str, bool)> =
+                v_items.iter().map(|(i, _, n)| (*i, *n, true)).collect();
+            let sel = v_items
+                .iter()
+                .position(|(_, a, _)| valign.as_deref() == Some(*a));
+            if let Some(k) = crate::kit::icon_group(&mut cols[1], &list, sel) {
+                let a = v_items[k].1;
+                each_text(tab, ids, "Text alignment", None, |id| {
+                    type_with(id, |op| {
+                        if let EditOp::SetTypography { extra, .. } = op {
+                            extra.align_vertical = Some(a.into());
+                        }
+                    })
+                });
             }
         });
-        ui.horizontal(|ui| {
-            let resize = same(tab, ids, |d| {
-                d.text("textAutoResize").unwrap_or("NONE").to_string()
-            });
-            let modes = [
-                ("WIDTH_AND_HEIGHT", "Auto width"),
-                ("HEIGHT", "Auto height"),
-                ("NONE", "Fixed size"),
-            ];
-            if let Some(v) = combo(ui, "Text resizing", resize.as_deref(), &modes, 92.0) {
+        let resize = same(tab, ids, |d| {
+            d.text("textAutoResize").unwrap_or("NONE").to_string()
+        });
+        let modes = [
+            ("WIDTH_AND_HEIGHT", "Auto width"),
+            ("HEIGHT", "Auto height"),
+            ("NONE", "Fixed size"),
+        ];
+        let decos = [
+            ("NONE", "No line"),
+            ("UNDERLINE", "Underline"),
+            ("STRIKETHROUGH", "Strikethrough"),
+        ];
+        ui.columns(2, |cols| {
+            let width = cols[0].available_width();
+            if let Some(v) = combo(
+                &mut cols[0],
+                "Text resizing",
+                resize.as_deref(),
+                &modes,
+                width,
+            ) {
                 each_text(tab, ids, "Text resizing", None, |id| {
                     type_with(id, |op| {
                         if let EditOp::SetTypography { auto_resize, .. } = op {
@@ -893,12 +1012,14 @@ fn text_fields(ui: &mut Ui, tab: &mut Tab, ids: &[Guid], range: Option<(Guid, us
                     })
                 });
             }
-            let decos = [
-                ("NONE", "No line"),
-                ("UNDERLINE", "Underline"),
-                ("STRIKETHROUGH", "Strikethrough"),
-            ];
-            if let Some(v) = combo(ui, "Text decoration", deco.as_deref(), &decos, 92.0) {
+            let width = cols[1].available_width();
+            if let Some(v) = combo(
+                &mut cols[1],
+                "Text decoration",
+                deco.as_deref(),
+                &decos,
+                width,
+            ) {
                 each_text(tab, ids, "Text decoration", None, |id| {
                     type_with(id, |op| {
                         if let EditOp::SetTypography { extra, .. } = op {
@@ -914,7 +1035,8 @@ fn text_fields(ui: &mut Ui, tab: &mut Tab, ids: &[Guid], range: Option<(Guid, us
             ("LOWER", "Lowercase"),
             ("TITLE", "Title case"),
         ];
-        if let Some(v) = combo(ui, "Letter case", case.as_deref(), &cases, 92.0) {
+        let width = ui.available_width();
+        if let Some(v) = combo(ui, "Letter case", case.as_deref(), &cases, width) {
             each_text(tab, ids, "Letter case", None, |id| {
                 type_with(id, |op| {
                     if let EditOp::SetTypography { extra, .. } = op {
@@ -922,39 +1044,6 @@ fn text_fields(ui: &mut Ui, tab: &mut Tab, ids: &[Guid], range: Option<(Guid, us
                     }
                 })
             });
-        }
-        // The characters, for one layer (or double-click the text on the canvas).
-        if let [id] = ids {
-            let id = *id;
-            let chars = tab
-                .doc
-                .node(id)
-                .and_then(|n| {
-                    n.data
-                        .path(&["textData", "characters"])
-                        .and_then(Val::as_str)
-                        .map(str::to_owned)
-                })
-                .unwrap_or_default();
-            let mut t = chars.clone();
-            let r = ui.add(
-                egui::TextEdit::multiline(&mut t)
-                    .desired_rows(2)
-                    .desired_width(f32::INFINITY),
-            );
-            crate::a11y::name_field(&r, "Text content");
-            crate::a11y::author(&r, "design.text-content");
-            if r.changed() && t != chars {
-                let _ = apply_tab_ops_ui(
-                    tab,
-                    &[EditOp::SetText {
-                        target: id,
-                        characters: t,
-                    }],
-                    Some("Edit text"),
-                    Some(&format!("design:text:{id}")),
-                );
-            }
         }
     });
 }
@@ -1008,7 +1097,66 @@ pub(super) fn export(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
             }
         });
     };
-    if section_title(ui, "Export", Some("Add export setting")) {
+    let clicked = crate::kit::card(
+        ui,
+        "Export",
+        Some("Add export setting"),
+        !specs.is_empty(),
+        |ui| {
+            for (i, spec) in specs.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    let scales: [(&str, &str); 5] = [
+                        ("0.5", "0.5x"),
+                        ("1", "1x"),
+                        ("2", "2x"),
+                        ("3", "3x"),
+                        ("4", "4x"),
+                    ];
+                    let cur = spec.scale.map(super::widgets::fmt);
+                    let n = format!("Export {} scale", i + 1);
+                    if let Some(v) = combo(ui, &n, cur.as_deref(), &scales, 52.0) {
+                        let mut next = specs.clone();
+                        next[i].scale = v.parse().ok();
+                        write(tab, next);
+                    }
+                    let formats: [(&str, &str); 4] = [
+                        ("png", "PNG"),
+                        ("jpg", "JPG"),
+                        ("svg", "SVG"),
+                        ("pdf", "PDF"),
+                    ];
+                    let n = format!("Export {} format", i + 1);
+                    if let Some(v) = combo(ui, &n, Some(spec.format.as_str()), &formats, 56.0) {
+                        let mut next = specs.clone();
+                        next[i].format = v.into();
+                        write(tab, next);
+                    }
+                    if button(ui, "−", &format!("Remove export {}", i + 1)).clicked() {
+                        let mut next = specs.clone();
+                        next.remove(i);
+                        write(tab, next);
+                    }
+                });
+            }
+            // The app exports PNG and SVG of the selection; the first matching setting decides.
+            let action = specs.iter().find_map(|s| match s.format.as_str() {
+                "png" => Some(crate::menu::Action::ExportSelection(s.scale.unwrap_or(1.0))),
+                "svg" => Some(crate::menu::Action::ExportSelectionSvg),
+                _ => None,
+            });
+            let label = if ids.len() == 1 {
+                "Export layer".to_string()
+            } else {
+                format!("Export {} layers", ids.len())
+            };
+            let r = ui.add_enabled(action.is_some(), egui::Button::new(label.as_str()));
+            crate::a11y::author(&r, "design.export");
+            if r.clicked() {
+                tab.pending_action = action;
+            }
+        },
+    );
+    if clicked {
         let mut next = specs.clone();
         next.push(ExportSpec {
             format: "png".into(),
@@ -1018,63 +1166,5 @@ pub(super) fn export(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
             suffix: None,
         });
         write(tab, next);
-        return;
     }
-    if specs.is_empty() {
-        ui.add_space(6.0);
-        return;
-    }
-    section_body(ui, |ui| {
-        for (i, spec) in specs.iter().enumerate() {
-            ui.horizontal(|ui| {
-                let scales: [(&str, &str); 5] = [
-                    ("0.5", "0.5x"),
-                    ("1", "1x"),
-                    ("2", "2x"),
-                    ("3", "3x"),
-                    ("4", "4x"),
-                ];
-                let cur = spec.scale.map(super::widgets::fmt);
-                let n = format!("Export {} scale", i + 1);
-                if let Some(v) = combo(ui, &n, cur.as_deref(), &scales, 52.0) {
-                    let mut next = specs.clone();
-                    next[i].scale = v.parse().ok();
-                    write(tab, next);
-                }
-                let formats: [(&str, &str); 4] = [
-                    ("png", "PNG"),
-                    ("jpg", "JPG"),
-                    ("svg", "SVG"),
-                    ("pdf", "PDF"),
-                ];
-                let n = format!("Export {} format", i + 1);
-                if let Some(v) = combo(ui, &n, Some(spec.format.as_str()), &formats, 56.0) {
-                    let mut next = specs.clone();
-                    next[i].format = v.into();
-                    write(tab, next);
-                }
-                if button(ui, "−", &format!("Remove export {}", i + 1)).clicked() {
-                    let mut next = specs.clone();
-                    next.remove(i);
-                    write(tab, next);
-                }
-            });
-        }
-        // The app exports PNG and SVG of the selection; the first matching setting decides.
-        let action = specs.iter().find_map(|s| match s.format.as_str() {
-            "png" => Some(crate::menu::Action::ExportSelection(s.scale.unwrap_or(1.0))),
-            "svg" => Some(crate::menu::Action::ExportSelectionSvg),
-            _ => None,
-        });
-        let label = if ids.len() == 1 {
-            "Export layer".to_string()
-        } else {
-            format!("Export {} layers", ids.len())
-        };
-        let r = ui.add_enabled(action.is_some(), egui::Button::new(label.as_str()));
-        crate::a11y::author(&r, "design.export");
-        if r.clicked() {
-            tab.pending_action = action;
-        }
-    });
 }

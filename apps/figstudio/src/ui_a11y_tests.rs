@@ -868,13 +868,7 @@ fn an_accent_buttons_id_does_not_depend_on_its_label() {
 fn a_spaces_id_survives_closing_an_earlier_space() {
     let mut h = harness();
     let doc = std::sync::Arc::clone(&h.state().tabs[0].doc);
-    let second = crate::tab::Tab::new(
-        100,
-        std::path::PathBuf::from("synthetic.fig"),
-        doc,
-        None,
-        std::time::Duration::ZERO,
-    );
+    let second = crate::tab::Tab::new(100, std::path::PathBuf::from("synthetic.fig"), doc, None);
     let title = second.space_name();
     h.state_mut().tabs.push(second);
     h.state_mut().active = 1;
@@ -942,22 +936,22 @@ fn layers_off_the_screen_are_not_listed() {
 }
 
 #[test]
-fn a_properties_row_reads_as_key_and_value_together() {
+fn the_page_panel_lists_its_frames_as_named_buttons_and_fields_hold_their_values() {
     let mut h = harness();
     h.run_steps(2);
-    let values: Vec<String> = h
+    // Nothing selected: one button per frame of the page, named after it.
+    let names: Vec<String> = h
         .root()
         .children_recursive()
         .map(|n| n.accesskit_node())
-        .filter(|a| a.role() == Role::Label && !a.is_hidden())
-        .filter_map(|a| a.value())
+        .filter(|a| {
+            a.data()
+                .author_id()
+                .is_some_and(|id| id.starts_with("page.frame."))
+        })
+        .filter_map(|a| a.label())
         .collect();
-    let layers = h.state().tabs[0].doc.nodes.len();
-    assert!(values.contains(&format!("Layers: {layers}")), "{values:?}");
-    assert!(
-        !values.iter().any(|v| v == "Layers"),
-        "a lone key: {values:?}"
-    );
+    assert_eq!(names, ["Groups", "Symbols and images"]);
 
     h.state_mut().tabs[0].select(Some(figstudio_fig::Guid(1, 34)));
     h.run_steps(3);

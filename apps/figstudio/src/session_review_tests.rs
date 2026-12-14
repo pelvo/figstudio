@@ -14,13 +14,7 @@ fn restore(paths: &[PathBuf], active: &Path, last_active: u64) -> Restore {
 }
 
 fn tab(id: u64, path: &Path, doc: &Arc<figstudio_fig::Document>) -> Tab {
-    Tab::new(
-        id,
-        path.to_path_buf(),
-        Arc::clone(doc),
-        None,
-        Duration::ZERO,
-    )
+    Tab::new(id, path.to_path_buf(), Arc::clone(doc), None)
 }
 
 #[test]

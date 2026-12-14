@@ -194,13 +194,7 @@ fn the_selection_box_of_one_rotated_layer_is_its_own_turned_box() {
         false,
     )
     .unwrap();
-    let mut tab = crate::tab::Tab::new(
-        1,
-        "t.fig".into(),
-        std::sync::Arc::new(doc),
-        None,
-        std::time::Duration::ZERO,
-    );
+    let mut tab = crate::tab::Tab::new(1, "t.fig".into(), std::sync::Arc::new(doc), None);
     tab.view.zoom = 1.0;
     tab.view.pan = egui::Vec2::ZERO;
     let q = quad(&tab, Pos2::ZERO, &ids).unwrap();

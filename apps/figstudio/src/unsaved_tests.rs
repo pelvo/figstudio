@@ -609,13 +609,8 @@ fn save_in_flight_close_merges_matching_intent_and_rejects_stale_or_discarded_ta
         let doc2 = h.state().tabs[0].doc.clone();
         let tab2_id = h.state().next_id;
         h.state_mut().next_id += 1;
-        let tab2 = crate::tab::Tab::new(
-            tab2_id,
-            crate::ui_tests::fixture("vector.fig"),
-            doc2,
-            None,
-            std::time::Duration::ZERO,
-        );
+        let tab2 =
+            crate::tab::Tab::new(tab2_id, crate::ui_tests::fixture("vector.fig"), doc2, None);
         h.state_mut().tabs.push(tab2);
         h.state_mut().active = 0;
 

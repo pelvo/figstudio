@@ -128,10 +128,10 @@ fn easing_is_saved_for_an_animated_prototype_interaction() {
     let (A, _, _) = layout(&mut h);
     select(&mut h, &[A]);
     click(&mut h, "Add interaction");
-    assert!(h.query_by_label("Interaction 1 easing").is_none());
+    assert!(!crate::ui_tests::has_label(&mut h, "Interaction 1 easing"));
     pick(&mut h, "Interaction 1 animation", "Dissolve");
     assert!(
-        h.query_by_label("Interaction 1 easing").is_some(),
+        crate::ui_tests::has_label(&mut h, "Interaction 1 easing"),
         "animated interactions expose an easing control"
     );
     pick(&mut h, "Interaction 1 easing", "Ease in and out");
@@ -150,7 +150,7 @@ fn overlay_frame_position_and_outside_click_save_and_undo() {
     let (_, _, frame) = layout(&mut h);
     select(&mut h, &[frame]);
     assert!(
-        h.query_by_label("Overlay position").is_some(),
+        crate::ui_tests::has_label(&mut h, "Overlay position"),
         "frame exposes overlay position"
     );
     pick(&mut h, "Overlay position", "Top left");
@@ -265,7 +265,7 @@ fn a_change_to_interaction_is_kept_and_swap_overlay_is_offered_by_name() {
     let read = |h: &Harness<'_, App>| reactions_of(&h.state().tabs[0].doc, A).unwrap();
     assert_eq!(read(&h)[0].action, Action::ChangeTo { to: F });
     assert!(
-        h.query_by_label("Add interaction").is_some(),
+        crate::ui_tests::has_label(&mut h, "Add interaction"),
         "it can be edited"
     );
     click(&mut h, "Add interaction");
@@ -309,8 +309,15 @@ fn interactions_the_panel_cannot_say_are_shown_and_kept() {
     let doc = std::sync::Arc::make_mut(&mut tab.doc);
     tab.history.execute(doc, txn).unwrap();
     h.run_steps(3);
-    assert!(h.query_by_label("Add interaction").is_none(), "no editing");
-    assert!(h.query_by_label("Drag prototype connection").is_none());
+    assert!(
+        !crate::ui_tests::has_label(&mut h, "Add interaction"),
+        "no editing"
+    );
+    assert!(!crate::ui_tests::has_label(
+        &mut h,
+        "Drag prototype connection"
+    ));
+    crate::ui_tests::show_tab(&mut h, "Prototype");
     assert!(h.query_by_label_contains("cannot edit").is_some());
     let kept = h.state().tabs[0]
         .doc
@@ -367,7 +374,7 @@ fn a_layer_in_a_group_has_no_scroll_position_but_one_in_a_frame_does() {
     let child = h.state().tabs[0].doc.children(F)[0];
     select(&mut h, &[child]);
     assert!(
-        h.query_by_label("Position when scrolling").is_some(),
+        crate::ui_tests::has_label(&mut h, "Position when scrolling"),
         "in a frame"
     );
     let group = crate::editor::apply_tab_ops(
@@ -383,7 +390,7 @@ fn a_layer_in_a_group_has_no_scroll_position_but_one_in_a_frame_does() {
     assert!(h.state().tabs[0].doc.node(group).is_some());
     select(&mut h, &[A]);
     assert!(
-        h.query_by_label("Position when scrolling").is_none(),
+        !crate::ui_tests::has_label(&mut h, "Position when scrolling"),
         "in a group"
     );
 }
@@ -405,7 +412,7 @@ fn a_group_offers_no_frame_settings() {
     select(&mut h, &[group]);
     for frame_only in ["Clip content", "Add auto layout", "Overflow scrolling"] {
         assert!(
-            h.query_by_label(frame_only).is_none(),
+            !crate::ui_tests::has_label(&mut h, frame_only),
             "{frame_only} on a group"
         );
     }
@@ -413,7 +420,7 @@ fn a_group_offers_no_frame_settings() {
     select(&mut h, &[F]);
     for frame_only in ["Clip content", "Add auto layout", "Overflow scrolling"] {
         assert!(
-            h.query_by_label(frame_only).is_some(),
+            crate::ui_tests::has_label(&mut h, frame_only),
             "{frame_only} on a frame"
         );
     }

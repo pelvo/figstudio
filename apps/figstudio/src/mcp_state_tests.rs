@@ -1,13 +1,13 @@
 use super::*;
 use figstudio_fig::Document;
-use std::{path::PathBuf, time::Duration};
+use std::path::PathBuf;
 
 fn tabs() -> Vec<Tab> {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/structure.fig");
     let doc = Arc::new(Document::open(&path).unwrap());
     vec![
-        Tab::new(7, path.clone(), doc.clone(), None, Duration::ZERO),
-        Tab::new(9, path, doc, None, Duration::ZERO),
+        Tab::new(7, path.clone(), doc.clone(), None),
+        Tab::new(9, path, doc, None),
     ]
 }
 

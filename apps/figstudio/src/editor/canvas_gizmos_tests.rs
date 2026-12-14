@@ -308,12 +308,11 @@ fn resize_preserves_opposite_edge_under_45deg_skew_and_nonuniform_transformed_pa
 #[test]
 fn non_drag_tab_edits_end_drag_and_cancel_checks_history_ownership() {
     use std::sync::Arc;
-    use std::time::Duration;
 
     let path =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/structure.fig");
     let doc = Arc::new(Document::open(&path).unwrap());
-    let mut tab = Tab::new(1, path, doc, None, Duration::ZERO);
+    let mut tab = Tab::new(1, path, doc, None);
     let node_a = Guid(1, 34);
     let node_b = Guid(1, 25);
     tab.select(Some(node_a));
@@ -401,7 +400,6 @@ fn non_drag_tab_edits_end_drag_and_cancel_checks_history_ownership() {
 fn multi_tick_boolean_operand_step_drag_under_45deg_rotated_parent_tracks_page_space() {
     use figstudio_fig::edit::vector_net::BooleanOp;
     use std::sync::Arc;
-    use std::time::Duration;
 
     let path =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/structure.fig");
@@ -461,7 +459,7 @@ fn multi_tick_boolean_operand_step_drag_under_45deg_rotated_parent_tracks_page_s
         }],
     );
 
-    let mut tab = Tab::new(1, path, Arc::new(doc), None, Duration::ZERO);
+    let mut tab = Tab::new(1, path, Arc::new(doc), None);
     let start_origin = page_point(&tab.doc, rect_a, Point::ZERO);
     let mut move_drag = canvas_select::new_move(&tab.doc, &[rect_a], pos2(0.0, 0.0), None).unwrap();
     let mut frame = GizmoFrame::default();

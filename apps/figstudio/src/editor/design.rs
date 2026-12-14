@@ -2,7 +2,7 @@
 //! Fill, Stroke and Effects. Every control builds `EditOp`s for each selected layer as one
 //! undo step; a value the layers do not share shows `Mixed`.
 
-use egui::Ui;
+use egui::{Ui, vec2};
 use figstudio_fig::edit::text_runs::TextStyleRunPatch;
 use figstudio_fig::edit::variables::VarType;
 use figstudio_fig::edit::{
@@ -11,12 +11,13 @@ use figstudio_fig::edit::{
 };
 use figstudio_fig::{Guid, Val};
 
-use crate::panels::{section, section_body, section_title};
+use crate::icons::{self, Icon};
+use crate::panels::design_section;
 use crate::tab::Tab;
 
 use super::commands::{self, EditCmd};
 use super::widgets::{
-    ColourChange, button, colour_hex, colour_row, num_field, rgba_of, shared, toggle,
+    Badge, ColourChange, colour_hex, colour_row, num_field, num_field_badge, rgba_of, shared,
 };
 use super::{apply_tab_ops_ui, record_tab_error};
 
@@ -108,7 +109,7 @@ fn variable_binding(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
     let (label, field, kind) = fields[selected];
     let current = field.bound_variable(&node.data);
     let options = crate::assets::index(ui.ctx(), tab).binding_options(kind);
-    crate::panels::section(ui, "Variable binding", |ui| {
+    crate::kit::card_with(ui, "Variable binding", None, true, false, |ui| {
         let field_options: Vec<_> = fields
             .iter()
             .enumerate()
@@ -201,55 +202,173 @@ fn layer_props(target: Guid, prop: Prop) -> EditOp {
     }
 }
 
-/// The Design panel for the selection.
+/// The tabs of the Design panel, in order.
+const TABS: [&str; 3] = ["Design", "Prototype", "Export"];
+
+fn tab_key(tab: &Tab) -> egui::Id {
+    egui::Id::new(("design-tab", tab.id))
+}
+
+/// Which tab of the panel is showing for `tab`: 0 Design, 1 Prototype, 2 Export.
+pub fn design_tab(ctx: &egui::Context, tab: &Tab) -> usize {
+    ctx.data(|d| d.get_temp::<usize>(tab_key(tab)))
+        .unwrap_or(0)
+        .min(TABS.len() - 1)
+}
+
+/// The panel's pinned header: the layer's tile, its editable name and a caption, then the
+/// Design / Prototype / Export tabs. Returns the tile's response (the layer menu opens on it),
+/// or `None` when the selection has no Design panel (a page).
+pub fn design_header(ui: &mut Ui, tab: &mut Tab) -> Option<egui::Response> {
+    let ids = targets(tab);
+    if ids.is_empty() {
+        return None;
+    }
+    crate::kit::panel_style(ui);
+    let p = crate::theme::of(ui);
+    let (icon, caption) = match ids.as_slice() {
+        [id] => tab.doc.node(*id).map_or((Icon::Dot, String::new()), |n| {
+            let size = figstudio_render::node_bounds(&tab.doc, n.id)
+                .map(|b| format!(" \u{b7} {:.0} \u{d7} {:.0}", b.width(), b.height()))
+                .unwrap_or_default();
+            let nested = tab.doc.descendant_count(n.id);
+            let nested = if nested > 0 {
+                format!(" \u{b7} {nested} layers")
+            } else {
+                String::new()
+            };
+            (
+                icons::for_kind(&n.kind),
+                format!("{}{size}{nested}", n.kind.to_lowercase().replace('_', " ")),
+            )
+        }),
+        _ => (Icon::Layers, "Selection".to_owned()),
+    };
+    let mut tile = None;
+    ui.push_id(("design-header", tab.id, &ids), |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            let (rect, response) = ui.allocate_exact_size(vec2(40.0, 40.0), egui::Sense::click());
+            ui.painter().rect_filled(
+                rect,
+                egui::CornerRadius::same(12),
+                crate::kit::field_fill(&p),
+            );
+            icons::paint(
+                ui.painter(),
+                icon,
+                egui::Rect::from_center_size(rect.center(), vec2(18.0, 18.0)),
+                p.text_dim,
+            );
+            response.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Layer menu")
+            });
+            crate::a11y::author(&response, "design.layer-menu");
+            icons::focus_ring(ui, &response, rect, 12);
+            tile = Some(response);
+            // Undo, redo and History sit at the right; the name takes what is left.
+            let right = ui.available_width().min(crate::kit::FIELD_H + 4.0);
+            let name_width = (ui.available_width() - right - 10.0).max(60.0);
+            ui.allocate_ui(vec2(name_width, 40.0), |ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    if ids.len() == 1 {
+                        ui.scope(|ui| {
+                            ui.visuals_mut().extreme_bg_color = egui::Color32::TRANSPARENT;
+                            ui.style_mut().override_font_id = Some(crate::theme::semibold(15.0));
+                            super::design_more::name(ui, tab, &ids);
+                        });
+                    } else {
+                        ui.label(
+                            egui::RichText::new(format!("{} layers", ids.len()))
+                                .font(crate::theme::semibold(15.0)),
+                        );
+                    }
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(&caption).size(11.5).color(p.text_faint),
+                        )
+                        .truncate(),
+                    );
+                });
+            });
+            ui.spacing_mut().item_spacing.x = 2.0;
+            super::history_view::header_buttons(ui, tab);
+        });
+        ui.add_space(10.0);
+        let current = design_tab(ui.ctx(), tab);
+        if let Some(i) = crate::kit::segmented(ui, "design-tabs", &TABS, current) {
+            ui.data_mut(|d| d.insert_temp(tab_key(tab), i));
+        }
+        ui.add_space(10.0);
+    });
+    tile
+}
+
+/// The Design panel's sections for the selection on the tab showing.
 pub fn design_sections(ui: &mut Ui, tab: &mut Tab) {
     super::inspector::update_edit_session(ui, tab);
     let ids = targets(tab);
     if ids.is_empty() {
         return;
     }
-    ui.push_id(("design", tab.id, &ids), |ui| {
-        // Figma's order, with the layer-type sections after the geometry.
-        super::design_more::name(ui, tab, &ids);
-        position(ui, tab, &ids);
-        layout(ui, tab, &ids);
-        appearance(ui, tab, &ids);
-        variable_binding(ui, tab, &ids);
-        super::design_proto::boolean_mask(ui, tab, &ids);
-        super::design_more::kind_sections(ui, tab, &ids);
-        if !text_range_fill(ui, tab, &ids) {
-            paints(ui, tab, &ids, PaintSlot::Fill);
+    crate::kit::panel_style(ui);
+    let which = design_tab(ui.ctx(), tab);
+    ui.push_id(("design", tab.id, &ids), |ui| match which {
+        0 => {
+            // Figma's order, with the layer-type sections after the geometry.
+            position(ui, tab, &ids);
+            layout(ui, tab, &ids);
+            appearance(ui, tab, &ids);
+            variable_binding(ui, tab, &ids);
+            super::design_proto::boolean_mask(ui, tab, &ids);
+            super::design_more::kind_sections(ui, tab, &ids);
+            if !text_range_fill(ui, tab, &ids) {
+                paints(ui, tab, &ids, PaintSlot::Fill);
+            }
+            paints(ui, tab, &ids, PaintSlot::Stroke);
+            effects(ui, tab, &ids);
         }
-        paints(ui, tab, &ids, PaintSlot::Stroke);
-        effects(ui, tab, &ids);
-        super::design_more::export(ui, tab, &ids);
-        super::design_proto::prototype(ui, tab, &ids);
+        1 => super::design_proto::prototype(ui, tab, &ids),
+        _ => super::design_more::export(ui, tab, &ids),
     });
 }
 
 fn position(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
-    section(ui, "Position", |ui| {
-        ui.horizontal(|ui| {
-            for (text, edge, name) in [
-                ("⇤", AlignEdge::Left, "Align left"),
-                ("⇹", AlignEdge::HCenter, "Align horizontal centers"),
-                ("⇥", AlignEdge::Right, "Align right"),
-                ("⤒", AlignEdge::Top, "Align top"),
-                ("⇕", AlignEdge::VCenter, "Align vertical centers"),
-                ("⤓", AlignEdge::Bottom, "Align bottom"),
-            ] {
-                let cmd = EditCmd::Align(edge);
-                let r = ui.add_enabled_ui(cmd.enabled(tab), |ui| button(ui, text, name));
-                if r.inner.clicked() {
-                    let res = commands::run(tab, cmd);
+    design_section(ui, "Position", |ui| {
+        // Two capsules of icon buttons: the edges, then the centres.
+        let aligns = [
+            (Icon::AlignLeft, AlignEdge::Left, "Align left"),
+            (
+                Icon::AlignHCenter,
+                AlignEdge::HCenter,
+                "Align horizontal centers",
+            ),
+            (Icon::AlignRight, AlignEdge::Right, "Align right"),
+            (Icon::AlignTop, AlignEdge::Top, "Align top"),
+            (
+                Icon::AlignVCenter,
+                AlignEdge::VCenter,
+                "Align vertical centers",
+            ),
+            (Icon::AlignBottom, AlignEdge::Bottom, "Align bottom"),
+        ];
+        ui.columns(2, |cols| {
+            for (col, group) in cols.iter_mut().zip(aligns.chunks(3)) {
+                let list: Vec<(Icon, &str, bool)> = group
+                    .iter()
+                    .map(|(icon, edge, name)| (*icon, *name, EditCmd::Align(*edge).enabled(tab)))
+                    .collect();
+                if let Some(k) = crate::kit::icon_group(col, &list, None) {
+                    let res = commands::run(tab, EditCmd::Align(group[k].1));
                     record_tab_error(tab, res);
                 }
             }
         });
         let x = shared(&nums(tab, ids, |d| num(d, &["transform", "m02"])));
         let y = shared(&nums(tab, ids, |d| num(d, &["transform", "m12"])));
-        ui.horizontal(|ui| {
-            if let Some(v) = num_field(ui, "X", "X position", x, 1.0, 56.0) {
+        ui.columns(2, |cols| {
+            if let Some(v) = num_field(&mut cols[0], "X", "X position", x, 1.0, 56.0) {
                 each(tab, ids, "Move layer", Some("design:x"), |id, d| {
                     Some(EditOp::Move {
                         target: id,
@@ -259,7 +378,7 @@ fn position(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
                     })
                 });
             }
-            if let Some(v) = num_field(ui, "Y", "Y position", y, 1.0, 56.0) {
+            if let Some(v) = num_field(&mut cols[1], "Y", "Y position", y, 1.0, 56.0) {
                 each(tab, ids, "Move layer", Some("design:y"), |id, d| {
                     Some(EditOp::Move {
                         target: id,
@@ -271,9 +390,16 @@ fn position(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
             }
         });
         let r = shared(&nums(tab, ids, |d| Some(rotation(d))));
-        ui.horizontal(|ui| {
-            if let Some(v) = num_field(ui, "↻", "Layer rotation", r.map(|v| v.round()), 1.0, 44.0)
-            {
+        ui.columns(2, |cols| {
+            if let Some(v) = num_field_badge(
+                &mut cols[0],
+                Badge::Icon(Icon::Restart),
+                "Layer rotation",
+                r.map(|v| v.round()),
+                1.0,
+                44.0,
+                "Mixed",
+            ) {
                 each(
                     tab,
                     ids,
@@ -288,21 +414,22 @@ fn position(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
                     },
                 );
             }
-            for (text, axis, name) in [
-                ("⇋", Axis::Horizontal, "Flip horizontal"),
-                ("⇅", Axis::Vertical, "Flip vertical"),
-            ] {
-                if button(ui, text, name).clicked() {
-                    let res = commands::run(tab, EditCmd::Flip(axis));
-                    record_tab_error(tab, res);
-                }
+            let flips = [
+                (Icon::FlipH, Axis::Horizontal, "Flip horizontal"),
+                (Icon::FlipV, Axis::Vertical, "Flip vertical"),
+            ];
+            let list: Vec<(Icon, &str, bool)> =
+                flips.iter().map(|(i, _, n)| (*i, *n, true)).collect();
+            if let Some(k) = crate::kit::icon_group(&mut cols[1], &list, None) {
+                let res = commands::run(tab, EditCmd::Flip(flips[k].1));
+                record_tab_error(tab, res);
             }
         });
     });
 }
 
 fn layout(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
-    section(ui, "Layout", |ui| {
+    design_section(ui, "Layout", |ui| {
         let w = shared(&nums(tab, ids, |d| num(d, &["size", "x"])));
         let h = shared(&nums(tab, ids, |d| num(d, &["size", "y"])));
         let locked = ids.iter().all(|id| {
@@ -310,37 +437,39 @@ fn layout(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
                 .node(*id)
                 .is_some_and(|n| n.data.flag("proportionsConstrained") == Some(true))
         });
-        ui.horizontal(|ui| {
-            let new_w = num_field(ui, "W", "Width", w, 1.0, 56.0);
-            let new_h = num_field(ui, "H", "Height", h, 1.0, 56.0);
-            if new_w.is_some() || new_h.is_some() {
-                each(tab, ids, "Resize layer", Some("design:size"), |id, d| {
-                    let (cw, ch) = (
-                        num(d, &["size", "x"]).unwrap_or(0.0),
-                        num(d, &["size", "y"]).unwrap_or(0.0),
-                    );
-                    let (mut nw, mut nh) = (new_w.unwrap_or(cw), new_h.unwrap_or(ch));
-                    // The aspect lock keeps each layer's own ratio.
-                    if locked && cw > 0.0 && ch > 0.0 {
-                        if new_w.is_some() {
-                            nh = nw * ch / cw;
-                        } else {
-                            nw = nh * cw / ch;
-                        }
-                    }
-                    Some(EditOp::Resize {
-                        target: id,
-                        width: nw.max(0.01),
-                        height: nh.max(0.01),
-                    })
-                });
-            }
-            if toggle(ui, "🔗", "Lock aspect ratio", locked).clicked() {
-                each(tab, ids, "Lock aspect ratio", None, |id, _| {
-                    Some(layer_props(id, Prop::AspectLock(!locked)))
-                });
-            }
+        let (mut new_w, mut new_h) = (None, None);
+        ui.columns(2, |cols| {
+            new_w = num_field(&mut cols[0], "W", "Width", w, 1.0, 56.0);
+            new_h = num_field(&mut cols[1], "H", "Height", h, 1.0, 56.0);
         });
+        if new_w.is_some() || new_h.is_some() {
+            each(tab, ids, "Resize layer", Some("design:size"), |id, d| {
+                let (cw, ch) = (
+                    num(d, &["size", "x"]).unwrap_or(0.0),
+                    num(d, &["size", "y"]).unwrap_or(0.0),
+                );
+                let (mut nw, mut nh) = (new_w.unwrap_or(cw), new_h.unwrap_or(ch));
+                // The aspect lock keeps each layer's own ratio.
+                if locked && cw > 0.0 && ch > 0.0 {
+                    if new_w.is_some() {
+                        nh = nw * ch / cw;
+                    } else {
+                        nw = nh * cw / ch;
+                    }
+                }
+                Some(EditOp::Resize {
+                    target: id,
+                    width: nw.max(0.01),
+                    height: nh.max(0.01),
+                })
+            });
+        }
+        let mut lock = locked;
+        if crate::kit::switch(ui, "Lock aspect ratio", &mut lock).changed() {
+            each(tab, ids, "Lock aspect ratio", None, |id, _| {
+                Some(layer_props(id, Prop::AspectLock(!locked)))
+            });
+        }
         // Groups are stored as frames that fit their layers; they do not clip.
         let frames = ids.iter().all(|id| {
             tab.doc.node(*id).is_some_and(|n| {
@@ -355,9 +484,7 @@ fn layout(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
                     .is_some_and(|n| n.data.flag("frameMaskDisabled") != Some(true))
             });
             let mut on = clips;
-            let r = ui.checkbox(&mut on, "Clip content");
-            crate::a11y::author(&r, "design.clip-content");
-            if r.changed() {
+            if crate::kit::switch(ui, "Clip content", &mut on).changed() {
                 each(tab, ids, "Clip content", None, |id, _| {
                     Some(layer_props(id, Prop::Clip(on)))
                 });
@@ -381,7 +508,7 @@ fn has_corners(kind: &str) -> bool {
 }
 
 fn appearance(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
-    section(ui, "Appearance", |ui| {
+    design_section(ui, "Appearance", |ui| {
         let visible = ids.iter().all(|id| {
             tab.doc
                 .node(*id)
@@ -391,13 +518,37 @@ fn appearance(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
             Some(d.num("opacity").map_or(1.0, f64::from) * 100.0)
         }));
         ui.horizontal(|ui| {
-            if let Some(v) = num_field(ui, "◐", "Opacity", opacity.map(f64::round), 1.0, 40.0) {
+            let gap = ui.spacing().item_spacing.x;
+            let slider_w = ui.available_width() - 72.0 - crate::kit::FIELD_H - gap * 2.0;
+            let mut set = crate::kit::slider(
+                ui,
+                "Opacity slider",
+                opacity.unwrap_or(100.0),
+                0.0,
+                100.0,
+                slider_w.max(40.0),
+            );
+            ui.allocate_ui(vec2(72.0, crate::kit::FIELD_H), |ui| {
+                if let Some(v) = num_field_badge(
+                    ui,
+                    Badge::Icon(Icon::Opacity),
+                    "Opacity",
+                    opacity.map(f64::round),
+                    1.0,
+                    40.0,
+                    "Mixed",
+                ) {
+                    set = Some(v);
+                }
+            });
+            if let Some(v) = set {
                 let v = (v / 100.0).clamp(0.0, 1.0);
                 each(tab, ids, "Set opacity", Some("design:opacity"), |id, _| {
                     Some(layer_props(id, Prop::Opacity(v)))
                 });
             }
-            if toggle(ui, if visible { "👁" } else { "–" }, "Visible", visible).clicked() {
+            let eye = if visible { Icon::Eye } else { Icon::EyeOff };
+            if crate::kit::icon_toggle(ui, eye, "Visible", visible).clicked() {
                 let res = commands::run(tab, EditCmd::ToggleVisible);
                 record_tab_error(tab, res);
             }
@@ -417,24 +568,14 @@ fn appearance(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
             .as_deref()
             .and_then(|b| BLENDS.iter().find(|(k, _)| *k == b))
             .map_or("Mixed", |(_, l)| *l);
-        let mut picked = None;
-        let combo = egui::ComboBox::from_id_salt("design-blend")
-            .selected_text(shown)
-            .show_ui(ui, |ui| {
-                for (k, l) in BLENDS {
-                    if ui
-                        .selectable_label(blend.as_deref() == Some(k), l)
-                        .clicked()
-                    {
-                        picked = Some(k);
-                    }
-                }
-            });
-        crate::a11y::name_field(&combo.response, "Blend mode");
-        crate::a11y::author(&combo.response, "design.blend-mode");
-        if let Some(k) = picked {
+        let options: Vec<(String, String)> = BLENDS
+            .iter()
+            .map(|(k, l)| (k.to_string(), l.to_string()))
+            .collect();
+        if let Some(k) = crate::kit::select(ui, "Blend mode", shown, blend.as_ref(), &options, None)
+        {
             each(tab, ids, "Set blend mode", None, |id, _| {
-                Some(layer_props(id, Prop::Blend(k.to_string())))
+                Some(layer_props(id, Prop::Blend(k.clone())))
             });
         }
         let corner_ids: Vec<Guid> = ids
@@ -489,36 +630,46 @@ fn corners(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
             },
         );
     };
-    ui.horizontal(|ui| {
-        if split {
-            for (i, (label, name)) in [
-                ("┌", "Top left radius"),
-                ("┐", "Top right radius"),
-                ("┘", "Bottom right radius"),
-                ("└", "Bottom left radius"),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let v = shared(&sets.iter().map(|c| c[i]).collect::<Vec<_>>());
-                if let Some(nv) = num_field(ui, label, name, v, 0.5, 30.0) {
-                    set_all(tab, &|mut c| {
-                        c[i] = nv;
-                        c
-                    });
+    if split {
+        let names = [
+            ("TL", "Top left radius"),
+            ("TR", "Top right radius"),
+            ("BR", "Bottom right radius"),
+            ("BL", "Bottom left radius"),
+        ];
+        for pair in [[0usize, 1], [3, 2]] {
+            ui.columns(2, |cols| {
+                for (col, i) in cols.iter_mut().zip(pair) {
+                    let (label, name) = names[i];
+                    let v = shared(&sets.iter().map(|c| c[i]).collect::<Vec<_>>());
+                    if let Some(nv) = num_field(col, label, name, v, 0.5, 30.0) {
+                        set_all(tab, &|mut c| {
+                            c[i] = nv;
+                            c
+                        });
+                    }
                 }
-            }
-        } else {
-            let v = shared(&sets.iter().map(|c| c[0]).collect::<Vec<_>>());
-            if let Some(nv) = num_field(ui, "◜", "Corner radius", v, 0.5, 44.0) {
+            });
+        }
+    } else {
+        let v = shared(&sets.iter().map(|c| c[0]).collect::<Vec<_>>());
+        ui.columns(2, |cols| {
+            if let Some(nv) = num_field_badge(
+                &mut cols[0],
+                Badge::Icon(Icon::Corner),
+                "Corner radius",
+                v,
+                0.5,
+                44.0,
+                "Mixed",
+            ) {
                 set_all(tab, &|_| [nv; 4]);
             }
-        }
-        if toggle(ui, "⛶", "Independent corners", split).clicked() {
-            split = !split;
-            ui.data_mut(|d| d.insert_temp(independent_id, split));
-        }
-    });
+        });
+    }
+    if crate::kit::switch(ui, "Independent corners", &mut split).changed() {
+        ui.data_mut(|d| d.insert_temp(independent_id, split));
+    }
 }
 
 fn slot_name(slot: PaintSlot) -> &'static str {
@@ -580,14 +731,12 @@ fn text_range_fill(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) -> bool {
     });
     let mixed = fills.is_err();
     let mut hex = None;
-    section(ui, "Fill", |ui| {
+    design_section(ui, "Fill", |ui| {
         ui.push_id(("range-fill", tab.id, target, start, end), |ui| {
-            ui.horizontal(|ui| {
-                hex = colour_hex(ui, "Fill", rgba, tab.doc.revision);
-                if mixed {
-                    ui.label("Mixed");
-                }
-            });
+            hex = colour_hex(ui, "Fill", rgba, tab.doc.revision);
+            if mixed {
+                ui.label("Mixed");
+            }
         });
     });
     if let Some(hex) = hex {
@@ -611,38 +760,8 @@ fn paints(ui: &mut Ui, tab: &mut Tab, ids: &[Guid], slot: PaintSlot) {
     let name = slot_name(slot);
     // An empty list shows only its title and +, as in Figma.
     let empty = lists.iter().all(Vec::is_empty);
-    if section_title(ui, name, Some(&format!("Add {}", name.to_lowercase()))) {
-        let hex = if slot == PaintSlot::Fill {
-            "#D9D9D9"
-        } else {
-            "#000000"
-        };
-        each(
-            tab,
-            ids,
-            &format!("Add {}", name.to_lowercase()),
-            None,
-            |id, _| {
-                Some(EditOp::AddPaint {
-                    target: id,
-                    slot,
-                    paint: PaintSpec::Solid {
-                        hex: hex.into(),
-                        opacity: None,
-                        visible: None,
-                        blend_mode: None,
-                    },
-                    index: None,
-                })
-            },
-        );
-        return;
-    }
-    if empty {
-        ui.add_space(6.0);
-        return;
-    }
-    section_body(ui, |ui| {
+    let add = format!("Add {}", name.to_lowercase());
+    let clicked = crate::kit::card(ui, name, Some(&add), !empty, |ui| {
         if !same_lists(&lists) {
             ui.label(egui::RichText::new("Mixed").color(crate::theme::of(ui).text_faint));
             return;
@@ -656,6 +775,32 @@ fn paints(ui: &mut Ui, tab: &mut Tab, ids: &[Guid], slot: PaintSlot) {
             stroke_style(ui, tab, ids);
         }
     });
+    if clicked {
+        let hex = if slot == PaintSlot::Fill {
+            "#D9D9D9"
+        } else {
+            "#000000"
+        };
+        each(tab, ids, &add, None, |id, _| {
+            Some(EditOp::AddPaint {
+                target: id,
+                slot,
+                paint: PaintSpec::Solid {
+                    hex: hex.into(),
+                    opacity: None,
+                    visible: None,
+                    blend_mode: None,
+                },
+                index: None,
+            })
+        });
+    }
+}
+
+/// Width left for a row's colour or value once its `buttons` icon buttons are placed.
+fn beside_buttons(ui: &Ui, buttons: usize) -> f32 {
+    let gap = ui.spacing().item_spacing.x;
+    ui.available_width() - buttons as f32 * (crate::kit::SMALL_H + gap)
 }
 
 fn paint_row(
@@ -693,64 +838,65 @@ fn paint_row(
         );
     };
     ui.horizontal(|ui| {
-        if kind == "SOLID" {
-            let rgba = rgba_of(paint.get("color"), opacity);
-            match colour_row(ui, &label, rgba, tab.doc.revision) {
-                Some(ColourChange::Hex(hex)) => update(
-                    tab,
-                    PaintPatch {
-                        hex: Some(hex),
-                        ..Default::default()
-                    },
-                    Some(&format!("design:{label}:hex")),
-                ),
-                Some(ColourChange::Opacity(o)) => update(
-                    tab,
-                    PaintPatch {
-                        opacity: Some(o),
-                        ..Default::default()
-                    },
-                    Some(&format!("design:{label}:opacity")),
-                ),
-                None => {}
+        let width = beside_buttons(ui, 2);
+        ui.allocate_ui(vec2(width, crate::kit::FIELD_H), |ui| {
+            if kind == "SOLID" {
+                let rgba = rgba_of(paint.get("color"), opacity);
+                match colour_row(ui, &label, rgba, tab.doc.revision) {
+                    Some(ColourChange::Hex(hex)) => update(
+                        tab,
+                        PaintPatch {
+                            hex: Some(hex),
+                            ..Default::default()
+                        },
+                        Some(&format!("design:{label}:hex")),
+                    ),
+                    Some(ColourChange::Opacity(o)) => update(
+                        tab,
+                        PaintPatch {
+                            opacity: Some(o),
+                            ..Default::default()
+                        },
+                        Some(&format!("design:{label}:opacity")),
+                    ),
+                    None => {}
+                }
+            } else {
+                let what = match kind {
+                    "GRADIENT_LINEAR" => "Linear gradient",
+                    "GRADIENT_RADIAL" => "Radial gradient",
+                    "GRADIENT_ANGULAR" => "Angular gradient",
+                    "GRADIENT_DIAMOND" => "Diamond gradient",
+                    "IMAGE" => "Image",
+                    "VIDEO" => "Video",
+                    _ => "Paint",
+                };
+                ui.horizontal(|ui| {
+                    ui.label(what);
+                    ui.allocate_ui(vec2(64.0, crate::kit::FIELD_H), |ui| {
+                        if let Some(v) = num_field(
+                            ui,
+                            "%",
+                            &format!("{label} opacity"),
+                            Some((opacity * 100.0).round()),
+                            1.0,
+                            34.0,
+                        ) {
+                            update(
+                                tab,
+                                PaintPatch {
+                                    opacity: Some((v / 100.0).clamp(0.0, 1.0)),
+                                    ..Default::default()
+                                },
+                                Some(&format!("design:{label}:opacity")),
+                            );
+                        }
+                    });
+                });
             }
-        } else {
-            let what = match kind {
-                "GRADIENT_LINEAR" => "Linear gradient",
-                "GRADIENT_RADIAL" => "Radial gradient",
-                "GRADIENT_ANGULAR" => "Angular gradient",
-                "GRADIENT_DIAMOND" => "Diamond gradient",
-                "IMAGE" => "Image",
-                "VIDEO" => "Video",
-                _ => "Paint",
-            };
-            ui.label(what);
-            if let Some(v) = num_field(
-                ui,
-                "%",
-                &format!("{label} opacity"),
-                Some((opacity * 100.0).round()),
-                1.0,
-                34.0,
-            ) {
-                update(
-                    tab,
-                    PaintPatch {
-                        opacity: Some((v / 100.0).clamp(0.0, 1.0)),
-                        ..Default::default()
-                    },
-                    Some(&format!("design:{label}:opacity")),
-                );
-            }
-        }
-        if toggle(
-            ui,
-            if visible { "👁" } else { "–" },
-            &format!("{label} visible"),
-            visible,
-        )
-        .clicked()
-        {
+        });
+        let eye = if visible { Icon::Eye } else { Icon::EyeOff };
+        if crate::kit::icon_toggle_small(ui, eye, &format!("{label} visible"), visible).clicked() {
             update(
                 tab,
                 PaintPatch {
@@ -760,7 +906,13 @@ fn paint_row(
                 None,
             );
         }
-        if button(ui, "−", &format!("Remove {}", label.to_lowercase())).clicked() {
+        if crate::kit::icon_action_small(
+            ui,
+            Icon::Minus,
+            &format!("Remove {}", label.to_lowercase()),
+        )
+        .clicked()
+        {
             each(
                 tab,
                 ids,
@@ -799,39 +951,42 @@ fn stroke_style(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
         dashes: None,
         sides: None,
     };
-    ui.horizontal(|ui| {
-        let mut picked = None;
-        let shown = match align.as_deref() {
-            Some("INSIDE") => "Inside",
-            Some("OUTSIDE") => "Outside",
-            Some(_) => "Center",
-            None => "Mixed",
-        };
-        let combo = egui::ComboBox::from_id_salt("design-stroke-align")
-            .selected_text(shown)
-            .width(80.0)
-            .show_ui(ui, |ui| {
-                for (k, l) in [
-                    ("INSIDE", "Inside"),
-                    ("CENTER", "Center"),
-                    ("OUTSIDE", "Outside"),
-                ] {
-                    if ui
-                        .selectable_label(align.as_deref() == Some(k), l)
-                        .clicked()
-                    {
-                        picked = Some(k);
-                    }
-                }
-            });
-        crate::a11y::name_field(&combo.response, "Stroke position");
-        crate::a11y::author(&combo.response, "design.stroke-position");
-        if let Some(k) = picked {
+    let shown = match align.as_deref() {
+        Some("INSIDE") => "Inside",
+        Some("OUTSIDE") => "Outside",
+        Some(_) => "Center",
+        None => "Mixed",
+    };
+    let options: Vec<(String, String)> = [
+        ("INSIDE", "Inside"),
+        ("CENTER", "Center"),
+        ("OUTSIDE", "Outside"),
+    ]
+    .iter()
+    .map(|(k, l)| (k.to_string(), l.to_string()))
+    .collect();
+    ui.columns(2, |cols| {
+        if let Some(k) = crate::kit::select(
+            &mut cols[0],
+            "Stroke position",
+            shown,
+            align.as_ref(),
+            &options,
+            None,
+        ) {
             each(tab, ids, "Stroke position", None, |id, _| {
-                Some(style(id, None, Some(k.to_string())))
+                Some(style(id, None, Some(k.clone())))
             });
         }
-        if let Some(v) = num_field(ui, "≡", "Stroke weight", weight, 0.5, 40.0) {
+        if let Some(v) = num_field_badge(
+            &mut cols[1],
+            Badge::Icon(Icon::StrokeBox),
+            "Stroke weight",
+            weight,
+            0.5,
+            40.0,
+            "Mixed",
+        ) {
             each(
                 tab,
                 ids,
@@ -854,7 +1009,17 @@ fn effects(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
                 .unwrap_or_default()
         })
         .collect();
-    if section_title(ui, "Effects", Some("Add effect")) {
+    let empty = lists.iter().all(Vec::is_empty);
+    let clicked = crate::kit::card(ui, "Effects", Some("Add effect"), !empty, |ui| {
+        if !same_lists(&lists) {
+            ui.label(egui::RichText::new("Mixed").color(crate::theme::of(ui).text_faint));
+            return;
+        }
+        for (index, effect) in lists[0].iter().enumerate() {
+            effect_row(ui, tab, ids, index, effect);
+        }
+    });
+    if clicked {
         each(tab, ids, "Add effect", None, |id, _| {
             Some(EditOp::AddEffect {
                 target: id,
@@ -870,21 +1035,7 @@ fn effects(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
                 index: None,
             })
         });
-        return;
     }
-    if lists.iter().all(Vec::is_empty) {
-        ui.add_space(6.0);
-        return;
-    }
-    section_body(ui, |ui| {
-        if !same_lists(&lists) {
-            ui.label(egui::RichText::new("Mixed").color(crate::theme::of(ui).text_faint));
-            return;
-        }
-        for (index, effect) in lists[0].iter().enumerate() {
-            effect_row(ui, tab, ids, index, effect);
-        }
-    });
 }
 
 fn effect_row(ui: &mut Ui, tab: &mut Tab, ids: &[Guid], index: usize, effect: &Val) {
@@ -907,60 +1058,49 @@ fn effect_row(ui: &mut Ui, tab: &mut Tab, ids: &[Guid], index: usize, effect: &V
             })
         });
     };
+    let faint = crate::theme::of(ui).text_dim;
     ui.horizontal(|ui| {
-        ui.label(name);
-        if let Some(v) = num_field(
-            ui,
-            "◌",
-            &format!("{label} blur"),
-            effect.num("radius").map(f64::from),
-            0.5,
-            34.0,
-        ) {
-            update(
-                tab,
-                EffectPatch {
-                    radius: Some(v.max(0.0)),
-                    ..Default::default()
-                },
-                Some(&format!("design:{label}:radius")),
-            );
-        }
-        if toggle(
-            ui,
-            if visible { "👁" } else { "–" },
-            &format!("{label} visible"),
-            visible,
-        )
-        .clicked()
-        {
-            update(
-                tab,
-                EffectPatch {
-                    visible: Some(!visible),
-                    ..Default::default()
-                },
-                None,
-            );
-        }
-        if button(ui, "−", &format!("Remove {}", label.to_lowercase())).clicked() {
-            each(tab, ids, "Remove effect", None, |id, _| {
-                Some(EditOp::RemoveEffect { target: id, index })
-            });
-        }
+        ui.label(egui::RichText::new(name).color(faint));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if crate::kit::icon_action_small(
+                ui,
+                Icon::Minus,
+                &format!("Remove {}", label.to_lowercase()),
+            )
+            .clicked()
+            {
+                each(tab, ids, "Remove effect", None, |id, _| {
+                    Some(EditOp::RemoveEffect { target: id, index })
+                });
+            }
+            let eye = if visible { Icon::Eye } else { Icon::EyeOff };
+            if crate::kit::icon_toggle_small(ui, eye, &format!("{label} visible"), visible)
+                .clicked()
+            {
+                update(
+                    tab,
+                    EffectPatch {
+                        visible: Some(!visible),
+                        ..Default::default()
+                    },
+                    None,
+                );
+            }
+        });
     });
-    if kind.ends_with("_SHADOW") {
-        let ox = effect
-            .path(&["offset", "x"])
-            .and_then(Val::as_f32)
-            .map(f64::from);
-        let oy = effect
-            .path(&["offset", "y"])
-            .and_then(Val::as_f32)
-            .map(f64::from);
-        ui.horizontal(|ui| {
-            let nx = num_field(ui, "X", &format!("{label} x"), ox, 0.5, 34.0);
-            let ny = num_field(ui, "Y", &format!("{label} y"), oy, 0.5, 34.0);
+    let ox = effect
+        .path(&["offset", "x"])
+        .and_then(Val::as_f32)
+        .map(f64::from);
+    let oy = effect
+        .path(&["offset", "y"])
+        .and_then(Val::as_f32)
+        .map(f64::from);
+    let shadow = kind.ends_with("_SHADOW");
+    if shadow {
+        ui.columns(2, |cols| {
+            let nx = num_field(&mut cols[0], "X", &format!("{label} x"), ox, 0.5, 34.0);
+            let ny = num_field(&mut cols[1], "Y", &format!("{label} y"), oy, 0.5, 34.0);
             if nx.is_some() || ny.is_some() {
                 update(
                     tab,
@@ -971,30 +1111,54 @@ fn effect_row(ui: &mut Ui, tab: &mut Tab, ids: &[Guid], index: usize, effect: &V
                     Some(&format!("design:{label}:offset")),
                 );
             }
-            if let Some(v) = num_field(
-                ui,
+        });
+    }
+    ui.columns(2, |cols| {
+        if let Some(v) = num_field_badge(
+            &mut cols[0],
+            Badge::Icon(Icon::Blur),
+            &format!("{label} blur"),
+            effect.num("radius").map(f64::from),
+            0.5,
+            34.0,
+            "Mixed",
+        ) {
+            update(
+                tab,
+                EffectPatch {
+                    radius: Some(v.max(0.0)),
+                    ..Default::default()
+                },
+                Some(&format!("design:{label}:radius")),
+            );
+        }
+        if shadow
+            && let Some(v) = num_field(
+                &mut cols[1],
                 "S",
                 &format!("{label} spread"),
                 effect.num("spread").map(f64::from),
                 0.5,
                 34.0,
-            ) {
-                update(
-                    tab,
-                    EffectPatch {
-                        spread: Some(v),
-                        ..Default::default()
-                    },
-                    Some(&format!("design:{label}:spread")),
-                );
-            }
-        });
+            )
+        {
+            update(
+                tab,
+                EffectPatch {
+                    spread: Some(v),
+                    ..Default::default()
+                },
+                Some(&format!("design:{label}:spread")),
+            );
+        }
+    });
+    if shadow {
         let alpha = effect
             .path(&["color", "a"])
             .and_then(Val::as_f32)
             .map_or(1.0, f64::from);
         let rgba = rgba_of(effect.get("color"), alpha);
-        ui.horizontal(|ui| match colour_row(ui, &label, rgba, tab.doc.revision) {
+        match colour_row(ui, &label, rgba, tab.doc.revision) {
             Some(ColourChange::Hex(hex)) => {
                 let a = (alpha * 255.0).round() as u8;
                 update(
@@ -1018,6 +1182,6 @@ fn effect_row(ui: &mut Ui, tab: &mut Tab, ids: &[Guid], index: usize, effect: &V
                 );
             }
             None => {}
-        });
+        }
     }
 }

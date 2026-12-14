@@ -1,7 +1,7 @@
 //! Sidebar lists (Pages, the Layers tree) and the Properties card.
 
 use egui::{
-    Color32, CornerRadius, FontId, Id, Margin, Rect, RichText, Sense, Shape, Stroke, Ui, pos2, vec2,
+    Color32, CornerRadius, FontId, Id, Rect, RichText, Sense, Shape, Stroke, Ui, pos2, vec2,
 };
 use figstudio_fig::{Document, Guid, Node, Val};
 
@@ -436,7 +436,7 @@ fn properties_view(
 ) -> (Option<Item>, Option<Guid>, Option<(Guid, MotionClick)>) {
     if tab.selection.and_then(|id| tab.doc.node(id)).is_none() {
         let sel = document_info(ui, tab);
-        crate::editor::properties_history_bar(ui, tab);
+        crate::editor::history_card(ui, tab);
         return (None, sel, None);
     }
     let node_snapshot = tab
@@ -446,37 +446,49 @@ fn properties_view(
         .expect("checked above");
     let node = &node_snapshot;
     let doc = tab.doc.clone();
-    let d = &node.data;
     let mut picked: Option<Item> = None;
     let mut motion_click: Option<(Guid, MotionClick)> = None;
+    // The layer's tile, name and the Design / Prototype / Export tabs stay put above the scroll.
+    let pinned = crate::editor::design_header(ui, tab);
+    if let Some(tile) = &pinned {
+        copy_menu::on_context(tile, tab, node.id, &mut picked);
+    }
+    let on_design = crate::editor::design_tab(ui.ctx(), tab) == 0;
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
             let p = theme::of(ui);
-            let header = ui.add(
-                egui::Label::new(RichText::new(display_name(node)).font(theme::semibold(15.0)))
-                    .wrap(),
-            );
-            copy_menu::on_context(&header, tab, node.id, &mut picked);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 5.0;
-                let (r, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
-                icons::paint(ui.painter(), icons::for_kind(&node.kind), r, p.text_faint);
-                ui.label(
-                    RichText::new(format!(
-                        "{}  ·  {}",
-                        node.kind.to_lowercase().replace('_', " "),
-                        node.id
-                    ))
-                    .color(p.text_faint)
-                    .small(),
+            if pinned.is_none() {
+                let header = ui.add(
+                    egui::Label::new(RichText::new(display_name(node)).font(theme::semibold(15.0)))
+                        .wrap(),
                 );
-            });
-            ui.add_space(8.0);
+                copy_menu::on_context(&header, tab, node.id, &mut picked);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    let (r, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
+                    icons::paint(ui.painter(), icons::for_kind(&node.kind), r, p.text_faint);
+                    ui.label(
+                        RichText::new(format!(
+                            "{}  ·  {}",
+                            node.kind.to_lowercase().replace('_', " "),
+                            node.id
+                        ))
+                        .color(p.text_faint)
+                        .small(),
+                    );
+                });
+                ui.add_space(8.0);
+            }
 
             // Position, Layout, Appearance, Fill, Stroke and Effects, editable for the whole
             // selection (`editor::design`).
             crate::editor::design_sections(ui, tab);
+            if pinned.is_some() && !on_design {
+                ui.add_space(6.0);
+                crate::editor::properties_edit_controls(ui, tab);
+                return;
+            }
             let details = tab.inspect.get(&doc, node);
             if let Some(motion) = &details.motion
                 && let Some(click) = motion_section(ui, motion, &mut picked)
@@ -493,71 +505,49 @@ fn properties_view(
                 crate::code_connect::component_section(ui, tab, node, component);
             }
 
-            if node.kind == "TEXT" {
-                section(ui, "Text", |ui| {
-                    copy_menu::text_block(ui, tab, node, &mut picked);
-                    if let Some(f) = d.path(&["fontName", "family"]).and_then(Val::as_str) {
-                        let style = d
-                            .path(&["fontName", "style"])
-                            .and_then(Val::as_str)
-                            .unwrap_or("");
-                        kv(ui, "Font", format!("{f} {style}"));
-                    }
-                    if let Some(size) = d.num("fontSize") {
-                        kv(ui, "Size", fmt(f64::from(size)));
-                    }
-                });
-            }
-            if node.kind == "INSTANCE" {
-                section(ui, "Component", |ui| {
-                    let sym = d.path(&["symbolData", "symbolID"]).and_then(Val::as_guid);
-                    match sym.and_then(|s| doc.node(s)) {
-                        Some(c) => kv(ui, "Main", display_name(c)),
-                        None => kv(ui, "Main", "missing".into()),
-                    }
-                    let n = d
-                        .path(&["symbolData", "symbolOverrides"])
-                        .map_or(0, |o| o.items().len());
-                    kv(ui, "Overrides", n.to_string());
-                });
-            }
-            let kids = doc.descendant_count(node.id);
-            if kids > 0 {
-                ui.add_space(2.0);
-                ui.label(
-                    RichText::new(format!("{kids} nested layers"))
-                        .color(theme::of(ui).text_faint)
-                        .small(),
-                );
-            }
             ui.add_space(6.0);
             crate::editor::properties_edit_controls(ui, tab);
         });
     (picked, None, motion_click)
 }
 
+/// The panel with nothing selected: the file and its page, the page's frames (a click selects
+/// one and brings it into view), then Code Connect.
 fn document_info(ui: &mut Ui, tab: &Tab) -> Option<Guid> {
     let p = theme::of(ui);
     let doc = &tab.doc;
+    let page = doc.node(tab.page).map(display_name).unwrap_or_default();
+    let frames: Vec<Guid> = doc
+        .children(tab.page)
+        .iter()
+        .copied()
+        .filter(|id| {
+            doc.node(*id)
+                .is_some_and(|n| matches!(n.kind.as_str(), "FRAME" | "SECTION" | "SYMBOL"))
+        })
+        .collect();
     ui.add(egui::Label::new(RichText::new(tab.title()).font(theme::semibold(15.0))).wrap());
-    ui.label(RichText::new("Document").color(p.text_faint).small());
+    ui.label(
+        RichText::new(format!(
+            "{page} \u{b7} {} layers",
+            doc.descendant_count(tab.page)
+        ))
+        .color(p.text_faint)
+        .small(),
+    );
     ui.add_space(8.0);
-    section(ui, "Overview", |ui| {
-        kv(ui, "Pages", doc.pages.len().to_string());
-        kv(ui, "Layers", doc.nodes.len().to_string());
-        kv(ui, "Images", doc.images.len().to_string());
-        kv(
-            ui,
-            "Format",
-            format!("{} v{}", doc.prelude, doc.format_version),
-        );
-        kv(
-            ui,
-            "Opened in",
-            format!("{:.0} ms", tab.load_time.as_secs_f64() * 1000.0),
-        );
-    });
-    let select = crate::code_connect::overview_section(ui, tab);
+    let mut select = None;
+    if !frames.is_empty() {
+        crate::kit::card(ui, "Frames", None, true, |ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            for id in &frames {
+                if frame_row(ui, tab, *id) {
+                    select = Some(*id);
+                }
+            }
+        });
+    }
+    select = select.or(crate::code_connect::overview_section(ui, tab));
     ui.add_space(4.0);
     ui.label(
         RichText::new("Click a layer on the canvas or in the Layers panel.")
@@ -567,52 +557,69 @@ fn document_info(ui: &mut Ui, tab: &Tab) -> Option<Guid> {
     select
 }
 
+/// One frame of the page in the no-selection panel: its icon, name and size. True when clicked.
+fn frame_row(ui: &mut Ui, tab: &Tab, id: Guid) -> bool {
+    let p = theme::of(ui);
+    let Some(node) = tab.doc.node(id) else {
+        return false;
+    };
+    let name = display_name(node);
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click());
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, name.clone()));
+    crate::a11y::author(&response, format!("page.frame.{id}"));
+    icons::focus_ring(ui, &response, rect, 8);
+    let hover =
+        ui.ctx()
+            .animate_bool_with_time(response.id.with("hover"), response.hovered(), 0.08);
+    ui.painter().rect_filled(
+        rect,
+        CornerRadius::same(8),
+        crate::kit::hover_fill(&p).gamma_multiply(hover),
+    );
+    icons::paint(
+        ui.painter(),
+        icons::for_kind(&node.kind),
+        Rect::from_center_size(pos2(rect.left() + 14.0, rect.center().y), vec2(16.0, 16.0)),
+        p.text_dim,
+    );
+    let size = figstudio_render::node_bounds(&tab.doc, id)
+        .map(|b| format!("{:.0} \u{d7} {:.0}", b.width(), b.height()))
+        .unwrap_or_default();
+    let galley = ui
+        .painter()
+        .layout_no_wrap(size, egui::FontId::proportional(11.5), p.text_faint);
+    let size_w = galley.size().x;
+    ui.painter().galley(
+        pos2(
+            rect.right() - 10.0 - size_w,
+            rect.center().y - galley.size().y / 2.0,
+        ),
+        galley,
+        p.text_faint,
+    );
+    let clip = ui.painter().with_clip_rect(Rect::from_min_max(
+        pos2(rect.left() + 28.0, rect.top()),
+        pos2(rect.right() - 16.0 - size_w, rect.bottom()),
+    ));
+    clip.text(
+        pos2(rect.left() + 30.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        name,
+        egui::FontId::proportional(13.0),
+        p.text,
+    );
+    response.clicked()
+}
+
 /// A titled group of rows on a rounded well, like a settings pane.
 pub(crate) fn section(ui: &mut Ui, title: &str, body: impl FnOnce(&mut Ui)) {
-    section_title(ui, title, None);
-    section_body(ui, body);
+    crate::kit::card(ui, title, None, true, body);
 }
 
-/// A section's title; with `add`, a "+" button named `add` at its right. Returns its click.
-pub(crate) fn section_title(ui: &mut Ui, title: &str, add: Option<&str>) -> bool {
-    let p = theme::of(ui);
-    ui.add_space(2.0);
-    let clicked = ui
-        .horizontal(|ui| {
-            ui.label(
-                RichText::new(title)
-                    .font(theme::semibold(11.5))
-                    .color(p.text_faint),
-            );
-            let Some(name) = add else { return false };
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                // Clear of the scroll bar, which floats over the panel's right edge.
-                ui.add_space(ui.spacing().scroll.bar_width + 2.0);
-                let r = ui.add(egui::Button::new("+").frame(false));
-                crate::a11y::name_field(&r, name);
-                crate::a11y::author(&r, format!("design.{}", crate::a11y::slug(name)));
-                r.on_hover_text(name).clicked()
-            })
-            .inner
-        })
-        .inner;
-    ui.add_space(2.0);
-    clicked
-}
-
-/// A section's rounded box.
-pub(crate) fn section_body(ui: &mut Ui, body: impl FnOnce(&mut Ui)) {
-    egui::Frame::new()
-        // `theme::apply` sets this to `Palette::well`; the Properties card tints it.
-        .fill(ui.visuals().faint_bg_color)
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::symmetric(10, 8))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = 6.0;
-            body(ui);
-        });
-    ui.add_space(8.0);
+/// A whole Design-panel section: a card with its icon, title and rows (`kit::card`).
+pub(crate) fn design_section(ui: &mut Ui, title: &str, body: impl FnOnce(&mut Ui)) {
+    crate::kit::card(ui, title, None, true, body);
 }
 
 pub(crate) fn kv(ui: &mut Ui, k: &str, v: String) {
@@ -626,15 +633,6 @@ pub(crate) fn kv(ui: &mut Ui, k: &str, v: String) {
             crate::a11y::key_value(&key, &value, k, &v);
         });
     });
-}
-
-fn fmt(v: f64) -> String {
-    let r = (v * 100.0).round() / 100.0;
-    if r.fract() == 0.0 {
-        format!("{r:.0}")
-    } else {
-        format!("{r}")
-    }
 }
 
 /// The layer's keyframe tracks: one row per animated field with its start and end value, a

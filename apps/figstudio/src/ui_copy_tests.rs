@@ -423,3 +423,25 @@ fn export_in_the_motion_section_saves_the_animation() {
     assert!(bytes.starts_with(b"GIF89a"), "{toast}");
     assert!(path.ends_with(".gif"));
 }
+
+#[test]
+fn a_menu_row_lights_up_under_the_pointer() {
+    let mut h = harness();
+    let at = centre_of(&h, figstudio_fig::Guid(1, 34));
+    right_click(&mut h, &mut Vec::new(), at);
+    h.run_steps(4);
+    let row = h.get_by_label("Duplicate layer").rect();
+    // The wash is a translucent rounded rect as tall as a row, on that row.
+    let lit = |h: &Harness<'_, App>| {
+        h.output().shapes.iter().any(|s| {
+            matches!(&s.shape, egui::Shape::Rect(r)
+                if r.fill.a() > 8
+                    && (r.rect.height() - 30.0).abs() < 0.5
+                    && (r.rect.center().y - row.center().y).abs() < 1.0)
+        })
+    };
+    assert!(!lit(&h), "nothing is lit before the pointer arrives");
+    h.get_by_label("Duplicate layer").hover();
+    h.run_steps(8);
+    assert!(lit(&h), "the hovered row is lit");
+}

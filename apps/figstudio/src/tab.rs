@@ -79,7 +79,6 @@ pub struct Tab {
     pub tiles_received: Vec<(crate::tiles::Key, u64)>,
     pub stats: Stats,
     pub render_time: Duration,
-    pub load_time: Duration,
     /// Canvas rect from the last frame, for keyboard zoom around the centre.
     pub canvas_rect: Option<egui::Rect>,
     /// The view drawn last frame: `view`, or the ease toward it after a jump.
@@ -275,7 +274,6 @@ impl Tab {
         path: PathBuf,
         doc: Arc<Document>,
         source: Option<crate::source::Source>,
-        load_time: Duration,
     ) -> Self {
         #[cfg(test)]
         let doc_key = crate::source::doc_key_from_path(&path);
@@ -319,7 +317,6 @@ impl Tab {
             tiles_received: Vec::new(),
             stats: Stats::default(),
             render_time: Duration::ZERO,
-            load_time,
             canvas_rect: None,
             shown: View {
                 zoom: 1.0,

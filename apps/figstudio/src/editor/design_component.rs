@@ -10,7 +10,7 @@ use figstudio_fig::edit::instances::ComponentPropVal;
 use figstudio_fig::edit::{ComponentPropKind, EditOp};
 use figstudio_fig::{Document, Guid, Val};
 
-use crate::panels::section;
+use crate::panels::design_section;
 use crate::tab::Tab;
 
 use super::widgets::{button, text_field};
@@ -45,23 +45,22 @@ pub(super) fn pick<T: Clone + PartialEq>(
     current: Option<&T>,
     options: &[(T, String)],
 ) -> Option<T> {
+    let width = ui.available_width();
+    pick_w(ui, name, current, options, width)
+}
+
+/// [`pick`] at a given width.
+pub(super) fn pick_w<T: Clone + PartialEq>(
+    ui: &mut Ui,
+    name: &str,
+    current: Option<&T>,
+    options: &[(T, String)],
+    width: f32,
+) -> Option<T> {
     let shown = current
         .and_then(|c| options.iter().find(|(v, _)| v == c))
         .map_or("None", |(_, l)| l.as_str());
-    let mut picked = None;
-    let r = egui::ComboBox::from_id_salt(("design-pick", name))
-        .selected_text(shown)
-        .width(ui.available_width().min(170.0))
-        .show_ui(ui, |ui| {
-            for (v, l) in options {
-                if ui.selectable_label(Some(v) == current, l).clicked() {
-                    picked = Some(v.clone());
-                }
-            }
-        });
-    crate::a11y::name_field(&r.response, name);
-    crate::a11y::author(&r.response, format!("design.{}", crate::a11y::slug(name)));
-    picked.filter(|p| Some(p) != current)
+    crate::kit::select(ui, name, shown, current, options, Some(width.max(60.0)))
 }
 
 fn prop_key(p: &PropView) -> String {
@@ -74,7 +73,7 @@ fn run(tab: &mut Tab, op: EditOp, label: &str) {
 
 /// The instance section: main component (swap), variants, property values, reset, detach.
 pub(super) fn instance(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
-    section(ui, "Instance", |ui| {
+    design_section(ui, "Instance", |ui| {
         if let [inst] = ids {
             let inst = *inst;
             let main = tab
@@ -83,7 +82,9 @@ pub(super) fn instance(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
                 .and_then(|n| figstudio_fig::resolve::symbol_id(&n.data));
             let components = crate::assets::index(ui.ctx(), tab).components.clone();
             ui.horizontal(|ui| {
-                if let Some(to) = pick(ui, "Main component", main.as_ref(), &components) {
+                // Room for the "go to main" button beside the list.
+                let width = ui.available_width() - if main.is_some() { 36.0 } else { 0.0 };
+                if let Some(to) = pick_w(ui, "Main component", main.as_ref(), &components, width) {
                     run(
                         tab,
                         EditOp::SwapInstance {
@@ -195,7 +196,7 @@ pub(super) fn component(ui: &mut Ui, tab: &mut Tab, id: Guid) {
     } else {
         in_set.then_some(id)
     };
-    section(ui, "Component properties", |ui| {
+    design_section(ui, "Component properties", |ui| {
         let components = crate::assets::index(ui.ctx(), tab).components.clone();
         for p in component_props(&tab.doc, id) {
             if let PropViewValue::Variant { options, .. } = &p.value {
@@ -289,7 +290,7 @@ pub(super) fn component(ui: &mut Ui, tab: &mut Tab, id: Guid) {
 
 /// Several components: combine them into a variant set.
 pub(super) fn combine(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
-    section(ui, "Components", |ui| {
+    design_section(ui, "Components", |ui| {
         if button(ui, "Combine as variants", "Combine as variants").clicked()
             && let Some(created) = apply_tab_ops_ui(
                 tab,
@@ -364,7 +365,7 @@ pub(super) fn bindings(ui: &mut Ui, tab: &mut Tab, id: Guid) {
     if rows.is_empty() {
         return;
     }
-    section(ui, "Component property", |ui| {
+    design_section(ui, "Component property", |ui| {
         for (label, field, k) in rows {
             let options: Vec<(Option<Guid>, String)> = std::iter::once((None, "None".to_string()))
                 .chain(

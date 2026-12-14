@@ -14,6 +14,10 @@ fn path(instance: u32, keys: &[u32]) -> InstancePath {
 
 fn harness_for(instance: u32) -> Harness<'static, App> {
     let mut h = harness_fixture(FIXTURE, 1.0 / 60.0);
+    // Wide enough that the instance, fitted, is not so small that its selection handles cover
+    // the text inside it (the Properties panel is wider than it was).
+    h.set_size(egui::vec2(1500.0, 800.0));
+    h.run_steps(4);
     h.state_mut().reduce_motion = true;
     h.state_mut().tabs[0].fit_node = Some(Guid(1, instance));
     h.run_steps(4);
@@ -49,6 +53,12 @@ fn instances_drill_to_text_then_copy_the_resolved_characters() {
         text_select::double_click(&mut h, &mut c, at);
         assert_eq!(h.state().tabs[0].inner, Some(text.clone()));
         assert!(h.state().tabs[0].text_select.is_none());
+        eprintln!(
+            "PROBE at={:?} now={:?} canvas={:?}",
+            at,
+            inner_centre(&h, &text),
+            h.state().tabs[0].canvas_rect
+        );
         text_select::double_click(&mut h, &mut c, at);
         assert!(h.state().tabs[0].text_select.is_some());
         text_select::key(&mut h, &mut c, Key::A, Modifiers::COMMAND);

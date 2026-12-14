@@ -5,36 +5,8 @@ use figstudio_fig::Val;
 use figstudio_fig::edit::EditOp;
 
 use crate::tab::Tab;
-use crate::theme;
 
-use super::{apply_tab_ops_ui, record_tab_error, redo_tab, undo_tab};
-
-/// Renders Undo / Redo buttons when the tab has edit history.
-pub fn properties_history_bar(ui: &mut Ui, tab: &mut Tab) {
-    let can_u = tab.history.can_undo();
-    let can_r = tab.history.can_redo();
-    if !can_u && !can_r && !tab.dirty_unsaved {
-        return;
-    }
-    let p = theme::of(ui);
-    ui.horizontal(|ui| {
-        let u_btn = ui.add_enabled(can_u, egui::Button::new("↶ Undo"));
-        crate::a11y::author(&u_btn, "editor.undo");
-        if u_btn.clicked() {
-            let res = undo_tab(tab);
-            record_tab_error(tab, res);
-        }
-        let r_btn = ui.add_enabled(can_r, egui::Button::new("↷ Redo"));
-        crate::a11y::author(&r_btn, "editor.redo");
-        if r_btn.clicked() {
-            let res = redo_tab(tab);
-            record_tab_error(tab, res);
-        }
-        if tab.dirty_unsaved {
-            ui.colored_label(p.text_dim, format!("• rev {}", tab.doc.revision));
-        }
-    });
-}
+use super::apply_tab_ops_ui;
 
 /// Seal the previous coalesced edit before drawing the next session's controls.
 pub(super) fn update_edit_session(ui: &Ui, tab: &mut Tab) {
@@ -58,10 +30,8 @@ pub(super) fn update_edit_session(ui: &Ui, tab: &mut Tab) {
     }
 }
 
-/// Draws the history bar and the text override for a selected inner instance layer.
+/// Draws the text override for a selected inner instance layer.
 pub fn properties_edit_controls(ui: &mut Ui, tab: &mut Tab) {
-    properties_history_bar(ui, tab);
-
     if let (Some(inst_id), Some(inner)) = (tab.selection, tab.inner.clone())
         && let Ok(resolved) = tab.pick_cache.with(&tab.doc, |_, defs| {
             figstudio_fig::resolve::resolve_path_with(&tab.doc, defs, &inner)
@@ -78,12 +48,12 @@ pub fn properties_edit_controls(ui: &mut Ui, tab: &mut Tab) {
                 .strong()
                 .size(11.5),
         );
-        let resp = ui.add(egui::TextEdit::multiline(&mut text_buf).id_salt((
-            "inst-text",
-            tab.id,
-            inst_id,
-            inner.keys(),
-        )));
+        let resp = ui.add(
+            egui::TextEdit::multiline(&mut text_buf)
+                .id_salt(("inst-text", tab.id, inst_id, inner.keys()))
+                // The panel's width, not egui's 280 point default, which would widen the panel.
+                .desired_width(f32::INFINITY),
+        );
         crate::a11y::name_field(&resp, "Instance text override");
         crate::a11y::author(&resp, "editor.instance-text");
         if resp.changed() {

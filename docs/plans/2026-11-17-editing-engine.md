@@ -906,3 +906,14 @@ Engine first (E0–E3), then the controls (U1–U8). Stacked on PR #90 (`feat/ed
 - Proof, in an Ubuntu 24.04 container with clippy and the two tests: the new tests pass with the full font set (295 faces) and with DejaVu only (27 faces). The old `missing_glyphs` test fails with both (selection head 3, the CI failure). The old `overridden_text` test passes with the full set and fails with DejaVu only.
 - Gate on macOS: `FIGSTUDIO_TOOLCHAIN=1.99.0 scripts/check.sh` ended `== all checks passed`, exit 0.
 - Not checked: the GitHub run for this commit at the time of writing.
+
+### 2026-12-14T043527Z editing-engine-design-panel
+- Design panel rebuilt on a shared kit (`apps/figstudio/src/kit.rs`): section cards with icons and folding, pill tabs, capsule icon groups, selects, switches, sliders, a colour picker, and glass menu rows with custom submenus.
+- Pinned header (layer tile, name, caption, Design / Prototype / Export tabs). Undo, Redo, rev and the change list live in a History popover (`editor/history_view.rs`); with nothing selected the list shows as a card.
+- Text: Font and Style are searchable dropdowns; the ABC text box and the read-only Text and Component cards are removed.
+- No selection: the page's frames are listed as buttons (a click selects one).
+- Right-click menu: layer header, icons, shortcut chips, red Delete, divider before Copy, fixed-width submenus.
+- Properties panel sits inside the canvas card in the page's colour.
+- Tests: menu row highlight, History jump list, focus does not widen the panel, page frame buttons, and the existing UI tests updated for the tabs and removed cards.
+- Gate: `FIGSTUDIO_TOOLCHAIN=1.99.0 scripts/check.sh` ended `== all checks passed`, exit 0.
+- Not checked: light mode, the web build of this UI, Windows and Linux, and History / Frames at very narrow panel widths.

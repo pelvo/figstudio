@@ -230,7 +230,9 @@ fn text_settings_and_export_edit_the_layer() {
     assert_eq!(num(&h, text, &["lineHeight", "value"]), 30.0);
     click_label(&mut h, &mut Vec::new(), "Align text center");
     assert_eq!(data(&h, text).text("textAlignHorizontal"), Some("CENTER"));
-    type_into(&mut h, "Font style", "Bold");
+    // The style is a dropdown now.
+    click_label(&mut h, &mut Vec::new(), "Font style");
+    click_label(&mut h, &mut Vec::new(), "Bold");
     assert_eq!(
         data(&h, text)
             .path(&["fontName", "style"])
@@ -264,4 +266,87 @@ fn text_settings_and_export_edit_the_layer() {
     }
     let _ = std::fs::remove_file(&file);
     assert!(written, "the export button exported the layer");
+}
+
+#[test]
+fn focusing_a_text_field_does_not_widen_the_panel() {
+    // Every field of the panel, one at a time: a focused field repaints every frame, so a
+    // field that asks for even a point more than it is given makes the panel grow to its
+    // widest.
+    let mut h = harness();
+    let (a, _, _) = layout(&mut h);
+    h.state_mut().tabs[0].select(Some(a));
+    h.run_steps(6);
+    let handle = |h: &Harness<'_, App>| h.get_by_label("Resize properties").rect().center().x;
+    let before = handle(&h);
+    for label in [
+        "Layer name",
+        "X position",
+        "Y position",
+        "Layer rotation",
+        "Width",
+        "Height",
+        "Opacity",
+    ] {
+        reveal(&mut h, label);
+        h.get_by_label(label).click();
+        h.run_steps(30);
+        assert!(
+            (handle(&h) - before).abs() < 0.5,
+            "focusing {label} moved the panel edge from {before} to {}",
+            handle(&h)
+        );
+    }
+    fold(&mut h, &["Position", "Layout", "Appearance"]);
+    for label in ["Fill colour hex", "Fill opacity"] {
+        reveal(&mut h, label);
+        h.get_by_label(label).click();
+        h.run_steps(30);
+        assert!(
+            (handle(&h) - before).abs() < 0.5,
+            "focusing {label} moved the panel edge from {before} to {}",
+            handle(&h)
+        );
+    }
+}
+
+#[test]
+fn the_history_list_jumps_back_and_forward_through_changes() {
+    use figstudio_fig::edit::EditOp;
+    let mut h = harness();
+    let (a, _, _) = layout(&mut h);
+    h.state_mut().tabs[0].select(Some(a));
+    h.run_steps(3);
+    for (label, name) in [("First", "n1"), ("Second", "n2"), ("Third", "n3")] {
+        crate::editor::apply_tab_ops(
+            &mut h.state_mut().tabs[0],
+            &[EditOp::Rename {
+                target: a,
+                name: name.into(),
+            }],
+            Some(label),
+            None,
+        )
+        .unwrap();
+    }
+    h.run_steps(3);
+    let name = |h: &Harness<'_, App>| h.state().tabs[0].doc.node(a).unwrap().name.clone();
+    assert_eq!(name(&h), "n3");
+
+    // The History button opens the list: newest first, then the document as opened.
+    click_label(&mut h, &mut Vec::new(), "History");
+    click_label(&mut h, &mut Vec::new(), "First");
+    assert_eq!(name(&h), "n1", "back to the first change");
+    // Each pick closes the popover.
+    click_label(&mut h, &mut Vec::new(), "History");
+    assert!(
+        h.state().tabs[0].history.can_redo(),
+        "the later ones wait for Redo"
+    );
+    click_label(&mut h, &mut Vec::new(), "Third");
+    assert_eq!(name(&h), "n3", "forward again");
+    click_label(&mut h, &mut Vec::new(), "History");
+    click_label(&mut h, &mut Vec::new(), "Opened document");
+    // The test layout was itself built by edits, so all the way back it is gone.
+    assert!(h.state().tabs[0].doc.node(a).is_none(), "all the way back");
 }

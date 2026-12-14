@@ -737,13 +737,7 @@ mod tests {
         let mut doc = Document::from_bytes(bytes).expect("fixture");
         doc.set_nodes(nodes).expect("nodes");
         doc.pages = vec![page];
-        let mut tab = crate::tab::Tab::new(
-            1,
-            "a.fig".into(),
-            std::sync::Arc::new(doc),
-            None,
-            std::time::Duration::ZERO,
-        );
+        let mut tab = crate::tab::Tab::new(1, "a.fig".into(), std::sync::Arc::new(doc), None);
         tab.page = page;
         tab
     }

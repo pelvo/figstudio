@@ -1727,7 +1727,7 @@ fn workspace_recents_alias_refreshes_only_explicit_opens() {
         let alias = dir.path().join("alias/../kept.fig");
         let real = std::fs::canonicalize(&path).unwrap();
         let mut h = empty_app();
-        let mut tab = crate::tab::Tab::new(50, path.clone(), doc.clone(), None, Duration::ZERO)
+        let mut tab = crate::tab::Tab::new(50, path.clone(), doc.clone(), None)
             .with_real_path(Some(real.clone()));
         tab.page = other;
         h.state_mut().tabs.push(tab);

@@ -1,7 +1,6 @@
 //! The Assets index (components, styles, variables by mode) and placing a component.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use figstudio_fig::Document;
 
@@ -15,7 +14,6 @@ fn tab() -> Tab {
         "t.fig".into(),
         Arc::new(Document::open(path).unwrap()),
         None,
-        Duration::ZERO,
     )
 }
 

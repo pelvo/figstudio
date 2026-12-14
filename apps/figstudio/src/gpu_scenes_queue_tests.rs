@@ -45,7 +45,7 @@ impl Model {
             .unwrap(),
         );
         Model {
-            tab: Tab::new(1, PathBuf::from("t.fig"), doc, None, Duration::ZERO),
+            tab: Tab::new(1, PathBuf::from("t.fig"), doc, None),
             cache: Cache::new(1000),
             worker: Queue::default(),
             pending: Pending::default(),

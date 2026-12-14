@@ -192,7 +192,50 @@ pub fn right_click(h: &mut Harness<'_, App>, copied: &mut Vec<String>, at: Pos2)
 
 /// Scrolls the control `label` into the window, as a person would before using a control
 /// below the fold of a scrolling panel.
+/// Folds the Design panel's cards `titles`, so the ones below them come into view.
+pub fn fold(h: &mut Harness<'_, App>, titles: &[&str]) {
+    use egui_kittest::kittest::Queryable;
+    for title in titles {
+        if h.query_by_label(title).is_some() {
+            h.get_by_label(title).click();
+            h.run_steps(2);
+        }
+    }
+}
+
+/// Shows the Design panel's tab `name` ("Design", "Prototype" or "Export").
+pub fn show_tab(h: &mut Harness<'_, App>, name: &str) {
+    use egui_kittest::kittest::Queryable;
+    let found = h
+        .query_all_by_role_and_label(egui::accesskit::Role::RadioButton, name)
+        .next()
+        .map(|tab| tab.click())
+        .is_some();
+    if found {
+        h.run_steps(2);
+    }
+}
+
+/// Whether `label` is on the Design panel, switching to the tab that holds it first.
+pub fn has_label(h: &mut Harness<'_, App>, label: &str) -> bool {
+    use egui_kittest::kittest::Queryable;
+    show_tab_with(h, label);
+    h.query_by_label(label).is_some()
+}
+
+/// Switches the Design panel to the tab that holds `label`, when it is on another one.
+pub fn show_tab_with(h: &mut Harness<'_, App>, label: &str) {
+    use egui_kittest::kittest::Queryable;
+    for name in ["Design", "Prototype", "Export"] {
+        if h.query_by_label(label).is_some() {
+            return;
+        }
+        show_tab(h, name);
+    }
+}
+
 pub fn reveal(h: &mut Harness<'_, App>, label: &str) {
+    show_tab_with(h, label);
     // Inside the window with room to spare: panels clip a little short of its edges.
     let window = h.ctx.content_rect().shrink(32.0);
     for _ in 0..8 {

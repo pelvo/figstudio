@@ -1,7 +1,6 @@
 //! Typing, deleting and moving the caret in a text layer, one undo step per typing run.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use egui::{Event, Key, Modifiers};
 use figstudio_fig::edit::EditOp;
@@ -15,7 +14,7 @@ fn editing_tab(characters: &str) -> (Tab, Guid) {
     let path =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/structure.fig");
     let doc = Document::open(path).unwrap();
-    let mut tab = Tab::new(1, "t.fig".into(), Arc::new(doc), None, Duration::ZERO);
+    let mut tab = Tab::new(1, "t.fig".into(), Arc::new(doc), None);
     let page = tab.page;
     let id = crate::editor::apply_tab_ops(
         &mut tab,

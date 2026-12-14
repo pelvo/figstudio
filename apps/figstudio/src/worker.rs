@@ -98,7 +98,6 @@ pub enum Loaded {
         /// resolved here so the UI thread never has to.
         real_path: Option<PathBuf>,
         source: Option<Source>,
-        elapsed: Duration,
         /// What CJK the names or text need (the browser fetches a font for it).
         cjk: crate::theme::CjkNeed,
         /// Shader code in the folder next to the file (`FILE.fig.shaders/`).
@@ -574,7 +573,6 @@ impl Workers {
         let count = self.in_flight.clone();
         count.fetch_add(1, Ordering::Relaxed);
         spawn(move || {
-            let start = Instant::now();
             let msg = match read() {
                 Ok((doc, source, doc_key)) => {
                     let name = path.file_name().map(|n| n.to_string_lossy());
@@ -595,7 +593,6 @@ impl Workers {
                         doc: Arc::new(doc),
                         doc_key,
                         source,
-                        elapsed: start.elapsed(),
                     }
                 }
                 Err(e) => Loaded::Err {

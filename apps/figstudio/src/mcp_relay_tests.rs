@@ -9,7 +9,7 @@ fn tabs() -> Vec<Tab> {
     let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/fixtures/structure.fig");
     let doc = Arc::new(figstudio_fig::Document::open(&path).unwrap());
-    vec![Tab::new(7, path, doc, None, Duration::ZERO)]
+    vec![Tab::new(7, path, doc, None)]
 }
 
 fn reveal_call() -> serde_json::Value {
