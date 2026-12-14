@@ -121,6 +121,7 @@ impl Tab {
     /// Adds `id` to the selection, or removes it when it is already in (Shift-click). Removing
     /// the primary layer promotes the next one. Layers of another page start a new selection.
     pub fn toggle_selected(&mut self, id: Guid) {
+        self.gradient = None;
         let Some(primary) = self.selection else {
             self.select(Some(id));
             return;
@@ -156,6 +157,16 @@ impl Tab {
     pub fn prune_selection(&mut self) {
         let doc = &self.doc;
         self.also.retain(|g| doc.node(*g).is_some());
+        self.gradient = self.gradient.filter(|&(id, slot, index)| {
+            self.selection == Some(id)
+                && self.also.is_empty()
+                && doc
+                    .node(id)
+                    .and_then(|node| node.data.get(slot.field()))
+                    .and_then(|list| list.items().get(index))
+                    .and_then(|p| p.text("type"))
+                    .is_some_and(|kind| kind.starts_with("GRADIENT_"))
+        });
         if self.selection.is_some_and(|g| doc.node(g).is_none()) {
             self.selection = (!self.also.is_empty()).then(|| self.also.remove(0));
             self.inner = None;
@@ -179,6 +190,7 @@ impl Tab {
     /// Selects a node, switching page if needed and expanding its ancestors in the Layers tree.
     pub fn select(&mut self, id: Option<Guid>) {
         if self.selection != id {
+            self.gradient = None;
             self.text_select = None;
             self.inner = None;
         }

@@ -60,6 +60,56 @@ fn undo(h: &mut Harness<'_, App>) {
 }
 
 #[test]
+fn gradient_handles_change_the_paint_in_one_step_and_escape_cancels() {
+    let mut h = harness();
+    let (a, _, _) = layout(&mut h);
+    h.state_mut().tabs[0].select(Some(a));
+    h.run_steps(3);
+    fold(&mut h, &["Position", "Layout", "Appearance", "Constraints"]);
+    for label in ["Fill type", "Linear gradient", "Edit fill on canvas"] {
+        click_label(&mut h, &mut Vec::new(), label);
+    }
+    let paint = |h: &Harness<'_, App>| {
+        h.state().tabs[0]
+            .doc
+            .node(a)
+            .unwrap()
+            .data
+            .get("fillPaints")
+            .unwrap()
+            .clone()
+    };
+    let initial = paint(&h);
+    let depth = h.state().tabs[0].history.undo_len();
+    gesture(&mut h, (60., 20.), (45., 10.), Modifiers::NONE);
+    let edited = paint(&h);
+    let transform = figstudio_render::geom::affine(edited.items()[0].get("transform")).inverse();
+    let end = transform * figstudio_render::kurbo::Point::new(1., 0.5);
+    assert!(
+        (end.x - 0.75).abs() < 0.002 && (end.y - 0.25).abs() < 0.002,
+        "{end:?}"
+    );
+    assert_eq!(wh(&h, a), (60., 40.));
+    assert_eq!(h.state().tabs[0].history.undo_len(), depth + 1);
+    let from = screen(&h, 0., 20.);
+    let to = screen(&h, 12., 30.);
+    h.event(Event::PointerMoved(from));
+    h.step();
+    press(&h, from, PointerButton::Primary, true);
+    h.step();
+    h.event(Event::PointerMoved(to));
+    h.step();
+    assert_ne!(paint(&h), edited);
+    h.key_press(Key::Escape);
+    h.step();
+    press(&h, to, PointerButton::Primary, false);
+    h.run_steps(2);
+    assert_eq!(paint(&h), edited);
+    undo(&mut h);
+    assert_eq!(paint(&h), initial);
+}
+
+#[test]
 fn dragging_moves_every_selected_layer_as_one_undo_step() {
     let mut h = harness();
     let (A, B, _) = layout(&mut h);

@@ -20,12 +20,13 @@ use super::apply_tab_ops_ui;
 use super::widgets::{ColourChange, colour_row, num_field, rgba_of};
 
 /// The paint types a fill or stroke can switch between, as `(stored type, label)`.
-pub(super) const TYPES: [(&str, &str); 5] = [
+pub(super) const TYPES: [(&str, &str); 6] = [
     ("SOLID", "Solid"),
     ("GRADIENT_LINEAR", "Linear gradient"),
     ("GRADIENT_RADIAL", "Radial gradient"),
     ("GRADIENT_ANGULAR", "Angular gradient"),
     ("GRADIENT_DIAMOND", "Diamond gradient"),
+    ("IMAGE", "Image…"),
 ];
 
 /// Most stops a gradient is given in the panel.
@@ -42,9 +43,7 @@ pub(super) struct Gradient {
 
 /// Reads a gradient paint's stops and handles; `None` for any other paint.
 pub(super) fn read(paint: &Val) -> Option<Gradient> {
-    if !paint.text("type")?.starts_with("GRADIENT_") {
-        return None;
-    }
+    let [from, to] = handles(paint)?;
     let stops = paint
         .get("stops")
         .map(Val::items)
@@ -59,17 +58,24 @@ pub(super) fn read(paint: &Val) -> Option<Gradient> {
             )
         })
         .collect();
-    // The stored matrix maps the unit square into gradient space; its inverse gives the handles.
-    let to_unit = affine(paint.get("transform")).inverse();
-    let at = |x: f64, y: f64| {
-        let p = to_unit * Point::new(x, y);
+    Some(Gradient { stops, from, to })
+}
+
+/// The canvas only needs the handles, even for a gradient with many stops.
+pub(super) fn handles(paint: &Val) -> Option<[[f64; 2]; 2]> {
+    if !paint.text("type")?.starts_with("GRADIENT_") {
+        return None;
+    }
+    let inverse = affine(paint.get("transform")).inverse();
+    let points = [0.0, 1.0].map(|x| {
+        let p = inverse * Point::new(x, 0.5);
         [p.x, p.y]
-    };
-    Some(Gradient {
-        stops,
-        from: at(0.0, 0.5),
-        to: at(1.0, 0.5),
-    })
+    });
+    points
+        .iter()
+        .flatten()
+        .all(|v| v.is_finite())
+        .then_some(points)
 }
 
 fn hex6(rgb: [u8; 4]) -> String {

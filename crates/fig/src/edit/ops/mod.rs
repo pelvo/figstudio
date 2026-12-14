@@ -28,6 +28,7 @@ pub use batch::{
     describe_edit_ops_markdown, execute_edit_ops, execute_import_image, execute_paste_html,
 };
 pub use compile_arrange::{AlignEdge, AlignTo, Axis, Pivot, ZOrder};
+pub use compile_style::set_paint_image;
 
 use serde::{Deserialize, Serialize};
 

@@ -86,6 +86,71 @@ fn hex(b: &[u8]) -> String {
 }
 
 #[test]
+fn choosing_an_image_is_atomic_and_replacing_it_keeps_the_paint_settings() {
+    use figstudio_fig::edit::ops::set_paint_image;
+    let (mut doc, mut history, id) = rect();
+    let slot = PaintSlot::Fill;
+    run(
+        &mut doc,
+        &mut history,
+        vec![EditOp::SetPaints {
+            target: id,
+            slot,
+            paints: vec![solid("#123456"), solid("#ABCD0080")],
+        }],
+    )
+    .unwrap();
+    let original = list(&doc, id, slot.field()).to_vec();
+    let depth = history.undo_len();
+    let images = doc.images.len();
+    let source = doc.images.values().next().unwrap().clone();
+    assert!(
+        set_paint_image(
+            &mut doc,
+            &mut history,
+            &[id, Guid(999, 0)],
+            slot,
+            1,
+            source.clone()
+        )
+        .is_err()
+    );
+    assert_eq!(history.undo_len(), depth);
+    assert_eq!(list(&doc, id, slot.field()), original);
+    set_paint_image(&mut doc, &mut history, &[id], slot, 1, source).unwrap();
+    let first = list(&doc, id, slot.field());
+    assert_eq!(first[0], original[0]);
+    assert_eq!(first[1].num("opacity"), original[1].num("opacity"));
+    let mut old = first[1].clone().into_owned();
+    old.set("imageThumbnail", old.get("image").unwrap().clone());
+    old.set("rotation", Val::Float(90.0));
+    let mut txn = Txn::new("Rotated image with thumbnail");
+    txn.set_field(
+        id,
+        slot.field(),
+        Val::Arr(vec![original[0].clone(), old.clone()]),
+    );
+    history.execute(&mut doc, txn).unwrap();
+    let bytes = include_bytes!("../../../apps/figstudio/assets/icon.png").to_vec();
+    set_paint_image(&mut doc, &mut history, &[id], slot, 1, bytes.clone()).unwrap();
+    let reopened = Document::from_bytes(&doc.to_bytes().unwrap()).unwrap();
+    let changed = &list(&reopened, id, slot.field())[1];
+    assert_eq!(changed.num("rotation"), Some(90.));
+    assert!(changed.get("imageThumbnail").is_none());
+    let hash = hex(changed
+        .path(&["image", "hash"])
+        .unwrap()
+        .as_bytes()
+        .unwrap());
+    assert_eq!(reopened.images.get(&hash), Some(&bytes));
+    history.undo(&mut doc).unwrap();
+    assert_eq!(doc.images.len(), images);
+    assert_eq!(list(&doc, id, slot.field())[1], old);
+    history.redo(&mut doc).unwrap();
+    assert_eq!(doc.images.get(&hash), Some(&bytes));
+}
+
+#[test]
 fn set_paints_writes_solid_gradient_and_image_paints_that_survive_a_save() {
     let (mut doc, mut h, id) = rect();
     let hash = first_image_hash(&doc);

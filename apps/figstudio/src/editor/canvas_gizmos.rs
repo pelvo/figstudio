@@ -107,6 +107,13 @@ pub enum CanvasDrag {
         centre: Point,
         state: Option<u64>,
     },
+    Gradient {
+        start_pointer_page: Pos2,
+        endpoint: usize,
+        handles: [[f64; 2]; 2],
+        last: Pos2,
+        state: Option<u64>,
+    },
     Create {
         tool: Tool,
         start_page: Pos2,
@@ -148,7 +155,8 @@ pub fn cancel_edit_drag(tab: &mut Tab) -> bool {
     let drag_state = match drag {
         CanvasDrag::Move { state, .. }
         | CanvasDrag::Resize { state, .. }
-        | CanvasDrag::Rotate { state, .. } => state,
+        | CanvasDrag::Rotate { state, .. }
+        | CanvasDrag::Gradient { state, .. } => state,
         CanvasDrag::Create { .. } => None,
     };
     if drag_state.is_some_and(|id| id == tab.history.state_id()) {

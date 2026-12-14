@@ -365,7 +365,17 @@ fn paint_guides(
 
 /// Selection gestures with the Select tool. Returns the cursor when one owns the pointer.
 pub(super) fn paint(painter: &egui::Painter, tab: &Tab, origin: Pos2, frame: &GizmoFrame) {
-    if let Some(q) = quad(tab, origin, &movable(tab)) {
+    if let Some((_, points)) = gradient_handles(tab, origin) {
+        painter.line_segment(points, Stroke::new(3.0, Color32::WHITE));
+        painter.line_segment(points, Stroke::new(1.5, theme::ACCENT));
+        for (i, point) in points.into_iter().enumerate() {
+            painter.circle_filled(point, 6.0, Color32::WHITE);
+            painter.circle_stroke(point, 6.0, Stroke::new(2.0, theme::ACCENT));
+            if i == 0 {
+                painter.circle_filled(point, 2.5, theme::ACCENT);
+            }
+        }
+    } else if let Some(q) = quad(tab, origin, &movable(tab)) {
         paint_box(painter, &q);
     }
     paint_guides(painter, tab, origin, &frame.guides, &frame.gaps);
@@ -376,6 +386,30 @@ pub(super) fn paint(painter: &egui::Painter, tab: &Tab, origin: Pos2, frame: &Gi
         painter.rect_filled(r, CornerRadius::same(3), theme::ACCENT);
         painter.galley(r.min + vec2(4.0, 2.0), galley, Color32::WHITE);
     }
+}
+
+/// Both endpoints, in unit coordinates and screen points, for the active paint.
+fn gradient_handles(tab: &Tab, origin: Pos2) -> Option<([[f64; 2]; 2], [Pos2; 2])> {
+    let (id, slot, index) = tab.gradient?;
+    let node = tab.doc.node(id)?;
+    if tab.selection != Some(id) || !tab.also.is_empty() || node.data.flag("locked") == Some(true) {
+        return None;
+    }
+    let paint = node.data.get(slot.field())?.items().get(index)?;
+    let handles = super::design_gradient::handles(paint)?;
+    let (w, h) = figstudio_render::geom::size(&node.data);
+    let tf = absolute_transform(&tab.doc, id);
+    if w <= 0. || h <= 0. || tf.determinant().abs() < 1e-12 {
+        return None;
+    }
+    let points = handles.map(|[x, y]| {
+        let p = tf * Point::new(x * w, y * h);
+        tab.view.to_screen(origin, pos2(p.x as f32, p.y as f32))
+    });
+    points
+        .iter()
+        .all(|p| p.is_finite())
+        .then_some((handles, points))
 }
 
 pub(super) fn gestures(
@@ -430,6 +464,28 @@ pub(super) fn gestures(
         return frame;
     };
     let page = tab.view.to_page(origin, pos);
+    if let Some((handles, points)) = gradient_handles(tab, origin) {
+        let endpoint = usize::from(pos.distance(points[1]) < pos.distance(points[0]));
+        if pos.distance(points[endpoint]) <= 9. {
+            if p.pressed {
+                tab.history.seal_coalesce();
+                tab.edit_drag = Some(CanvasDrag::Gradient {
+                    start_pointer_page: page,
+                    endpoint,
+                    handles,
+                    last: page,
+                    state: None,
+                });
+            }
+            frame.cursor = Some(CursorIcon::Grab);
+            frame.consumed_click = true;
+            frame.blocks_marquee = true;
+            frame.blocks_text = true;
+        } else if p.pressed {
+            tab.gradient = None;
+        }
+        return frame;
+    }
     // An off-stroke press inside a hollow selection's box neither moves it nor drags what is beneath.
     let mut off_body = false;
     if let Some(q) = q {
@@ -579,6 +635,9 @@ pub(super) fn drag_tick(
             start_pointer_page, ..
         }
         | CanvasDrag::Rotate {
+            start_pointer_page, ..
+        }
+        | CanvasDrag::Gradient {
             start_pointer_page, ..
         } => *start_pointer_page,
         CanvasDrag::Create { .. } => return false,
@@ -776,6 +835,58 @@ pub(super) fn drag_tick(
                     "Rotate layers"
                 },
                 format!("gui:rotate:{}", first.id),
+                state,
+            )
+        }
+        CanvasDrag::Gradient {
+            endpoint,
+            handles,
+            last,
+            state,
+            ..
+        } => {
+            frame.cursor = Some(CursorIcon::Grabbing);
+            if *last == cur || (state.is_none() && distance <= click_dist) {
+                return true;
+            }
+            *last = cur;
+            let Some((target, slot, index)) = tab.gradient else {
+                return false;
+            };
+            let Some(node) = tab.doc.node(target) else {
+                return false;
+            };
+            if tab.selection != Some(target)
+                || node.data.flag("locked") == Some(true)
+                || state.is_some_and(|s| tab.history.state_id() != s)
+            {
+                return false;
+            }
+            let (w, h) = figstudio_render::geom::size(&node.data);
+            let tf = absolute_transform(&tab.doc, target);
+            if w <= 0. || h <= 0. || tf.determinant().abs() < 1e-12 {
+                return false;
+            }
+            let (lx, ly) = vector_in_affine(tf, dx, dy);
+            let mut next = *handles;
+            next[*endpoint][0] += lx / w;
+            next[*endpoint][1] += ly / h;
+            if (next[0][0] - next[1][0]).hypot(next[0][1] - next[1][1]) < 1e-6 {
+                return true;
+            }
+            let op = EditOp::UpdatePaint {
+                target,
+                slot,
+                index,
+                patch: figstudio_fig::edit::PaintPatch {
+                    handles: Some(next),
+                    ..Default::default()
+                },
+            };
+            (
+                vec![op],
+                "Move gradient handle",
+                format!("gui:gradient:{target}:{slot:?}:{index}"),
                 state,
             )
         }

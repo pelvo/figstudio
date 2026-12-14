@@ -818,7 +818,7 @@ fn paint_row(
     let visible = paint.flag("visible") != Some(false);
     let opacity = paint.num("opacity").map_or(1.0, f64::from);
     let gradient = design_gradient::read(paint);
-    let switchable = kind == "SOLID" || gradient.is_some();
+    let switchable = matches!(kind, "SOLID" | "IMAGE") || gradient.is_some();
     // The first row keeps the plain label so screen readers and tests find "Fill colour hex".
     let label = if index + 1 == count {
         slot_name(slot).to_string()
@@ -852,6 +852,7 @@ fn paint_row(
                 .find(|(k, _)| *k == kind)
                 .map_or(kind, |(_, l)| *l)
                 .trim_end_matches(" gradient")
+                .trim_end_matches('…')
                 .to_string();
             ui.allocate_ui(vec2(width.max(60.0), crate::kit::FIELD_H), |ui| {
                 if switchable {
@@ -868,11 +869,15 @@ fn paint_row(
                         &options,
                         None,
                     ) {
-                        design_gradient::switch_type(tab, ids, slot, index, paint, &to);
+                        if to == "IMAGE" {
+                            super::image_pick::choose(tab, ids, slot, index);
+                        } else {
+                            tab.gradient = None;
+                            design_gradient::switch_type(tab, ids, slot, index, paint, &to);
+                        }
                     }
                 } else {
                     let what = match kind {
-                        "IMAGE" => "Image",
                         "VIDEO" => "Video",
                         _ => "Paint",
                     };
@@ -920,6 +925,7 @@ fn paint_row(
             )
             .clicked()
             {
+                tab.gradient = None;
                 each(
                     tab,
                     ids,
@@ -957,12 +963,40 @@ fn paint_row(
                 ),
                 None => {}
             }
-        } else if let Some(g) = &gradient
-            && let Some((patch, key)) = design_gradient::editor(ui, &label, g, tab.doc.revision)
-        {
-            update(tab, patch, Some(&key));
-        } else if let Some((patch, key)) = design_gradient::image_editor(ui, &label, paint) {
-            update(tab, patch, Some(&key));
+        } else if let Some(g) = &gradient {
+            if let [id] = ids
+                && tab
+                    .doc
+                    .node(*id)
+                    .is_some_and(|n| n.data.flag("locked") != Some(true))
+            {
+                let paint = (*id, slot, index);
+                let mut on = tab.gradient == Some(paint);
+                if crate::kit::switch(
+                    ui,
+                    &format!("Edit {} on canvas", label.to_lowercase()),
+                    &mut on,
+                )
+                .changed()
+                {
+                    tab.gradient = on.then_some(paint);
+                }
+            }
+            if let Some((patch, key)) = design_gradient::editor(ui, &label, g, tab.doc.revision) {
+                update(tab, patch, Some(&key));
+            }
+        } else if kind == "IMAGE" {
+            if let Some((patch, key)) = design_gradient::image_editor(ui, &label, paint) {
+                update(tab, patch, Some(&key));
+            }
+            let name = if label == "Fill" {
+                "Replace image…".to_owned()
+            } else {
+                format!("Replace {} image…", label.to_lowercase())
+            };
+            if super::widgets::button(ui, "Replace image…", &name).clicked() {
+                super::image_pick::choose(tab, ids, slot, index);
+            }
         }
     });
 }

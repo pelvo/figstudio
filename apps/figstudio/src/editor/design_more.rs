@@ -98,6 +98,9 @@ pub(super) fn kind_sections(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
     if kinds_all(tab, ids, &["TEXT"]) {
         text(ui, tab, ids);
     }
+    if kinds_all(tab, ids, &["STAR", "REGULAR_POLYGON"]) {
+        shape_points(ui, tab, ids);
+    }
     if kinds_all(tab, ids, &["INSTANCE"]) {
         super::design_component::instance(ui, tab, ids);
     }
@@ -139,6 +142,72 @@ pub(super) fn name(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
             Some("Rename layer"),
             None,
         );
+    }
+}
+
+/// A raw patch to either shape input also rebuilds the stored outline.
+fn shape_points(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
+    let stars = kinds_all(tab, ids, &["STAR"]);
+    let polygons = kinds_all(tab, ids, &["REGULAR_POLYGON"]);
+    let title = if stars {
+        "Star"
+    } else if polygons {
+        "Polygon"
+    } else {
+        "Shape"
+    };
+    let count = nums(tab, ids, |d| {
+        d.get("count").and_then(Val::as_u32).map_or_else(
+            || {
+                if d.text("type") == Some("STAR") {
+                    5.0
+                } else {
+                    3.0
+                }
+            },
+            f64::from,
+        )
+    });
+    let inner = nums(tab, ids, |d| {
+        f64::from(d.num("starInnerScale").unwrap_or(0.381_966)) * 100.0
+    });
+    let mut patch: Option<(&str, serde_json::Value, &str)> = None;
+    design_section(ui, title, |ui| {
+        let count_name = if polygons { "Sides" } else { "Points" };
+        ui.columns(2, |cols| {
+            crate::a11y::hide(&cols[0].label(count_name));
+            if stars {
+                crate::a11y::hide(&cols[1].label("Inner radius"));
+            }
+            if let Some(v) = num_field(&mut cols[0], "#", count_name, count, 1.0, 40.0) {
+                let v = v.round().clamp(3.0, 512.0) as u32;
+                patch = Some(("count", serde_json::json!(v), count_name));
+            }
+            if stars
+                && let Some(v) = num_field(
+                    &mut cols[1],
+                    "%",
+                    "Inner radius",
+                    inner.map(f64::round),
+                    0.5,
+                    40.0,
+                )
+            {
+                let v = (v / 100.0).clamp(0.01, 1.0);
+                patch = Some(("starInnerScale", serde_json::json!(v), "Inner radius"));
+            }
+        });
+    });
+    if let Some((field, value, label)) = patch {
+        let mut set = serde_json::Map::new();
+        set.insert(field.to_owned(), value);
+        each(tab, ids, label, Some(&format!("design:{field}")), |id| {
+            EditOp::PatchRaw {
+                target: id,
+                set: set.clone(),
+                unset: Vec::new(),
+            }
+        });
     }
 }
 

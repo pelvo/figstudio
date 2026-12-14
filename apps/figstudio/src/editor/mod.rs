@@ -14,6 +14,7 @@ mod design_more;
 mod design_proto;
 mod font_list;
 mod history_view;
+pub(crate) mod image_pick;
 mod inspector;
 mod mcp_dispatch;
 mod vector_edit;

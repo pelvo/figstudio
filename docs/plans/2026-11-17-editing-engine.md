@@ -923,3 +923,11 @@ Engine first (E0–E3), then the controls (U1–U8). Stacked on PR #90 (`feat/ed
 - Tests: one UI test per control drives the real panel or canvas and checks the stored values; a unit test for retyping a layout grid.
 - Gate: `FIGSTUDIO_TOOLCHAIN=1.99.0 scripts/check.sh` ended `== all checks passed`, exit 0.
 - Not checked: light mode, the web build, Windows and Linux, comparison with Figma. Open then: canvas gradient handles, an image picker, tool shortcuts, the polygon side count.
+
+### 2026-12-14T071605Z editing-engine-paint-and-shape-controls
+- [x] Drag either endpoint of a selected gradient fill or stroke using Edit on canvas. Escape cancels a drag and each drag has its own undo step. The numeric fields remain available.
+- [x] Choose or replace a PNG, JPEG, GIF or WebP in a paint. The transaction embeds the image and changes the selected paint together, preserving crop and filters on replacement and dropping its stale thumbnail.
+- [x] Star (S) and Polygon (Y) have remappable shortcuts. The Design panel edits point and side counts from 3 to 512, and star inner radius from 1% to 100%.
+- Verified the new UI tests fail on the prior code. Retaining a stale thumbnail in a scratch build broke the save and reopen test as intended. The full gate passed with Rust 1.99.0 and four test threads after a preview tile assertion failed once. Inspected the ten-fixture sheet at quarter scale.
+- Checked native dark and Chromium light appearances using public inputs. Chromium handled a corrupt replacement, a successful WebP retry and Undo. The threaded web build produced a 20,887,634-byte Wasm asset with local fallback font opt-outs.
+- Windows, Linux and Figma import of the edited files remain unverified.

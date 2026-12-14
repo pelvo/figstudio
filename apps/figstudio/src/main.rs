@@ -1452,6 +1452,8 @@ impl App {
                     | B::RectTool
                     | B::EllipseTool
                     | B::LineTool
+                    | B::StarTool
+                    | B::PolygonTool
                     | B::TextTool
                     | B::PenTool
             );
@@ -1539,6 +1541,11 @@ impl App {
                 .filter(|t| t.edit_drag.is_some())
             {
                 crate::editor::cancel_edit_drag(tab);
+            } else if let Some(tab) = self.tabs.get_mut(self.active)
+                && tab.preview.is_none()
+                && tab.gradient.is_some()
+            {
+                tab.gradient = None;
             } else if let Some(tab) = self
                 .tabs
                 .get_mut(self.active)
@@ -1743,6 +1750,9 @@ impl App {
         let ctx = ui.ctx().clone();
         self.poll(&ctx);
         self.poll_shader_code(&ctx);
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            editor::image_pick::poll(&ctx, tab);
+        }
         if let Some(error) = self.mcp.frame(&mut self.tabs, &mut self.active) {
             self.toast(&ctx, error, true);
         }

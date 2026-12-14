@@ -420,11 +420,17 @@ fn an_image_fill_changes_its_scale_mode_and_rotation() {
             .into_owned()
     };
     assert_eq!(paint(&h).text("type"), Some("IMAGE"));
+    assert!(h.query_by_label("Replace image…").is_some());
     click_label(&mut h, &mut Vec::new(), "Fill image scale");
     click_label(&mut h, &mut Vec::new(), "Tile");
     assert_eq!(paint(&h).text("imageScaleMode"), Some("TILE"));
     type_into(&mut h, "Fill rotation", "90");
     assert_eq!(paint(&h).num("rotation"), Some(90.0));
+    click_label(&mut h, &mut Vec::new(), "Fill type");
+    click_label(&mut h, &mut Vec::new(), "Solid");
+    assert_eq!(paint(&h).text("type"), Some("SOLID"));
+    click_label(&mut h, &mut Vec::new(), "Fill type");
+    assert!(h.query_by_label("Image…").is_some());
 }
 
 #[test]
@@ -586,5 +592,55 @@ fn the_star_and_polygon_tools_draw_their_shapes_on_the_canvas() {
             &ctx,
         );
         h.run_steps(2);
+    }
+}
+
+#[test]
+fn star_and_polygon_shortcuts_and_panel_set_the_points_and_inner_radius() {
+    // The visible caption and its number field share the same text.
+    let enter = |h: &mut Harness<'_, App>, name: &str, value: &str| {
+        let role = egui::accesskit::Role::TextInput;
+        h.get_by_role_and_label(role, name).click();
+        h.run_steps(2);
+        h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+        h.get_by_role_and_label(role, name).type_text(value);
+        h.key_press(Key::Enter);
+        h.run_steps(3);
+    };
+    let mut h = harness();
+
+    for (key, kind) in [(Key::S, "STAR"), (Key::Y, "REGULAR_POLYGON")] {
+        h.key_press(key);
+        h.run_steps(3);
+        let corner = h.state().tabs[0].canvas_rect.unwrap().right_bottom();
+        drag(
+            &mut h,
+            &mut Vec::new(),
+            corner - egui::vec2(160.0, 160.0),
+            corner - egui::vec2(80.0, 80.0),
+        );
+        h.run_steps(4);
+        let id = h.state().tabs[0].selection.expect("created layer selected");
+        assert_eq!(h.state().tabs[0].doc.node(id).unwrap().kind, kind);
+        if kind == "STAR" {
+            fold(&mut h, &["Position", "Layout", "Appearance"]);
+            enter(&mut h, "Points", "8");
+            assert_eq!(
+                data(&h, id)
+                    .get("count")
+                    .and_then(figstudio_fig::Val::as_u32),
+                Some(8)
+            );
+            enter(&mut h, "Inner radius", "60");
+            assert!((num(&h, id, &["starInnerScale"]) - 0.6).abs() < 1e-4);
+        } else {
+            enter(&mut h, "Sides", "6");
+            assert_eq!(
+                data(&h, id)
+                    .get("count")
+                    .and_then(figstudio_fig::Val::as_u32),
+                Some(6)
+            );
+        }
     }
 }

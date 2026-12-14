@@ -1741,6 +1741,17 @@ impl App {
         let ctx = ui.ctx().clone();
         let p = theme::of(ui);
         let accent = self.tint_now(&ctx).accent;
+        let tool_tip = |tool, name| {
+            let keys = self
+                .prefs
+                .keymap
+                .for_action(Action::SelectTool(tool))
+                .map(|k| ctx.format_shortcut(&k))
+                .unwrap_or_default();
+            with_keys(name, &keys)
+        };
+        let star = tool_tip(Tool::Star, "Star");
+        let polygon = tool_tip(Tool::Polygon, "Polygon");
         let full_tools: &[(Tool, Icon, &str, &str)] = &[
             (Tool::Select, Icon::Select, "Select tool", "Select (V)"),
             (Tool::Frame, Icon::Frame, "Frame tool", "Frame (F)"),
@@ -1752,8 +1763,8 @@ impl App {
             ),
             (Tool::Ellipse, Icon::Ellipse, "Ellipse tool", "Ellipse (O)"),
             (Tool::Line, Icon::Line, "Line tool", "Line (L)"),
-            (Tool::Star, Icon::Star, "Star tool", "Star"),
-            (Tool::Polygon, Icon::Polygon, "Polygon tool", "Polygon"),
+            (Tool::Star, Icon::Star, "Star tool", &star),
+            (Tool::Polygon, Icon::Polygon, "Polygon tool", &polygon),
             (Tool::Text, Icon::Text, "Text tool", "Text (T)"),
             (Tool::Pen, Icon::Vector, "Pen tool", "Pen (P)"),
             (Tool::Hand, Icon::Hand, "Hand tool", "Hand (H)"),

@@ -123,6 +123,9 @@ pub struct Tab {
     pub dirty_unsaved: bool,
     /// Active interactive Move / Resize / Create drag on the canvas.
     pub edit_drag: Option<crate::editor::CanvasDrag>,
+    /// Paint currently being edited on the canvas instead of resizing the selection.
+    pub gradient: Option<(Guid, figstudio_fig::edit::PaintSlot, usize)>,
+    pub image_pick: Option<crate::editor::image_pick::ImagePick>,
     /// Editing a vector's points (double-click a vector, or Enter).
     pub vector_edit: Option<crate::editor::VectorEditing>,
     /// The Pen tool's path so far.
@@ -341,6 +344,8 @@ impl Tab {
             saved_revision,
             dirty_unsaved: false,
             edit_drag: None,
+            gradient: None,
+            image_pick: None,
             vector_edit: None,
             pen: None,
             ignore_click: false,

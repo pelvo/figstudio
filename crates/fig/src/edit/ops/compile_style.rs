@@ -239,6 +239,54 @@ fn edit_list(
     Ok(())
 }
 
+/// Embed one image and replace only the requested paint, in one undo step. Replacing
+/// an image retains its crop and filters but must invalidate the previous thumbnail.
+pub fn set_paint_image(
+    doc: &mut Document,
+    history: &mut crate::edit::History,
+    targets: &[Guid],
+    slot: PaintSlot,
+    index: usize,
+    bytes: Vec<u8>,
+) -> Result<(), FigError> {
+    if targets.is_empty() {
+        return Err(FigError::malformed("Choose a layer first"));
+    }
+    let mut txn = Txn::new("Set paint image");
+    let hash = crate::edit::styles_vars::import_image_bytes(&mut txn, bytes)?;
+    let image = crate::edit::styles_vars::image_paint(&hash, "FILL", 1.0)?;
+    for &target in targets {
+        edit_paints(doc, &mut txn, target, slot, |list| {
+            let paint = item(list, index)?;
+            if paint.text("type") == Some("IMAGE") {
+                let mut updated = paint.clone().into_owned();
+                if let Val::Obj(fields) = &mut updated {
+                    fields.remove("imageThumbnail");
+                }
+                updated.set(
+                    "image",
+                    image
+                        .get("image")
+                        .cloned()
+                        .ok_or_else(|| FigError::malformed("Missing image reference"))?,
+                );
+                *paint = updated;
+            } else {
+                let mut next = image.clone();
+                for key in ["opacity", "visible", "blendMode"] {
+                    if let Some(value) = paint.get(key) {
+                        next.set(key, value.clone());
+                    }
+                }
+                *paint = next;
+            }
+            Ok(())
+        })?;
+    }
+    history.execute(doc, txn)?;
+    Ok(())
+}
+
 fn edit_paints(
     doc: &Document,
     txn: &mut Txn,

@@ -798,6 +798,7 @@ pub(crate) fn connection_input(
     canvas: Rect,
 ) -> Option<ConnectionHandle> {
     if !tab.also.is_empty()
+        || tab.gradient.is_some()
         || tab.inner.is_some()
         || tab.text_select.is_some()
         || tab.vector_edit.is_some()

@@ -89,6 +89,8 @@ pub(crate) fn section_icon(title: &str) -> Option<Icon> {
         "Effects" => Icon::Sparkle,
         "Variable binding" => Icon::Variable,
         "Layout grid" => Icon::Grid,
+        "Star" => Icon::Star,
+        "Polygon" => Icon::Polygon,
         "Boolean & mask" => Icon::Boolean,
         "Auto layout" | "In auto layout" => Icon::AutoLayout,
         "Constraints" => Icon::Constraints,
