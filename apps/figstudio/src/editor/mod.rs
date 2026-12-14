@@ -8,6 +8,8 @@ mod clipboard_io;
 pub(crate) mod commands;
 mod design;
 mod design_component;
+mod design_gradient;
+mod design_grids;
 mod design_more;
 mod design_proto;
 mod font_list;

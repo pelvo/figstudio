@@ -917,3 +917,9 @@ Engine first (E0–E3), then the controls (U1–U8). Stacked on PR #90 (`feat/ed
 - Tests: menu row highlight, History jump list, focus does not widen the panel, page frame buttons, and the existing UI tests updated for the tabs and removed cards.
 - Gate: `FIGSTUDIO_TOOLCHAIN=1.99.0 scripts/check.sh` ended `== all checks passed`, exit 0.
 - Not checked: light mode, the web build of this UI, Windows and Linux, and History / Frames at very narrow panel widths.
+
+### 2026-12-14T062152Z editing-engine-engine-ui
+- Design panel UI for what the engine already wrote: fill and stroke type picker (solid, linear, radial, angular, diamond gradient), gradient stops (colour, opacity, position, add, remove) and start and end handles; image fill scale mode and rotation; an Effects menu (drop shadow, inner shadow, layer blur, background blur); a Layout grid card on frames (square, columns, rows; count, gap, alignment, width, visibility); stroke caps, joins, dash pattern and weight per side; Star and Polygon tools.
+- Tests: one UI test per control drives the real panel or canvas and checks the stored values; a unit test for retyping a layout grid.
+- Gate: `FIGSTUDIO_TOOLCHAIN=1.99.0 scripts/check.sh` ended `== all checks passed`, exit 0.
+- Not checked: light mode, the web build, Windows and Linux, comparison with Figma. Open then: canvas gradient handles, an image picker, tool shortcuts, the polygon side count.

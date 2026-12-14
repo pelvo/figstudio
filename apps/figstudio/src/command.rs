@@ -683,6 +683,8 @@ fn command_icon(e: &Entry) -> Icon {
         Target::Action(Action::SelectTool(crate::canvas::Tool::Rectangle)) => Icon::Rect,
         Target::Action(Action::SelectTool(crate::canvas::Tool::Ellipse)) => Icon::Ellipse,
         Target::Action(Action::SelectTool(crate::canvas::Tool::Line)) => Icon::Vector,
+        Target::Action(Action::SelectTool(crate::canvas::Tool::Star)) => Icon::Star,
+        Target::Action(Action::SelectTool(crate::canvas::Tool::Polygon)) => Icon::Polygon,
         Target::Action(Action::SelectTool(crate::canvas::Tool::Text)) => Icon::Text,
         Target::Action(Action::SelectTool(crate::canvas::Tool::Pen)) => Icon::Vector,
         _ => Icon::More,

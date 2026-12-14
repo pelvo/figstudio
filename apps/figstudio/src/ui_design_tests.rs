@@ -114,6 +114,7 @@ fn fills_strokes_and_effects_are_added_edited_and_removed() {
     assert_eq!(num(&h, a, &["strokeWeight"]), 3.0);
 
     click_label(&mut h, &mut Vec::new(), "Add effect");
+    click_label(&mut h, &mut Vec::new(), "Drop shadow");
     assert_eq!(data(&h, a).get("effects").unwrap().items().len(), 1);
     type_into(&mut h, "Drop shadow 1 blur", "12");
     assert_eq!(
@@ -349,4 +350,241 @@ fn the_history_list_jumps_back_and_forward_through_changes() {
     click_label(&mut h, &mut Vec::new(), "Opened document");
     // The test layout was itself built by edits, so all the way back it is gone.
     assert!(h.state().tabs[0].doc.node(a).is_none(), "all the way back");
+}
+
+#[test]
+fn a_fill_switches_to_a_gradient_changes_kind_edits_stops_and_adds_one() {
+    let mut h = harness();
+    let (a, _, _) = layout(&mut h);
+    h.state_mut().tabs[0].select(Some(a));
+    h.run_steps(3);
+    fold(&mut h, &["Position", "Layout", "Appearance"]);
+    let paint = |h: &Harness<'_, App>| {
+        data(h, a).get("fillPaints").unwrap().items()[0]
+            .clone()
+            .into_owned()
+    };
+    let stops = |h: &Harness<'_, App>| paint(h).get("stops").map_or(0, |s| s.items().len());
+    assert_eq!(paint(&h).text("type"), Some("SOLID"));
+
+    click_label(&mut h, &mut Vec::new(), "Fill type");
+    click_label(&mut h, &mut Vec::new(), "Linear gradient");
+    assert_eq!(paint(&h).text("type"), Some("GRADIENT_LINEAR"));
+    assert_eq!(stops(&h), 2, "a new gradient runs between two stops");
+
+    click_label(&mut h, &mut Vec::new(), "Fill type");
+    click_label(&mut h, &mut Vec::new(), "Radial gradient");
+    assert_eq!(paint(&h).text("type"), Some("GRADIENT_RADIAL"));
+    assert_eq!(stops(&h), 2, "changing the kind keeps the stops");
+
+    type_into(&mut h, "Fill stop 1 position", "25");
+    let first = paint(&h).get("stops").unwrap().items()[0].num("position");
+    assert!((first.unwrap_or_default() - 0.25).abs() < 1e-4, "{first:?}");
+
+    click_label(&mut h, &mut Vec::new(), "Add Fill stop");
+    assert_eq!(stops(&h), 3, "an added stop");
+}
+
+#[test]
+fn an_image_fill_changes_its_scale_mode_and_rotation() {
+    use figstudio_fig::edit::{EditOp, PaintSlot, PaintSpec};
+    let mut h = harness();
+    let (a, _, _) = layout(&mut h);
+    let hash = "0".repeat(40);
+    crate::editor::apply_tab_ops(
+        &mut h.state_mut().tabs[0],
+        &[EditOp::SetPaints {
+            target: a,
+            slot: PaintSlot::Fill,
+            paints: vec![PaintSpec::Image {
+                hash,
+                scale: Default::default(),
+                rotation: None,
+                tile_scale: None,
+                filters: None,
+                opacity: None,
+                visible: None,
+                blend_mode: None,
+            }],
+        }],
+        None,
+        None,
+    )
+    .unwrap();
+    h.state_mut().tabs[0].select(Some(a));
+    h.run_steps(3);
+    fold(&mut h, &["Position", "Layout", "Appearance"]);
+    let paint = |h: &Harness<'_, App>| {
+        data(h, a).get("fillPaints").unwrap().items()[0]
+            .clone()
+            .into_owned()
+    };
+    assert_eq!(paint(&h).text("type"), Some("IMAGE"));
+    click_label(&mut h, &mut Vec::new(), "Fill image scale");
+    click_label(&mut h, &mut Vec::new(), "Tile");
+    assert_eq!(paint(&h).text("imageScaleMode"), Some("TILE"));
+    type_into(&mut h, "Fill rotation", "90");
+    assert_eq!(paint(&h).num("rotation"), Some(90.0));
+}
+
+#[test]
+fn the_effects_menu_adds_each_effect_kind_and_inner_shadows_keep_their_offset() {
+    let mut h = harness();
+    let (a, _, _) = layout(&mut h);
+    h.state_mut().tabs[0].select(Some(a));
+    h.run_steps(3);
+    fold(
+        &mut h,
+        &["Position", "Layout", "Appearance", "Fill", "Stroke"],
+    );
+    let effects = |h: &Harness<'_, App>| {
+        data(h, a)
+            .get("effects")
+            .map(|e| {
+                e.items()
+                    .iter()
+                    .map(|x| x.text("type").unwrap_or("").to_string())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    };
+    click_label(&mut h, &mut Vec::new(), "Add effect");
+    click_label(&mut h, &mut Vec::new(), "Inner shadow");
+    click_label(&mut h, &mut Vec::new(), "Add effect");
+    click_label(&mut h, &mut Vec::new(), "Layer blur");
+    click_label(&mut h, &mut Vec::new(), "Add effect");
+    click_label(&mut h, &mut Vec::new(), "Background blur");
+    let kinds = effects(&h);
+    assert!(kinds.contains(&"INNER_SHADOW".to_string()), "{kinds:?}");
+    assert!(kinds.contains(&"FOREGROUND_BLUR".to_string()), "{kinds:?}");
+    assert!(kinds.contains(&"BACKGROUND_BLUR".to_string()), "{kinds:?}");
+}
+
+#[test]
+fn a_frame_gets_a_layout_grid_that_can_change_kind_and_count() {
+    let mut h = harness();
+    let (_, _, frame) = layout(&mut h);
+    h.state_mut().tabs[0].select(Some(frame));
+    h.run_steps(3);
+    fold(
+        &mut h,
+        &["Position", "Layout", "Appearance", "Fill", "Stroke"],
+    );
+    let grids = |h: &Harness<'_, App>| {
+        data(h, frame)
+            .get("layoutGrids")
+            .map(|g| {
+                g.items()
+                    .iter()
+                    .map(|x| x.text("pattern").unwrap_or("").to_string())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    };
+    click_label(&mut h, &mut Vec::new(), "Add layout grid");
+    assert_eq!(grids(&h), ["GRID"], "a square grid is added");
+    click_label(&mut h, &mut Vec::new(), "Grid 1 type");
+    click_label(&mut h, &mut Vec::new(), "Columns");
+    assert_eq!(grids(&h), ["STRIPES"], "it becomes columns");
+    type_into(&mut h, "Grid 1 count", "6");
+    let grid = |h: &Harness<'_, App>| {
+        data(h, frame).get("layoutGrids").unwrap().items()[0]
+            .clone()
+            .into_owned()
+    };
+    assert_eq!(grid(&h).num("numSections"), Some(6.0));
+    click_label(&mut h, &mut Vec::new(), "Grid 1 align");
+    click_label(&mut h, &mut Vec::new(), "Center");
+    assert_eq!(
+        grid(&h).text("type"),
+        Some("CENTER"),
+        "the alignment is stored"
+    );
+}
+
+#[test]
+fn a_stroke_takes_dashes_caps_joins_and_its_own_weight_per_side() {
+    let mut h = harness();
+    let (a, _, _) = layout(&mut h);
+    h.state_mut().tabs[0].select(Some(a));
+    h.run_steps(3);
+    fold(
+        &mut h,
+        &["Position", "Layout", "Appearance", "Fill", "Effects"],
+    );
+    click_label(&mut h, &mut Vec::new(), "Add stroke");
+    type_into(&mut h, "Stroke weight", "2");
+    type_into(&mut h, "Dash pattern", "4, 2");
+    let dashes = |h: &Harness<'_, App>| {
+        data(h, a)
+            .get("dashPattern")
+            .map(|v| {
+                v.items()
+                    .iter()
+                    .filter_map(|x| x.as_f32())
+                    .collect::<Vec<f32>>()
+            })
+            .unwrap_or_default()
+    };
+    assert_eq!(dashes(&h), vec![4.0, 2.0]);
+
+    click_label(&mut h, &mut Vec::new(), "Stroke caps");
+    click_label(&mut h, &mut Vec::new(), "Round");
+    assert_eq!(data(&h, a).text("strokeCap"), Some("ROUND"));
+    click_label(&mut h, &mut Vec::new(), "Stroke joins");
+    click_label(&mut h, &mut Vec::new(), "Bevel");
+    assert_eq!(data(&h, a).text("strokeJoin"), Some("BEVEL"));
+
+    click_label(&mut h, &mut Vec::new(), "Independent sides");
+    type_into(&mut h, "Stroke top weight", "5");
+    assert_eq!(
+        data(&h, a).flag("borderStrokeWeightsIndependent"),
+        Some(true)
+    );
+    assert_eq!(num(&h, a, &["borderTopWeight"]), 5.0);
+
+    // Clear the field: select all, delete, and commit with Enter.
+    reveal(&mut h, "Dash pattern");
+    h.get_by_label("Dash pattern").click();
+    h.run_steps(2);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    h.key_press(Key::Backspace);
+    h.key_press(Key::Enter);
+    h.run_steps(3);
+    assert!(dashes(&h).is_empty(), "an empty pattern is a solid line");
+}
+
+#[test]
+fn the_star_and_polygon_tools_draw_their_shapes_on_the_canvas() {
+    let mut h = harness();
+    let ctx = h.ctx.clone();
+    for (tool, kind) in [
+        (crate::canvas::Tool::Star, "STAR"),
+        (crate::canvas::Tool::Polygon, "REGULAR_POLYGON"),
+    ] {
+        h.state_mut()
+            .apply(crate::menu::Action::SelectTool(tool), &ctx);
+        h.run_steps(3);
+        // The bottom right corner of the canvas: empty in the fixture.
+        let corner = h.state().tabs[0]
+            .canvas_rect
+            .expect("laid out")
+            .right_bottom();
+        drag(
+            &mut h,
+            &mut Vec::new(),
+            corner - egui::vec2(160.0, 160.0),
+            corner - egui::vec2(80.0, 80.0),
+        );
+        h.run_steps(4);
+        assert!(
+            h.state().tabs[0].doc.nodes.iter().any(|n| n.kind == kind),
+            "{kind} is drawn"
+        );
+        h.state_mut().apply(
+            crate::menu::Action::SelectTool(crate::canvas::Tool::Select),
+            &ctx,
+        );
+        h.run_steps(2);
+    }
 }

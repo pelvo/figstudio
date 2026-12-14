@@ -88,6 +88,7 @@ pub(crate) fn section_icon(title: &str) -> Option<Icon> {
         "Stroke" => Icon::StrokeBox,
         "Effects" => Icon::Sparkle,
         "Variable binding" => Icon::Variable,
+        "Layout grid" => Icon::Grid,
         "Boolean & mask" => Icon::Boolean,
         "Auto layout" | "In auto layout" => Icon::AutoLayout,
         "Constraints" => Icon::Constraints,
@@ -122,6 +123,41 @@ pub(crate) fn card_with(
     has_body: bool,
     default_open: bool,
     body: impl FnOnce(&mut Ui),
+) -> bool {
+    card_inner(ui, title, add, has_body, default_open, body, None)
+}
+
+/// A card whose "+" opens a menu of `items` (labels) instead of adding at once. Returns the
+/// index of the item picked this frame.
+pub(crate) fn card_menu(
+    ui: &mut Ui,
+    title: &str,
+    add: &str,
+    has_body: bool,
+    items: &[&str],
+    body: impl FnOnce(&mut Ui),
+) -> Option<usize> {
+    let mut picked = None;
+    card_inner(
+        ui,
+        title,
+        Some(add),
+        has_body,
+        true,
+        body,
+        Some((items, &mut picked)),
+    );
+    picked
+}
+
+fn card_inner(
+    ui: &mut Ui,
+    title: &str,
+    add: Option<&str>,
+    has_body: bool,
+    default_open: bool,
+    body: impl FnOnce(&mut Ui),
+    menu: Option<(&[&str], &mut Option<usize>)>,
 ) -> bool {
     let p = theme::of(ui);
     let open_id = Id::new(("design-card-open", title));
@@ -182,7 +218,21 @@ pub(crate) fn card_with(
                     icons::raw_button(ui, Icon::Plus, name, false, 22.0)
                 });
                 crate::a11y::author(&r, format!("design.{}", crate::a11y::slug(name)));
-                add_clicked = r.on_hover_text(name).clicked();
+                let r = r.on_hover_text(name);
+                add_clicked = r.clicked();
+                if let Some((items, picked)) = menu {
+                    egui::Popup::from_toggle_button_response(&r)
+                        .style(theme::menu_style)
+                        .width(200.0)
+                        .show(|ui| {
+                            for (i, label) in items.iter().enumerate() {
+                                if menu_row(ui, Some(Icon::Plus), label, None, false).clicked() {
+                                    *picked = Some(i);
+                                    ui.close();
+                                }
+                            }
+                        });
+                }
             }
             if open && has_body {
                 ui.add_space(8.0);

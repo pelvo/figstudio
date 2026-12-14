@@ -1752,6 +1752,8 @@ impl App {
             ),
             (Tool::Ellipse, Icon::Ellipse, "Ellipse tool", "Ellipse (O)"),
             (Tool::Line, Icon::Line, "Line tool", "Line (L)"),
+            (Tool::Star, Icon::Star, "Star tool", "Star"),
+            (Tool::Polygon, Icon::Polygon, "Polygon tool", "Polygon"),
             (Tool::Text, Icon::Text, "Text tool", "Text (T)"),
             (Tool::Pen, Icon::Vector, "Pen tool", "Pen (P)"),
             (Tool::Hand, Icon::Hand, "Hand tool", "Hand (H)"),

@@ -44,6 +44,10 @@ pub enum Tool {
     Rectangle,
     Ellipse,
     Line,
+    /// A star: drag its bounds; five points, the inner ratio fixed (as Figma's default).
+    Star,
+    /// A regular polygon, three sides by default.
+    Polygon,
     Text,
     /// Click points (drag for curves) to draw a path.
     Pen,
@@ -55,7 +59,14 @@ impl Tool {
     pub fn is_creation(self) -> bool {
         matches!(
             self,
-            Self::Frame | Self::Section | Self::Rectangle | Self::Ellipse | Self::Line | Self::Text
+            Self::Frame
+                | Self::Section
+                | Self::Rectangle
+                | Self::Ellipse
+                | Self::Line
+                | Self::Star
+                | Self::Polygon
+                | Self::Text
         )
     }
 
@@ -66,6 +77,8 @@ impl Tool {
             Self::Rectangle => Some("ROUNDED_RECTANGLE"),
             Self::Ellipse => Some("ELLIPSE"),
             Self::Line => Some("LINE"),
+            Self::Star => Some("STAR"),
+            Self::Polygon => Some("REGULAR_POLYGON"),
             _ => None,
         }
     }
@@ -325,6 +338,8 @@ pub fn show(
                 | Tool::Rectangle
                 | Tool::Ellipse
                 | Tool::Line
+                | Tool::Star
+                | Tool::Polygon
                 | Tool::Text
                 | Tool::Pen => {}
             }
@@ -480,6 +495,8 @@ pub fn show(
             | Tool::Rectangle
             | Tool::Ellipse
             | Tool::Line
+            | Tool::Star
+            | Tool::Polygon
             | Tool::Text
             | Tool::Pen => egui::CursorIcon::Crosshair,
             Tool::Select

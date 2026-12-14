@@ -93,6 +93,8 @@ pub enum Icon {
     TextCenter,
     TextRight,
     TextJustify,
+    Star,
+    Polygon,
     Undo,
     Redo,
     Clock,
@@ -672,6 +674,32 @@ pub fn paint(painter: &Painter, icon: Icon, rect: Rect, color: Color32) {
             painter.circle_stroke(g.p(8.0, 8.0), 6.0 * g.scale, stroke);
             path(&[(8.0, 4.5), (8.0, 8.0), (10.5, 9.5)], false);
         }
+        Icon::Star => path(
+            &[
+                (8.0, 1.5),
+                (9.53, 5.9),
+                (14.18, 5.99),
+                (10.47, 8.8),
+                (11.82, 13.26),
+                (8.0, 10.6),
+                (4.18, 13.26),
+                (5.53, 8.8),
+                (1.82, 5.99),
+                (6.47, 5.9),
+            ],
+            true,
+        ),
+        Icon::Polygon => path(
+            &[
+                (8.0, 2.0),
+                (13.2, 5.0),
+                (13.2, 11.0),
+                (8.0, 14.0),
+                (2.8, 11.0),
+                (2.8, 5.0),
+            ],
+            true,
+        ),
         Icon::Link => {
             round_rect(g.rect(1.5, 5.5, 9.0, 10.5), 2.5);
             round_rect(g.rect(7.0, 5.5, 14.5, 10.5), 2.5);

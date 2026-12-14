@@ -291,8 +291,13 @@ pub fn canvas_gizmos_input(
                         height: h,
                         corner_radius: 0.0,
                         fill_hex: None,
-                        count: None,
-                        star_inner_scale: None,
+                        // Figma's defaults: five points at 38% inner radius, three sides.
+                        count: match create_tool {
+                            Tool::Star => Some(5),
+                            Tool::Polygon => Some(3),
+                            _ => None,
+                        },
+                        star_inner_scale: (create_tool == Tool::Star).then_some(0.38),
                     },
                 };
                 if let Some(ids) = apply_tab_ops_ui(tab, &[op], Some("Create layer"), None)

@@ -211,6 +211,26 @@ pub(crate) fn text_field(ui: &mut Ui, name: &str, current: &str, width: f32) -> 
     text_field_with(ui, name, current, width, Margin::symmetric(10, 5))
 }
 
+/// [`text_field`] that also takes an empty text (a field that may be cleared, such as a dash
+/// pattern, where empty means none).
+pub(crate) fn text_field_allow_empty(
+    ui: &mut Ui,
+    name: &str,
+    current: &str,
+    width: f32,
+    hint: &str,
+) -> Option<String> {
+    text_field_impl(
+        ui,
+        name,
+        current,
+        width,
+        Margin::symmetric(10, 5),
+        true,
+        hint,
+    )
+}
+
 /// [`text_field`] with its own inner `margin` (none for a title that lines up with its caption).
 pub(crate) fn text_field_with(
     ui: &mut Ui,
@@ -218,6 +238,18 @@ pub(crate) fn text_field_with(
     current: &str,
     width: f32,
     margin: Margin,
+) -> Option<String> {
+    text_field_impl(ui, name, current, width, margin, false, "")
+}
+
+fn text_field_impl(
+    ui: &mut Ui,
+    name: &str,
+    current: &str,
+    width: f32,
+    margin: Margin,
+    allow_empty: bool,
+    hint: &str,
 ) -> Option<String> {
     let field_id = ui.make_persistent_id(("design-text", name));
     let draft_id = field_id.with("draft");
@@ -229,6 +261,7 @@ pub(crate) fn text_field_with(
         TextEdit::singleline(&mut text)
             .id(field_id)
             .margin(margin)
+            .hint_text(hint)
             .desired_width(width),
     );
     crate::a11y::name_field(&edit, name);
@@ -241,7 +274,7 @@ pub(crate) fn text_field_with(
         ui.data_mut(|d| d.remove::<String>(draft_id));
     }
     let t = text.trim();
-    (commit && t != current && !t.is_empty()).then(|| t.to_string())
+    (commit && t != current && (allow_empty || !t.is_empty())).then(|| t.to_string())
 }
 
 /// sRGB bytes of a `Color` value and a paint opacity.

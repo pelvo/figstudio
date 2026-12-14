@@ -16,6 +16,7 @@ use crate::panels::design_section;
 use crate::tab::Tab;
 
 use super::commands::{self, EditCmd};
+use super::design_gradient;
 use super::widgets::{
     Badge, ColourChange, colour_hex, colour_row, num_field, num_field_badge, rgba_of, shared,
 };
@@ -319,6 +320,7 @@ pub fn design_sections(ui: &mut Ui, tab: &mut Tab) {
             // Figma's order, with the layer-type sections after the geometry.
             position(ui, tab, &ids);
             layout(ui, tab, &ids);
+            super::design_grids::section(ui, tab, &ids);
             appearance(ui, tab, &ids);
             variable_binding(ui, tab, &ids);
             super::design_proto::boolean_mask(ui, tab, &ids);
@@ -815,6 +817,8 @@ fn paint_row(
     let kind = paint.text("type").unwrap_or("SOLID");
     let visible = paint.flag("visible") != Some(false);
     let opacity = paint.num("opacity").map_or(1.0, f64::from);
+    let gradient = design_gradient::read(paint);
+    let switchable = kind == "SOLID" || gradient.is_some();
     // The first row keeps the plain label so screen readers and tests find "Fill colour hex".
     let label = if index + 1 == count {
         slot_name(slot).to_string()
@@ -837,99 +841,157 @@ fn paint_row(
             },
         );
     };
-    ui.horizontal(|ui| {
-        let width = beside_buttons(ui, 2);
-        ui.allocate_ui(vec2(width, crate::kit::FIELD_H), |ui| {
-            if kind == "SOLID" {
-                let rgba = rgba_of(paint.get("color"), opacity);
-                match colour_row(ui, &label, rgba, tab.doc.revision) {
-                    Some(ColourChange::Hex(hex)) => update(
-                        tab,
-                        PaintPatch {
-                            hex: Some(hex),
-                            ..Default::default()
-                        },
-                        Some(&format!("design:{label}:hex")),
-                    ),
-                    Some(ColourChange::Opacity(o)) => update(
-                        tab,
-                        PaintPatch {
-                            opacity: Some(o),
-                            ..Default::default()
-                        },
-                        Some(&format!("design:{label}:opacity")),
-                    ),
-                    None => {}
-                }
-            } else {
-                let what = match kind {
-                    "GRADIENT_LINEAR" => "Linear gradient",
-                    "GRADIENT_RADIAL" => "Radial gradient",
-                    "GRADIENT_ANGULAR" => "Angular gradient",
-                    "GRADIENT_DIAMOND" => "Diamond gradient",
-                    "IMAGE" => "Image",
-                    "VIDEO" => "Video",
-                    _ => "Paint",
-                };
-                ui.horizontal(|ui| {
+    ui.vertical(|ui| {
+        // The type, the opacity of a non-solid paint, and the visibility and removal buttons.
+        ui.horizontal(|ui| {
+            let gap = ui.spacing().item_spacing.x;
+            let opacity_w = if kind == "SOLID" { 0.0 } else { 52.0 + gap };
+            let width = beside_buttons(ui, 2) - opacity_w;
+            let shown = design_gradient::TYPES
+                .iter()
+                .find(|(k, _)| *k == kind)
+                .map_or(kind, |(_, l)| *l)
+                .trim_end_matches(" gradient")
+                .to_string();
+            ui.allocate_ui(vec2(width.max(60.0), crate::kit::FIELD_H), |ui| {
+                if switchable {
+                    let options: Vec<(String, String)> = design_gradient::TYPES
+                        .iter()
+                        .map(|(k, l)| (k.to_string(), l.to_string()))
+                        .collect();
+                    let current = kind.to_string();
+                    if let Some(to) = crate::kit::select(
+                        ui,
+                        &format!("{label} type"),
+                        &shown,
+                        Some(&current),
+                        &options,
+                        None,
+                    ) {
+                        design_gradient::switch_type(tab, ids, slot, index, paint, &to);
+                    }
+                } else {
+                    let what = match kind {
+                        "IMAGE" => "Image",
+                        "VIDEO" => "Video",
+                        _ => "Paint",
+                    };
                     ui.label(what);
-                    ui.allocate_ui(vec2(64.0, crate::kit::FIELD_H), |ui| {
-                        if let Some(v) = num_field(
-                            ui,
-                            "%",
-                            &format!("{label} opacity"),
-                            Some((opacity * 100.0).round()),
-                            1.0,
-                            34.0,
-                        ) {
-                            update(
-                                tab,
-                                PaintPatch {
-                                    opacity: Some((v / 100.0).clamp(0.0, 1.0)),
-                                    ..Default::default()
-                                },
-                                Some(&format!("design:{label}:opacity")),
-                            );
-                        }
-                    });
+                }
+            });
+            if kind != "SOLID" {
+                ui.allocate_ui(vec2(52.0, crate::kit::FIELD_H), |ui| {
+                    if let Some(v) = num_field(
+                        ui,
+                        "%",
+                        &format!("{label} opacity"),
+                        Some((opacity * 100.0).round()),
+                        1.0,
+                        34.0,
+                    ) {
+                        update(
+                            tab,
+                            PaintPatch {
+                                opacity: Some((v / 100.0).clamp(0.0, 1.0)),
+                                ..Default::default()
+                            },
+                            Some(&format!("design:{label}:opacity")),
+                        );
+                    }
                 });
             }
+            let eye = if visible { Icon::Eye } else { Icon::EyeOff };
+            if crate::kit::icon_toggle_small(ui, eye, &format!("{label} visible"), visible)
+                .clicked()
+            {
+                update(
+                    tab,
+                    PaintPatch {
+                        visible: Some(!visible),
+                        ..Default::default()
+                    },
+                    None,
+                );
+            }
+            if crate::kit::icon_action_small(
+                ui,
+                Icon::Minus,
+                &format!("Remove {}", label.to_lowercase()),
+            )
+            .clicked()
+            {
+                each(
+                    tab,
+                    ids,
+                    &format!("Remove {}", slot_name(slot).to_lowercase()),
+                    None,
+                    |id, _| {
+                        Some(EditOp::RemovePaint {
+                            target: id,
+                            slot,
+                            index,
+                        })
+                    },
+                );
+            }
         });
-        let eye = if visible { Icon::Eye } else { Icon::EyeOff };
-        if crate::kit::icon_toggle_small(ui, eye, &format!("{label} visible"), visible).clicked() {
-            update(
-                tab,
-                PaintPatch {
-                    visible: Some(!visible),
-                    ..Default::default()
-                },
-                None,
-            );
-        }
-        if crate::kit::icon_action_small(
-            ui,
-            Icon::Minus,
-            &format!("Remove {}", label.to_lowercase()),
-        )
-        .clicked()
+        // The colour (solid) or the stops and handles (gradient).
+        if kind == "SOLID" {
+            let rgba = rgba_of(paint.get("color"), opacity);
+            match colour_row(ui, &label, rgba, tab.doc.revision) {
+                Some(ColourChange::Hex(hex)) => update(
+                    tab,
+                    PaintPatch {
+                        hex: Some(hex),
+                        ..Default::default()
+                    },
+                    Some(&format!("design:{label}:hex")),
+                ),
+                Some(ColourChange::Opacity(o)) => update(
+                    tab,
+                    PaintPatch {
+                        opacity: Some(o),
+                        ..Default::default()
+                    },
+                    Some(&format!("design:{label}:opacity")),
+                ),
+                None => {}
+            }
+        } else if let Some(g) = &gradient
+            && let Some((patch, key)) = design_gradient::editor(ui, &label, g, tab.doc.revision)
         {
-            each(
-                tab,
-                ids,
-                &format!("Remove {}", slot_name(slot).to_lowercase()),
-                None,
-                |id, _| {
-                    Some(EditOp::RemovePaint {
-                        target: id,
-                        slot,
-                        index,
-                    })
-                },
-            );
+            update(tab, patch, Some(&key));
+        } else if let Some((patch, key)) = design_gradient::image_editor(ui, &label, paint) {
+            update(tab, patch, Some(&key));
         }
     });
 }
 
+/// A stroke's edit, every field optional: only the set ones change.
+#[derive(Default)]
+struct StrokeEdit {
+    weight: Option<f64>,
+    align: Option<String>,
+    cap: Option<String>,
+    join: Option<String>,
+    dashes: Option<Vec<f64>>,
+    sides: Option<[f64; 4]>,
+}
+
+fn stroke_op(target: Guid, edit: StrokeEdit) -> EditOp {
+    EditOp::SetStrokeStyle {
+        target,
+        weight: edit.weight,
+        align: edit.align,
+        cap: edit.cap,
+        join: edit.join,
+        miter_limit: None,
+        dashes: edit.dashes,
+        sides: edit.sides,
+    }
+}
+
+/// The stroke's weight, position, caps, joins, dashes and (when switched on) its weight per side.
 fn stroke_style(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
     let weight = shared(&nums(tab, ids, |d| d.num("strokeWeight").map(f64::from)));
     let aligns: Vec<String> = ids
@@ -941,23 +1003,51 @@ fn stroke_style(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
         .first()
         .filter(|a| aligns.iter().all(|x| x == *a))
         .cloned();
-    let style = |target, weight: Option<f64>, align: Option<String>| EditOp::SetStrokeStyle {
-        target,
-        weight,
-        align,
-        cap: None,
-        join: None,
-        miter_limit: None,
-        dashes: None,
-        sides: None,
+    let data = ids
+        .first()
+        .and_then(|id| tab.doc.node(*id))
+        .map(|n| n.data.clone());
+    let text = |key: &str, default: &str| -> String {
+        data.as_ref()
+            .and_then(|d| d.text(key))
+            .unwrap_or(default)
+            .to_owned()
     };
+    let cap = text("strokeCap", "NONE");
+    let join = text("strokeJoin", "MITER");
+    let dashes: Vec<f64> = data
+        .as_ref()
+        .and_then(|d| d.get("dashPattern"))
+        .map(|v| {
+            v.items()
+                .iter()
+                .filter_map(|x| x.as_f32().map(f64::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    let independent = data
+        .as_ref()
+        .and_then(|d| d.flag("borderStrokeWeightsIndependent"))
+        == Some(true);
+    let side = |key: &str| {
+        data.as_ref()
+            .and_then(|d| d.num(key))
+            .map_or(0.0, f64::from)
+    };
+    let sides = [
+        side("borderTopWeight"),
+        side("borderRightWeight"),
+        side("borderBottomWeight"),
+        side("borderLeftWeight"),
+    ];
+
     let shown = match align.as_deref() {
         Some("INSIDE") => "Inside",
         Some("OUTSIDE") => "Outside",
         Some(_) => "Center",
         None => "Mixed",
     };
-    let options: Vec<(String, String)> = [
+    let positions: Vec<(String, String)> = [
         ("INSIDE", "Inside"),
         ("CENTER", "Center"),
         ("OUTSIDE", "Outside"),
@@ -971,11 +1061,17 @@ fn stroke_style(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
             "Stroke position",
             shown,
             align.as_ref(),
-            &options,
+            &positions,
             None,
         ) {
             each(tab, ids, "Stroke position", None, |id, _| {
-                Some(style(id, None, Some(k.clone())))
+                Some(stroke_op(
+                    id,
+                    StrokeEdit {
+                        align: Some(k.clone()),
+                        ..Default::default()
+                    },
+                ))
             });
         }
         if let Some(v) = num_field_badge(
@@ -992,10 +1088,215 @@ fn stroke_style(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
                 ids,
                 "Stroke weight",
                 Some("design:stroke-weight"),
-                |id, _| Some(style(id, Some(v.max(0.0)), None)),
+                |id, _| {
+                    Some(stroke_op(
+                        id,
+                        StrokeEdit {
+                            weight: Some(v.max(0.0)),
+                            ..Default::default()
+                        },
+                    ))
+                },
             );
         }
     });
+
+    let caps: Vec<(String, String)> = [("NONE", "None"), ("ROUND", "Round"), ("SQUARE", "Square")]
+        .iter()
+        .map(|(k, l)| (k.to_string(), l.to_string()))
+        .collect();
+    let joins: Vec<(String, String)> = [("MITER", "Miter"), ("BEVEL", "Bevel"), ("ROUND", "Round")]
+        .iter()
+        .map(|(k, l)| (k.to_string(), l.to_string()))
+        .collect();
+    let cap_shown = format!(
+        "Caps: {}",
+        caps.iter()
+            .find(|(k, _)| *k == cap)
+            .map_or("None", |(_, l)| l.as_str())
+    );
+    let join_shown = format!(
+        "Joins: {}",
+        joins
+            .iter()
+            .find(|(k, _)| *k == join)
+            .map_or("Miter", |(_, l)| l.as_str())
+    );
+    ui.columns(2, |cols| {
+        if let Some(v) = crate::kit::select(
+            &mut cols[0],
+            "Stroke caps",
+            &cap_shown,
+            Some(&cap),
+            &caps,
+            None,
+        ) {
+            each(tab, ids, "Stroke caps", None, |id, _| {
+                Some(stroke_op(
+                    id,
+                    StrokeEdit {
+                        cap: Some(v.clone()),
+                        ..Default::default()
+                    },
+                ))
+            });
+        }
+        if let Some(v) = crate::kit::select(
+            &mut cols[1],
+            "Stroke joins",
+            &join_shown,
+            Some(&join),
+            &joins,
+            None,
+        ) {
+            each(tab, ids, "Stroke joins", None, |id, _| {
+                Some(stroke_op(
+                    id,
+                    StrokeEdit {
+                        join: Some(v.clone()),
+                        ..Default::default()
+                    },
+                ))
+            });
+        }
+    });
+
+    // Dashes: lengths of dash and gap, comma separated. Empty is a solid line.
+    let shown_dashes = dashes
+        .iter()
+        .map(|d| super::widgets::fmt(*d))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let width = ui.available_width();
+    if let Some(typed) = super::widgets::text_field_allow_empty(
+        ui,
+        "Dash pattern",
+        &shown_dashes,
+        width,
+        "Dashes: dash, gap (e.g. 4, 2)",
+    ) {
+        let list: Vec<f64> = typed
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .filter(|s| !s.is_empty())
+            .filter_map(|s| s.parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .collect();
+        each(tab, ids, "Dash pattern", None, |id, _| {
+            Some(stroke_op(
+                id,
+                StrokeEdit {
+                    dashes: Some(list.clone()),
+                    ..Default::default()
+                },
+            ))
+        });
+    }
+
+    // Each side's own weight, when switched on; switching off returns to one weight.
+    let mut on = independent;
+    if crate::kit::switch(ui, "Independent sides", &mut on).changed() {
+        if on {
+            let w = weight.unwrap_or(0.0);
+            each(tab, ids, "Independent sides", None, |id, _| {
+                Some(stroke_op(
+                    id,
+                    StrokeEdit {
+                        sides: Some([w; 4]),
+                        ..Default::default()
+                    },
+                ))
+            });
+        } else {
+            let w = weight.unwrap_or(0.0);
+            each(tab, ids, "Independent sides", None, |id, _| {
+                Some(stroke_op(
+                    id,
+                    StrokeEdit {
+                        weight: Some(w),
+                        ..Default::default()
+                    },
+                ))
+            });
+        }
+    }
+    if on {
+        let names = [
+            "Stroke top weight",
+            "Stroke right weight",
+            "Stroke bottom weight",
+            "Stroke left weight",
+        ];
+        let labels = ["T", "R", "B", "L"];
+        let mut next = sides;
+        let mut edited = false;
+        for pair in [[0usize, 1], [2, 3]] {
+            ui.columns(2, |cols| {
+                for (col, i) in cols.iter_mut().zip(pair) {
+                    if let Some(v) = num_field(col, labels[i], names[i], Some(sides[i]), 0.5, 40.0)
+                    {
+                        next[i] = v.max(0.0);
+                        edited = true;
+                    }
+                }
+            });
+        }
+        if edited {
+            each(
+                tab,
+                ids,
+                "Stroke weight per side",
+                Some("design:stroke-sides"),
+                |id, _| {
+                    Some(stroke_op(
+                        id,
+                        StrokeEdit {
+                            sides: Some(next),
+                            ..Default::default()
+                        },
+                    ))
+                },
+            );
+        }
+    }
+}
+
+/// The effects the Effects card can add, as `(key, label)`.
+const EFFECT_TYPES: [(&str, &str); 4] = [
+    ("drop_shadow", "Drop shadow"),
+    ("inner_shadow", "Inner shadow"),
+    ("layer_blur", "Layer blur"),
+    ("background_blur", "Background blur"),
+];
+
+/// A new effect of the kind `key` with the engine's defaults (blurs start at 4).
+fn new_effect(key: &str) -> EffectSpec {
+    match key {
+        "inner_shadow" => EffectSpec::InnerShadow {
+            hex: None,
+            offset: None,
+            radius: None,
+            spread: None,
+            visible: None,
+            blend_mode: None,
+        },
+        "layer_blur" => EffectSpec::LayerBlur {
+            radius: 4.0,
+            visible: None,
+        },
+        "background_blur" => EffectSpec::BackgroundBlur {
+            radius: 4.0,
+            visible: None,
+        },
+        _ => EffectSpec::DropShadow {
+            hex: None,
+            offset: None,
+            radius: None,
+            spread: None,
+            show_behind: None,
+            visible: None,
+            blend_mode: None,
+        },
+    }
 }
 
 fn effects(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
@@ -1010,28 +1311,28 @@ fn effects(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
         })
         .collect();
     let empty = lists.iter().all(Vec::is_empty);
-    let clicked = crate::kit::card(ui, "Effects", Some("Add effect"), !empty, |ui| {
-        if !same_lists(&lists) {
-            ui.label(egui::RichText::new("Mixed").color(crate::theme::of(ui).text_faint));
-            return;
-        }
-        for (index, effect) in lists[0].iter().enumerate() {
-            effect_row(ui, tab, ids, index, effect);
-        }
-    });
-    if clicked {
+    let picked = crate::kit::card_menu(
+        ui,
+        "Effects",
+        "Add effect",
+        !empty,
+        &EFFECT_TYPES.map(|(_, l)| l),
+        |ui| {
+            if !same_lists(&lists) {
+                ui.label(egui::RichText::new("Mixed").color(crate::theme::of(ui).text_faint));
+                return;
+            }
+            for (index, effect) in lists[0].iter().enumerate() {
+                effect_row(ui, tab, ids, index, effect);
+            }
+        },
+    );
+    if let Some(i) = picked {
+        let effect = new_effect(EFFECT_TYPES[i].0);
         each(tab, ids, "Add effect", None, |id, _| {
             Some(EditOp::AddEffect {
                 target: id,
-                effect: EffectSpec::DropShadow {
-                    hex: None,
-                    offset: None,
-                    radius: None,
-                    spread: None,
-                    show_behind: None,
-                    visible: None,
-                    blend_mode: None,
-                },
+                effect: effect.clone(),
                 index: None,
             })
         });
