@@ -321,6 +321,7 @@ pub fn design_sections(ui: &mut Ui, tab: &mut Tab) {
             position(ui, tab, &ids);
             layout(ui, tab, &ids);
             super::design_grids::section(ui, tab, &ids);
+            super::design_annotations::section(ui, tab, &ids);
             appearance(ui, tab, &ids);
             variable_binding(ui, tab, &ids);
             super::design_proto::boolean_mask(ui, tab, &ids);

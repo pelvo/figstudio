@@ -2,12 +2,14 @@
 //! Inspector, two-way Figma HTML clipboard + plain-text paste fallback, and unified Live / Wasm
 //! Relay MCP mutation dispatcher.
 
+mod canvas_annotations;
 mod canvas_gizmos;
 mod canvas_grids;
 mod canvas_select;
 mod clipboard_io;
 pub(crate) mod commands;
 mod design;
+pub(crate) mod design_annotations;
 mod design_component;
 mod design_gradient;
 mod design_grids;

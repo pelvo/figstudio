@@ -34,6 +34,8 @@ impl eframe::Storage for Memory {
 
 #[path = "ui_a11y_tests.rs"]
 mod a11y;
+#[path = "ui_annotation_tests.rs"]
+mod annotations;
 #[path = "ui_canvas_gesture_tests.rs"]
 mod canvas_gestures;
 #[path = "ui_chrome_tests.rs"]

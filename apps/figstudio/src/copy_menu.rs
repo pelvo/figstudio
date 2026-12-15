@@ -94,15 +94,27 @@ fn menu_items(
 /// command to `tab.pending_action`.
 pub fn on_context(response: &egui::Response, tab: &mut Tab, id: Guid, picked: &mut Option<Item>) {
     let mut action = None;
+    let mut annotate = false;
     crate::chrome::context_menu(response, |ui| {
         ui.set_width(WIDTH);
         header(ui, tab, id);
         let edit = crate::menu::context_edit_items(tab);
         action = crate::menu_egui::context_items(ui, &edit);
         crate::kit::menu_separator(ui);
+        if copy_row(ui, Some(Icon::Text), "Annotate").clicked() {
+            annotate = true;
+            ui.close();
+        }
+        crate::kit::menu_separator(ui);
         node_menu(ui, tab, id, picked);
     });
     tab.pending_action = action.or(tab.pending_action.take());
+    if annotate {
+        let op = crate::editor::design_annotations::add(id);
+        if let Err(err) = crate::editor::apply_tab_ops(tab, &[op], Some("Annotate"), None) {
+            tab.pending_edit_error = Some(err);
+        }
+    }
 }
 
 /// The menu's header: the layer's icon, its name, and its kind and size (or the selection's

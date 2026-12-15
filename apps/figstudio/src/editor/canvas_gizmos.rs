@@ -395,6 +395,7 @@ pub fn canvas_gizmos_paint(
         return;
     }
     super::canvas_grids::paint(painter, rect, tab);
+    super::canvas_annotations::paint(painter, rect, tab);
     canvas_select::paint(painter, tab, rect.min, frame);
 }
 
