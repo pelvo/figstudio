@@ -1,5 +1,7 @@
 //! Figma paints (solid, gradients, images) to Vello paints.
 
+use std::sync::Arc;
+
 use figstudio_fig::{Document, Val, hex};
 use vello_cpu::color::{AlphaColor, Srgb};
 use vello_cpu::kurbo::{Affine, Point, Rect};
@@ -10,6 +12,7 @@ use vello_cpu::peniko::{
 use vello_cpu::{Image, ImageSource, PaintType};
 
 use crate::Stats;
+use crate::image_adjust::Adjust;
 use crate::images::{Decoded, ImageRequest, Images, cache_key, clamp_level, level_for};
 
 pub fn color(value: Option<&Val>, opacity: f32) -> Option<AlphaColor<Srgb>> {
@@ -128,21 +131,9 @@ pub(crate) fn resolve(
             })
         }
         "IMAGE" => {
-            // Image adjustments are currently preserved in the file but are not yet applied
-            // to decoded pixels. Count a non-neutral adjustment rather than hiding the gap.
-            if p.get("paintFilter").is_some_and(|filter| {
-                [
-                    "exposure",
-                    "contrast",
-                    "vibrance",
-                    "temperature",
-                    "tint",
-                    "highlights",
-                    "shadows",
-                ]
-                .iter()
-                .any(|key| filter.num(key).is_some_and(|v| v != 0.0))
-            }) {
+            // Figma's adjustment equations are not published, so an adjusted paint is an estimate.
+            let adjust = Adjust::of(p);
+            if adjust.is_some() {
                 stats.approximated_paints += 1;
             }
             let Some((decoded, natural, source)) = pick_image(p, w, h, doc, img, stats) else {
@@ -156,7 +147,11 @@ pub(crate) fn resolve(
             };
             let (layout, extend, clip) = image_layout(p, w, h, natural);
             // The decoded copy may be smaller than the original (a level or the thumbnail).
-            let pixmap = decoded.pixmap;
+            // An adjusted copy is no longer the file, so an SVG must embed these pixels instead.
+            let (pixmap, source) = match adjust {
+                Some(adjust) => (Arc::new(adjust.apply(&decoded.pixmap)), None),
+                None => (decoded.pixmap, source),
+            };
             let fit = Affine::scale_non_uniform(
                 natural.0 / f64::from(pixmap.width()),
                 natural.1 / f64::from(pixmap.height()),

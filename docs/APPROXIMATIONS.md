@@ -123,10 +123,12 @@ no usable result geometry. The current fallback does not attempt boolean path ar
 
 ### Image adjustments
 
-Code: `paint::resolve` (`crates/render/src/paint.rs`), `Stats::approximated_paints`.
-A nonzero exposure, contrast, saturation (`vibrance`), temperature, tint, highlights or shadows
-setting is preserved in the file but is currently drawn without that adjustment. The paint is
-counted once as approximated. Adjustment rendering and Figma visual comparison remain open.
+Code: `paint::resolve` (`crates/render/src/paint.rs`), `image_adjust.rs`,
+`Stats::approximated_paints`. Exposure, contrast, saturation (`vibrance`), temperature, tint,
+highlights and shadows are applied to the decoded pixels with estimated equations: Figma does not
+publish its own, so each adjusted paint is counted once as approximated. An adjusted paint is
+exported to SVG as its adjusted pixels, not the original file. Visual comparison with Figma
+remains open.
 
 ### C6. text truncation ignored (42)
 

@@ -35,6 +35,7 @@ mod gpu;
 mod gpu_bytes;
 #[cfg(feature = "gpu")]
 mod gpu_scan;
+mod image_adjust;
 pub mod images;
 mod ink;
 mod layout;

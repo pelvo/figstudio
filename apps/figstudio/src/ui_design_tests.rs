@@ -430,11 +430,33 @@ fn an_image_fill_changes_its_scale_mode_and_rotation() {
     click_label(&mut h, &mut Vec::new(), "Edit fill crop on canvas");
     assert_eq!(h.state().tabs[0].image_crop, Some((a, PaintSlot::Fill, 0)));
 
-    // Image adjustments are shown but disabled until the renderer draws them.
     click_label(&mut h, &mut Vec::new(), "Image adjustments");
+    let exposure = h.get_by_label("Fill Exposure").rect();
+    h.event(egui::Event::PointerMoved(exposure.center()));
+    h.step();
+    h.event(egui::Event::PointerButton {
+        pos: exposure.center(),
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: Modifiers::NONE,
+    });
+    h.step();
+    h.event(egui::Event::PointerMoved(
+        exposure.right_center() - egui::vec2(5.0, 0.0),
+    ));
+    h.step();
+    h.event(egui::Event::PointerButton {
+        pos: exposure.right_center() - egui::vec2(5.0, 0.0),
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: Modifiers::NONE,
+    });
+    h.run_steps(3);
     assert!(
-        h.query_by_label("Not drawn yet. Kept in the file and counted as approximated.")
-            .is_some()
+        data(&h, a).get("fillPaints").unwrap().items()[0]
+            .get("paintFilter")
+            .is_some(),
+        "changing a filter writes paintFilter"
     );
 
     click_label(&mut h, &mut Vec::new(), "Fill image scale");

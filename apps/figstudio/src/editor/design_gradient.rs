@@ -575,37 +575,32 @@ pub(super) fn image_editor(
         true,
         filters.values().any(|v| v.abs() > f64::EPSILON),
         |ui| {
-            // Disabled until the renderer draws them: the values stay in the file and the paint
-            // is counted as approximated meanwhile.
-            ui.weak("Not drawn yet. Kept in the file and counted as approximated.");
-            ui.add_enabled_ui(false, |ui| {
-                for (key, title) in IMAGE_FILTERS {
-                    let value = filters.get(key).copied().unwrap_or(0.0);
-                    ui.horizontal(|ui| {
-                        let width = ui.available_width() - 46.0;
-                        ui.label(title);
-                        if let Some(v) = kit::slider(
-                            ui,
-                            &format!("{label} {title}"),
-                            (value * 100.0).round(),
-                            -100.0,
-                            100.0,
-                            width.max(45.0),
-                        ) {
-                            out = Some((
-                                PaintPatch {
-                                    filter_updates: Some(BTreeMap::from([(
-                                        key.to_owned(),
-                                        Some(v / 100.0),
-                                    )])),
-                                    ..Default::default()
-                                },
-                                format!("design:{label}:filter:{key}"),
-                            ));
-                        }
-                    });
-                }
-            });
+            for (key, title) in IMAGE_FILTERS {
+                let value = filters.get(key).copied().unwrap_or(0.0);
+                ui.horizontal(|ui| {
+                    let width = ui.available_width() - 46.0;
+                    ui.label(title);
+                    if let Some(v) = kit::slider(
+                        ui,
+                        &format!("{label} {title}"),
+                        (value * 100.0).round(),
+                        -100.0,
+                        100.0,
+                        width.max(45.0),
+                    ) {
+                        out = Some((
+                            PaintPatch {
+                                filter_updates: Some(BTreeMap::from([(
+                                    key.to_owned(),
+                                    Some(v / 100.0),
+                                )])),
+                                ..Default::default()
+                            },
+                            format!("design:{label}:filter:{key}"),
+                        ));
+                    }
+                });
+            }
         },
     );
     out
