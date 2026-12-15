@@ -156,6 +156,7 @@ pub(super) fn compile_component_or_vector_op(
             let node = ensure_exists(doc, *target)?;
             let borders_take_space = node.data.flag("bordersTakeSpace") == Some(true);
             let is_text = node.kind == "TEXT";
+            crate::edit::styles::check_bind(doc, *target, slot, *style)?;
             bind_style(doc, txn, *target, slot, *style)?;
             if (slot == "stroke" && borders_take_space) || (slot == "text" && is_text) {
                 layout_touched.push(*target);

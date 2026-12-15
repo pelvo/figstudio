@@ -967,3 +967,9 @@ Engine first (E0–E3), then the controls (U1–U8). Stacked on PR #90 (`feat/ed
 - Tests: `a_jpeg_export_at_2x_is_twice_the_size_of_1x` (worker.rs export tests). It could not compile before the change, since the scale parameter did not exist; that is compile-time evidence, not a failing assertion on the old code.
 - Gate: `FIGSTUDIO_TOOLCHAIN=1.99.0 scripts/check.sh` ended `== all checks passed`, exit 0.
 - Not verified: the menu item in the running app, a screenshot, a JPEG opened in an external viewer. Light mode, the web build, Windows, Linux, and comparison with Figma.
+
+### 2026-12-15T030129Z effect-style-bind-checks
+- What changed and how it was checked: `styles::check_bind` refuses a style bind the slot cannot use (an unknown style, a style of the wrong kind for the slot, or an effect style on a page, the document, a slice, a variable node or a style node). The `BindStyle` op calls it before writing, so a refused bind leaves the document unchanged. Effect styles already worked for create, apply, edit (styled layers follow), detach and save/reopen; that is now covered by `crates/fig/tests/effect_styles.rs`.
+- Tests: `applying_an_unknown_or_wrong_kind_style_is_refused` and `applying_an_effect_style_to_a_layer_that_cannot_carry_effects_is_refused` fail without the change (a page and a paint style were accepted for the effect slot) and pass with it. `an_effect_style_is_created_applied_edited_detached_and_survives_a_save` passes both ways.
+- Gate: `FIGSTUDIO_TOOLCHAIN=1.99.0 scripts/check.sh` ended `== all checks passed`, exit 0.
+- Not verified: the effect style UI in the app, Figma opening the saved file. Grid, text and paint style binds beyond the kind match are still open.

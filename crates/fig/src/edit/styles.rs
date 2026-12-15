@@ -291,6 +291,53 @@ pub fn delete(doc: &Document, txn: &mut Txn, style: Guid) -> Result<(), FigError
     Ok(())
 }
 
+/// Node kinds that hold no effects: the document, pages and the internal variable nodes.
+const NO_EFFECT_KINDS: [&str; 6] = [
+    "DOCUMENT",
+    "CANVAS",
+    "SLICE",
+    "VARIABLE",
+    "VARIABLE_SET",
+    "VARIABLE_OVERRIDE",
+];
+
+/// Refuses a `bind_style` that would store a style the slot cannot use: the style must
+/// exist and be of the slot's kind, and an effect style needs a layer that carries effects.
+/// Unbinding (`style = None`) needs no check here.
+pub fn check_bind(
+    doc: &Document,
+    target: Guid,
+    slot: &str,
+    style: Option<Guid>,
+) -> Result<(), FigError> {
+    let Some(style) = style else { return Ok(()) };
+    let (_, kind) = style_node(doc, style)?;
+    let wanted = match slot {
+        "fill" | "stroke" => StyleKind::Paint,
+        "text" => StyleKind::Text,
+        "effect" => StyleKind::Effect,
+        "grid" => StyleKind::Grid,
+        // `bind_style` names the unknown slot.
+        _ => return Ok(()),
+    };
+    if kind != wanted {
+        return Err(FigError::malformed(format!(
+            "{style} is a {} style and cannot be used for the {slot} slot",
+            kind.stored()
+        )));
+    }
+    if wanted == StyleKind::Effect
+        && let Some(node) = doc.node(target)
+        && (NO_EFFECT_KINDS.contains(&node.kind.as_str()) || StyleKind::of(node).is_some())
+    {
+        return Err(FigError::malformed(format!(
+            "{target} is a {} and cannot carry effects",
+            node.kind
+        )));
+    }
+    Ok(())
+}
+
 /// The text fields to copy onto a layer bound to text style `style` (for `bind_style`).
 pub fn text_fields(doc: &Document, style: Guid) -> Result<Obj, FigError> {
     let (node, kind) = style_node(doc, style)?;
