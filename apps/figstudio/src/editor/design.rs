@@ -1320,11 +1320,13 @@ fn stroke_style(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
 }
 
 /// The effects the Effects card can add, as `(key, label)`.
-const EFFECT_TYPES: [(&str, &str); 4] = [
+const EFFECT_TYPES: [(&str, &str); 6] = [
     ("drop_shadow", "Drop shadow"),
     ("inner_shadow", "Inner shadow"),
     ("layer_blur", "Layer blur"),
     ("background_blur", "Background blur"),
+    ("noise", "Noise"),
+    ("texture", "Texture"),
 ];
 
 /// A new effect of the kind `key` with the engine's defaults (blurs start at 4).
@@ -1345,6 +1347,24 @@ fn new_effect(key: &str) -> EffectSpec {
         "background_blur" => EffectSpec::BackgroundBlur {
             radius: 4.0,
             visible: None,
+        },
+        "noise" => EffectSpec::Noise {
+            hex: None,
+            secondary_hex: None,
+            noise_type: None,
+            size: None,
+            density: None,
+            seed: None,
+            visible: None,
+            blend_mode: None,
+        },
+        "texture" => EffectSpec::Texture {
+            hex: None,
+            size: None,
+            radius: None,
+            seed: None,
+            visible: None,
+            blend_mode: None,
         },
         _ => EffectSpec::DropShadow {
             hex: None,
@@ -1398,6 +1418,60 @@ fn effects(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
     }
 }
 
+/// The size rows of a noise or texture effect, and a noise's density.
+fn speckle_fields(
+    ui: &mut Ui,
+    tab: &mut Tab,
+    ids: &[Guid],
+    index: usize,
+    effect: &Val,
+    label: &str,
+) {
+    let update = |tab: &mut Tab, patch: EffectPatch, key: &str| {
+        each(tab, ids, "Edit effect", Some(key), |id, _| {
+            Some(EditOp::UpdateEffect {
+                target: id,
+                index,
+                patch: patch.clone(),
+            })
+        });
+    };
+    let size = |axis: &str| {
+        effect
+            .path(&["noiseSize", axis])
+            .and_then(Val::as_f32)
+            .map(f64::from)
+    };
+    let (sx, sy) = (size("x"), size("y"));
+    ui.columns(2, |cols| {
+        let nx = num_field(&mut cols[0], "X", &format!("{label} size x"), sx, 0.5, 34.0);
+        let ny = num_field(&mut cols[1], "Y", &format!("{label} size y"), sy, 0.5, 34.0);
+        if nx.is_some() || ny.is_some() {
+            update(
+                tab,
+                EffectPatch {
+                    size: Some([nx.or(sx).unwrap_or(1.0), ny.or(sy).unwrap_or(1.0)]),
+                    ..Default::default()
+                },
+                &format!("design:{label}:size"),
+            );
+        }
+    });
+    if effect.text("type") == Some("NOISE") {
+        let density = effect.num("density").map(f64::from);
+        if let Some(v) = num_field(ui, "D", &format!("{label} density"), density, 0.01, 34.0) {
+            update(
+                tab,
+                EffectPatch {
+                    density: Some(v),
+                    ..Default::default()
+                },
+                &format!("design:{label}:density"),
+            );
+        }
+    }
+}
+
 fn effect_row(ui: &mut Ui, tab: &mut Tab, ids: &[Guid], index: usize, effect: &Val) {
     let kind = effect.text("type").unwrap_or("DROP_SHADOW");
     let visible = effect.flag("visible") != Some(false);
@@ -1406,6 +1480,8 @@ fn effect_row(ui: &mut Ui, tab: &mut Tab, ids: &[Guid], index: usize, effect: &V
         "INNER_SHADOW" => "Inner shadow",
         "FOREGROUND_BLUR" => "Layer blur",
         "BACKGROUND_BLUR" => "Background blur",
+        "NOISE" => "Noise",
+        "GRAIN" => "Texture",
         _ => "Effect",
     };
     let label = format!("{name} {}", index + 1);
@@ -1457,6 +1533,7 @@ fn effect_row(ui: &mut Ui, tab: &mut Tab, ids: &[Guid], index: usize, effect: &V
         .and_then(Val::as_f32)
         .map(f64::from);
     let shadow = kind.ends_with("_SHADOW");
+    let speckle = matches!(kind, "NOISE" | "GRAIN");
     if shadow {
         ui.columns(2, |cols| {
             let nx = num_field(&mut cols[0], "X", &format!("{label} x"), ox, 0.5, 34.0);
@@ -1473,46 +1550,50 @@ fn effect_row(ui: &mut Ui, tab: &mut Tab, ids: &[Guid], index: usize, effect: &V
             }
         });
     }
-    ui.columns(2, |cols| {
-        if let Some(v) = num_field_badge(
-            &mut cols[0],
-            Badge::Icon(Icon::Blur),
-            &format!("{label} blur"),
-            effect.num("radius").map(f64::from),
-            0.5,
-            34.0,
-            "Mixed",
-        ) {
-            update(
-                tab,
-                EffectPatch {
-                    radius: Some(v.max(0.0)),
-                    ..Default::default()
-                },
-                Some(&format!("design:{label}:radius")),
-            );
-        }
-        if shadow
-            && let Some(v) = num_field(
-                &mut cols[1],
-                "S",
-                &format!("{label} spread"),
-                effect.num("spread").map(f64::from),
+    if speckle {
+        speckle_fields(ui, tab, ids, index, effect, &label);
+    } else {
+        ui.columns(2, |cols| {
+            if let Some(v) = num_field_badge(
+                &mut cols[0],
+                Badge::Icon(Icon::Blur),
+                &format!("{label} blur"),
+                effect.num("radius").map(f64::from),
                 0.5,
                 34.0,
-            )
-        {
-            update(
-                tab,
-                EffectPatch {
-                    spread: Some(v),
-                    ..Default::default()
-                },
-                Some(&format!("design:{label}:spread")),
-            );
-        }
-    });
-    if shadow {
+                "Mixed",
+            ) {
+                update(
+                    tab,
+                    EffectPatch {
+                        radius: Some(v.max(0.0)),
+                        ..Default::default()
+                    },
+                    Some(&format!("design:{label}:radius")),
+                );
+            }
+            if shadow
+                && let Some(v) = num_field(
+                    &mut cols[1],
+                    "S",
+                    &format!("{label} spread"),
+                    effect.num("spread").map(f64::from),
+                    0.5,
+                    34.0,
+                )
+            {
+                update(
+                    tab,
+                    EffectPatch {
+                        spread: Some(v),
+                        ..Default::default()
+                    },
+                    Some(&format!("design:{label}:spread")),
+                );
+            }
+        });
+    }
+    if shadow || speckle {
         let alpha = effect
             .path(&["color", "a"])
             .and_then(Val::as_f32)

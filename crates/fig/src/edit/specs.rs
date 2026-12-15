@@ -509,6 +509,30 @@ impl PaintPatch {
     }
 }
 
+/// A `Vector` (`{x, y}`) from two finite numbers.
+fn vector_val(v: [f64; 2], what: &str) -> Result<Val, FigError> {
+    Ok(Val::Obj(Obj::from([
+        ("x", Val::Float(finite(v[0], what)?)),
+        ("y", Val::Float(finite(v[1], what)?)),
+    ])))
+}
+
+/// A noise or texture cell size: two finite numbers above zero.
+fn noise_size_val(v: [f64; 2], what: &str) -> Result<Val, FigError> {
+    if v.iter().any(|c| *c <= 0.0) {
+        return Err(FigError::malformed(format!("{what} must be above zero")));
+    }
+    vector_val(v, what)
+}
+
+/// The `noiseType` enum value of a noise effect.
+fn noise_type_val(name: &str) -> Result<Val, FigError> {
+    match name {
+        "MULTITONE" | "MONOTONE" | "DUOTONE" => Ok(Val::Enum(intern(name))),
+        _ => Err(FigError::malformed(format!("unknown noise type {name}"))),
+    }
+}
+
 /// An effect to put in a layer's effect list.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -551,6 +575,61 @@ pub enum EffectSpec {
     },
     BackgroundBlur {
         radius: f64,
+        #[serde(default)]
+        visible: Option<bool>,
+    },
+    /// `NOISE`: seeded specks in `hex` and `secondary_hex` drawn over the fill.
+    Noise {
+        #[serde(default)]
+        hex: Option<String>,
+        #[serde(default)]
+        secondary_hex: Option<String>,
+        /// `MULTITONE`, `MONOTONE` (default) or `DUOTONE`.
+        #[serde(default)]
+        noise_type: Option<String>,
+        #[serde(default)]
+        size: Option<[f64; 2]>,
+        /// The share of cells that get a speck, 0 to 1 (default 1).
+        #[serde(default)]
+        density: Option<f64>,
+        #[serde(default)]
+        seed: Option<i32>,
+        #[serde(default)]
+        visible: Option<bool>,
+        #[serde(default)]
+        blend_mode: Option<String>,
+    },
+    /// Figma's Texture, stored as `GRAIN`: a grain in `hex` with `radius` roughness.
+    Texture {
+        #[serde(default)]
+        hex: Option<String>,
+        #[serde(default)]
+        size: Option<[f64; 2]>,
+        #[serde(default)]
+        radius: Option<f64>,
+        #[serde(default)]
+        seed: Option<i32>,
+        #[serde(default)]
+        visible: Option<bool>,
+        #[serde(default)]
+        blend_mode: Option<String>,
+    },
+    /// `GLASS`: refraction and reflection settings; only the fields given are written.
+    Glass {
+        #[serde(default)]
+        refraction_radius: Option<f64>,
+        #[serde(default)]
+        refraction_intensity: Option<f64>,
+        #[serde(default)]
+        chromatic_aberration: Option<f64>,
+        #[serde(default)]
+        bevel_size: Option<f64>,
+        #[serde(default)]
+        specular_intensity: Option<f64>,
+        #[serde(default)]
+        specular_angle: Option<f64>,
+        #[serde(default)]
+        reflection_distance: Option<f64>,
         #[serde(default)]
         visible: Option<bool>,
     },
@@ -647,6 +726,93 @@ impl EffectSpec {
                 o.insert("radius", Val::Float(finite(*radius, "radius")?.max(0.0)));
                 o.insert("visible", Val::Bool(visible.unwrap_or(true)));
             }
+            EffectSpec::Noise {
+                hex,
+                secondary_hex,
+                noise_type,
+                size,
+                density,
+                seed,
+                visible,
+                blend_mode,
+            } => {
+                o.insert("type", Val::Enum(intern("NOISE")));
+                o.insert("color", color_val(hex.as_deref().unwrap_or("#00000040"))?);
+                o.insert(
+                    "secondaryColor",
+                    color_val(secondary_hex.as_deref().unwrap_or("#FFFFFF40"))?,
+                );
+                o.insert(
+                    "noiseSize",
+                    noise_size_val(size.unwrap_or([1.0, 1.0]), "size")?,
+                );
+                o.insert(
+                    "density",
+                    Val::Float(unit(density.unwrap_or(1.0), "density")?),
+                );
+                o.insert(
+                    "noiseType",
+                    noise_type_val(noise_type.as_deref().unwrap_or("MONOTONE"))?,
+                );
+                o.insert("seed", Val::Int(i64::from(seed.unwrap_or(0))));
+                o.insert("opacity", Val::Float(1.0));
+                o.insert("visible", Val::Bool(visible.unwrap_or(true)));
+                o.insert(
+                    "blendMode",
+                    Val::Enum(intern(blend_mode.as_deref().unwrap_or("NORMAL"))),
+                );
+            }
+            EffectSpec::Texture {
+                hex,
+                size,
+                radius,
+                seed,
+                visible,
+                blend_mode,
+            } => {
+                o.insert("type", Val::Enum(intern("GRAIN")));
+                o.insert("color", color_val(hex.as_deref().unwrap_or("#00000040"))?);
+                o.insert(
+                    "noiseSize",
+                    noise_size_val(size.unwrap_or([1.0, 1.0]), "size")?,
+                );
+                o.insert(
+                    "radius",
+                    Val::Float(finite(radius.unwrap_or(5.0), "radius")?.max(0.0)),
+                );
+                o.insert("seed", Val::Int(i64::from(seed.unwrap_or(0))));
+                o.insert("visible", Val::Bool(visible.unwrap_or(true)));
+                o.insert(
+                    "blendMode",
+                    Val::Enum(intern(blend_mode.as_deref().unwrap_or("NORMAL"))),
+                );
+            }
+            EffectSpec::Glass {
+                refraction_radius,
+                refraction_intensity,
+                chromatic_aberration,
+                bevel_size,
+                specular_intensity,
+                specular_angle,
+                reflection_distance,
+                visible,
+            } => {
+                o.insert("type", Val::Enum(intern("GLASS")));
+                o.insert("visible", Val::Bool(visible.unwrap_or(true)));
+                for (key, value) in [
+                    ("refractionRadius", refraction_radius),
+                    ("refractionIntensity", refraction_intensity),
+                    ("chromaticAberration", chromatic_aberration),
+                    ("bevelSize", bevel_size),
+                    ("specularIntensity", specular_intensity),
+                    ("specularAngle", specular_angle),
+                    ("reflectionDistance", reflection_distance),
+                ] {
+                    if let Some(v) = value {
+                        o.insert(key, Val::Float(finite(*v, key)?));
+                    }
+                }
+            }
         }
         Ok(Val::Obj(o))
     }
@@ -669,6 +835,18 @@ pub struct EffectPatch {
     pub show_behind: Option<bool>,
     #[serde(default)]
     pub blend_mode: Option<String>,
+    /// Noise and texture cell size (`noiseSize`).
+    #[serde(default)]
+    pub size: Option<[f64; 2]>,
+    /// `NOISE` only: the second colour (`secondaryColor`).
+    #[serde(default)]
+    pub secondary_hex: Option<String>,
+    /// `NOISE` only: the share of cells that get a speck, 0 to 1.
+    #[serde(default)]
+    pub density: Option<f64>,
+    /// `NOISE` only: `MULTITONE`, `MONOTONE` or `DUOTONE`.
+    #[serde(default)]
+    pub noise_type: Option<String>,
 }
 
 impl EffectPatch {
@@ -676,6 +854,8 @@ impl EffectPatch {
     pub fn apply(&self, effect: &mut Val) -> Result<(), FigError> {
         let kind = effect.text("type").unwrap_or("DROP_SHADOW").to_string();
         let shadow = kind.ends_with("_SHADOW");
+        let noise = kind == "NOISE";
+        let speckle = noise || kind == "GRAIN";
         let wrong = |what: &str| {
             Err(FigError::malformed(format!(
                 "{what} does not apply to a {kind} effect"
@@ -687,13 +867,17 @@ impl EffectPatch {
         if let Some(r) = self.radius {
             effect.set("radius", Val::Float(finite(r, "radius")?.max(0.0)));
         }
-        for (set, what) in [
-            (self.hex.is_some(), "hex"),
-            (self.offset.is_some(), "offset"),
-            (self.spread.is_some(), "spread"),
-            (self.blend_mode.is_some(), "blend_mode"),
+        for (set, what, allowed) in [
+            (self.offset.is_some(), "offset", shadow),
+            (self.spread.is_some(), "spread", shadow),
+            (self.hex.is_some(), "hex", shadow || speckle),
+            (self.blend_mode.is_some(), "blend_mode", shadow || speckle),
+            (self.size.is_some(), "size", speckle),
+            (self.secondary_hex.is_some(), "secondary_hex", noise),
+            (self.density.is_some(), "density", noise),
+            (self.noise_type.is_some(), "noise_type", noise),
         ] {
-            if set && !shadow {
+            if set && !allowed {
                 return wrong(what);
             }
         }
@@ -720,6 +904,18 @@ impl EffectPatch {
         }
         if let Some(b) = &self.blend_mode {
             effect.set("blendMode", Val::Enum(intern(b)));
+        }
+        if let Some(hex) = &self.secondary_hex {
+            effect.set("secondaryColor", color_val(hex)?);
+        }
+        if let Some(s) = self.size {
+            effect.set("noiseSize", noise_size_val(s, "size")?);
+        }
+        if let Some(d) = self.density {
+            effect.set("density", Val::Float(unit(d, "density")?));
+        }
+        if let Some(t) = &self.noise_type {
+            effect.set("noiseType", noise_type_val(t)?);
         }
         Ok(())
     }

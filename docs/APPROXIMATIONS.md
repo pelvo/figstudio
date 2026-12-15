@@ -40,7 +40,7 @@ Totals over all 42 pages, `figstudio-cli render --page N --scale 0.1`:
 
 | Counter (warning chip text) | Total | Pages |
 |---|---:|---:|
-| shadow effects approximated | 5324 | 24 |
+| effects approximated (was "shadow effects approximated") | 5324 | 24 |
 | effects skipped | 483 | 22 |
 | instance ink approximated | 436 | 10 |
 | stroke alignments approximated | 245 | 9 |
@@ -49,7 +49,7 @@ Totals over all 42 pages, `figstudio-cli render --page N --scale 0.1`:
 
 ## What is behind each counter
 
-### C1. shadow effects approximated (5324)
+### C1. effects approximated (5324, measured before noise and texture joined this counter)
 
 Code: `effects::is_approximate`, `effects::approximate_silhouette` (`crates/render/src/effects.rs`).
 
@@ -79,8 +79,36 @@ Code: the effects loop in `Ctx::draw_node` (`crates/render/src/lib.rs`).
 | Inner shadow on a node without a fill shape | 12 |
 | Per-node cap (8) or work budget | 0 |
 | Progressive or other blurs | 0 |
+| Glass (`GLASS`, needs the backdrop; not drawn) | not measured |
 
-**Exact fix:** the same offscreen-layer shadow as C1. It clears both counters.
+**Exact fix:** the same offscreen-layer shadow as C1. It clears both counters. Glass is in
+the section below.
+
+### Noise, texture and glass (`NOISE`, `GRAIN`, `GLASS`)
+
+Code: `Ctx::draw_noise` and `speck_tile` (`crates/render/src/effects.rs`); the effects loop
+in `Ctx::draw_node` (`crates/render/src/lib.rs`).
+
+Figma's **Noise** is stored as `NOISE`; its **Texture** is stored as `GRAIN`. Both are drawn
+as a seeded speck tile over the fill, clipped to the fill shape, in the effect's blend mode.
+Each one is counted once in "effects approximated" because:
+
+- Figma's noise algorithm is not published. The specks come from a hash of `seed` on a
+  32 by 32 tile, so the pixels differ from Figma's even with the same colours, density and
+  size. `noiseSize` is the size of one speck in local units.
+- `radius`, `offset`, `spread` and `clipToShape` are not drawn: the speck pattern is always
+  clipped to the shape.
+- `GRAIN` (Texture) does not roughen the edge of the shape; it draws the speck overlay only.
+- A noise or texture on a node with no fill shape (a frame without fills) is not drawn and is
+  counted in "effects skipped".
+
+**Exact fix:** match Figma's noise output from reference renders, and for Texture draw the
+shape outline displaced by the seeded roughness.
+
+**Glass** (`GLASS`) refracts the backdrop, and the renderer has no backdrop capture, so it is
+not drawn and is counted in "effects skipped". Background blur (`BACKGROUND_BLUR`) is in the
+same state. **Exact fix:** capture the content below the node into a layer and sample it through
+the glass displacement; both need the same backdrop pass.
 
 ### C3. instance ink approximated (436 nodes)
 

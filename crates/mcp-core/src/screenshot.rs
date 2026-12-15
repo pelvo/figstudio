@@ -360,7 +360,7 @@ pub fn approximations(stats: &Stats) -> Vec<String> {
         ),
         (stats.emoji_approximated, "emoji approximated"),
         (stats.emoji_skipped, "emoji skipped"),
-        (stats.approximated_effects, "shadow effects approximated"),
+        (stats.approximated_effects, "effects approximated"),
         (stats.skipped_effects, "effects skipped"),
         (stats.missing_images, "images missing"),
         (stats.images_loading, "images loading"),

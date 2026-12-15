@@ -25,7 +25,12 @@ fn run(doc: &mut Document, h: &mut History, ops: Vec<EditOp>) -> Result<Vec<Guid
 
 /// `structure.fig` and a new rectangle on its first page.
 fn rect() -> (Document, History, Guid) {
-    let mut doc = open("structure");
+    rect_in("structure")
+}
+
+/// A new rectangle on the first page of the named fixture (its schema decides the effect kinds).
+fn rect_in(fixture: &str) -> (Document, History, Guid) {
+    let mut doc = open(fixture);
     let mut h = History::new(50);
     let page = doc.pages[0];
     let id = run(
@@ -616,6 +621,118 @@ fn effect_lists_can_be_set_added_updated_moved_and_removed() {
     .unwrap();
     run(&mut doc, &mut h, vec![op]).unwrap();
     assert_eq!(list(&doc, id, "effects").len(), 1);
+}
+
+#[test]
+fn noise_texture_and_glass_effects_round_trip_with_their_fields() {
+    let (mut doc, mut h, id) = rect_in("noise_and_grain");
+    run(
+        &mut doc,
+        &mut h,
+        vec![
+            EditOp::AddEffect {
+                target: id,
+                effect: EffectSpec::Noise {
+                    hex: Some("#000000".into()),
+                    secondary_hex: Some("#FFFFFF".into()),
+                    noise_type: Some("DUOTONE".into()),
+                    size: Some([2.0, 2.0]),
+                    density: Some(0.5),
+                    seed: Some(9),
+                    visible: None,
+                    blend_mode: None,
+                },
+                index: None,
+            },
+            EditOp::AddEffect {
+                target: id,
+                effect: EffectSpec::Texture {
+                    hex: None,
+                    size: Some([4.0, 4.0]),
+                    radius: Some(6.0),
+                    seed: Some(3),
+                    visible: None,
+                    blend_mode: None,
+                },
+                index: None,
+            },
+            EditOp::AddEffect {
+                target: id,
+                effect: EffectSpec::Glass {
+                    refraction_radius: Some(12.0),
+                    refraction_intensity: None,
+                    chromatic_aberration: None,
+                    bevel_size: None,
+                    specular_intensity: None,
+                    specular_angle: None,
+                    reflection_distance: None,
+                    visible: None,
+                },
+                index: None,
+            },
+            EditOp::UpdateEffect {
+                target: id,
+                index: 0,
+                patch: EffectPatch {
+                    density: Some(0.25),
+                    size: Some([3.0, 3.0]),
+                    secondary_hex: Some("#FF0000".into()),
+                    noise_type: Some("MULTITONE".into()),
+                    ..Default::default()
+                },
+            },
+        ],
+    )
+    .unwrap();
+    let reopened = Document::from_bytes(&doc.to_bytes().unwrap()).unwrap();
+    let fx = list(&reopened, id, "effects");
+    let kinds: Vec<_> = fx.iter().map(|e| e.text("type").unwrap()).collect();
+    assert_eq!(kinds, ["NOISE", "GRAIN", "GLASS"]);
+    assert_eq!(fx[0].num("density"), Some(0.25));
+    assert_eq!(fx[0].text("noiseType"), Some("MULTITONE"));
+    assert_eq!(
+        fx[0].path(&["noiseSize", "x"]).and_then(Val::as_f32),
+        Some(3.0)
+    );
+    assert_eq!(
+        fx[0].path(&["secondaryColor", "r"]).and_then(Val::as_f32),
+        Some(1.0)
+    );
+    assert_eq!(
+        fx[0].path(&["secondaryColor", "g"]).and_then(Val::as_f32),
+        Some(0.0)
+    );
+    assert_eq!(fx[0].num("seed"), Some(9.0));
+    assert_eq!(fx[1].num("radius"), Some(6.0));
+    assert_eq!(fx[2].num("refractionRadius"), Some(12.0));
+}
+
+#[test]
+fn updating_a_stored_noise_keeps_the_fields_the_patch_does_not_name() {
+    // The text node of noise_and_grain.fig that carries a NOISE effect; that effect is at index 1.
+    let mut doc = open("noise_and_grain");
+    let mut h = History::new(50);
+    let id = Guid(1, 5);
+    run(
+        &mut doc,
+        &mut h,
+        vec![EditOp::UpdateEffect {
+            target: id,
+            index: 1,
+            patch: EffectPatch {
+                radius: Some(3.0),
+                ..Default::default()
+            },
+        }],
+    )
+    .unwrap();
+    let reopened = Document::from_bytes(&doc.to_bytes().unwrap()).unwrap();
+    let fx = list(&reopened, id, "effects");
+    assert_eq!(fx[1].text("type"), Some("NOISE"));
+    assert_eq!(fx[1].num("radius"), Some(3.0));
+    assert_eq!(fx[1].flag("clipToShape"), Some(false));
+    assert_eq!(fx[1].num("seed"), Some(3426.0));
+    assert_eq!(fx[1].text("noiseType"), Some("MONOTONE"));
 }
 
 #[test]

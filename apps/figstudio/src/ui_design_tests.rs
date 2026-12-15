@@ -505,6 +505,29 @@ fn the_effects_menu_adds_each_effect_kind_and_inner_shadows_keep_their_offset() 
 }
 
 #[test]
+fn the_effects_menu_adds_noise_and_texture_with_editable_parameters() {
+    // The noise kinds need a schema that has them; structure.fig predates them.
+    let mut h = harness_fixture("noise_and_grain.fig", 1.0 / 60.0);
+    let (a, _, _) = layout(&mut h);
+    h.state_mut().tabs[0].select(Some(a));
+    h.run_steps(3);
+    fold(
+        &mut h,
+        &["Position", "Layout", "Appearance", "Fill", "Stroke"],
+    );
+    click_label(&mut h, &mut Vec::new(), "Add effect");
+    click_label(&mut h, &mut Vec::new(), "Noise");
+    let effect =
+        |h: &Harness<'_, App>, i: usize| data(h, a).get("effects").unwrap().items()[i].clone();
+    assert_eq!(effect(&h, 0).text("type"), Some("NOISE"));
+    type_into(&mut h, "Noise 1 density", "0.25");
+    assert_eq!(effect(&h, 0).num("density"), Some(0.25));
+    click_label(&mut h, &mut Vec::new(), "Add effect");
+    click_label(&mut h, &mut Vec::new(), "Texture");
+    assert_eq!(effect(&h, 1).text("type"), Some("GRAIN"));
+}
+
+#[test]
 fn a_frame_gets_a_layout_grid_that_can_change_kind_and_count() {
     let mut h = harness();
     let (_, _, frame) = layout(&mut h);

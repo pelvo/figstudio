@@ -207,6 +207,8 @@ fn style_preview(style: &Style) -> Option<String> {
                 Some("INNER_SHADOW") => "Inner shadow",
                 Some("FOREGROUND_BLUR") => "Layer blur",
                 Some("BACKGROUND_BLUR") => "Background blur",
+                Some("NOISE") => "Noise",
+                Some("GRAIN") => "Texture",
                 _ => "Effect",
             };
             effect

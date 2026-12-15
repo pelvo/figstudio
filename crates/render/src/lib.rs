@@ -112,7 +112,8 @@ pub struct Stats {
     pub masks: usize,
     pub shadows: usize,
     pub inner_shadows: usize,
-    /// Drawn shadows with approximate geometry, paint alpha, spread, blend or blur.
+    /// Drawn effects that are approximate: shadows with approximate geometry, paint alpha,
+    /// spread, blend or blur, and noise or texture drawn as a seeded speck pattern.
     /// Each effect is counted once even when it has several limitations.
     pub approximated_effects: usize,
     pub blurs: usize,
@@ -240,7 +241,7 @@ impl fmt::Display for Stats {
         note(self.masks, "masks")?;
         note(self.shadows, "drop shadows")?;
         note(self.inner_shadows, "inner shadows")?;
-        note(self.approximated_effects, "shadow effects approximated")?;
+        note(self.approximated_effects, "effects approximated")?;
         note(self.blurs, "blurs")?;
         note(self.skipped_effects, "effects skipped")?;
         note(self.missing_images, "images missing")?;
@@ -1766,6 +1767,7 @@ impl Ctx<'_> {
         let fill_paths = &shadow_paths[..fill_count];
         let casts = casts_shadow(data, &shadow_paths);
         let mut shadows = Vec::new();
+        let mut noise = Vec::new();
         let mut layers = 0;
         // Outermost, so the node's effects and opacity are blended with what is below too.
         if let Some(mode) = blend.filter(|m| *m != BlendMode::default()) {
@@ -1826,6 +1828,11 @@ impl Ctx<'_> {
                         edge_mode: EdgeMode::None,
                     }
                 }
+                // Noise and texture need a fill shape to clip to; without one they are skipped.
+                Some("NOISE" | "GRAIN") if !fill_paths.is_empty() && self.charge_work() => {
+                    noise.push(effect);
+                    continue;
+                }
                 _ => {
                     self.stats.skipped_effects += 1;
                     continue;
@@ -1862,6 +1869,9 @@ impl Ctx<'_> {
         self.draw_placed_emojis(data, world, w, h, emojis);
         for effect in above {
             self.draw_inner_shadow(effect, &shadow_paths, world);
+        }
+        for effect in noise {
+            self.draw_noise(effect, fill_paths, world);
         }
 
         // A frame that clips its content draws its stroke above its children; others below.

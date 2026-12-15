@@ -1,14 +1,17 @@
-//! Drop and inner shadows drawn from the node's fill shape.
+//! Drop and inner shadows drawn from the node's fill shape, and noise and texture drawn as a
+//! seeded speck pattern over the fill.
 //!
 //! Figma composites every drop shadow behind the node in list order, and an inner shadow is
 //! the blurred, offset outside of the shape clipped to the shape and drawn over the fills.
 
+use std::sync::Arc;
+
 use figstudio_fig::Val;
-use vello_cpu::PaintType;
 use vello_cpu::color::{AlphaColor, Srgb};
 use vello_cpu::filter_effects::{EdgeMode, Filter, FilterPrimitive};
 use vello_cpu::kurbo::{Affine, BezPath, Shape, Stroke, StrokeOpts};
-use vello_cpu::peniko::Fill;
+use vello_cpu::peniko::{BlendMode, Extend, Fill, ImageAlphaType, ImageQuality, ImageSampler};
+use vello_cpu::{Image, ImageSource, PaintType, PixelMetadata, Pixmap};
 
 use crate::geom::GeomPath;
 use crate::{Ctx, effect_reach, paint};
@@ -110,6 +113,73 @@ pub(crate) fn is_approximate(
         || effect.num("spread").unwrap_or(0.0) < 0.0
         || (fallback && effect.num("spread").unwrap_or(0.0) > 0.0)
         || (anisotropic && effect.num("radius").unwrap_or(0.0) > 0.0)
+}
+
+/// Edge of a noise tile in specks; the tile repeats every `NOISE_TILE` `noiseSize` cells.
+const NOISE_TILE: u16 = 32;
+
+/// A 32-bit hash of the seed and a texel, so a seed always gives the same tile.
+fn cell_hash(seed: u32, x: u32, y: u32) -> u32 {
+    let mut h = seed ^ x.wrapping_mul(0x9E37_79B1) ^ y.wrapping_mul(0x85EB_CA77);
+    h ^= h >> 16;
+    h = h.wrapping_mul(0x7FEB_352D);
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x846C_A68B);
+    h ^ (h >> 16)
+}
+
+/// One axis of `noiseSize` in local units; a missing or non-positive size counts as 1.
+fn cell_size(effect: &Val, axis: &str) -> f64 {
+    let size = effect
+        .get("noiseSize")
+        .and_then(|s| s.num(axis))
+        .map_or(1.0, f64::from);
+    if size.is_finite() && size > 0.0 {
+        size
+    } else {
+        1.0
+    }
+}
+
+/// The seeded speck tile of a `NOISE` or `GRAIN` effect: each texel is a speck with the
+/// chance `density` (missing means 1), coloured by `noiseType` from `color` and
+/// `secondaryColor`. Missing `noiseType` (`GRAIN`) is `MONOTONE`.
+fn speck_tile(effect: &Val) -> Pixmap {
+    let seed = effect.num("seed").unwrap_or(0.0) as u32;
+    let density = effect.num("density").unwrap_or(1.0).clamp(0.0, 1.0);
+    let opacity = effect.num("opacity").unwrap_or(1.0).clamp(0.0, 1.0);
+    let colour = |field: &str, default: [f32; 4]| {
+        paint::color(effect.get(field), 1.0).map_or(default, |c| c.components)
+    };
+    let first = colour("color", [0.0, 0.0, 0.0, 0.25]);
+    let second = colour("secondaryColor", [1.0, 1.0, 1.0, 0.25]);
+    let edge = u32::from(NOISE_TILE);
+    let mut data = vec![0u8; (edge * edge * 4) as usize];
+    for y in 0..edge {
+        for x in 0..edge {
+            let h = cell_hash(seed, x, y);
+            if (h & 0xffff) as f32 / 65_536.0 >= density {
+                continue;
+            }
+            let pick = (h >> 16) as f32 / 65_536.0;
+            let c = match effect.text("noiseType") {
+                Some("MULTITONE") => {
+                    std::array::from_fn(|k| first[k] + (second[k] - first[k]) * pick)
+                }
+                Some("DUOTONE") if pick >= 0.5 => second,
+                _ => first,
+            };
+            let texel = [c[0], c[1], c[2], c[3] * opacity]
+                .map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
+            let i = ((y * edge + x) * 4) as usize;
+            data[i..i + 4].copy_from_slice(&texel);
+        }
+    }
+    let meta = PixelMetadata {
+        may_have_transparency: true,
+        alpha_type: ImageAlphaType::Alpha,
+    };
+    Pixmap::from_parts(data, NOISE_TILE, NOISE_TILE, meta)
 }
 
 struct Shadow {
@@ -223,6 +293,42 @@ impl Ctx<'_> {
             self.rc.fill_path(&spread_outline(&path, s.spread));
         }
         for _ in 0..=layers {
+            self.rc.pop_layer();
+        }
+    }
+
+    /// Draws a `NOISE` or `GRAIN` effect over the fill, clipped to the fill shape.
+    pub(crate) fn draw_noise(&mut self, effect: &Val, fill: &[GeomPath], world: Affine) {
+        // shortcut: Figma's noise algorithm is not published, so this is a seeded speck tile with
+        // the stored colours, density and cell size. Radius, offset, spread and clip-to-shape are
+        // not drawn, and the speck pattern differs from Figma's (counted as approximated).
+        self.stats.approximated_effects += 1;
+        let blend =
+            paint::blend_mode(effect.text("blendMode")).filter(|m| *m != BlendMode::default());
+        let (path, rule) = union(fill);
+        // One texel is one speck: `noiseSize` is the size of a speck in local units.
+        let cell = Affine::scale_non_uniform(cell_size(effect, "x"), cell_size(effect, "y"));
+        self.rc.set_transform(world);
+        if let Some(mode) = blend {
+            self.rc.push_blend_layer(mode);
+        }
+        self.rc.set_fill_rule(rule);
+        self.rc.push_clip_layer(&path);
+        self.rc.set_paint(PaintType::Image(Image {
+            image: ImageSource::Pixmap(Arc::new(speck_tile(effect))),
+            sampler: ImageSampler {
+                x_extend: Extend::Repeat,
+                y_extend: Extend::Repeat,
+                quality: ImageQuality::Low,
+                alpha: 1.0,
+            },
+        }));
+        self.rc.set_paint_transform(cell);
+        self.rc.fill_path(&path);
+        self.rc.set_paint_transform(Affine::IDENTITY);
+        self.rc.set_paint(PaintType::Solid(AlphaColor::BLACK));
+        self.rc.pop_layer();
+        if blend.is_some() {
             self.rc.pop_layer();
         }
     }

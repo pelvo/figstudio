@@ -108,8 +108,10 @@ fn stored_glyph_text_is_drawn() {
     assert!(blue > 5000, "text glyphs missing ({blue} blue px)");
     assert_eq!(frame.stats.text_stored_glyphs, 2);
     assert_eq!(frame.stats.text_missing, 0);
-    // Progressive blur and noise/grain are not implemented and must be reported, not hidden.
-    assert_eq!(frame.stats.skipped_effects, 4);
+    // Progressive blur is not implemented and must be reported, not hidden. Noise and grain are
+    // drawn as approximate speck patterns, so they count as approximated effects.
+    assert_eq!(frame.stats.skipped_effects, 2);
+    assert_eq!(frame.stats.approximated_effects, 2);
 }
 
 #[test]
