@@ -266,9 +266,10 @@ tree from `root` (a page or any node). For each node, `Ctx::draw`:
    layers for the siblings above them.
 9. Pop the layers.
 
-Paints are resolved in `paint::resolve()`. SOLID, linear / radial / angular gradients and
-IMAGE (stretch / fill / fit / tile) are drawn; diamond gradients are approximated as radial
-(`approximated_paints`); a missing image draws a grey placeholder (`missing_images`).
+Paints are resolved in `paint::resolve()`. SOLID, linear / radial / angular / diamond gradients
+and IMAGE (stretch / fill / fit / tile) are drawn; diamond gradients are drawn as pixels
+(see `docs/APPROXIMATIONS.md`, "Diamond gradients"); a missing image draws a grey placeholder
+(`missing_images`).
 
 **Instances.** The override merge lives in `figstudio_fig::resolve` and is shared by the
 renderer and the MCP tools. `resolve_instance(doc, instance)` lists every node inside an

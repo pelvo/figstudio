@@ -124,6 +124,24 @@ In the browser a shader runs asynchronously on the page's WebGPU (`web_shaders.r
 drawn before it finishes counts it as an image loading and is drawn again; browsers without
 WebGPU skip it (one skipped paint or effect).
 
+### Diamond gradients (drawn as pixels)
+
+Code: `paint::diamond` (`crates/render/src/paint.rs`). Vello has no diamond gradient, so the node
+is drawn as a pixmap of one pixel per output unit (`shader::pixel_size`, as a `CUSTOM` paint is).
+Each pixel takes the stop colour at `t = 2 (|u - ½| + |v - ½|)`, where `(u, v)` is the point in
+the paint's unit space (`t = 1` on the diamond's edge). Stops are interpolated in premultiplied
+sRGB, as Vello does for its own gradients, and padded beyond both ends. The paint's opacity is in
+the stops, so the image is drawn at full alpha.
+
+Not counted in `Stats::approximated_paints`: colours are exact at pixel centres.
+Shortcut: the pixmap is resampled between pixel centres, so when zoomed in past one output pixel per unit, a hard stop edge blurs by up to a unit. Upgrade when Vello gains a diamond kind.
+A singular paint transform draws nothing and counts one `unsupported_paints`.
+
+SVG export embeds the pixmap as an `<image>` pattern, not a vector gradient; `Svg::approximated`
+does not count it. Visual comparison with Figma's diamond interpolation remains open.
+
+**Exact fix:** a diamond gradient kind in Vello (and a vector form in SVG), so no pixel grid.
+
 ### Boolean operations approximated (not measured in the historical sample)
 
 Code: `Ctx::draw_with_data` and `Ctx::draw_children` (`crates/render/src/lib.rs`),

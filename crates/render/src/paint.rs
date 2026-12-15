@@ -3,13 +3,13 @@
 use std::sync::Arc;
 
 use figstudio_fig::{Document, Val, hex};
-use vello_cpu::color::{AlphaColor, Srgb};
+use vello_cpu::color::{AlphaColor, PremulRgba8, Srgb};
 use vello_cpu::kurbo::{Affine, Point, Rect};
 use vello_cpu::peniko::{
     BlendMode, ColorStop, ColorStops, Compose, Extend, Gradient, ImageQuality, ImageSampler,
     LinearGradientPosition, Mix, RadialGradientPosition, SweepGradientPosition,
 };
-use vello_cpu::{Image, ImageSource, PaintType};
+use vello_cpu::{Image, ImageSource, PaintType, Pixmap};
 
 use crate::Stats;
 use crate::image_adjust::Adjust;
@@ -92,6 +92,9 @@ pub(crate) fn resolve(
             if stops.is_empty() {
                 return None;
             }
+            if kind == "GRADIENT_DIAMOND" {
+                return diamond(&stops, unit_to_node * paint_inverse, w, h, stats);
+            }
             let kind = match kind {
                 "GRADIENT_LINEAR" => LinearGradientPosition {
                     start: Point::new(0.0, 0.5),
@@ -104,18 +107,13 @@ pub(crate) fn resolve(
                     end_angle: std::f32::consts::TAU,
                 }
                 .into(),
-                _ => {
-                    if kind == "GRADIENT_DIAMOND" {
-                        stats.approximated_paints += 1;
-                    }
-                    RadialGradientPosition {
-                        start_center: Point::new(0.5, 0.5),
-                        start_radius: 0.0,
-                        end_center: Point::new(0.5, 0.5),
-                        end_radius: 0.5,
-                    }
-                    .into()
+                _ => RadialGradientPosition {
+                    start_center: Point::new(0.5, 0.5),
+                    start_radius: 0.0,
+                    end_center: Point::new(0.5, 0.5),
+                    end_radius: 0.5,
                 }
+                .into(),
             };
             let gradient = Gradient {
                 kind,
@@ -211,6 +209,101 @@ pub(crate) fn resolve(
             stats.unsupported_paints += 1;
             None
         }
+    }
+}
+
+/// A diamond gradient, drawn as pixels because Vello has no diamond kind: one pixel per output
+/// pixel, as a `CUSTOM` paint is (see [`crate::shader::pixel_size`]). `transform` maps the
+/// gradient's unit space to the node. Colour comes from `t = 2 (|u - ½| + |v - ½|)`, so `t = 1`
+/// on the diamond's edge; the stops already carry the paint's opacity.
+fn diamond(
+    stops: &ColorStops,
+    transform: Affine,
+    w: f64,
+    h: f64,
+    stats: &mut Stats,
+) -> Option<ResolvedPaint> {
+    // A singular transform has no gradient space (its inverse is not finite): nothing is drawn.
+    let to_gradient = transform.inverse();
+    if !to_gradient.as_coeffs().iter().all(|c| c.is_finite()) {
+        stats.unsupported_paints += 1;
+        return None;
+    }
+    let stops: Vec<(f32, [f32; 4])> = stops
+        .iter()
+        .map(|s| {
+            (
+                s.offset,
+                premultiplied(s.color.to_alpha_color::<Srgb>().components),
+            )
+        })
+        .collect();
+    let (pw, ph) = crate::shader::pixel_size(w, h);
+    let mut pixmap = Pixmap::new(pw, ph);
+    for (y, row) in pixmap.data_mut().chunks_mut(usize::from(pw)).enumerate() {
+        for (x, pixel) in row.iter_mut().enumerate() {
+            // The pixel centre, in node space, then in the gradient's unit space.
+            let node = Point::new(
+                (x as f64 + 0.5) * w / f64::from(pw),
+                (y as f64 + 0.5) * h / f64::from(ph),
+            );
+            let g = to_gradient * node;
+            let t = ((g.x - 0.5).abs() + (g.y - 0.5).abs()) * 2.0;
+            *pixel = to_rgba8(diamond_colour(&stops, t as f32));
+        }
+    }
+    let fit = Affine::scale_non_uniform(w / f64::from(pw), h / f64::from(ph));
+    Some(ResolvedPaint {
+        paint: PaintType::Image(Image {
+            image: ImageSource::Pixmap(Arc::new(pixmap)),
+            sampler: ImageSampler {
+                x_extend: Extend::Pad,
+                y_extend: Extend::Pad,
+                quality: ImageQuality::Medium,
+                alpha: 1.0,
+            },
+        }),
+        transform: fit,
+        clip: None,
+        source: None,
+    })
+}
+
+/// `c` (straight RGBA) with its colour channels multiplied by its alpha.
+fn premultiplied(c: [f32; 4]) -> [f32; 4] {
+    [c[0] * c[3], c[1] * c[3], c[2] * c[3], c[3]]
+}
+
+/// The premultiplied colour of `stops` (offset and premultiplied colour, sorted by offset) at
+/// `t`, padded beyond both ends. Interpolates premultiplied sRGB, as Vello does for its gradients.
+fn diamond_colour(stops: &[(f32, [f32; 4])], t: f32) -> [f32; 4] {
+    let (Some(&first), Some(&last)) = (stops.first(), stops.last()) else {
+        return [0.0; 4];
+    };
+    if t <= first.0 {
+        return first.1;
+    }
+    if t >= last.0 {
+        return last.1;
+    }
+    for pair in stops.windows(2) {
+        let ((from_at, from), (to_at, to)) = (pair[0], pair[1]);
+        if t >= from_at && t < to_at {
+            let f = (t - from_at) / (to_at - from_at);
+            return std::array::from_fn(|i| from[i] + (to[i] - from[i]) * f);
+        }
+    }
+    last.1
+}
+
+/// Premultiplied colour to a Vello pixel (rounded; out-of-range values saturate).
+fn to_rgba8(c: [f32; 4]) -> PremulRgba8 {
+    let q = |v: f32| (v * 255.0).round() as u8;
+    PremulRgba8 {
+        r: q(c[0]),
+        g: q(c[1]),
+        b: q(c[2]),
+        a: q(c[3]),
     }
 }
 

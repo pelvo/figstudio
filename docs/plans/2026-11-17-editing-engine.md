@@ -979,3 +979,9 @@ Engine first (E0–E3), then the controls (U1–U8). Stacked on PR #90 (`feat/ed
 - Tests: `a_custom_bezier_plays_its_stored_control_points` and `a_bouncy_spring_overshoots_one_then_settles_at_one` fail with the source change backed out (0.441 instead of 0.156; no overshoot) and pass with it; `an_unknown_easing_name_falls_back_to_ease_out_without_panicking` passes both ways. The whole prototype suite passes (44).
 - Gate: `FIGSTUDIO_TOOLCHAIN=1.99.0 scripts/check.sh` ended `== all checks passed`, exit 0.
 - Not verified: the stored field layout against a Figma-saved prototype (no public fixture has prototype actions), where a custom spring's constants are stored (SPRING and CUSTOM_SPRING play the GENTLE stand-in), the preset constants against Figma playback (estimates, docs/APPROXIMATIONS.md). The player has no Stats path, so the estimated easings are documented but not counted; the previous ease-out fallback was not counted either.
+
+### 2026-12-15T051601Z diamond-gradient
+- What changed and how it was checked: GRADIENT_DIAMOND is drawn exactly (colour from the L1 distance to the centre in the paint's unit space, per pixel at output size) instead of as a radial, and no longer counts as approximated. A singular paint transform draws nothing and counts one unsupported paint. SVG export embeds the diamond as an image (not counted). Built by a swarm worker; the parent re-ran the failing-before check.
+- Tests: the four tests in `crates/render/tests/diamond_gradient.rs` fail with the source change backed out and pass with it.
+- Gate: `FIGSTUDIO_TOOLCHAIN=1.99.0 scripts/check.sh` ended `== all checks passed`, exit 0.
+- Not verified: comparison with Figma's diamond, a visual sheet, the per-draw cost on large nodes (no cache), the blur of hard stops when zoomed far in.

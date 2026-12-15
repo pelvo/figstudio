@@ -72,7 +72,7 @@ The 2026-12-14 working tree is an editing branch at `c24e2c3` plus an uncommitte
 | Instance ink under inherited scale | Some corner radii, text, stroke outlines and dashes approximate scale | Apply inherited transforms to stored geometry and scale radii/dash lengths. |
 | Open-vector inside strokes | Some INSIDE alignment approximated | Clip to an exact fill region; validate open/compound vectors. |
 | Rebuilt vector paint styles | Some per-vertex/segment styled fills skipped | Preserve style IDs during network rebuild and resolve overrides. |
-| Gradients | Diamond gradient approximates radial; inspect endpoint transforms/interpolation and color spaces | Exact diamond and Figma interpolation/opacity behavior; compare public gradient strips. |
+| Gradients | Diamond gradient drawn exactly (L1 distance, per-pixel; SVG embeds it as an image); endpoint transforms/interpolation and color spaces not compared with Figma | Exact diamond and Figma interpolation/opacity behavior; compare public gradient strips. |
 | Image fills | Image rendering exists; crop transforms and filters may be incomplete | Match crop/reposition, filters, tile/rotation, alpha and export against Figma. |
 | Text | Fallback truncation, decorations, shaping/skip-ink, variable/OpenType paths differ | Implement format-supported shaping/ellipsis/decoration; count limits visibly; compare screenshots. |
 | Emoji | Some sequences/colour formats approximate or skip; browser depends on installed fonts | Native full cluster/color font support and honest browser counts; tests with public font fixtures. |
