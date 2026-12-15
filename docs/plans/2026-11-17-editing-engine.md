@@ -961,3 +961,9 @@ Engine first (E0–E3), then the controls (U1–U8). Stacked on PR #90 (`feat/ed
 - Tests: unit tests `transparent_pixels_come_out_white_and_opaque_ones_keep_their_colour`, `a_half_transparent_pixel_blends_towards_white` and `a_buffer_of_the_wrong_size_is_an_error_not_a_panic`. These cover new code, so they were not run against a prior state.
 - Gate: `FIGSTUDIO_TOOLCHAIN=1.99.0 scripts/check.sh` ended `== all checks passed`, exit 0, on the second run (the first failed clippy: `chunks_exact` with a constant size, now `as_chunks`).
 - Not verified: the menu item in the running app, a screenshot, the JPEG opened in an external viewer, choosing a scale, background or batch export (not implemented), and PDF (not implemented; needs a maintained PDF crate). Light mode, the web build, Windows, Linux, and comparison with Figma.
+
+### 2026-12-15T025920Z export-page-jpg-2x
+- What changed and how it was checked: File → Export page as JPG at 2x… is a new menu item next to the 1x item. `ExportFormat::Jpeg` now carries the scale, and the encoder receives the scaled frame. The change began as a swarm worker patch; that worker was interrupted, and the parent finished the enum, menu action, `command.rs` and `main.rs` changes.
+- Tests: `a_jpeg_export_at_2x_is_twice_the_size_of_1x` (worker.rs export tests). It could not compile before the change, since the scale parameter did not exist; that is compile-time evidence, not a failing assertion on the old code.
+- Gate: `FIGSTUDIO_TOOLCHAIN=1.99.0 scripts/check.sh` ended `== all checks passed`, exit 0.
+- Not verified: the menu item in the running app, a screenshot, a JPEG opened in an external viewer. Light mode, the web build, Windows, Linux, and comparison with Figma.

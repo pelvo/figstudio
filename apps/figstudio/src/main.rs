@@ -287,9 +287,9 @@ fn export_bytes(
             let gaps = region_png::gaps(&frame.stats);
             Ok((frame.pixmap.into_png().context("encode the PNG")?, gaps))
         }
-        worker::ExportFormat::Jpeg => {
+        worker::ExportFormat::Jpeg(scale) => {
             let frame =
-                export_frame(images, doc, source, root, 1.0).context("nothing to export")?;
+                export_frame(images, doc, source, root, scale).context("nothing to export")?;
             let gaps = region_png::gaps(&frame.stats);
             let (w, h) = (
                 u32::from(frame.pixmap.width()),

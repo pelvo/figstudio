@@ -675,7 +675,8 @@ fn export_png(
 pub enum ExportFormat {
     Png(f64),
     Svg,
-    Jpeg,
+    /// A JPEG at a scale (white behind transparent areas).
+    Jpeg(f64),
     Motion(figstudio_video::Format),
 }
 
@@ -684,7 +685,7 @@ impl ExportFormat {
         match self {
             Self::Png(_) => "png",
             Self::Svg => "svg",
-            Self::Jpeg => "jpg",
+            Self::Jpeg(_) => "jpg",
             Self::Motion(f) => f.extension(),
         }
     }
@@ -694,7 +695,7 @@ impl ExportFormat {
         match self {
             Self::Png(_) => "PNG image",
             Self::Svg => "SVG image",
-            Self::Jpeg => "JPEG image",
+            Self::Jpeg(_) => "JPEG image",
             Self::Motion(f) => f.label(),
         }
     }
@@ -752,6 +753,39 @@ mod export_tests {
             )
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Width and height of a page exported as a JPEG at `scale`.
+    fn jpeg_size(doc: &Document, scale: f64) -> (u32, u32) {
+        let dir = std::env::temp_dir().join(format!(
+            "figstudio-jpg-{}-{}",
+            std::process::id(),
+            scale.to_bits()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("page.jpg");
+        export_with(
+            Images::default(),
+            doc,
+            None,
+            doc.pages[0],
+            ExportFormat::Jpeg(scale),
+            &out,
+        )
+        .unwrap();
+        let img = image::open(&out).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        (img.width(), img.height())
+    }
+
+    #[test]
+    fn a_jpeg_export_at_2x_is_twice_the_size_of_1x() {
+        let doc = structure();
+        let (w1, h1) = jpeg_size(&doc, 1.0);
+        let (w2, h2) = jpeg_size(&doc, 2.0);
+        // Rounding to whole pixels may add one pixel at 2x.
+        assert!(w2.abs_diff(w1 * 2) <= 1, "width {w1} -> {w2}");
+        assert!(h2.abs_diff(h1 * 2) <= 1, "height {h1} -> {h2}");
     }
 
     #[test]
