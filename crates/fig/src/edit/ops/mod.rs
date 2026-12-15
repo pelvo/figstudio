@@ -7,6 +7,7 @@
 //! [`History`].
 
 mod batch;
+mod compile_annotations;
 mod compile_arrange;
 mod compile_components;
 mod compile_design;
@@ -27,6 +28,7 @@ pub(crate) use batch::merge_step_into_batch;
 pub use batch::{
     describe_edit_ops_markdown, execute_edit_ops, execute_import_image, execute_paste_html,
 };
+pub use compile_annotations::{AnnotationColor, AnnotationSide};
 pub use compile_arrange::{AlignEdge, AlignTo, Axis, Pivot, ZOrder};
 pub use compile_style::set_paint_image;
 
@@ -785,6 +787,71 @@ pub enum EditOp {
         position: Option<String>,
         #[serde(default)]
         close_on_click_outside: Option<bool>,
+    },
+    /// Adds an annotation (a text label, optionally in a category) to a layer.
+    AddAnnotation {
+        #[serde(with = "guid_wire")]
+        target: Guid,
+        label: String,
+        #[serde(default, with = "guid_wire::opt")]
+        category: Option<Guid>,
+    },
+    /// Edits annotation `index` of a layer: its text and/or category. Pinned properties and
+    /// other fields of the annotation are kept.
+    EditAnnotation {
+        #[serde(with = "guid_wire")]
+        target: Guid,
+        index: usize,
+        #[serde(default)]
+        label: Option<String>,
+        #[serde(default, with = "guid_wire::opt")]
+        category: Option<Guid>,
+    },
+    /// Removes annotation `index` of a layer.
+    RemoveAnnotation {
+        #[serde(with = "guid_wire")]
+        target: Guid,
+        index: usize,
+    },
+    /// Adds a custom annotation category (`id` is generated when absent).
+    AddAnnotationCategory {
+        #[serde(default, with = "guid_wire::opt")]
+        id: Option<Guid>,
+        label: String,
+        color: AnnotationColor,
+    },
+    /// Renames or recolours a custom annotation category. Preset categories cannot be edited.
+    EditAnnotationCategory {
+        #[serde(with = "guid_wire")]
+        id: Guid,
+        #[serde(default)]
+        label: Option<String>,
+        #[serde(default)]
+        color: Option<AnnotationColor>,
+    },
+    /// Removes an annotation category that no annotation uses.
+    RemoveAnnotationCategory {
+        #[serde(with = "guid_wire")]
+        id: Guid,
+    },
+    /// Adds a measurement line from layer `from` to layer `to` (on the same page), leaving
+    /// `from` at `side`. The line follows the layers' geometry; nothing is stored about it.
+    AddMeasurement {
+        #[serde(with = "guid_wire")]
+        from: Guid,
+        #[serde(with = "guid_wire")]
+        to: Guid,
+        side: AnnotationSide,
+        #[serde(default)]
+        same_side: bool,
+        #[serde(default)]
+        free_text: Option<String>,
+    },
+    /// Removes measurement `index` stored on `target` (the layer the line leaves from).
+    RemoveMeasurement {
+        #[serde(with = "guid_wire")]
+        target: Guid,
+        index: usize,
     },
     /// Raw escape hatch: sets or unsets arbitrary Kiwi-validated `NodeChange` fields directly.
     PatchRaw {

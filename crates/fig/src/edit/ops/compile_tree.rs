@@ -150,9 +150,11 @@ pub(super) fn compile_single_op(
                 layout_touched.push(p);
             }
             // Delete descendants bottom-up then `target` iteratively (bounded against deep chains).
-            for id in collect_postorder_iterative(doc, *target) {
-                txn.delete_node(id);
+            let deleted = collect_postorder_iterative(doc, *target);
+            for id in &deleted {
+                txn.delete_node(*id);
             }
+            super::compile_annotations::drop_measurements_to(doc, txn, &deleted);
         }
         EditOp::DuplicateNode { target, dx, dy } => {
             require_finite_f32(*dx, "duplicate dx")?;
@@ -334,6 +336,16 @@ pub(super) fn compile_single_op(
             created_ids,
             layout_touched,
         )?,
+        EditOp::AddAnnotation { .. }
+        | EditOp::EditAnnotation { .. }
+        | EditOp::RemoveAnnotation { .. }
+        | EditOp::AddAnnotationCategory { .. }
+        | EditOp::EditAnnotationCategory { .. }
+        | EditOp::RemoveAnnotationCategory { .. }
+        | EditOp::AddMeasurement { .. }
+        | EditOp::RemoveMeasurement { .. } => {
+            super::compile_annotations::compile_annotation_op(doc, txn, alloc, op)?
+        }
         other => compile_prop_op(doc, txn, alloc, other, created_ids, layout_touched)?,
     }
     Ok(())
