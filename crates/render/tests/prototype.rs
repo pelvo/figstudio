@@ -1009,7 +1009,12 @@ fn retain_screens_prunes_history_dedups_consecutive_and_resets_dropped_active_sc
 }
 
 /// [`prototype_doc`] with the first screen's link storing `transition`, `duration`, `easing`.
-fn timed_doc(transition: &str, duration: Option<f64>, easing: Option<&str>) -> Document {
+fn timed_doc(
+    transition: &str,
+    duration: Option<f64>,
+    easing: Option<&str>,
+    points: Option<[f64; 4]>,
+) -> Document {
     let mut doc = prototype_doc();
     let mut nodes = doc.nodes.clone();
     let mut action = vec![
@@ -1023,6 +1028,9 @@ fn timed_doc(transition: &str, duration: Option<f64>, easing: Option<&str>) -> D
     }
     if let Some(e) = easing {
         action.push(("easingType", proto::name(e)));
+    }
+    if let Some(p) = points {
+        action.push(("easingFunction", Val::Arr(p.map(Val::Float).to_vec())));
     }
     for node in &mut nodes {
         if node.id == LINK {
@@ -1077,7 +1085,7 @@ fn easing_curves_start_at_0_end_at_1_and_lean_the_way_their_names_say() {
 
 #[test]
 fn a_played_link_runs_its_stored_transition_for_its_duration_with_its_easing() {
-    let doc = timed_doc("DISSOLVE", Some(0.4), Some("LINEAR"));
+    let doc = timed_doc("DISSOLVE", Some(0.4), Some("LINEAR"), None);
     let mut player = Player::new(FIRST);
     assert!(click_link(&doc, &mut player, 10.0));
     assert_eq!(player.screen(), SECOND);
@@ -1091,7 +1099,7 @@ fn a_played_link_runs_its_stored_transition_for_its_duration_with_its_easing() {
     assert_eq!(player.transition_end(), Some(10.4));
     assert!(player.transition(10.4).is_none(), "done after its duration");
 
-    let doc = timed_doc("DISSOLVE", Some(0.4), Some("OUT_CUBIC"));
+    let doc = timed_doc("DISSOLVE", Some(0.4), Some("OUT_CUBIC"), None);
     let mut player = Player::new(FIRST);
     click_link(&doc, &mut player, 0.0);
     assert!(
@@ -1101,9 +1109,65 @@ fn a_played_link_runs_its_stored_transition_for_its_duration_with_its_easing() {
 }
 
 #[test]
+fn a_custom_bezier_plays_its_stored_control_points() {
+    // Handles (0.5, 0) and (0.5, 1): at s = 0.25 the curve is at (x, y) = (0.296875, 0.15625).
+    let points = [0.5, 0.0, 0.5, 1.0];
+    let doc = timed_doc("DISSOLVE", Some(1.0), Some("CUSTOM_CUBIC"), Some(points));
+    let mut player = Player::new(FIRST);
+    assert!(click_link(&doc, &mut player, 0.0));
+    let at = player.transition(0.296_875).unwrap().progress;
+    assert!((at - 0.15625).abs() < 1e-4, "bezier at x = 0.296875: {at}");
+    let half = player.transition(0.5).unwrap().progress;
+    assert!(
+        (half - 0.5).abs() < 1e-6,
+        "symmetric handles are 0.5 at half time: {half}"
+    );
+
+    // Control x outside 0..=1 is clamped and y may overshoot: the progress stays finite.
+    let doc = timed_doc(
+        "DISSOLVE",
+        Some(1.0),
+        Some("CUSTOM_CUBIC"),
+        Some([-1.0, 2.0, 2.0, -1.0]),
+    );
+    let mut player = Player::new(FIRST);
+    assert!(click_link(&doc, &mut player, 0.0));
+    let clamped = player.transition(0.5).unwrap().progress;
+    assert!(clamped.is_finite(), "clamped handles: {clamped}");
+}
+
+#[test]
+fn a_bouncy_spring_overshoots_one_then_settles_at_one() {
+    let at = |i: usize| prototype::ease("SPRING_PRESET_TWO", i as f64 / 1000.0);
+    let peak = (0..=1000).map(at).fold(f64::MIN, f64::max);
+    assert!(peak > 1.1, "BOUNCY passes 1 on its way: peak {peak}");
+    assert!((at(1000) - 1.0).abs() < 1e-9, "ends at 1: {}", at(1000));
+    for i in 800..=1000 {
+        assert!((at(i) - 1.0).abs() < 0.01, "settled at {i}: {}", at(i));
+    }
+    // SLOW is critically damped in Figma's panel: it never passes 1.
+    let slow_peak = (0..=1000)
+        .map(|i| prototype::ease("SPRING_PRESET_THREE", i as f64 / 1000.0))
+        .fold(f64::MIN, f64::max);
+    assert!(
+        slow_peak <= 1.0 + 1e-9,
+        "SLOW does not overshoot: {slow_peak}"
+    );
+}
+
+#[test]
+fn an_unknown_easing_name_falls_back_to_ease_out_without_panicking() {
+    for t in [0.0, 0.5, 1.0] {
+        let fallback = prototype::ease("NOT_A_CURVE", t);
+        assert!(fallback.is_finite(), "{fallback}");
+        assert_eq!(fallback, prototype::ease("OUT_CUBIC", t));
+    }
+}
+
+#[test]
 fn instant_links_and_zero_durations_do_not_animate_and_a_missing_duration_is_300_ms() {
     for (transition, duration) in [("INSTANT_TRANSITION", Some(0.4)), ("DISSOLVE", Some(0.0))] {
-        let doc = timed_doc(transition, duration, None);
+        let doc = timed_doc(transition, duration, None, None);
         let mut player = Player::new(FIRST);
         assert!(click_link(&doc, &mut player, 1.0));
         assert!(
@@ -1111,7 +1175,7 @@ fn instant_links_and_zero_durations_do_not_animate_and_a_missing_duration_is_300
             "{transition} {duration:?}"
         );
     }
-    let doc = timed_doc("PUSH", None, None);
+    let doc = timed_doc("PUSH", None, None, None);
     let link = &read(&doc, FIRST).links[0];
     assert_eq!((link.duration, link.easing), (0.3, "OUT_CUBIC"));
     let mut player = Player::new(FIRST);

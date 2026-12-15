@@ -16,6 +16,24 @@ symbol faces. Both use the same approximate layout. `text_missing` still counts
 text for which neither stored outlines nor usable fallback fonts are available.
 Browser font arrival discards cached tiles and recordings and refreshes Recents.
 
+## Prototype playback easing
+
+Code: `prototype::ease_with` (`crates/render/src/prototype.rs`). Not a counter. Figma's spring
+and custom-bezier transitions are played from their stored parameters, but these constants are
+estimates, not checked against Figma's playback:
+
+- Spring presets (stiffness, damping, mass 1): GENTLE_SPRING 100/15, SPRING_PRESET_ONE 300/20,
+  SPRING_PRESET_TWO 600/15, SPRING_PRESET_THREE 80/20. Taken from the motion probe's stored
+  springs (the keyframe springs, not prototype actions).
+- SPRING and CUSTOM_SPRING: no public file stores their constants on a prototype action, so
+  they play the GENTLE stand-in (100/15).
+- A spring's length is its settling time (envelope under 0.1% of the travel); the transition's
+  duration stretches it, and progress is normalised to end at 1.
+- CUSTOM_CUBIC uses its stored `easingFunction` control points (x clamped to 0..1); with no
+  stored handles it plays CSS `ease`.
+
+No public fixture has prototype actions, so none of these is checked against Figma playback.
+
 ## Measurement (2026-10-11, branch `fix/known-gaps` at `4e36127`)
 
 Totals over all 42 pages, `figstudio-cli render --page N --scale 0.1`:

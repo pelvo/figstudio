@@ -649,6 +649,8 @@ pub struct Link {
     pub duration: f64,
     /// Figma's easing type of the transition, such as `OUT_CUBIC` (default `OUT_CUBIC`).
     pub easing: &'static str,
+    /// The stored cubic-bezier control points of a `CUSTOM_CUBIC` easing (`x1, y1, x2, y2`).
+    pub easing_points: Option<[f64; 4]>,
     /// What the player does on it; `None` when the link is not played.
     pub step: Option<Step>,
     /// Seconds before an `AFTER_TIMEOUT` link fires.
@@ -838,6 +840,7 @@ impl Screen {
                             (f64::from(d) * 1000.0).round().max(0.0) / 1000.0
                         }),
                     easing: name_of(action.get("easingType")).unwrap_or("OUT_CUBIC"),
+                    easing_points: custom_points(action),
                     step,
                     delay: interaction
                         .path(&["event", "transitionTimeout"])
@@ -974,18 +977,96 @@ fn curve(easing: &str) -> Option<[f64; 4]> {
         "IN_BACK_CUBIC" | "EASE_IN_BACK" => [0.3, -0.05, 0.7, -0.5],
         "OUT_BACK_CUBIC" | "EASE_OUT_BACK" => [0.45, 1.45, 0.8, 1.0],
         "INOUT_BACK_CUBIC" | "EASE_IN_AND_OUT_BACK" => [0.7, -0.4, 0.4, 1.4],
-        // shortcut: spring presets and custom curves play as ease out, since their physics or
-        // control points are not read; upgrade when a file needs them exact.
+        // CSS's `ease`, what Figma plays for a custom curve that stores no handles (as motion.rs).
+        "CUSTOM_CUBIC" => [0.25, 0.1, 0.25, 1.0],
+        // shortcut: unknown names play as ease out; upgrade when a file stores one we do not know.
         _ => [0.0, 0.0, 0.58, 1.0],
     })
 }
 
+/// The stored control points of a custom cubic bezier (`easingFunction`), for a `CUSTOM_CUBIC`
+/// action only.
+fn custom_points(action: &Val) -> Option<[f64; 4]> {
+    if name_of(action.get("easingType")) != Some("CUSTOM_CUBIC") {
+        return None;
+    }
+    let [x1, y1, x2, y2] = action.get("easingFunction")?.items() else {
+        return None;
+    };
+    Some([x1.as_f32()?, y1.as_f32()?, x2.as_f32()?, y2.as_f32()?].map(f64::from))
+}
+
+/// Figma's spring presets as (stiffness, damping) with mass 1. Estimates: the values of the
+/// motion probe's stored springs, see docs/APPROXIMATIONS.md.
+fn spring(easing: &str) -> Option<(f64, f64)> {
+    Some(match easing {
+        "GENTLE_SPRING" => (100.0, 15.0),
+        "SPRING_PRESET_ONE" => (300.0, 20.0),
+        "SPRING_PRESET_TWO" => (600.0, 15.0),
+        "SPRING_PRESET_THREE" => (80.0, 20.0),
+        // shortcut: a custom spring's constants are not on the action (no public file stores
+        // them there), so it plays the GENTLE stand-in; upgrade when a file shows where they are.
+        "SPRING" | "CUSTOM_SPRING" => (100.0, 15.0),
+        _ => return None,
+    })
+}
+
+/// Progress of a damped spring (mass 1) released from 0 toward 1, at `t` (0 to 1) of its
+/// settling time, normalised to end at exactly 1. Closed form; a damping ratio of 1 or more
+/// plays critically damped, as Figma does.
+fn spring_progress(stiffness: f64, damping: f64, t: f64) -> f64 {
+    let omega = stiffness.sqrt();
+    let zeta = damping / (2.0 * omega);
+    let under = zeta < 1.0;
+    let wd = omega * (1.0 - zeta * zeta).max(0.0).sqrt();
+    let k = if under { zeta * omega / wd } else { 0.0 };
+    let step = |s: f64| {
+        if under {
+            1.0 - (-zeta * omega * s).exp() * ((wd * s).cos() + k * (wd * s).sin())
+        } else {
+            1.0 - (1.0 + omega * s) * (-omega * s).exp()
+        }
+    };
+    // Bounds the distance to 1 at time s; both bounds only fall with time.
+    let envelope = |s: f64| {
+        if under {
+            (1.0 + k * k).sqrt() * (-zeta * omega * s).exp()
+        } else {
+            (1.0 + omega * s) * (-omega * s).exp()
+        }
+    };
+    // The settling time: the first time the envelope is under 0.1% of the travel (bisected).
+    let (mut lo, mut hi) = (0.0, 100.0 / omega);
+    for _ in 0..60 {
+        let mid = (lo + hi) / 2.0;
+        if envelope(mid) > 1e-3 {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    step(t * hi) / step(hi)
+}
+
 /// How far a transition has come at `t` (0 to 1 of its time) under the stored `easing`.
 pub fn ease(easing: &str, t: f64) -> f64 {
+    ease_with(easing, None, t)
+}
+
+/// [`ease`] with the action's own stored bezier control points (see [`Link::easing_points`]).
+pub fn ease_with(easing: &str, points: Option<[f64; 4]>, t: f64) -> f64 {
     let t = t.clamp(0.0, 1.0);
-    let Some([x1, y1, x2, y2]) = curve(easing) else {
+    if let Some((stiffness, damping)) = spring(easing) {
+        return spring_progress(stiffness, damping, t);
+    }
+    let Some([x1, y1, x2, y2]) = points
+        .filter(|_| easing == "CUSTOM_CUBIC")
+        .or_else(|| curve(easing))
+    else {
         return t;
     };
+    // Handles outside 0..=1 are clamped (as CSS does), which keeps x rising with s; y may overshoot.
+    let (x1, x2) = (x1.clamp(0.0, 1.0), x2.clamp(0.0, 1.0));
     let bez = |a: f64, b: f64, s: f64| {
         let u = 1.0 - s;
         3.0 * u * u * s * a + 3.0 * u * s * s * b + s * s * s
@@ -1126,6 +1207,7 @@ impl Transition {
 struct Motion {
     kind: &'static str,
     easing: &'static str,
+    points: Option<[f64; 4]>,
     duration: f64,
 }
 
@@ -1203,6 +1285,7 @@ struct Running {
     from: Guid,
     kind: &'static str,
     easing: &'static str,
+    points: Option<[f64; 4]>,
     started: f64,
     duration: f64,
 }
@@ -1292,7 +1375,9 @@ impl Player {
             open,
         };
         let opening = |o: &Open| match o.motion {
-            Some(m) if now - o.since < m.duration => ease(m.easing, (now - o.since) / m.duration),
+            Some(m) if now - o.since < m.duration => {
+                ease_with(m.easing, m.points, (now - o.since) / m.duration)
+            }
             _ => 1.0,
         };
         let mut out: Vec<OverlayView> = self
@@ -1305,7 +1390,7 @@ impl Player {
                 let t = (now - c.started) / m.duration;
                 if (0.0..1.0).contains(&t) {
                     // Figma closes with the curve played forward and mirrored, not reversed in time.
-                    out.push(view(&c.open, 1.0 - ease(m.easing, t), false));
+                    out.push(view(&c.open, 1.0 - ease_with(m.easing, m.points, t), false));
                 }
             }
         }
@@ -1347,7 +1432,7 @@ impl Player {
         (0.0..1.0).contains(&t).then(|| Transition {
             from: r.from,
             kind: r.kind,
-            progress: ease(r.easing, t),
+            progress: ease_with(r.easing, r.points, t),
         })
     }
 
@@ -1374,6 +1459,7 @@ impl Player {
                 .then_some(Motion {
                     kind: link.transition,
                     easing: link.easing,
+                    points: link.easing_points,
                     duration: link.duration,
                 });
         }
@@ -1383,6 +1469,7 @@ impl Player {
                     from,
                     kind: link.transition,
                     easing: link.easing,
+                    points: link.easing_points,
                     started: self.now,
                     duration: link.duration,
                 });
