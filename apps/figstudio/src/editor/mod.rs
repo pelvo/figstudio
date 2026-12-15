@@ -3,6 +3,7 @@
 //! Relay MCP mutation dispatcher.
 
 mod canvas_gizmos;
+mod canvas_grids;
 mod canvas_select;
 mod clipboard_io;
 pub(crate) mod commands;

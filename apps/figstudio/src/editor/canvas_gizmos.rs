@@ -394,6 +394,7 @@ pub fn canvas_gizmos_paint(
     if tool != Tool::Select || tab.text_select.is_some() || tab.inner.is_some() {
         return;
     }
+    super::canvas_grids::paint(painter, rect, tab);
     canvas_select::paint(painter, tab, rect.min, frame);
 }
 
