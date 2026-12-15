@@ -19,6 +19,7 @@ pub(crate) enum Action {
     ExportPage(f64),
     ExportSelection(f64),
     ExportPageSvg,
+    ExportPageJpg,
     ExportSelectionSvg,
     CloseTab,
     Quit,
@@ -285,6 +286,7 @@ pub(crate) fn tree_for(app: &App, browser: bool) -> Vec<Item> {
                 export("Export page as PNG", false),
                 export("Export selection as PNG", true),
                 Item::action("Export page as SVG…", Action::ExportPageSvg, has_tab),
+                Item::action("Export page as JPG…", Action::ExportPageJpg, has_tab),
                 Item::action(
                     "Export selection as SVG…",
                     Action::ExportSelectionSvg,
@@ -524,6 +526,7 @@ impl App {
                 self.export(ctx, true, crate::worker::ExportFormat::Png(scale))
             }
             Action::ExportPageSvg => self.export(ctx, false, crate::worker::ExportFormat::Svg),
+            Action::ExportPageJpg => self.export(ctx, false, crate::worker::ExportFormat::Jpeg),
             Action::ExportSelectionSvg => self.export(ctx, true, crate::worker::ExportFormat::Svg),
             Action::CloseTab => self.close(self.active),
             Action::Quit => self.quit(ctx),

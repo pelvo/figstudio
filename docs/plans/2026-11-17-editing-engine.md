@@ -955,3 +955,9 @@ Engine first (E0–E3), then the controls (U1–U8). Stacked on PR #90 (`feat/ed
 - Tests: unit `recolouring_a_grid_keeps_the_other_channel`; UI `a_frame_gets_a_layout_grid_that_can_change_kind_and_count` extended to type a hex colour and an opacity and check the stored values.
 - Gate: `FIGSTUDIO_TOOLCHAIN=1.99.0 scripts/check.sh` ended `== all checks passed`, exit 0.
 - Not verified: the grid colour's appearance on canvas after editing (no screenshot), light mode, the web build, Windows and Linux, comparison with Figma.
+
+### 2026-12-15T023737Z export-page-jpg
+- What changed and how it was checked: File → Export page as JPG… writes the page at 1x as a JPEG (quality 92). Transparent areas are flattened onto white (`apps/figstudio/src/jpeg_export.rs`); the alpha was taken from vello's premultiplied buffer, so no unpremultiply is needed.
+- Tests: unit tests `transparent_pixels_come_out_white_and_opaque_ones_keep_their_colour`, `a_half_transparent_pixel_blends_towards_white` and `a_buffer_of_the_wrong_size_is_an_error_not_a_panic`. These cover new code, so they were not run against a prior state.
+- Gate: `FIGSTUDIO_TOOLCHAIN=1.99.0 scripts/check.sh` ended `== all checks passed`, exit 0, on the second run (the first failed clippy: `chunks_exact` with a constant size, now `as_chunks`).
+- Not verified: the menu item in the running app, a screenshot, the JPEG opened in an external viewer, choosing a scale, background or batch export (not implemented), and PDF (not implemented; needs a maintained PDF crate). Light mode, the web build, Windows, Linux, and comparison with Figma.

@@ -675,6 +675,7 @@ fn export_png(
 pub enum ExportFormat {
     Png(f64),
     Svg,
+    Jpeg,
     Motion(figstudio_video::Format),
 }
 
@@ -683,6 +684,7 @@ impl ExportFormat {
         match self {
             Self::Png(_) => "png",
             Self::Svg => "svg",
+            Self::Jpeg => "jpg",
             Self::Motion(f) => f.extension(),
         }
     }
@@ -692,6 +694,7 @@ impl ExportFormat {
         match self {
             Self::Png(_) => "PNG image",
             Self::Svg => "SVG image",
+            Self::Jpeg => "JPEG image",
             Self::Motion(f) => f.label(),
         }
     }

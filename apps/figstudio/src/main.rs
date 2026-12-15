@@ -43,6 +43,7 @@ mod handoff;
 mod icons;
 mod inspect;
 mod instance_pick;
+mod jpeg_export;
 #[cfg(any(windows, test))]
 mod jump_list;
 mod keymap;
@@ -285,6 +286,17 @@ fn export_bytes(
                 export_frame(images, doc, source, root, scale).context("nothing to export")?;
             let gaps = region_png::gaps(&frame.stats);
             Ok((frame.pixmap.into_png().context("encode the PNG")?, gaps))
+        }
+        worker::ExportFormat::Jpeg => {
+            let frame =
+                export_frame(images, doc, source, root, 1.0).context("nothing to export")?;
+            let gaps = region_png::gaps(&frame.stats);
+            let (w, h) = (
+                u32::from(frame.pixmap.width()),
+                u32::from(frame.pixmap.height()),
+            );
+            let bytes = jpeg_export::encode_over_white(frame.pixmap.data_as_u8_slice(), w, h)?;
+            Ok((bytes, gaps))
         }
         worker::ExportFormat::Svg => {
             let svg = renderer(images)
