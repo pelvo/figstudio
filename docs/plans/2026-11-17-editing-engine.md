@@ -949,3 +949,9 @@ Engine first (E0–E3), then the controls (U1–U8). Stacked on PR #90 (`feat/ed
 - Tests: unit tests for the span arithmetic in `stripe_spans` (stretch with margins and gutters, max, center, min). These cover new code, so they were not run against the prior code.
 - Gate: `FIGSTUDIO_TOOLCHAIN=1.99.0 scripts/check.sh` ended `== all checks passed`, exit 0.
 - Not verified: the drawn overlay itself. The cua-driver daemon was not running, so the app could not be driven or screenshotted; the overlay needs a picture (ground rule 4). Also not verified: light mode, the web build, Windows and Linux, and comparison with Figma.
+
+### 2026-12-15T022302Z layout-grid-colour
+- What changed and how it was checked: each layout grid row in the Design panel has a colour well and opacity field. A hex change keeps the grid's alpha; an opacity change keeps its RGB. Stored as `#RRGGBBAA` in `layoutGrids`, one undo step per edit.
+- Tests: unit `recolouring_a_grid_keeps_the_other_channel`; UI `a_frame_gets_a_layout_grid_that_can_change_kind_and_count` extended to type a hex colour and an opacity and check the stored values.
+- Gate: `FIGSTUDIO_TOOLCHAIN=1.99.0 scripts/check.sh` ended `== all checks passed`, exit 0.
+- Not verified: the grid colour's appearance on canvas after editing (no screenshot), light mode, the web build, Windows and Linux, comparison with Figma.

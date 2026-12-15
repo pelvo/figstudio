@@ -544,6 +544,18 @@ fn a_frame_gets_a_layout_grid_that_can_change_kind_and_count() {
         Some("CENTER"),
         "the alignment is stored"
     );
+    type_into(&mut h, "Grid 1 colour hex", "00FF00");
+    let colour = grid(&h).get("color").cloned().unwrap();
+    assert!(
+        colour.num("g").unwrap() > 0.99 && colour.num("r").unwrap() < 0.01,
+        "the hex colour is stored"
+    );
+    type_into(&mut h, "Grid 1 opacity", "50");
+    let colour = grid(&h).get("color").cloned().unwrap();
+    assert!(
+        (colour.num("a").unwrap() - 0.5).abs() < 0.01,
+        "the opacity is stored"
+    );
 }
 
 #[test]

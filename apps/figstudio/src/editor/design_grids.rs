@@ -12,7 +12,7 @@ use crate::tab::Tab;
 
 use super::apply_tab_ops_ui;
 use super::design_gradient::hex8;
-use super::widgets::{num_field, rgba_of};
+use super::widgets::{ColourChange, colour_row, num_field, rgba_of};
 
 /// The grid kinds the panel offers, as `(key, label)`.
 const KINDS: [(&str, &str); 3] = [
@@ -123,6 +123,7 @@ pub(super) fn section(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
     }
     let mut list = first.clone();
     let mut changed: Option<&str> = None;
+    let revision = tab.doc.revision;
     let add = kit::card(
         ui,
         "Layout grid",
@@ -177,6 +178,15 @@ pub(super) fn section(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
                     list[i] = v;
                     changed = Some("Layout grid size");
                 }
+                let colour = ui
+                    .horizontal(|ui| {
+                        colour_row(ui, &format!("Grid {n}"), grid_rgba(grid), revision)
+                    })
+                    .inner;
+                if let Some(change) = colour {
+                    list[i] = recolour(grid, change);
+                    changed = Some("Layout grid colour");
+                }
             }
             if let Some(i) = remove {
                 list.remove(i);
@@ -208,6 +218,62 @@ fn set_visible(grid: &mut GridSpec, on: bool) {
     match grid {
         GridSpec::Grid { visible, .. } => *visible = Some(on),
         GridSpec::Columns(s) | GridSpec::Rows(s) => s.visible = Some(on),
+    }
+}
+
+/// The colour and opacity of a grid from its stored `#RRGGBBAA` (opaque red when unset).
+fn grid_rgba(grid: &GridSpec) -> [u8; 4] {
+    parse_rgba(grid_hex(grid)).unwrap_or([255, 0, 0, 255])
+}
+
+fn grid_hex(grid: &GridSpec) -> Option<&str> {
+    match grid {
+        GridSpec::Grid { hex, .. } => hex.as_deref(),
+        GridSpec::Columns(s) | GridSpec::Rows(s) => s.hex.as_deref(),
+    }
+}
+
+/// Parses `#RRGGBB` or `#RRGGBBAA`; an alpha of 255 when none is given.
+fn parse_rgba(hex: Option<&str>) -> Option<[u8; 4]> {
+    let digits = hex?.trim_start_matches('#');
+    if !matches!(digits.len(), 6 | 8) || !digits.is_ascii() {
+        return None;
+    }
+    let ch = |i: usize| u8::from_str_radix(&digits[i..i + 2], 16).ok();
+    Some([
+        ch(0)?,
+        ch(2)?,
+        ch(4)?,
+        if digits.len() == 8 { ch(6)? } else { 255 },
+    ])
+}
+
+/// The grid with its colour changed: a new RGB keeps the alpha, a new opacity keeps the RGB.
+fn recolour(grid: &GridSpec, change: ColourChange) -> GridSpec {
+    let current = grid_rgba(grid);
+    let next = match change {
+        ColourChange::Hex(hex) => match parse_rgba(Some(hex.as_str())) {
+            Some(c) => [c[0], c[1], c[2], current[3]],
+            None => current,
+        },
+        ColourChange::Opacity(o) => [
+            current[0],
+            current[1],
+            current[2],
+            (o * 255.0).round() as u8,
+        ],
+    };
+    let hex = Some(hex8(next));
+    match grid.clone() {
+        GridSpec::Grid { size, visible, .. } => GridSpec::Grid { size, hex, visible },
+        GridSpec::Columns(mut s) => {
+            s.hex = hex;
+            GridSpec::Columns(s)
+        }
+        GridSpec::Rows(mut s) => {
+            s.hex = hex;
+            GridSpec::Rows(s)
+        }
     }
 }
 
@@ -303,6 +369,19 @@ fn field_values(ui: &mut Ui, grid: &GridSpec, n: usize) -> Option<GridSpec> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recolouring_a_grid_keeps_the_other_channel() {
+        let g = GridSpec::Grid {
+            size: 10.0,
+            hex: Some("#FF000080".into()),
+            visible: Some(true),
+        };
+        let by_hex = recolour(&g, ColourChange::Hex("#00FF00".into()));
+        assert_eq!(grid_hex(&by_hex), Some("#00FF0080"));
+        let by_opacity = recolour(&g, ColourChange::Opacity(1.0));
+        assert_eq!(grid_hex(&by_opacity), Some("#FF0000FF"));
+    }
 
     #[test]
     fn retyping_a_grid_keeps_its_colour_and_visibility() {
