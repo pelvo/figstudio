@@ -985,3 +985,9 @@ Engine first (E0–E3), then the controls (U1–U8). Stacked on PR #90 (`feat/ed
 - Tests: the four tests in `crates/render/tests/diamond_gradient.rs` fail with the source change backed out and pass with it.
 - Gate: `FIGSTUDIO_TOOLCHAIN=1.99.0 scripts/check.sh` ended `== all checks passed`, exit 0.
 - Not verified: comparison with Figma's diamond, a visual sheet, the per-draw cost on large nodes (no cache), the blur of hard stops when zoomed far in.
+
+### 2026-12-15T055509Z arrow-caps-and-arc-card
+- What changed and how it was checked: c406fe8 draws ARROW_LINES, ARROW_EQUILATERAL, TRIANGLE_FILLED, CIRCLE_FILLED and DIAMOND_FILLED at the open ends of lines and open vectors (4x the stroke weight, a guess, still counted in C4), and the Stroke caps select offers them for lines and open vectors. 25d1684 adds an Arc card for ellipses: Start (degrees, wraps), Sweep (percent of a turn) and Ratio (inner radius percent), one undo step per edit. Both built by swarm workers.
+- Tests: `an_arrow_line_cap_draws_ink_past_the_end_of_the_line` fails with the render source changes backed out (parent re-ran it) and passes; `choosing_an_arrow_cap_on_a_line_stores_it_on_the_line`, `an_ellipse_arc_card_sets_start_sweep_and_ratio_and_undoes` and `the_arc_card_shows_only_for_ellipses` failed before per the workers (missing controls). The open-vector marker test was not run against the old code.
+- Gate: `FIGSTUDIO_TOOLCHAIN=1.99.0 scripts/check.sh` ended `== all checks passed`, exit 0, on 25d1684 (both commits; c406fe8 alone was not gated separately).
+- Not verified: marker proportions against Figma or by eye, hit testing on markers (still butt ends), Outline stroke with markers (still butt), per-vertex caps in vector networks, the Arc card layout in a narrow panel; a 0% sweep draws a full ellipse (existing engine rule).
