@@ -1,7 +1,12 @@
-//! Truncated text draws only the glyphs before `truncationStartIndex` (the ellipsis included).
+//! Truncated text draws only the glyphs before `truncationStartIndex` (the ellipsis included),
+//! and fallback-laid-out text stops at `maxLines` (or the fixed height) with an ellipsis.
 mod common;
+use std::sync::Arc;
+
 use common::*;
-use figstudio_fig::Val;
+use figstudio_fig::{Document, Val};
+use figstudio_render::kurbo::Affine;
+use figstudio_render::{Renderer, Stats, Viewport};
 
 #[test]
 fn glyphs_after_the_truncation_index_are_not_drawn() {
@@ -43,4 +48,92 @@ fn glyphs_after_the_truncation_index_are_not_drawn() {
         "ellipsis glyph is drawn"
     );
     assert_eq!(pixel(&px, 10, 50), &[0, 0, 0, 0], "overflow line is hidden");
+}
+
+const LONG_TEXT: &str =
+    "The quick brown fox jumps over the lazy dog and keeps running far past the edge of the box.";
+
+/// A 120 px wide auto-height TEXT (Hack, stored as no glyphs) with 40 px lines.
+fn long_text_doc(truncation: &'static str, max_lines: Option<i64>) -> Document {
+    let mut text = node(2, 1, "TEXT");
+    text.data.set("size", size(120.0, 300.0));
+    text.data.set("textAutoResize", Val::Enum("HEIGHT"));
+    text.data.set("fontSize", Val::Float(20.0));
+    text.data.set(
+        "lineHeight",
+        obj(&[
+            ("units", Val::Str("PIXELS".into())),
+            ("value", Val::Float(40.0)),
+        ]),
+    );
+    text.data.set(
+        "fontName",
+        obj(&[
+            ("family", Val::Str("Hack".into())),
+            ("style", Val::Str("Regular".into())),
+        ]),
+    );
+    text.data.set(
+        "textData",
+        obj(&[("characters", Val::Str(LONG_TEXT.into()))]),
+    );
+    text.data.set("fillPaints", paint(1.0, 0.0, 0.0));
+    text.data.set("textTruncation", Val::Enum(truncation));
+    if let Some(n) = max_lines {
+        text.data.set("maxLines", Val::Int(n));
+    }
+    document(vec![node(1, 0, "CANVAS"), text])
+}
+
+/// Pixels of the 120 x 300 canvas and the frame's stats, with the Hack fallback font only.
+fn render_text(doc: &Document) -> (Vec<u8>, Stats) {
+    let mut renderer = Renderer::new();
+    renderer.add_font_data(Arc::new(epaint_default_fonts::HACK_REGULAR.to_vec()), 0);
+    let frame = renderer.render(
+        doc,
+        id(1),
+        &Viewport {
+            width: 120,
+            height: 300,
+            transform: Affine::IDENTITY,
+            background: None,
+        },
+    );
+    (frame.pixmap.data_as_u8_slice().to_vec(), frame.stats)
+}
+
+/// Separate runs of rows that contain any ink (alpha above zero).
+fn ink_bands(px: &[u8]) -> usize {
+    let mut bands = 0;
+    let mut inside = false;
+    for y in 0..300 {
+        let ink = (0..120).any(|x| px[(y * 120 + x) * 4 + 3] > 0);
+        if ink && !inside {
+            bands += 1;
+        }
+        inside = ink;
+    }
+    bands
+}
+
+#[test]
+fn fallback_text_stops_at_max_lines_with_an_ellipsis() {
+    let (px, stats) = render_text(&long_text_doc("ENDING", Some(2)));
+    assert_eq!(ink_bands(&px), 2, "only two lines are drawn");
+    assert_eq!(
+        stats.text_truncation_ignored, 0,
+        "drawn truncation is not counted"
+    );
+    assert_eq!(stats.text_system_fonts, 1);
+    let (full, _) = render_text(&long_text_doc("DISABLED", Some(2)));
+    assert!(ink_bands(&full) > 2, "without truncation the text runs on");
+}
+
+#[test]
+fn max_lines_zero_or_negative_draws_one_line_without_panic() {
+    for n in [0, -3] {
+        let (px, stats) = render_text(&long_text_doc("ENDING", Some(n)));
+        assert_eq!(ink_bands(&px), 1, "maxLines {n} is clamped to one line");
+        assert_eq!(stats.text_truncation_ignored, 0);
+    }
 }

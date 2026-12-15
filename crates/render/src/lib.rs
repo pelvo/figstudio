@@ -94,8 +94,8 @@ pub struct Stats {
     pub text_stored_glyphs: usize,
     pub text_system_fonts: usize,
     pub text_missing: usize,
-    /// Truncated text (`textTruncation`) without usable stored glyphs: the fallback layout
-    /// draws every line instead of ending with an ellipsis.
+    /// Truncation (`textTruncation` with `maxLines`) the fallback layout could not draw: text
+    /// that does not wrap, or no font with an ellipsis glyph. Truncated fallback text is drawn.
     pub text_truncation_ignored: usize,
     /// Text nodes whose requested decoration was missing from stored `derivedTextData.decorations`,
     /// used an unsupported style (`DOTTED`/`WAVY`), or carried an unknown `textDecoration` value.
@@ -2092,9 +2092,6 @@ impl Ctx<'_> {
         if text::characters(data).trim().is_empty() {
             return text::TextPaths::default();
         }
-        if data.text("textTruncation") == Some("ENDING") {
-            self.stats.text_truncation_ignored += 1;
-        }
         if let Some(paths) = self
             .fonts
             .as_mut()
@@ -2102,6 +2099,7 @@ impl Ctx<'_> {
             && !paths.glyphs.is_empty()
         {
             self.stats.text_system_fonts += 1;
+            self.stats.text_truncation_ignored += usize::from(paths.truncation_ignored);
             return paths;
         }
         self.stats.text_missing += 1;

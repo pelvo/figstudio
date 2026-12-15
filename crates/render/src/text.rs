@@ -17,6 +17,9 @@ pub(crate) struct TextPaths {
     /// contained unusable stored rectangles, used an unsupported `textDecorationStyle`
     /// (`DOTTED`/`WAVY`), or carried an unknown `textDecoration` variant.
     pub decoration_approximated: bool,
+    /// True when `textTruncation: ENDING` could not be drawn: `maxLines` on text that does not
+    /// wrap, or no font draws the ellipsis.
+    pub truncation_ignored: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1092,6 +1095,69 @@ mod system {
                 x += advance;
             }
 
+            // `textTruncation: ENDING` keeps the first `limit` lines (`maxLines`, or the lines that
+            // fit a fixed height) and ends the last one with an ellipsis. Only drawing truncates:
+            // carets follow the full text.
+            // shortcut: a click on a cut line can hit hidden characters, since carets ignore truncation; upgrade with carets that model the ellipsis.
+            let mut truncation_ignored = false;
+            if carets.is_none() && data.text("textTruncation") == Some("ENDING") {
+                let auto_height = matches!(
+                    data.text("textAutoResize"),
+                    Some("HEIGHT" | "WIDTH_AND_HEIGHT")
+                );
+                let fixed_lines = (!auto_height && h > 0.0)
+                    .then(|| (h / line_height + 1e-6).floor().max(1.0) as usize);
+                let max_lines = data.num("maxLines").map(|n| n.max(1.0) as usize);
+                let limit = match (max_lines, fixed_lines) {
+                    (Some(m), Some(f)) => Some(m.min(f)),
+                    (m, f) => m.or(f),
+                };
+                if let Some(limit) = limit.filter(|&limit| lines.len() > limit) {
+                    if wrap {
+                        lines.truncate(limit);
+                        let line_end =
+                            |line: &Vec<Placed>| line.last().map_or(0.0, |p| p.x + p.advance);
+                        let ellipsis = self.glyph_for(&faces, '\u{2026}');
+                        let ell_advance =
+                            ellipsis.as_ref().map_or(0.0, |(_, _, adv)| adv * font_size);
+                        let ell_drawn = ellipsis
+                            .as_ref()
+                            .is_some_and(|(path, _, _)| !path.elements().is_empty());
+                        if let Some(line) = lines.last_mut() {
+                            while line.last().is_some_and(|p| p.ch.is_whitespace()) {
+                                line.pop();
+                            }
+                            while !line.is_empty() && line_end(line) + ell_advance > w + 0.5 {
+                                line.pop();
+                            }
+                            match ellipsis {
+                                Some((path, units_per_em, _))
+                                    if ell_drawn && line_end(line) + ell_advance <= w + 0.5 =>
+                                {
+                                    let x = line_end(line);
+                                    let style_id = line.last().map_or(0, |p| p.style_id);
+                                    line.push(Placed {
+                                        path,
+                                        units_per_em,
+                                        font_size,
+                                        x,
+                                        advance: ell_advance,
+                                        spacing: 0.0,
+                                        ch: '\u{2026}',
+                                        ordinal: text.chars().count(),
+                                        style_id,
+                                        decoration: TextDecoration::None,
+                                    });
+                                }
+                                _ => truncation_ignored = true,
+                            }
+                        }
+                    } else {
+                        truncation_ignored = true;
+                    }
+                }
+            }
+
             let align = data.text("textAlignHorizontal").unwrap_or("LEFT");
             let total = line_height * lines.len() as f64;
             let top = match data.text("textAlignVertical").unwrap_or("TOP") {
@@ -1101,6 +1167,7 @@ mod system {
             };
             let mut out = TextPaths {
                 decoration_approximated,
+                truncation_ignored,
                 ..TextPaths::default()
             };
             for (row, line) in lines.into_iter().enumerate() {
@@ -1320,5 +1387,55 @@ mod tests {
         let (_, upem, advance) = f.glyph_for(&ids, ' ').unwrap();
         assert_eq!(upem, 2048.0, "Hack's space, not the bitmap face's");
         assert!(advance < 1.0, "{advance} em");
+    }
+
+    #[test]
+    fn a_truncated_last_line_ends_with_an_ellipsis_inside_the_width() {
+        use figstudio_fig::{Obj, Val, tokens::Tokens};
+        use vello_cpu::kurbo::Shape;
+
+        let mut fonts = SystemFonts::with_database(Database::new());
+        fonts.add_font_data(std::sync::Arc::new(HACK_REGULAR.to_vec()), 0);
+        // A 100 px wide box that wraps; `maxLines` is the only limit.
+        let text = |characters: &str, max_lines: Option<i64>| {
+            let mut data = Val::Obj(Obj::from([
+                (
+                    "size",
+                    Val::Obj(Obj::from([
+                        ("x", Val::Float(100.0)),
+                        ("y", Val::Float(0.0)),
+                    ])),
+                ),
+                ("textAutoResize", Val::Enum("HEIGHT")),
+                ("textTruncation", Val::Enum("ENDING")),
+                (
+                    "textData",
+                    Val::Obj(Obj::from([("characters", Val::Str(characters.into()))])),
+                ),
+            ]));
+            if let Some(n) = max_lines {
+                data.set("maxLines", Val::Int(n));
+            }
+            data
+        };
+        let whole = "abcdefghij abcdefghij abcdefghij";
+        let ellipsis = fonts
+            .layout(&text("\u{2026}", None), &Tokens::default())
+            .unwrap();
+        let ellipsis_width = ellipsis.glyphs[0].path.bounding_box().width();
+        let full = fonts
+            .layout(&text(whole, None), &Tokens::default())
+            .unwrap();
+        let cut = fonts
+            .layout(&text(whole, Some(1)), &Tokens::default())
+            .unwrap();
+        let last = cut.glyphs.last().unwrap().path.bounding_box();
+        assert!(cut.glyphs.len() < full.glyphs.len(), "later lines are cut");
+        assert!(
+            (last.width() - ellipsis_width).abs() < 1e-6,
+            "the last glyph is the ellipsis"
+        );
+        assert!(last.x1 <= 100.5, "the ellipsis fits: {}", last.x1);
+        assert!(!cut.truncation_ignored);
     }
 }

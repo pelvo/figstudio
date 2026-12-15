@@ -177,10 +177,21 @@ remains open.
 
 ### C6. text truncation ignored (42)
 
-Code: the text path in `Ctx::draw_node` (`crates/render/src/lib.rs`). Text with
+Code: the truncation step in the system-font layout fallback (`crates/render/src/text.rs`)
+and the counter in `Ctx::draw_node` (`crates/render/src/lib.rs`). Text with
 `textTruncation: ENDING` and no usable stored glyphs.
 
-**Exact fix:** in the system-font layout fallback, cut the last visible line and add "…".
+**Drawn now:** when the laid-out lines exceed `maxLines` (clamped to at least 1) or, for
+fixed-height text, the lines that fit the height, the kept lines end with the last one cut
+and an ellipsis ("…") inside the width. Text drawn from stored glyphs is cut at
+`truncationStartIndex` as before and is not counted here.
+
+**Still counted:** `maxLines` on text that does not wrap (one line, or `WIDTH_AND_HEIGHT`),
+and fallback text whose font has no ellipsis glyph or no room for it. Each draw of such text
+increments the counter.
+
+**Shortcut:** carets ignore truncation, so a click on a cut line can land on hidden
+characters. **Remaining work:** carets that model the ellipsis.
 
 ### Text decorations approximated
 
@@ -305,7 +316,7 @@ seen failing first, a review by a different model family, and a re-measurement h
 | 2 | Scale inherited radius, dash, outlines and glyphs | C3 (436) | medium | open |
 | 3 | Clip inside/outside strokes on open vectors (A14) | C4 (245) | medium | open |
 | 4 | Vertex/segment styles in rebuilt network fills | C5 (189) | small | open |
-| 5 | Ellipsis for truncated fallback text | C6 (42) | small | open |
+| 5 | Ellipsis for truncated fallback text (drawn; the non-wrapping and no-glyph cases stay counted) | C6 (42) | small | partly done |
 
 Limits that may stay counted: blur under a non-uniform scale (vello_cpu blurs with one
 sigma), and anything whose exact form costs too much time on large pages.

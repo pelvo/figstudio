@@ -889,12 +889,15 @@ fn masks_render_the_same_in_parallel() {
 }
 
 #[test]
-fn truncated_text_without_stored_glyphs_is_counted() {
+fn truncated_text_without_stored_glyphs_is_drawn_or_counted() {
     // structure.fig's text has no stored glyphs, like an instance text override.
     let mut doc = open("structure");
     let stats = |doc: &Document| {
         let mut r = Renderer::new();
-        r.system_fonts = false;
+        r.add_font_data(
+            std::sync::Arc::new(epaint_default_fonts::HACK_REGULAR.to_vec()),
+            0,
+        );
         r.render(doc, doc.pages[0], &fit_viewport(doc, 0.5)).stats
     };
     let text = doc.nodes.iter_mut().find(|n| n.kind == "TEXT").unwrap();
@@ -903,13 +906,25 @@ fn truncated_text_without_stored_glyphs_is_counted() {
     let text = doc.nodes.iter_mut().find(|n| n.kind == "TEXT").unwrap();
     text.data
         .set("textTruncation", figstudio_fig::Val::Enum("ENDING"));
-    // The node is drawn once per instance of its component; every fallback draw is counted.
+    // The fallback layout draws the truncated text, so nothing is counted.
     let s = stats(&doc);
-    assert!(s.text_truncation_ignored > 0);
-    assert_eq!(
-        s.text_truncation_ignored,
-        s.text_missing + s.text_system_fonts
+    assert!(s.text_system_fonts > 0);
+    assert_eq!(s.text_truncation_ignored, 0);
+    // maxLines on text that does not wrap cannot be drawn; it is counted once per draw.
+    let text = doc.nodes.iter_mut().find(|n| n.kind == "TEXT").unwrap();
+    text.data.set(
+        "textAutoResize",
+        figstudio_fig::Val::Enum("WIDTH_AND_HEIGHT"),
     );
+    text.data.set("maxLines", Val::Int(1));
+    text.data.set(
+        "textData",
+        Val::Obj(figstudio_fig::Obj::from([(
+            "characters",
+            Val::Str("one\ntwo".into()),
+        )])),
+    );
+    assert!(stats(&doc).text_truncation_ignored > 0);
 }
 
 #[test]

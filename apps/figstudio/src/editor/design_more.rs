@@ -1211,6 +1211,30 @@ fn text_fields(ui: &mut Ui, tab: &mut Tab, ids: &[Guid], range: Option<(Guid, us
                 })
             });
         }
+        // Truncation is a whole-layer setting: a text range cannot hold it.
+        let truncated = same(tab, ids, |d| d.text("textTruncation") == Some("ENDING"));
+        let mut on = truncated == Some(true);
+        if crate::kit::switch(ui, "Truncate text", &mut on).changed() {
+            each(tab, ids, "Truncate text", None, |id| {
+                type_with(id, |op| {
+                    if let EditOp::SetTypography { extra, .. } = op {
+                        extra.truncate = Some(on);
+                    }
+                })
+            });
+        }
+        if on {
+            let lines = same(tab, ids, |d| d.num("maxLines").map(f64::from)).flatten();
+            if let Some(v) = num_field_or(ui, "Ln", "Max lines", lines, 0.1, 36.0, "None") {
+                each(tab, ids, "Max lines", Some("design:max-lines"), |id| {
+                    type_with(id, |op| {
+                        if let EditOp::SetTypography { extra, .. } = op {
+                            extra.max_lines = Some(v.round().max(1.0) as u32);
+                        }
+                    })
+                });
+            }
+        }
     });
 }
 

@@ -326,6 +326,23 @@ fn typography_fields_show_the_selected_runs_and_report_mixed_values() {
 }
 
 #[test]
+fn truncate_switch_and_max_lines_store_the_text_truncation() {
+    let (mut h, _) = edit_text();
+    reveal(&mut h, "Truncate text");
+    h.get_by_label("Truncate text").click();
+    h.run_steps(3);
+    let data = &h.state().tabs[0].doc.node(TEXT).unwrap().data;
+    assert_eq!(data.text("textTruncation"), Some("ENDING"));
+    type_into(&mut h, "Max lines", "2");
+    let data = &h.state().tabs[0].doc.node(TEXT).unwrap().data;
+    assert_eq!(data.text("textTruncation"), Some("ENDING"));
+    assert_eq!(data.num("maxLines"), Some(2.0));
+    type_into(&mut h, "Max lines", "0");
+    let data = &h.state().tabs[0].doc.node(TEXT).unwrap().data;
+    assert_eq!(data.num("maxLines"), Some(1.0), "below one clamps to one");
+}
+
+#[test]
 fn the_panel_styles_only_the_selected_range() {
     let (mut h, _) = edit_text();
     h.state_mut().tabs[0].text_select = Some(crate::text_select::Selection {
