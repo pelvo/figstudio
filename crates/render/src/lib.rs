@@ -1198,6 +1198,12 @@ fn fit_viewport(
     }
 }
 
+/// Whether a node is an open path, the only kind that takes line-end caps: a `LINE`, or a
+/// `VECTOR` whose network is not closed.
+pub fn is_open_path(kind: &str, data: &Val, blobs: &[Vec<u8>]) -> bool {
+    kind == "LINE" || (kind == "VECTOR" && !network::closed(data, blobs))
+}
+
 /// The page background colour Figma shows behind a canvas.
 pub fn page_background(doc: &Document, page: Guid) -> AlphaColor<Srgb> {
     doc.node(page)
@@ -2039,16 +2045,21 @@ impl Ctx<'_> {
             ) && weight > 0.0
             {
                 let width = f64::from(weight) * if aligned.is_some() { 2.0 } else { 1.0 };
-                let (outline, approximated) = stroke::outline(data, &shape, width);
+                let (outline, mut approximated) = stroke::outline(data, &shape, width);
+                // Markers are sized from the weight itself, not the doubled aligned width.
+                let ends = if kind == "VECTOR" {
+                    network::open_ends(data, &self.doc.blobs)
+                } else {
+                    stroke::open_ends(&shape)
+                };
+                let (markers, marked) = stroke::markers(data, &ends, f64::from(weight));
+                approximated |= marked;
                 self.stats.approximated_strokes += usize::from(approximated);
-                self.paint_paths(
-                    data,
-                    "strokePaints",
-                    &[GeomPath::plain(outline)],
-                    world,
-                    w,
-                    h,
-                );
+                let parts: Vec<GeomPath> = std::iter::once(outline)
+                    .chain(markers)
+                    .map(GeomPath::plain)
+                    .collect();
+                self.paint_paths(data, "strokePaints", &parts, world, w, h);
             }
             if aligned == Some(true) {
                 // Each fill erases the stroke under it (DestOut), so the band is kept only

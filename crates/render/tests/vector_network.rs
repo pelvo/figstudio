@@ -74,6 +74,82 @@ fn network_doc(blob: Vec<u8>, style: Option<Val>) -> figstudio_fig::Document {
     doc
 }
 
+/// A 10-unit vector at (20, 20) with a stroke-only network of `blob`, stroked 2 units red with `cap`.
+fn stroked_network(blob: Vec<u8>, cap: &str) -> figstudio_fig::Document {
+    let mut vector = node(2, 1, "VECTOR");
+    vector.data.set(
+        "transform",
+        obj(&[("m02", Val::Float(20.0)), ("m12", Val::Float(20.0))]),
+    );
+    vector.data.set("size", size(10.0, 10.0));
+    vector.data.set("strokePaints", paint(1.0, 0.0, 0.0));
+    vector.data.set("strokeWeight", Val::Float(2.0));
+    vector.data.set("strokeCap", Val::Str(cap.into()));
+    vector.data.set(
+        "vectorData",
+        obj(&[
+            ("vectorNetworkBlob", Val::Int(0)),
+            ("normalizedSize", size(10.0, 10.0)),
+        ]),
+    );
+    let mut doc = document(vec![node(1, 0, "CANVAS"), vector]);
+    doc.blobs = vec![blob];
+    doc
+}
+
+/// The open polyline (0, 0) to (10, 0) to (10, 10): two segments, so one joint at (10, 0).
+fn open_polyline_blob() -> Vec<u8> {
+    let mut blob = Vec::new();
+    for n in [3u32, 2, 0] {
+        blob.extend(n.to_le_bytes());
+    }
+    for (x, y) in [(0.0_f32, 0.0_f32), (10.0, 0.0), (10.0, 10.0)] {
+        blob.extend(0u32.to_le_bytes());
+        blob.extend(x.to_le_bytes());
+        blob.extend(y.to_le_bytes());
+    }
+    for (start, end) in [(0u32, 1u32), (1, 2)] {
+        for n in [0, start, 0, 0, end, 0, 0] {
+            blob.extend(n.to_le_bytes());
+        }
+    }
+    blob
+}
+
+#[test]
+fn an_open_vector_takes_a_line_end_marker_past_its_end() {
+    let plain = pixels(&stroked_network(open_polyline_blob(), "NONE"));
+    let arrow = pixels(&stroked_network(open_polyline_blob(), "ARROW_LINES"));
+
+    assert!(
+        pixel(&plain, 30, 25) == [255, 0, 0, 255],
+        "the body is drawn"
+    );
+    // The open end is at (30, 30) on the page; its chevron arms run back up the last segment.
+    let arrow_only = (24..36)
+        .flat_map(|x| (22..34).map(move |y| (x, y)))
+        .filter(|&(x, y)| pixel(&arrow, x, y) == [255, 0, 0, 255])
+        .filter(|&(x, y)| pixel(&plain, x, y) != [255, 0, 0, 255])
+        .count();
+
+    assert!(
+        arrow_only > 0,
+        "chevron drawn at the open end, got {arrow_only}"
+    );
+}
+
+#[test]
+fn a_closed_vector_takes_no_line_end_markers() {
+    let plain = pixels(&stroked_network(square_blob(0, true), "NONE"));
+    let arrow = pixels(&stroked_network(square_blob(0, true), "ARROW_LINES"));
+
+    assert!(
+        pixel(&plain, 25, 20) == [255, 0, 0, 255],
+        "the square is drawn"
+    );
+    assert!(plain == arrow, "a closed network has no ends to mark");
+}
+
 #[test]
 fn network_regions_fill_scaled_pixels_and_use_style_paints() {
     for (style, color) in [

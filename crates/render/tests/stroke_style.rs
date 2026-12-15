@@ -85,6 +85,45 @@ fn square_caps_lengthen_every_dash() {
     assert!(square > butt, "square {square} vs butt {butt}");
 }
 
+/// A horizontal LINE from x = 20 to x = 60 at y = 40, a 12-unit red stroke with `cap`.
+fn line(cap: &str) -> Vec<u8> {
+    let mut line = node(2, 1, "LINE");
+    line.data.set(
+        "transform",
+        obj(&[("m02", Val::Float(20.0)), ("m12", Val::Float(40.0))]),
+    );
+    line.data.set("size", size(40.0, 0.0));
+    line.data.set("strokePaints", paint(1.0, 0.0, 0.0));
+    line.data.set("strokeWeight", Val::Float(12.0));
+    line.data.set("strokeCap", text(cap));
+    pixels(&document(vec![node(1, 0, "CANVAS"), line]))
+}
+
+/// Red pixels in the strip just past the line's end at x = 60, where a butt cap stops.
+fn ink_past_end(px: &[u8]) -> usize {
+    (60..64)
+        .flat_map(|x| (28..52).map(move |y| (x, y)))
+        .filter(|(x, y)| red(px, *x, *y))
+        .count()
+}
+
+#[test]
+fn an_arrow_line_cap_draws_ink_past_the_end_of_the_line() {
+    let butt = ink_past_end(&line("NONE"));
+    let arrow = ink_past_end(&line("ARROW_LINES"));
+
+    assert_eq!(butt, 0, "butt cap stops at the line end");
+    assert!(arrow > 0, "arrow head draws past the line end, got {arrow}");
+}
+
+#[test]
+fn a_closed_frame_takes_no_line_end_markers() {
+    let none = render(frame(2.0, "CENTER", &[("strokeCap", text("NONE"))]));
+    let arrow = render(frame(2.0, "CENTER", &[("strokeCap", text("ARROW_LINES"))]));
+
+    assert!(none == arrow, "closed outline has no ends to mark");
+}
+
 fn sides(top: f64, right: Option<f64>, bottom: f64, left: f64) -> Vec<(&'static str, Val)> {
     let mut f = vec![
         ("borderStrokeWeightsIndependent", Val::Bool(true)),

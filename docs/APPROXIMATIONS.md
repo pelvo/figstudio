@@ -105,6 +105,15 @@ VECTORs (gap A14).
 **Exact fix:** clip the doubled stroke to the fill region the open path implies (the
 vector-network regions or the closed fill path), the same way closed vectors are clipped.
 
+This counter also takes each stroke whose `strokeCap` is a line-end marker and that has an
+open end: `ARROW_LINES`, `ARROW_EQUILATERAL`, `TRIANGLE_FILLED`, `CIRCLE_FILLED`,
+`DIAMOND_FILLED`. Figma's proportions are not published, so the markers are guesses: each is
+4 stroke weights across (`MARKER_SIZE` in `stroke.rs`), an arrow's tip sits on the end, a
+dot or diamond is centred on it. Markers go on the ends of open LINEs and of open VECTOR
+networks (vertices that one segment meets; joints and closed loops get none). The 245 above
+are the earlier measurement and do not include markers. Unknown cap values still draw as
+butt caps and count here.
+
 ### C5. paints skipped (189, 2 pages)
 
 Code: `network::fills` (`crates/render/src/network.rs`). Seven vectors with no stored fill

@@ -611,6 +611,44 @@ fn a_stroke_takes_dashes_caps_joins_and_its_own_weight_per_side() {
 }
 
 #[test]
+fn choosing_an_arrow_cap_on_a_line_stores_it_on_the_line() {
+    use figstudio_fig::edit::EditOp;
+    let mut h = harness();
+    let (_, _, frame) = layout(&mut h);
+    let line = crate::editor::apply_tab_ops(
+        &mut h.state_mut().tabs[0],
+        &[EditOp::CreateShape {
+            id: None,
+            kind: "LINE".into(),
+            parent: frame,
+            name: None,
+            x: 0.0,
+            y: 0.0,
+            width: 60.0,
+            height: 0.0,
+            corner_radius: 0.0,
+            fill_hex: None,
+            count: None,
+            star_inner_scale: None,
+        }],
+        None,
+        None,
+    )
+    .unwrap()[0];
+    h.state_mut().tabs[0].select(Some(line));
+    h.run_steps(3);
+    fold(
+        &mut h,
+        &["Position", "Layout", "Appearance", "Fill", "Effects"],
+    );
+    click_label(&mut h, &mut Vec::new(), "Add stroke");
+
+    click_label(&mut h, &mut Vec::new(), "Stroke caps");
+    click_label(&mut h, &mut Vec::new(), "Arrow lines");
+    assert_eq!(data(&h, line).text("strokeCap"), Some("ARROW_LINES"));
+}
+
+#[test]
 fn the_star_and_polygon_tools_draw_their_shapes_on_the_canvas() {
     let mut h = harness();
     let ctx = h.ctx.clone();

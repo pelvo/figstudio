@@ -8,6 +8,7 @@ use vello_cpu::kurbo::{BezPath, Point, Vec2};
 use vello_cpu::peniko::Fill;
 
 use crate::geom::{GeomPath, size};
+use crate::stroke::unit;
 
 struct Reader<'a>(&'a [u8]);
 
@@ -168,6 +169,43 @@ fn directed_loop(net: &Network, edges: &[usize], reverse: bool) -> Option<BezPat
     }
     path.close_path();
     Some(path)
+}
+
+/// Both ends of each open chain of the network, as `stroke_path` draws it: a vertex that one
+/// segment meets, with the unit direction pointing past it. Interior joints have two segments
+/// and so no end.
+pub(crate) fn open_ends(data: &Val, blobs: &[Vec<u8>]) -> Vec<(Point, Vec2)> {
+    let Some((net, scale)) = decode(data, blobs, false) else {
+        return Vec::new();
+    };
+    let mut degree = vec![0usize; net.vertices.len()];
+    for s in &net.segments {
+        for v in [s.start, s.end] {
+            if let Some(d) = degree.get_mut(v) {
+                *d += 1;
+            }
+        }
+    }
+    let mut ends = Vec::new();
+    for s in &net.segments {
+        let (Some(&(p, _)), Some(&(q, _))) = (net.vertices.get(s.start), net.vertices.get(s.end))
+        else {
+            continue;
+        };
+        // Past each end, the segment's tangent there: its handle, or the chord for a line.
+        let here = [
+            (s.start, p, if s.a == Vec2::ZERO { p - q } else { -s.a }),
+            (s.end, q, if s.b == Vec2::ZERO { q - p } else { -s.b }),
+        ];
+        for (v, point, out) in here {
+            if degree.get(v) == Some(&1)
+                && let Some(dir) = unit((scale * out.to_point()).to_vec2())
+            {
+                ends.push((scale * point, dir));
+            }
+        }
+    }
+    ends
 }
 
 pub(crate) fn closed(data: &Val, blobs: &[Vec<u8>]) -> bool {

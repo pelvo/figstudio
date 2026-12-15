@@ -1140,9 +1140,29 @@ fn stroke_style(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
         }
     });
 
-    let caps: Vec<(String, String)> = [("NONE", "None"), ("ROUND", "Round"), ("SQUARE", "Square")]
+    let caps: Vec<(String, String)> = [
+        ("NONE", "None"),
+        ("ROUND", "Round"),
+        ("SQUARE", "Square"),
+        ("ARROW_LINES", "Arrow lines"),
+        ("ARROW_EQUILATERAL", "Arrow equilateral"),
+        ("TRIANGLE_FILLED", "Triangle filled"),
+        ("CIRCLE_FILLED", "Circle filled"),
+        ("DIAMOND_FILLED", "Diamond filled"),
+    ]
+    .iter()
+    .map(|(k, l)| (k.to_string(), l.to_string()))
+    .collect();
+    // Line-end markers draw only at open ends, so only lines and open vectors offer them.
+    let line_ends = ids.iter().all(|id| {
+        tab.doc
+            .node(*id)
+            .is_some_and(|n| figstudio_render::is_open_path(&n.kind, &n.data, &tab.doc.blobs))
+    });
+    let offered: Vec<(String, String)> = caps
         .iter()
-        .map(|(k, l)| (k.to_string(), l.to_string()))
+        .filter(|(k, _)| line_ends || matches!(k.as_str(), "NONE" | "ROUND" | "SQUARE"))
+        .cloned()
         .collect();
     let joins: Vec<(String, String)> = [("MITER", "Miter"), ("BEVEL", "Bevel"), ("ROUND", "Round")]
         .iter()
@@ -1167,7 +1187,7 @@ fn stroke_style(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
             "Stroke caps",
             &cap_shown,
             Some(&cap),
-            &caps,
+            &offered,
             None,
         ) {
             each(tab, ids, "Stroke caps", None, |id, _| {

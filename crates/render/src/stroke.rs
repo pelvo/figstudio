@@ -3,7 +3,8 @@
 
 use figstudio_fig::Val;
 use vello_cpu::kurbo::{
-    BezPath, Cap, Join, Rect, RoundedRect, RoundedRectRadii, Shape, Stroke, StrokeOpts,
+    BezPath, Cap, Circle, Join, PathEl, Point, Rect, RoundedRect, RoundedRectRadii, Shape, Stroke,
+    StrokeOpts, Vec2,
 };
 use vello_cpu::peniko::Fill;
 
@@ -37,8 +38,39 @@ const SIDES: [&str; 4] = [
     "borderLeftWeight",
 ];
 
+/// Line-end markers are a guess at Figma's proportions: each is this many stroke weights across.
+const MARKER_SIZE: f64 = 4.0;
+
+/// A line-end marker that a `strokeCap` value asks for, drawn at each open end.
+#[derive(Clone, Copy)]
+enum Marker {
+    /// Open chevron, its tip at the end (`ARROW_LINES`).
+    Chevron,
+    /// Outlined equilateral triangle, its tip at the end (`ARROW_EQUILATERAL`).
+    OutlineTriangle,
+    /// Filled equilateral triangle, its tip at the end (`TRIANGLE_FILLED`).
+    Triangle,
+    /// Filled circle centred on the end (`CIRCLE_FILLED`).
+    Circle,
+    /// Filled diamond centred on the end (`DIAMOND_FILLED`).
+    Diamond,
+}
+
+impl Marker {
+    fn from_cap(cap: &str) -> Option<Self> {
+        Some(match cap {
+            "ARROW_LINES" => Self::Chevron,
+            "ARROW_EQUILATERAL" => Self::OutlineTriangle,
+            "TRIANGLE_FILLED" => Self::Triangle,
+            "CIRCLE_FILLED" => Self::Circle,
+            "DIAMOND_FILLED" => Self::Diamond,
+            _ => return None,
+        })
+    }
+}
+
 /// Outline of `shape` stroked at `width` with the node's join, cap and dashes, plus whether
-/// part of the style could not be drawn exactly (arrow caps, an oversized dash count).
+/// part of the style could not be drawn exactly (an unknown cap, an oversized dash count).
 pub(crate) fn outline(data: &Val, shape: &BezPath, width: f64) -> (BezPath, bool) {
     let join = match data.text("strokeJoin") {
         Some("ROUND") => Join::Round,
@@ -49,8 +81,9 @@ pub(crate) fn outline(data: &Val, shape: &BezPath, width: f64) -> (BezPath, bool
         None | Some("NONE") => (Cap::Butt, false),
         Some("ROUND") => (Cap::Round, false),
         Some("SQUARE") => (Cap::Square, false),
-        // shortcut: arrow and other line-end markers draw as butt caps; add them when a file needs it.
-        Some(_) => (Cap::Butt, true),
+        // Line-end markers are drawn by `markers` over this butt end.
+        // shortcut: an unknown cap draws as a butt cap; add it to `Marker` when a file needs it.
+        Some(cap) => (Cap::Butt, Marker::from_cap(cap).is_none()),
     };
     let mut style = Stroke::new(width)
         .with_join(join)
@@ -78,6 +111,165 @@ pub(crate) fn outline(data: &Val, shape: &BezPath, width: f64) -> (BezPath, bool
         0.1,
     );
     (path, approximated)
+}
+
+/// Both ends of each open subpath of `shape`: the point, and the unit direction pointing past
+/// it. A closed subpath has no ends.
+pub(crate) fn open_ends(shape: &BezPath) -> Vec<(Point, Vec2)> {
+    let mut ends = Vec::new();
+    // The open subpath being read; `None` after a close until the next move.
+    let mut run: Option<Run> = None;
+    let mut from = Point::ZERO;
+    for el in shape.elements() {
+        match *el {
+            PathEl::MoveTo(p) => {
+                ends.extend(run.take().map(|r| r.ends()).unwrap_or_default());
+                run = Some(Run::at(p));
+                from = p;
+            }
+            PathEl::LineTo(to) => {
+                if let Some(r) = run.as_mut() {
+                    r.segment(from, &[], to);
+                }
+                from = to;
+            }
+            PathEl::QuadTo(c, to) => {
+                if let Some(r) = run.as_mut() {
+                    r.segment(from, &[c], to);
+                }
+                from = to;
+            }
+            PathEl::CurveTo(c1, c2, to) => {
+                if let Some(r) = run.as_mut() {
+                    r.segment(from, &[c1, c2], to);
+                }
+                from = to;
+            }
+            PathEl::ClosePath => run = None,
+        }
+    }
+    ends.extend(run.map(|r| r.ends()).unwrap_or_default());
+    ends
+}
+
+/// An open subpath being read: its first point and the direction leaving it, and its last
+/// point and the direction arriving at it.
+struct Run {
+    start: Point,
+    leave: Option<Vec2>,
+    end: Point,
+    arrive: Option<Vec2>,
+}
+
+impl Run {
+    fn at(p: Point) -> Self {
+        Self {
+            start: p,
+            leave: None,
+            end: p,
+            arrive: None,
+        }
+    }
+
+    /// Adds a segment from `from` through `controls` to `to`. A tangent is the first control
+    /// point that differs from its end, so a degenerate handle falls back to the chord.
+    fn segment(&mut self, from: Point, controls: &[Point], to: Point) {
+        let leave = controls
+            .iter()
+            .copied()
+            .chain([to])
+            .find_map(|c| unit(c - from));
+        let arrive = controls
+            .iter()
+            .rev()
+            .copied()
+            .chain([from])
+            .find_map(|c| unit(to - c));
+        self.leave = self.leave.or(leave);
+        self.arrive = arrive.or(self.arrive);
+        self.end = to;
+    }
+
+    fn ends(self) -> Vec<(Point, Vec2)> {
+        let start = self.leave.map(|d| (self.start, -d));
+        let end = self.arrive.map(|d| (self.end, d));
+        start.into_iter().chain(end).collect()
+    }
+}
+
+/// `v` as a unit vector, or `None` when it is (nearly) zero.
+pub(crate) fn unit(v: Vec2) -> Option<Vec2> {
+    let len = v.hypot();
+    (len > 1e-9).then(|| v / len)
+}
+
+/// The line-end markers for `data`'s `strokeCap` at each of `ends`, sized from `weight`, and
+/// whether any was drawn. The proportions are guesses, so a drawn marker counts as approximated.
+pub(crate) fn markers(data: &Val, ends: &[(Point, Vec2)], weight: f64) -> (Vec<BezPath>, bool) {
+    let Some(marker) = data.text("strokeCap").and_then(Marker::from_cap) else {
+        return (Vec::new(), false);
+    };
+    let paths: Vec<BezPath> = ends
+        .iter()
+        .map(|(tip, out)| marker_path(marker, *tip, *out, weight))
+        .collect();
+    let drawn = !paths.is_empty();
+    (paths, drawn)
+}
+
+/// One marker at `tip`, `out` being the unit direction pointing past the end. Outlined
+/// markers are returned as their stroke outline, the rest as fill paths.
+fn marker_path(marker: Marker, tip: Point, out: Vec2, weight: f64) -> BezPath {
+    let size = MARKER_SIZE * weight;
+    let normal = Vec2::new(-out.y, out.x);
+    let at = |along: f64, across: f64| tip + out * along + normal * across;
+    // The base of an equilateral triangle `size` on a side, its tip at `tip`.
+    let base = -size * 3f64.sqrt() / 2.0;
+    match marker {
+        Marker::Chevron => stroke_outline(
+            &path_through(&[at(base, size / 2.0), tip, at(base, -size / 2.0)], false),
+            weight,
+        ),
+        Marker::OutlineTriangle => stroke_outline(
+            &path_through(&[tip, at(base, size / 2.0), at(base, -size / 2.0)], true),
+            weight,
+        ),
+        Marker::Triangle => path_through(&[tip, at(base, size / 2.0), at(base, -size / 2.0)], true),
+        Marker::Circle => Circle::new(tip, size / 2.0).to_path(0.1),
+        Marker::Diamond => path_through(
+            &[
+                at(size / 2.0, 0.0),
+                at(0.0, size / 2.0),
+                at(-size / 2.0, 0.0),
+                at(0.0, -size / 2.0),
+            ],
+            true,
+        ),
+    }
+}
+
+fn path_through(points: &[Point], closed: bool) -> BezPath {
+    let mut path = BezPath::new();
+    for (i, p) in points.iter().enumerate() {
+        if i == 0 {
+            path.move_to(*p);
+        } else {
+            path.line_to(*p);
+        }
+    }
+    if closed {
+        path.close_path();
+    }
+    path
+}
+
+/// Outline of `path` stroked at `width` with mitred corners and butt ends.
+fn stroke_outline(path: &BezPath, width: f64) -> BezPath {
+    let style = Stroke::new(width)
+        .with_join(Join::Miter)
+        .with_miter_limit(MITER_LIMIT)
+        .with_caps(Cap::Butt);
+    vello_cpu::kurbo::stroke(path.path_elements(0.1), &style, &StrokeOpts::default(), 0.1)
 }
 
 /// One side's weight; Figma omits a side whose weight is zero.
