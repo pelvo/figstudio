@@ -677,6 +677,8 @@ pub enum ExportFormat {
     Svg,
     /// A JPEG at a scale (white behind transparent areas).
     Jpeg(f64),
+    /// A vector PDF of the SVG: one point per design unit.
+    Pdf,
     Motion(figstudio_video::Format),
 }
 
@@ -686,6 +688,7 @@ impl ExportFormat {
             Self::Png(_) => "png",
             Self::Svg => "svg",
             Self::Jpeg(_) => "jpg",
+            Self::Pdf => "pdf",
             Self::Motion(f) => f.extension(),
         }
     }
@@ -696,6 +699,7 @@ impl ExportFormat {
             Self::Png(_) => "PNG image",
             Self::Svg => "SVG image",
             Self::Jpeg(_) => "JPEG image",
+            Self::Pdf => "PDF document",
             Self::Motion(f) => f.label(),
         }
     }
@@ -755,37 +759,106 @@ mod export_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Width and height of a page exported as a JPEG at `scale`.
-    fn jpeg_size(doc: &Document, scale: f64) -> (u32, u32) {
-        let dir = std::env::temp_dir().join(format!(
-            "figstudio-jpg-{}-{}",
-            std::process::id(),
-            scale.to_bits()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let out = dir.join("page.jpg");
+    /// Width and height of `root` exported as a JPEG at `scale`.
+    fn jpeg_size(doc: &Document, root: Guid, scale: f64) -> (u32, u32) {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("export.jpg");
         export_with(
             Images::default(),
             doc,
             None,
-            doc.pages[0],
+            root,
             ExportFormat::Jpeg(scale),
             &out,
         )
         .unwrap();
         let img = image::open(&out).unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
         (img.width(), img.height())
     }
 
     #[test]
     fn a_jpeg_export_at_2x_is_twice_the_size_of_1x() {
         let doc = structure();
-        let (w1, h1) = jpeg_size(&doc, 1.0);
-        let (w2, h2) = jpeg_size(&doc, 2.0);
+        let (w1, h1) = jpeg_size(&doc, doc.pages[0], 1.0);
+        let (w2, h2) = jpeg_size(&doc, doc.pages[0], 2.0);
         // Rounding to whole pixels may add one pixel at 2x.
         assert!(w2.abs_diff(w1 * 2) <= 1, "width {w1} -> {w2}");
         assert!(h2.abs_diff(h1 * 2) <= 1, "height {h1} -> {h2}");
+    }
+
+    #[test]
+    fn a_selection_jpeg_export_has_the_selection_pixel_size() {
+        let doc = structure();
+        let layer = Guid(1, 34);
+        let png = Renderer::new()
+            .render_export_complete(&doc, layer, 1.0, None, |_| None)
+            .unwrap();
+        assert_eq!(
+            jpeg_size(&doc, layer, 1.0),
+            (
+                u32::from(png.pixmap.width()),
+                u32::from(png.pixmap.height())
+            )
+        );
+    }
+
+    /// The MediaBox of the first page of a PDF, as `[x0, y0, x1, y1]`.
+    fn media_box(pdf: &[u8]) -> Vec<f64> {
+        let text = String::from_utf8_lossy(pdf);
+        let at = text.find("/MediaBox").expect("a MediaBox");
+        let rest = &text[at..];
+        let (open, close) = (rest.find('[').unwrap(), rest.find(']').unwrap());
+        rest[open + 1..close]
+            .split_whitespace()
+            .map(|n| n.parse().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn a_pdf_export_of_the_page_is_a_pdf_the_size_of_the_frame() {
+        let doc = structure();
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("page.pdf");
+        export_with(
+            Images::default(),
+            &doc,
+            None,
+            doc.pages[0],
+            ExportFormat::Pdf,
+            &out,
+        )
+        .unwrap();
+        let bytes = std::fs::read(&out).unwrap();
+        assert!(bytes.starts_with(b"%PDF"), "not a PDF");
+        // One PDF point is one design unit, so the page is as big as its frame.
+        let frame = Renderer::new()
+            .render_export_complete(&doc, doc.pages[0], 1.0, None, |_| None)
+            .unwrap();
+        let mb = media_box(&bytes);
+        let (w, h) = (
+            f64::from(frame.pixmap.width()),
+            f64::from(frame.pixmap.height()),
+        );
+        assert!(
+            (mb[2] - mb[0] - w).abs() < 1.0 && (mb[3] - mb[1] - h).abs() < 1.0,
+            "MediaBox {mb:?} is not the {w}x{h} frame"
+        );
+    }
+
+    #[test]
+    fn a_pdf_export_of_a_missing_node_is_an_error_not_a_panic() {
+        let doc = structure();
+        let dir = tempfile::tempdir().unwrap();
+        let err = export_with(
+            Images::default(),
+            &doc,
+            None,
+            Guid(9, 9),
+            ExportFormat::Pdf,
+            &dir.path().join("missing.pdf"),
+        )
+        .expect_err("no such node");
+        assert!(format!("{err:#}").contains("nothing to export"), "{err:#}");
     }
 
     #[test]
@@ -800,6 +873,7 @@ mod export_tests {
         for (format, file) in [
             (ExportFormat::Svg, "page.svg"),
             (ExportFormat::Png(1.0), "page.png"),
+            (ExportFormat::Pdf, "page.pdf"),
         ] {
             let gaps = export_with(
                 Images::default(),

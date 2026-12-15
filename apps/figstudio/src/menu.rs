@@ -1,6 +1,9 @@
 //! Shared menu state and actions; renderers never implement the commands themselves.
 use crate::{App, Tool};
 
+/// Whether this is the desktop build (some exports need crates the web build leaves out).
+const NATIVE: bool = cfg!(not(target_arch = "wasm32"));
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Action {
     Open,
@@ -21,6 +24,9 @@ pub(crate) enum Action {
     ExportPageSvg,
     ExportPageJpg(f64),
     ExportSelectionSvg,
+    ExportSelectionJpg(f64),
+    ExportPagePdf,
+    ExportSelectionPdf,
     CloseTab,
     Quit,
     ZoomFit,
@@ -297,6 +303,27 @@ pub(crate) fn tree_for(app: &App, browser: bool) -> Vec<Item> {
                     Action::ExportSelectionSvg,
                     selection,
                 ),
+                // PDF is desktop-only (see svg2pdf in Cargo.toml): shown disabled in the browser.
+                Item::action(
+                    "Export page as PDF…",
+                    Action::ExportPagePdf,
+                    has_tab && NATIVE,
+                ),
+                Item::action(
+                    "Export selection as PDF…",
+                    Action::ExportSelectionPdf,
+                    selection && NATIVE,
+                ),
+                Item::action(
+                    "Export selection as JPG…",
+                    Action::ExportSelectionJpg(1.0),
+                    selection,
+                ),
+                Item::action(
+                    "Export selection as JPG at 2x…",
+                    Action::ExportSelectionJpg(2.0),
+                    selection,
+                ),
                 Item::action("Save copy…", Action::SaveCopy, has_tab),
                 Item::separator(),
                 Item::action("Close file", Action::CloseTab, has_tab),
@@ -535,6 +562,11 @@ impl App {
                 self.export(ctx, false, crate::worker::ExportFormat::Jpeg(scale))
             }
             Action::ExportSelectionSvg => self.export(ctx, true, crate::worker::ExportFormat::Svg),
+            Action::ExportSelectionJpg(scale) => {
+                self.export(ctx, true, crate::worker::ExportFormat::Jpeg(scale))
+            }
+            Action::ExportPagePdf => self.export(ctx, false, crate::worker::ExportFormat::Pdf),
+            Action::ExportSelectionPdf => self.export(ctx, true, crate::worker::ExportFormat::Pdf),
             Action::CloseTab => self.close(self.active),
             Action::Quit => self.quit(ctx),
             Action::ToggleLayers => self.show_left = !self.show_left,

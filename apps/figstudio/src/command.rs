@@ -666,7 +666,10 @@ fn command_icon(e: &Entry) -> Icon {
             | Action::ExportSelection(_)
             | Action::ExportPageSvg
             | Action::ExportSelectionSvg
-            | Action::ExportPageJpg(_),
+            | Action::ExportPageJpg(_)
+            | Action::ExportSelectionJpg(_)
+            | Action::ExportPagePdf
+            | Action::ExportSelectionPdf,
         ) => Icon::Image,
         Target::Action(Action::CloseTab | Action::Quit) => Icon::Close,
         Target::Action(Action::ZoomFit | Action::ActualSize) => Icon::Fit,

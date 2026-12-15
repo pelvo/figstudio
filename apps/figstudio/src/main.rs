@@ -269,6 +269,34 @@ fn export_frame(
 /// Largest SVG export: the markup of a huge page is dropped past this (an error, not a cut file).
 const MAX_SVG_EXPORT_BYTES: usize = 256 * 1024 * 1024;
 
+/// The SVG markup of `root` in design units, and what in it is not drawn exactly. SVG and PDF
+/// export share it.
+fn export_svg(
+    images: figstudio_render::images::Images,
+    doc: &figstudio_fig::Document,
+    source: Option<&source::Source>,
+    root: figstudio_fig::Guid,
+) -> anyhow::Result<(String, String)> {
+    use anyhow::Context;
+    let svg = renderer(images)
+        .render_export_svg_complete(doc, root, 1.0, None, MAX_SVG_EXPORT_BYTES, |want| {
+            source.and_then(|s| s.read(&want.entry).ok())
+        })
+        .context("nothing to export")?;
+    anyhow::ensure!(
+        !svg.over_limit,
+        "the SVG is over 256 MiB; export a smaller layer"
+    );
+    let mut gaps = region_png::gaps(&svg.stats);
+    if svg.approximated > 0 {
+        if !gaps.is_empty() {
+            gaps.push_str(", ");
+        }
+        gaps.push_str(&format!("{} steps SVG cannot express", svg.approximated));
+    }
+    Ok((svg.markup, gaps))
+}
+
 /// Encodes `root` in `format` for export, reading every image it needs at full sharpness.
 /// Returns the bytes and what is not drawn exactly, listed as the status bar lists it (empty
 /// when everything is), so the export says so instead of hiding it.
@@ -299,23 +327,23 @@ fn export_bytes(
             Ok((bytes, gaps))
         }
         worker::ExportFormat::Svg => {
-            let svg = renderer(images)
-                .render_export_svg_complete(doc, root, 1.0, None, MAX_SVG_EXPORT_BYTES, |want| {
-                    source.and_then(|s| s.read(&want.entry).ok())
-                })
-                .context("nothing to export")?;
-            anyhow::ensure!(
-                !svg.over_limit,
-                "the SVG is over 256 MiB; export a smaller layer"
-            );
-            let mut gaps = region_png::gaps(&svg.stats);
-            if svg.approximated > 0 {
-                if !gaps.is_empty() {
-                    gaps.push_str(", ");
-                }
-                gaps.push_str(&format!("{} steps SVG cannot express", svg.approximated));
-            }
-            Ok((svg.markup.into_bytes(), gaps))
+            let (markup, gaps) = export_svg(images, doc, source, root)?;
+            Ok((markup.into_bytes(), gaps))
+        }
+        #[cfg(target_arch = "wasm32")]
+        worker::ExportFormat::Pdf => anyhow::bail!("PDF export is only in the desktop app"),
+        #[cfg(not(target_arch = "wasm32"))]
+        worker::ExportFormat::Pdf => {
+            let (markup, gaps) = export_svg(images, doc, source, root)?;
+            let tree = svg2pdf::usvg::Tree::from_str(&markup, &svg2pdf::usvg::Options::default())
+                .context("read the SVG back for the PDF")?;
+            let pdf = svg2pdf::to_pdf(
+                &tree,
+                svg2pdf::ConversionOptions::default(),
+                svg2pdf::PageOptions::default(),
+            )
+            .map_err(|e| anyhow::anyhow!("encode the PDF: {e}"))?;
+            Ok((pdf, gaps))
         }
         worker::ExportFormat::Motion(format) => {
             let mut rendering = match source {
