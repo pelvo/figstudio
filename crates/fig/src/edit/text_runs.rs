@@ -2,7 +2,7 @@
 //! `styleOverrideTable` GC/compaction, `derivedTextData` invalidation, and `textAutoResize`
 //! intrinsic box estimation).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use serde::{Deserialize, Serialize};
 
@@ -24,6 +24,10 @@ pub struct TextStyleRunPatch {
     pub text_case: Option<String>,
     pub letter_spacing_px: Option<f64>,
     pub line_height_px: Option<f64>,
+    /// Variable-font axis values by 4-letter tag (`fontVariations`) for this range.
+    pub font_variations: Option<BTreeMap<String, f64>>,
+    /// OpenType feature switches by 4-letter tag for this range: `true` on, `false` off.
+    pub opentype_features: Option<BTreeMap<String, bool>>,
 }
 
 impl TextStyleRunPatch {
@@ -39,6 +43,12 @@ impl TextStyleRunPatch {
         obj: &mut Obj,
     ) -> Result<(), FigError> {
         let fill = self.fill_hex.as_deref().map(hex_paint).transpose()?;
+        let font_fields = font_setting_fields(
+            schema,
+            obj,
+            self.font_variations.as_ref(),
+            self.opentype_features.as_ref(),
+        )?;
         if let Some(sz) = self.font_size {
             require_finite_f32(sz, "style_text_range font_size")?;
         }
@@ -135,8 +145,219 @@ impl TextStyleRunPatch {
                 ])),
             );
         }
+        for (k, v) in font_fields {
+            obj.insert(k, v);
+        }
         Ok(())
     }
+}
+
+/// How Figma stores an OpenType feature in a `fontVariant*` field instead of in
+/// `toggledOnOTFeatures`/`toggledOffOTFeatures` (`tnum` is `fontVariantNumericSpacing`).
+enum FeatureField {
+    /// A boolean field: `true` turns the feature on.
+    Flag(&'static str),
+    /// An enum field with one variant for "on" and one for "off".
+    Variant {
+        field: &'static str,
+        on: &'static str,
+        off: &'static str,
+    },
+}
+
+fn feature_field(tag: &str) -> Option<FeatureField> {
+    Some(match tag {
+        "liga" => FeatureField::Flag("fontVariantCommonLigatures"),
+        "calt" => FeatureField::Flag("fontVariantContextualLigatures"),
+        "zero" => FeatureField::Flag("fontVariantSlashedZero"),
+        "tnum" => FeatureField::Variant {
+            field: "fontVariantNumericSpacing",
+            on: "TABULAR",
+            off: "NORMAL",
+        },
+        "frac" => FeatureField::Variant {
+            field: "fontVariantNumericFraction",
+            on: "DIAGONAL",
+            off: "NORMAL",
+        },
+        "smcp" => FeatureField::Variant {
+            field: "fontVariantCaps",
+            on: "SMALL",
+            off: "NORMAL",
+        },
+        _ => return None,
+    })
+}
+
+/// A 4-letter tag made of ASCII letters or digits (`wght`, `liga`, `SS01`).
+fn check_font_tag(tag: &str) -> Result<(), FigError> {
+    if tag.len() == 4 && tag.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        Ok(())
+    } else {
+        Err(FigError::malformed(format!(
+            "font tag {tag:?} is not 4 ASCII letters or digits"
+        )))
+    }
+}
+
+/// The tag as Figma stores `fontVariations[].axisTag` (a `uint`): its four bytes, big-endian.
+fn pack_tag(tag: &str) -> u32 {
+    tag.bytes().fold(0, |acc, b| (acc << 8) | u32::from(b))
+}
+
+fn axis_tag(entry: &Val) -> Option<u32> {
+    entry.get("axisTag").and_then(Val::as_u32)
+}
+
+/// The `fontVariations` and OpenType toggle fields that `axes` and `features` set on `current`
+/// (a node, or a `styleOverrideTable` entry). Tags not listed keep their values. Nothing is
+/// written when an error is returned. Feature tags other than the `fontVariant` ones need the
+/// file's `schema`, which checks the name against Figma's `OpenTypeFeature` enum.
+pub(crate) fn font_setting_fields(
+    schema: Option<&Schema>,
+    current: &Obj,
+    axes: Option<&BTreeMap<String, f64>>,
+    features: Option<&BTreeMap<String, bool>>,
+) -> Result<Vec<(&'static str, Val)>, FigError> {
+    let mut out = Vec::new();
+    if let Some(axes) = axes {
+        let mut list = current
+            .get("fontVariations")
+            .map(Val::items)
+            .unwrap_or_default()
+            .to_vec();
+        for (tag, value) in axes {
+            check_font_tag(tag)?;
+            let value = require_finite_f32(*value, "font variation value")?;
+            let packed = pack_tag(tag);
+            match list.iter().position(|e| axis_tag(e) == Some(packed)) {
+                Some(i) => {
+                    if let Val::Obj(entry) = &mut list[i] {
+                        entry.insert("value", Val::Float(value));
+                    }
+                }
+                None => list.push(Val::Obj(Obj::from([
+                    ("axisTag", Val::Int(i64::from(packed))),
+                    ("value", Val::Float(value)),
+                ]))),
+            }
+        }
+        out.push(("fontVariations", Val::Arr(list)));
+    }
+    if let Some(features) = features {
+        let mut on_list = current
+            .get("toggledOnOTFeatures")
+            .map(Val::items)
+            .unwrap_or_default()
+            .to_vec();
+        let mut off_list = current
+            .get("toggledOffOTFeatures")
+            .map(Val::items)
+            .unwrap_or_default()
+            .to_vec();
+        let mut toggled = false;
+        for (tag, enabled) in features {
+            check_font_tag(tag)?;
+            if let Some(field) = feature_field(tag) {
+                match field {
+                    FeatureField::Flag(name) => out.push((name, Val::Bool(*enabled))),
+                    FeatureField::Variant { field, on, off } => {
+                        let variant = if *enabled { on } else { off };
+                        out.push((field, Val::Enum(intern(variant))));
+                    }
+                }
+                continue;
+            }
+            let schema = schema.ok_or_else(|| {
+                FigError::malformed(format!("OpenType feature {tag:?} needs the file's schema"))
+            })?;
+            let name = intern_node_enum(
+                schema,
+                "toggledOnOTFeatures",
+                &tag.to_ascii_uppercase(),
+                "set_typography opentype_features",
+            )?;
+            on_list.retain(|v| v != &name);
+            off_list.retain(|v| v != &name);
+            if *enabled {
+                on_list.push(name);
+            } else {
+                off_list.push(name);
+            }
+            toggled = true;
+        }
+        if toggled {
+            out.push(("toggledOnOTFeatures", Val::Arr(on_list)));
+            out.push(("toggledOffOTFeatures", Val::Arr(off_list)));
+        }
+    }
+    Ok(out)
+}
+
+/// Removes the axis and OpenType settings of `tags` from a `styleOverrideTable` entry, so a
+/// whole-node setting applies to every run (other tags on the entry are kept).
+pub(crate) fn clear_font_settings(obj: &mut Obj, tags: &[&str]) {
+    for key in [
+        "fontVariations",
+        "toggledOnOTFeatures",
+        "toggledOffOTFeatures",
+    ] {
+        if let Some(Val::Arr(list)) = obj.get_mut(key) {
+            list.retain(|v| {
+                !tags.iter().any(|t| {
+                    axis_tag(v) == Some(pack_tag(t))
+                        || v.as_str() == Some(t.to_ascii_uppercase().as_str())
+                })
+            });
+        }
+    }
+    for tag in tags {
+        match feature_field(tag) {
+            Some(FeatureField::Flag(field) | FeatureField::Variant { field, .. }) => {
+                obj.remove(field);
+            }
+            None => {}
+        }
+    }
+}
+
+/// Whether a node (or a run) turns OpenType feature `tag` on (`Some(true)`) or off
+/// (`Some(false)`). `None` when it sets nothing, so the font's default applies.
+pub fn opentype_feature_state(data: &Val, tag: &str) -> Option<bool> {
+    match feature_field(tag) {
+        Some(FeatureField::Flag(field)) => data.get(field).and_then(Val::as_bool),
+        Some(FeatureField::Variant { field, on, off }) => {
+            let current = data.get(field).and_then(Val::as_str)?;
+            (current == on)
+                .then_some(true)
+                .or((current == off).then_some(false))
+        }
+        None => {
+            let name = tag.to_ascii_uppercase();
+            let listed = |key: &str| {
+                data.get(key)
+                    .is_some_and(|list| list.items().iter().any(|v| v.as_str() == Some(&name)))
+            };
+            if listed("toggledOnOTFeatures") {
+                Some(true)
+            } else if listed("toggledOffOTFeatures") {
+                Some(false)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// The value a node (or a run) sets for variable-font axis `tag`, if it sets one.
+pub fn font_axis_value(data: &Val, tag: &str) -> Option<f64> {
+    let packed = pack_tag(tag);
+    data.get("fontVariations")?
+        .items()
+        .iter()
+        .find(|axis| axis_tag(axis) == Some(packed))?
+        .num("value")
+        .map(f64::from)
 }
 
 /// Creates a brand-new `TEXT` node under `parent`.

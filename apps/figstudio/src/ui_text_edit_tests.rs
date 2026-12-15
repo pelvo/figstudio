@@ -387,6 +387,27 @@ fn the_panel_styles_only_the_selected_range() {
 }
 
 #[test]
+fn a_details_switch_stores_its_feature_on_the_layer() {
+    use figstudio_fig::Val;
+
+    let (mut h, _) = edit_text();
+    // No text range: the switch styles the whole layer, not one run.
+    h.state_mut().tabs[0].text_select = None;
+    h.run_steps(2);
+    reveal(&mut h, "Details");
+    h.get_by_label("Details").click();
+    h.run_steps(3);
+    h.get_by_label("Tabular figures").click();
+    h.run_steps(3);
+    let data = &h.state().tabs[0].doc.node(TEXT).unwrap().data;
+    assert_eq!(
+        data.get("fontVariantNumericSpacing").and_then(Val::as_str),
+        Some("TABULAR"),
+        "tabular figures is stored on the layer"
+    );
+}
+
+#[test]
 fn menu_bar_paste_while_editing_text_goes_to_the_text_not_the_layers() {
     // On macOS the menu bar owns Cmd+V. While a text layer is edited on the canvas (no egui
     // field has focus) its paste must reach the text editor; the layer paste would replace the

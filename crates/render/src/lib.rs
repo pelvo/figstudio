@@ -100,6 +100,13 @@ pub struct Stats {
     /// Text nodes whose requested decoration was missing from stored `derivedTextData.decorations`,
     /// used an unsupported style (`DOTTED`/`WAVY`), or carried an unknown `textDecoration` value.
     pub approximated_text_decorations: usize,
+    /// Text nodes (or runs) whose variable-font axis (`fontVariations`) the face that drew their
+    /// glyphs lacks, so those glyphs use the face's default for it. Counted on the fallback layout,
+    /// the only path where the renderer sets axes; stored outlines already carry Figma's result.
+    pub text_axes_unsupported: usize,
+    /// Text nodes that set OpenType features (`toggledOnOTFeatures`, `fontVariant*`) on the fallback
+    /// layout, which applies no GSUB/GPOS substitution, so the features are not drawn.
+    pub text_features_unapplied: usize,
     /// Stored emoji drawn monochromatically or as the first base of a sequence.
     pub emoji_approximated: usize,
     /// Stored emoji not drawn because no usable font glyph was available.
@@ -155,6 +162,8 @@ impl Stats {
             text_missing,
             text_truncation_ignored,
             approximated_text_decorations,
+            text_axes_unsupported,
+            text_features_unapplied,
             emoji_approximated,
             emoji_skipped,
             missing_images,
@@ -189,6 +198,8 @@ impl Stats {
         self.approximated_text_decorations = self
             .approximated_text_decorations
             .max(*approximated_text_decorations);
+        self.text_axes_unsupported = self.text_axes_unsupported.max(*text_axes_unsupported);
+        self.text_features_unapplied = self.text_features_unapplied.max(*text_features_unapplied);
         self.emoji_approximated = self.emoji_approximated.max(*emoji_approximated);
         self.emoji_skipped = self.emoji_skipped.max(*emoji_skipped);
         self.missing_images = self.missing_images.max(*missing_images);
@@ -235,6 +246,11 @@ impl fmt::Display for Stats {
         note(
             self.approximated_text_decorations,
             "text decorations approximated",
+        )?;
+        note(self.text_axes_unsupported, "text axes unsupported")?;
+        note(
+            self.text_features_unapplied,
+            "text OpenType features not drawn",
         )?;
         note(self.emoji_approximated, "emoji approximated")?;
         note(self.emoji_skipped, "emoji skipped")?;
@@ -1718,6 +1734,8 @@ impl Ctx<'_> {
             fill_paths = paths.glyphs;
             text_decorations = paths.decorations;
             self.stats.approximated_text_decorations += usize::from(paths.decoration_approximated);
+            self.stats.text_axes_unsupported += usize::from(paths.axes_unsupported);
+            self.stats.text_features_unapplied += usize::from(paths.features_unapplied);
         } else if fill_paths.is_empty()
             && let Some(shape) = base_shape(kind, data)
         {

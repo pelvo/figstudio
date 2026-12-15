@@ -1,5 +1,6 @@
 //! Text: stored glyph outlines and decoration rectangles first, installed fonts as a fallback.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use figstudio_fig::{Val, tokens::Tokens};
@@ -20,6 +21,12 @@ pub(crate) struct TextPaths {
     /// True when `textTruncation: ENDING` could not be drawn: `maxLines` on text that does not
     /// wrap, or no font draws the ellipsis.
     pub truncation_ignored: bool,
+    /// True when a variable-font axis (node or run `fontVariations`) is missing from the face that
+    /// drew the glyph, so that glyph uses the face's default for the axis.
+    pub axes_unsupported: bool,
+    /// True when the node or a run sets OpenType features that the fallback layout cannot apply:
+    /// it substitutes no glyphs (no GSUB/GPOS shaping), so the features are not drawn.
+    pub features_unapplied: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -380,6 +387,56 @@ fn has_run_fill_override(entry: &Val) -> bool {
         || entry.get("inheritFillStyleID").is_some()
 }
 
+/// `(tag, value)` variable-font axis values of a node or style-override entry, with `tag` as
+/// Figma stores it: the four ASCII bytes packed big-endian into a `uint`.
+fn axis_values(entry: &Val) -> Vec<(u32, f32)> {
+    entry
+        .get("fontVariations")
+        .map(Val::items)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|axis| {
+            let tag = axis.get("axisTag").and_then(Val::as_u32)?;
+            Some((tag, axis.num("value")?))
+        })
+        .collect()
+}
+
+/// The axis values for a run: its own value replaces the node's for each tag it sets.
+fn run_axes<'a>(node: &'a [(u32, f32)], run: Option<&Val>) -> Cow<'a, [(u32, f32)]> {
+    let Some(run) = run.map(axis_values).filter(|axes| !axes.is_empty()) else {
+        return Cow::Borrowed(node);
+    };
+    let mut merged: Vec<(u32, f32)> = node
+        .iter()
+        .copied()
+        .filter(|(tag, _)| run.iter().all(|(r, _)| r != tag))
+        .collect();
+    merged.extend(run);
+    Cow::Owned(merged)
+}
+
+/// OpenType feature settings of a node or style-override entry. Figma keeps `liga`, `tnum` and the
+/// rest as toggles or `fontVariant*` fields; any of them present counts as a setting.
+const FEATURE_KEYS: &[&str] = &[
+    "toggledOnOTFeatures",
+    "toggledOffOTFeatures",
+    "fontVariantCommonLigatures",
+    "fontVariantContextualLigatures",
+    "fontVariantSlashedZero",
+    "fontVariantNumericSpacing",
+    "fontVariantNumericFraction",
+    "fontVariantCaps",
+];
+
+fn has_feature_settings(entry: &Val) -> bool {
+    FEATURE_KEYS.iter().any(|key| {
+        entry
+            .get(key)
+            .is_some_and(|v| !matches!(v, Val::Arr(items) if items.is_empty()))
+    })
+}
+
 /// Stored glyph outlines (`derivedTextData.glyphs`) and authoritative stored decorations
 /// (`derivedTextData.decorations`) in node space. Does not synthesize heuristic bars when
 /// usable stored decorations are absent; instead flags `decoration_approximated` if any active
@@ -566,6 +623,8 @@ pub use system::SystemFonts;
 pub(crate) use system::{Builder, SYMBOL_FAMILIES};
 
 mod system {
+    #[cfg(test)]
+    mod axes_tests;
     #[cfg(all(test, feature = "system-fonts"))]
     mod cache_tests;
     #[cfg(test)]
@@ -577,14 +636,15 @@ mod system {
 
     use figstudio_fig::{Val, tokens::Tokens};
     use fontdb::{Database, Family, ID, Query, Stretch, Style, Weight};
-    use ttf_parser::{Face, OutlineBuilder};
+    use ttf_parser::{Face, OutlineBuilder, Tag};
     use vello_cpu::kurbo::{Affine, BezPath, Shape};
     use vello_cpu::peniko::Fill;
 
     use super::{
-        DecorationSpan, LineMetricsEm, TextDecoration, TextPaths, decoration_from_scope,
-        decoration_rect, decoration_style_approximated, effective_decoration,
-        has_run_fill_override, lookup_style_override, style_override_map, style_override_table,
+        DecorationSpan, LineMetricsEm, TextDecoration, TextPaths, axis_values,
+        decoration_from_scope, decoration_rect, decoration_style_approximated,
+        effective_decoration, has_feature_settings, has_run_fill_override, lookup_style_override,
+        run_axes, style_override_map, style_override_table,
     };
     use crate::geom::GeomPath;
 
@@ -637,6 +697,26 @@ mod system {
     }
 
     pub(crate) struct Builder(pub(crate) BezPath);
+
+    /// Sets each `(tag, value)` axis on `face` and returns how many it does not have (a face
+    /// without `fvar` has none). Those axes are drawn at the face's default. `set_variation`
+    /// cannot tell a missing axis apart (it succeeds on any variable face), so `fvar` is checked.
+    fn apply_axes(face: &mut Face<'_>, axes: &[(u32, f32)]) -> usize {
+        let mut missing = 0;
+        for &(tag, value) in axes {
+            let tag = Tag(tag);
+            if face
+                .variation_axes()
+                .into_iter()
+                .any(|axis| axis.tag == tag)
+            {
+                face.set_variation(tag, value);
+            } else {
+                missing += 1;
+            }
+        }
+        missing
+    }
 
     impl OutlineBuilder for Builder {
         fn move_to(&mut self, x: f32, y: f32) {
@@ -819,18 +899,24 @@ mod system {
             list
         }
 
-        /// The first face in `faces` that draws `ch`: its outline (font units), units per em
-        /// and advance (em). Faces without outline tables (bitmap-only color emoji) are never
-        /// used. A face whose glyph for `ch` is empty is passed over for a later one that
-        /// outlines it; when none does, the first empty glyph is used, so a blank character
-        /// (a space, U+2800 braille blank) keeps its advance instead of being dropped.
-        pub(super) fn glyph_for(&mut self, faces: &[ID], ch: char) -> Option<(BezPath, f64, f64)> {
+        /// The first face in `faces` that draws `ch`: its outline (font units), units per em,
+        /// advance (em) and the number of `axes` that face lacks. `axes` are set on the drawing
+        /// face first, so the outline and advance follow them. Faces without outline tables
+        /// (bitmap-only color emoji) are never used. A face whose glyph for `ch` is empty is passed
+        /// over for a later one that outlines it; when none does, the first empty glyph is used, so
+        /// a blank character (a space, U+2800 braille blank) keeps its advance instead of being dropped.
+        pub(super) fn glyph_for(
+            &mut self,
+            faces: &[ID],
+            ch: char,
+            axes: &[(u32, f32)],
+        ) -> Option<(BezPath, f64, f64, usize)> {
             let mut blank = None;
             for &id in faces {
                 let Some((data, index)) = self.face_data(id) else {
                     continue;
                 };
-                let Ok(face) = Face::parse(&data, index) else {
+                let Ok(mut face) = Face::parse(&data, index) else {
                     continue;
                 };
                 let t = face.tables();
@@ -840,17 +926,18 @@ mod system {
                 let Some(g) = face.glyph_index(ch) else {
                     continue;
                 };
+                let missing = apply_axes(&mut face, axes);
                 let upem = f64::from(face.units_per_em());
                 let adv = face.glyph_hor_advance(g).map_or(0.0, f64::from) / upem;
                 let mut builder = Builder(BezPath::new());
                 if face.outline_glyph(g, &mut builder).is_some() {
-                    return Some((builder.0, upem, adv));
+                    return Some((builder.0, upem, adv, missing));
                 }
                 // Whitespace never has an outline: the first face's blank is the answer.
                 if ch.is_whitespace() {
-                    return Some((BezPath::new(), upem, adv));
+                    return Some((BezPath::new(), upem, adv, missing));
                 }
-                blank.get_or_insert((BezPath::new(), upem, adv));
+                blank.get_or_insert((BezPath::new(), upem, adv, missing));
             }
             blank
         }
@@ -999,6 +1086,10 @@ mod system {
             let mut last_break: Option<usize> = None;
             let mut utf16_idx = 0usize;
             let mut decoration_approximated = false;
+            let mut axes_unsupported = false;
+            let node_axes = axis_values(data);
+            let features_unapplied = has_feature_settings(data)
+                || override_map.values().any(|ov| has_feature_settings(ov));
             for (ordinal, ch) in text.chars().enumerate() {
                 let ch_u16 = ch.len_utf16();
                 let style_id = char_style_ids
@@ -1050,9 +1141,13 @@ mod system {
                     list
                 });
                 let use_faces = custom_faces.as_deref().unwrap_or(&faces);
-                let Some((path, units_per_em, adv)) = self.glyph_for(use_faces, ch) else {
+                let ch_axes = run_axes(&node_axes, ov);
+                let Some((path, units_per_em, adv, missing)) =
+                    self.glyph_for(use_faces, ch, &ch_axes)
+                else {
                     continue;
                 };
+                axes_unsupported |= missing > 0;
                 let advance = adv * ch_font_size + ch_spacing;
                 let line = lines.last_mut().unwrap();
                 if wrap && x + advance > w + 0.5 && !line.is_empty() && !ch.is_whitespace() {
@@ -1117,12 +1212,13 @@ mod system {
                         lines.truncate(limit);
                         let line_end =
                             |line: &Vec<Placed>| line.last().map_or(0.0, |p| p.x + p.advance);
-                        let ellipsis = self.glyph_for(&faces, '\u{2026}');
-                        let ell_advance =
-                            ellipsis.as_ref().map_or(0.0, |(_, _, adv)| adv * font_size);
+                        let ellipsis = self.glyph_for(&faces, '\u{2026}', &[]);
+                        let ell_advance = ellipsis
+                            .as_ref()
+                            .map_or(0.0, |(_, _, adv, _)| adv * font_size);
                         let ell_drawn = ellipsis
                             .as_ref()
-                            .is_some_and(|(path, _, _)| !path.elements().is_empty());
+                            .is_some_and(|(path, _, _, _)| !path.elements().is_empty());
                         if let Some(line) = lines.last_mut() {
                             while line.last().is_some_and(|p| p.ch.is_whitespace()) {
                                 line.pop();
@@ -1131,7 +1227,7 @@ mod system {
                                 line.pop();
                             }
                             match ellipsis {
-                                Some((path, units_per_em, _))
+                                Some((path, units_per_em, _, _))
                                     if ell_drawn && line_end(line) + ell_advance <= w + 0.5 =>
                                 {
                                     let x = line_end(line);
@@ -1168,6 +1264,8 @@ mod system {
             let mut out = TextPaths {
                 decoration_approximated,
                 truncation_ignored,
+                axes_unsupported,
+                features_unapplied,
                 ..TextPaths::default()
             };
             for (row, line) in lines.into_iter().enumerate() {
@@ -1307,7 +1405,7 @@ mod tests {
         // emoji-icon-font maps U+FFFF to a glyph with no outline and Hack outlines it: the
         // same shape as a bitmap-only color emoji face ahead of an outline face.
         let (mut f, ids) = fonts(&[EMOJI_ICON, HACK_REGULAR]);
-        let (path, upem, advance) = f.glyph_for(&ids, '\u{FFFF}').unwrap();
+        let (path, upem, advance, _) = f.glyph_for(&ids, '\u{FFFF}', &[]).unwrap();
         assert!(!path.elements().is_empty(), "drawn by the second face");
         assert_eq!(upem, 2048.0, "Hack's units per em");
         assert!(advance > 0.0);
@@ -1318,7 +1416,7 @@ mod tests {
         // Hack maps U+FEFF (not `char::is_whitespace`) to a glyph with an advance and no
         // contours, the shape of U+2800 braille blank: it must take its width, not vanish.
         let (mut f, ids) = fonts(&[HACK_REGULAR]);
-        let (path, upem, advance) = f.glyph_for(&ids, '\u{FEFF}').unwrap();
+        let (path, upem, advance, _) = f.glyph_for(&ids, '\u{FEFF}', &[]).unwrap();
         assert!(path.elements().is_empty());
         assert_eq!(advance * upem, 1233.0, "Hack's advance for the glyph");
     }
@@ -1326,7 +1424,7 @@ mod tests {
     #[test]
     fn whitespace_has_no_outline_but_still_advances() {
         let (mut f, ids) = fonts(&[HACK_REGULAR]);
-        let (path, _, advance) = f.glyph_for(&ids, ' ').unwrap();
+        let (path, _, advance, _) = f.glyph_for(&ids, ' ', &[]).unwrap();
         assert!(path.elements().is_empty());
         assert!(advance > 0.0);
     }
@@ -1384,7 +1482,7 @@ mod tests {
         let bitmap = test_font::bitmap_only(2550);
         let (mut f, ids) = fonts(&[&bitmap, HACK_REGULAR]);
         assert_eq!(ids.len(), 2, "both faces load");
-        let (_, upem, advance) = f.glyph_for(&ids, ' ').unwrap();
+        let (_, upem, advance, _) = f.glyph_for(&ids, ' ', &[]).unwrap();
         assert_eq!(upem, 2048.0, "Hack's space, not the bitmap face's");
         assert!(advance < 1.0, "{advance} em");
     }

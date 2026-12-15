@@ -12,7 +12,7 @@ fn be32(v: &mut Vec<u8>, x: u32) {
 /// A face named "Bitmap" with 1000 units per em that maps U+0020 to glyph 1 with
 /// `space_advance`, and has no outline tables.
 pub(crate) fn bitmap_only(space_advance: u16) -> Vec<u8> {
-    font(space_advance, "Bitmap", 0x20, None, None)
+    font(space_advance, "Bitmap", 0x20, None, None, false)
 }
 
 /// Two PNG strikes of a synthetic emoji, to exercise colour decoding without installed fonts.
@@ -22,7 +22,13 @@ pub(crate) fn colour_emoji(png: &[u8]) -> Vec<u8> {
 
 /// A real outline family, not a colour-family alias.
 pub(crate) fn outline_emoji() -> Vec<u8> {
-    font(1000, "Noto Emoji", 0x2764, None, Some((0, 0)))
+    font(1000, "Noto Emoji", 0x2764, None, Some((0, 0)), false)
+}
+
+/// A square outline for U+0020 in a face with one `wght` axis (100..900, default 400) and no
+/// `gvar`: the axis is installed, but the outline does not change with it.
+pub(crate) fn wght_axis_font() -> Vec<u8> {
+    font(1000, "Wght Axis", 0x20, None, Some((0, 0)), true)
 }
 
 pub(crate) fn emoji_strike(
@@ -76,7 +82,14 @@ fn sbix_font(
         sbix.extend(*tag);
         sbix.extend(png);
     }
-    font(1000, "Noto Color Emoji", 0x2764, Some(sbix), contour_origin)
+    font(
+        1000,
+        "Noto Color Emoji",
+        0x2764,
+        Some(sbix),
+        contour_origin,
+        false,
+    )
 }
 
 fn font(
@@ -85,6 +98,7 @@ fn font(
     codepoint: u16,
     sbix: Option<Vec<u8>>,
     contour_origin: Option<(i16, i16)>,
+    variable: bool,
 ) -> Vec<u8> {
     let mut head = Vec::new();
     be32(&mut head, 0x0001_0000); // version
@@ -185,7 +199,25 @@ fn font(
     if let Some(sbix) = sbix {
         tables.push((b"sbix", sbix));
     }
+    if variable {
+        tables.push((b"fvar", wght_axis_table()));
+    }
     sfnt(tables)
+}
+
+/// `fvar` with one `wght` axis: 100 to 900, default 400, no named instances.
+fn wght_axis_table() -> Vec<u8> {
+    let mut fvar = Vec::new();
+    for v in [1, 0, 16, 2, 1, 20, 0, 0] {
+        be16(&mut fvar, v); // version 1.0, axes at 16, axisCount 1, axisSize 20, no instances
+    }
+    fvar.extend(b"wght");
+    for fixed in [100i32, 400, 900] {
+        be32(&mut fvar, (fixed << 16) as u32); // Fixed 16.16
+    }
+    be16(&mut fvar, 0); // flags
+    be16(&mut fvar, 0); // axisNameID
+    fvar
 }
 
 pub(crate) fn sfnt(mut tables: Vec<(&[u8; 4], Vec<u8>)>) -> Vec<u8> {

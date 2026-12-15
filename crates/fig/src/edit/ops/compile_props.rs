@@ -1,13 +1,15 @@
 //! Appearance, Auto-Layout, constraint, and typography [`EditOp`] compilation.
 
 use crate::edit::autolayout::grid_track_counts;
+use std::collections::BTreeMap;
+
 use crate::edit::schema_check::{intern_node_enum, intern_node_enum_path, require_finite_f32};
 use crate::edit::styles_vars::{
     blur_effect, hex_paint, image_paint_with_scale_mode, shadow_effect,
 };
 use crate::edit::text_runs::{
-    apply_text_range_style_with_schema, commit_text_data, ensure_text_node, set_text_plain,
-    splice_text_utf16, update_auto_resize_box,
+    apply_text_range_style_with_schema, clear_font_settings, commit_text_data, ensure_text_node,
+    font_setting_fields, set_text_plain, splice_text_utf16, update_auto_resize_box,
 };
 use crate::edit::{GuidAlloc, Txn};
 use crate::{Document, FigError, Guid, Obj, Val, intern};
@@ -501,13 +503,22 @@ pub(super) fn compile_prop_op(
             let node = ensure_text_node(doc, *target)?;
             let mut set = Obj::new();
             let fields = extra.fields()?;
-            if !fields.is_empty() && node.kind != "TEXT" {
+            let has_font_settings =
+                extra.font_variations.is_some() || extra.opentype_features.is_some();
+            if (!fields.is_empty() || has_font_settings) && node.kind != "TEXT" {
                 return Err(FigError::malformed(format!("{target} is not a TEXT layer")));
             }
+            let font_tags: Vec<&str> = extra
+                .font_variations
+                .iter()
+                .flat_map(BTreeMap::keys)
+                .chain(extra.opentype_features.iter().flat_map(BTreeMap::keys))
+                .map(String::as_str)
+                .collect();
             // A whole-node setting replaces the same setting on every character run.
             if let Some(td) = node.data.get("textData")
                 && td.get("styleOverrideTable").is_some()
-                && !fields.is_empty()
+                && (!fields.is_empty() || has_font_settings)
             {
                 let mut td = td.clone().into_owned();
                 let table: Vec<Val> = td
@@ -521,12 +532,27 @@ pub(super) fn compile_prop_op(
                             for (k, _) in &fields {
                                 o.remove(k);
                             }
+                            clear_font_settings(o, &font_tags);
                         }
                         e
                     })
                     .collect();
                 td.set("styleOverrideTable", Val::Arr(table));
                 set.insert("textData", td);
+            }
+            if has_font_settings {
+                let schema = doc.decoded_schema()?;
+                if let Val::Obj(current) = &node.data {
+                    let font_fields = font_setting_fields(
+                        Some(&schema),
+                        current,
+                        extra.font_variations.as_ref(),
+                        extra.opentype_features.as_ref(),
+                    )?;
+                    for (k, v) in font_fields {
+                        set.insert(k, v);
+                    }
+                }
             }
             for (k, v) in fields {
                 set.insert(k, v);

@@ -255,6 +255,26 @@ Additional limits documented without separate counters:
 - Inherited `textDecorationThickness` and `textUnderlineOffset` under `uniformScaleFactor`
   on fallback text are counted in `approximated_instance_ink` (`layout::approximate_ink`).
 
+### OpenType features and variable-font axes (`text_axes_unsupported`, `text_features_unapplied`)
+
+Code: `apply_axes`, `glyph_for` and `layout_placed` (`crates/render/src/text.rs`). Only the
+fallback layout (installed fonts) sets axes or looks at features; stored outlines are not counted.
+
+- `text_axes_unsupported` counts text nodes or runs with a `fontVariations` axis that the face
+  drawing the glyph does not have, or any axis on a static face. Those glyphs use the face's
+  default for that axis. Axes the face has are set with `ttf-parser`'s `set_variation`, so the
+  outline follows the font's variation data.
+- `text_features_unapplied` counts text nodes or runs that carry OpenType feature settings
+  (`toggledOnOTFeatures`, `toggledOffOTFeatures`, `fontVariant*`). The renderer has no shaper (no
+  GSUB or GPOS substitution), so `liga`, `calt`, `tnum`, `smcp`, `ss01`-`ss05`, `frac` and `zero`
+  do not change the glyphs drawn.
+- To clear `text_features_unapplied`, add a shaper (for example `rustybuzz`) to the fallback layout
+  and draw its glyph IDs and advances in place of the one-to-one `cmap` lookup. That changes all
+  fallback text, so it needs its own change and a screenshot check.
+- To clear `text_axes_unsupported`, install the font that has the axis; the renderer cannot supply it.
+- Editing these settings drops the stale `derivedTextData` (`TEXT_LAYOUT_INPUTS`), so the next draw
+  uses the fallback layout and these counters until the layer is laid out again.
+
 ### C7. emoji approximated / emoji skipped
 
 Code: `text::stored_glyphs`, `Ctx::emojis`, `Ctx::draw_placed_emojis`, and

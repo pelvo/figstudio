@@ -53,6 +53,51 @@ fn style_name(weight: u16, italic: bool) -> String {
     }
 }
 
+/// A variable-font axis of an installed family: its tag and range.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct FontAxis {
+    pub tag: String,
+    pub min: f32,
+    pub default: f32,
+    pub max: f32,
+}
+
+/// The variable-font axes of the first installed face of `family`. Empty when the family is not
+/// installed or its face is static.
+pub(super) fn axes(family: &str) -> Vec<FontAxis> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let db = database();
+        let Some(id) = db
+            .faces()
+            .find(|f| f.families.iter().any(|(name, _)| name.as_str() == family))
+            .map(|f| f.id)
+        else {
+            return Vec::new();
+        };
+        db.with_face_data(id, |data, index| {
+            let Ok(face) = ttf_parser::Face::parse(data, index) else {
+                return Vec::new();
+            };
+            face.variation_axes()
+                .into_iter()
+                .map(|axis| FontAxis {
+                    tag: axis.tag.to_string(),
+                    min: axis.min_value,
+                    default: axis.def_value,
+                    max: axis.max_value,
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = family;
+        Vec::new()
+    }
+}
+
 /// The styles `family` has installed, lightest first. Empty when it is not installed.
 pub(super) fn styles(family: &str) -> Vec<String> {
     #[cfg(not(target_arch = "wasm32"))]

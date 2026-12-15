@@ -2,9 +2,11 @@
 //! constraints, text, instance and export. Like `design.rs`, every control builds `EditOp`s
 //! for each selected layer as one undo step.
 
+use std::collections::BTreeMap;
 use std::f64::consts::TAU;
 
 use egui::{Ui, vec2};
+use figstudio_fig::edit::text_runs::{font_axis_value, opentype_feature_state};
 use figstudio_fig::edit::{EditOp, ExportSpec, TextLength, TypographyExtra};
 use figstudio_fig::{Guid, Val};
 
@@ -946,6 +948,8 @@ fn to_range(doc: &figstudio_fig::Document, op: EditOp, start: usize, end: usize)
         case,
         truncate: None,
         max_lines: None,
+        font_variations,
+        opentype_features,
         ..
     } = extra
     else {
@@ -972,9 +976,69 @@ fn to_range(doc: &figstudio_fig::Document, op: EditOp, start: usize, end: usize)
             letter_spacing_px: letter_spacing.and_then(px),
             text_decoration: decoration,
             text_case: case,
+            font_variations,
+            opentype_features,
             ..Default::default()
         },
     })
+}
+
+/// The OpenType switches of the Text section's Details, by tag and label.
+const OPENTYPE_SWITCHES: &[(&str, &str)] = &[
+    ("liga", "Standard ligatures"),
+    ("calt", "Contextual alternates"),
+    ("tnum", "Tabular figures"),
+    ("smcp", "Small caps"),
+    ("ss01", "Stylistic set 1"),
+    ("ss02", "Stylistic set 2"),
+    ("ss03", "Stylistic set 3"),
+    ("ss04", "Stylistic set 4"),
+    ("ss05", "Stylistic set 5"),
+    ("frac", "Fractions"),
+    ("zero", "Slashed zero"),
+];
+
+/// Details: the OpenType switches, and one slider per variable-font axis of `family`. Like the
+/// other typography controls, a text range selected in the layer styles only that range.
+fn type_details(ui: &mut Ui, tab: &mut Tab, ids: &[Guid], family: Option<&str>) {
+    ui.collapsing("Details", |ui| {
+        for &(tag, label) in OPENTYPE_SWITCHES {
+            let mut on = same(tab, ids, |d| {
+                opentype_feature_state(d, tag).unwrap_or(false)
+            })
+            .unwrap_or(false);
+            if crate::kit::switch(ui, label, &mut on).changed() {
+                each_text(tab, ids, label, None, |id| {
+                    type_with(id, |op| {
+                        if let EditOp::SetTypography { extra, .. } = op {
+                            extra.opentype_features = Some(BTreeMap::from([(tag.to_owned(), on)]));
+                        }
+                    })
+                });
+            }
+        }
+        for axis in family.map_or_else(Vec::new, super::font_list::axes) {
+            let default = f64::from(axis.default);
+            let mut value = nums(tab, ids, |d| {
+                font_axis_value(d, &axis.tag).unwrap_or(default)
+            })
+            .unwrap_or(default);
+            let range = f64::from(axis.min)..=f64::from(axis.max);
+            if ui
+                .add(egui::Slider::new(&mut value, range).text(axis.tag.clone()))
+                .changed()
+            {
+                each_text(tab, ids, &axis.tag, None, |id| {
+                    type_with(id, |op| {
+                        if let EditOp::SetTypography { extra, .. } = op {
+                            extra.font_variations =
+                                Some(BTreeMap::from([(axis.tag.clone(), value)]));
+                        }
+                    })
+                });
+            }
+        }
+    });
 }
 
 #[derive(Clone, Copy)]
@@ -1347,6 +1411,7 @@ fn text_fields(ui: &mut Ui, tab: &mut Tab, ids: &[Guid], range: Option<(Guid, us
                 });
             }
         }
+        type_details(ui, tab, ids, family.as_deref());
     });
 }
 

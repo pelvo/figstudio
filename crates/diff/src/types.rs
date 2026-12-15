@@ -130,6 +130,10 @@ pub struct RenderStats {
     #[serde(default)]
     pub approximated_text_decorations: usize,
     #[serde(default)]
+    pub text_axes_unsupported: usize,
+    #[serde(default)]
+    pub text_features_unapplied: usize,
+    #[serde(default)]
     pub emoji_approximated: usize,
     #[serde(default)]
     pub emoji_skipped: usize,
@@ -168,6 +172,8 @@ impl From<&figstudio_render::Stats> for RenderStats {
             text_missing,
             text_truncation_ignored,
             approximated_text_decorations,
+            text_axes_unsupported,
+            text_features_unapplied,
             emoji_approximated,
             emoji_skipped,
             missing_images,
@@ -201,6 +207,8 @@ impl From<&figstudio_render::Stats> for RenderStats {
             text_missing: *text_missing,
             text_truncation_ignored: *text_truncation_ignored,
             approximated_text_decorations: *approximated_text_decorations,
+            text_axes_unsupported: *text_axes_unsupported,
+            text_features_unapplied: *text_features_unapplied,
             emoji_approximated: *emoji_approximated,
             emoji_skipped: *emoji_skipped,
             missing_images: *missing_images,

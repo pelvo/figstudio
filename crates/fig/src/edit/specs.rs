@@ -972,6 +972,12 @@ pub struct TypographyExtra {
     /// With `truncate`: the most lines shown.
     #[serde(default)]
     pub max_lines: Option<u32>,
+    /// Variable-font axis values by 4-letter tag (`fontVariations`); axes not listed keep theirs.
+    #[serde(default)]
+    pub font_variations: Option<BTreeMap<String, f64>>,
+    /// OpenType feature switches by 4-letter tag (`liga`, `ss01`, `tnum`): `true` on, `false` off.
+    #[serde(default)]
+    pub opentype_features: Option<BTreeMap<String, bool>>,
 }
 
 impl TypographyExtra {

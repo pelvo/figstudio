@@ -358,6 +358,11 @@ pub fn approximations(stats: &Stats) -> Vec<String> {
             stats.approximated_text_decorations,
             "text decorations approximated",
         ),
+        (stats.text_axes_unsupported, "text axes unsupported"),
+        (
+            stats.text_features_unapplied,
+            "text OpenType features not drawn",
+        ),
         (stats.emoji_approximated, "emoji approximated"),
         (stats.emoji_skipped, "emoji skipped"),
         (stats.approximated_effects, "effects approximated"),
