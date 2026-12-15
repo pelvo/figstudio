@@ -980,13 +980,18 @@ fn paint_row(
                 .changed()
                 {
                     tab.gradient = on.then_some(paint);
+                    if on {
+                        tab.image_crop = None;
+                    }
                 }
             }
             if let Some((patch, key)) = design_gradient::editor(ui, &label, g, tab.doc.revision) {
                 update(tab, patch, Some(&key));
             }
         } else if kind == "IMAGE" {
-            if let Some((patch, key)) = design_gradient::image_editor(ui, &label, paint) {
+            if let Some((patch, key)) =
+                design_gradient::image_editor(ui, tab, ids, slot, index, &label, paint)
+            {
                 update(tab, patch, Some(&key));
             }
             let name = if label == "Fill" {

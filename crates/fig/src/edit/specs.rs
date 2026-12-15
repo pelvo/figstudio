@@ -373,6 +373,15 @@ pub struct PaintPatch {
     pub scale: Option<ImageScale>,
     #[serde(default)]
     pub rotation: Option<f64>,
+    /// Images: the 2x3 `transform` that pans/zooms the cropped source through the frame.
+    #[serde(default)]
+    pub image_transform: Option<[[f64; 3]; 2]>,
+    /// Images: the supported filter fields to replace (kept separate so newer unknown fields survive).
+    #[serde(default)]
+    pub filter_updates: Option<BTreeMap<String, Option<f64>>>,
+    /// Images: the tile scale factor (`scale` in the paint value).
+    #[serde(default)]
+    pub tile_scale: Option<f64>,
     #[serde(default)]
     pub filters: Option<BTreeMap<String, f64>>,
 }
@@ -432,6 +441,63 @@ impl PaintPatch {
                 return wrong("rotation");
             }
             paint.set("rotation", Val::Float(finite(r, "rotation")?));
+        }
+        if let Some(matrix) = self.image_transform {
+            if !image {
+                return wrong("image transform");
+            }
+            let [[m00, m01, m02], [m10, m11, m12]] = matrix;
+            let vals = [m00, m01, m02, m10, m11, m12];
+            if vals.iter().any(|v| !v.is_finite()) || (m00 * m11 - m01 * m10).abs() < 1e-12 {
+                return Err(FigError::malformed(
+                    "image transform must be finite and invertible",
+                ));
+            }
+            paint.set(
+                "transform",
+                crate::edit::space::Xform {
+                    m00,
+                    m01,
+                    m02,
+                    m10,
+                    m11,
+                    m12,
+                }
+                .to_val(),
+            );
+        }
+        if let Some(scale) = self.tile_scale {
+            if !image {
+                return wrong("tile scale");
+            }
+            paint.set("scale", Val::Float(finite(scale, "tile scale")?.max(0.01)));
+        }
+        if let Some(f) = &self.filter_updates {
+            if !image {
+                return wrong("filters");
+            }
+            let mut filters = paint
+                .get("paintFilter")
+                .cloned()
+                .map(Val::into_owned)
+                .unwrap_or_else(|| Val::Obj(Obj::new()));
+            for (key, value) in f {
+                if let Some(value) = value {
+                    // Reuse the engine's key and finiteness validation without replacing the
+                    // other adjustment keys already in the file.
+                    let _ = filters_val(&BTreeMap::from([(key.clone(), *value)]))?;
+                    let stored = if key == "saturation" { "vibrance" } else { key };
+                    filters.set(stored, Val::Float(value.clamp(-1.0, 1.0)));
+                } else {
+                    // Validate removals too: unknown filter names must not mutate newer fields.
+                    let _ = filters_val(&BTreeMap::from([(key.clone(), 0.0)]))?;
+                    let stored = if key == "saturation" { "vibrance" } else { key };
+                    if let Val::Obj(fields) = &mut filters {
+                        fields.remove(stored);
+                    }
+                }
+            }
+            paint.set("paintFilter", filters);
         }
         if let Some(f) = &self.filters {
             if !image {

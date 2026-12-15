@@ -121,6 +121,13 @@ fallback, and tile summaries preserve it.
 **Exact fix:** compute the requested boolean operation from its operands when the file has
 no usable result geometry. The current fallback does not attempt boolean path arithmetic.
 
+### Image adjustments
+
+Code: `paint::resolve` (`crates/render/src/paint.rs`), `Stats::approximated_paints`.
+A nonzero exposure, contrast, saturation (`vibrance`), temperature, tint, highlights or shadows
+setting is preserved in the file but is currently drawn without that adjustment. The paint is
+counted once as approximated. Adjustment rendering and Figma visual comparison remain open.
+
 ### C6. text truncation ignored (42)
 
 Code: the text path in `Ctx::draw_node` (`crates/render/src/lib.rs`). Text with

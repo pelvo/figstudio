@@ -10,6 +10,7 @@ use figstudio_fig::edit::{
 use figstudio_fig::{Guid, Val};
 use figstudio_render::geom::affine;
 use figstudio_render::kurbo::Point;
+use std::collections::BTreeMap;
 
 use crate::icons::Icon;
 use crate::kit;
@@ -371,9 +372,68 @@ const IMAGE_SCALES: [(&str, &str, ImageScale); 4] = [
     ("tile", "Tile", ImageScale::Tile),
 ];
 
-/// An image paint's scale mode and rotation. Returns the patch for the edit made this frame and
-/// its undo key; `None` for other paints or when nothing changed.
-pub(super) fn image_editor(ui: &mut Ui, label: &str, paint: &Val) -> Option<(PaintPatch, String)> {
+/// The image adjustment labels map to Figma's `paintFilter` keys.
+const IMAGE_FILTERS: [(&str, &str); 7] = [
+    ("exposure", "Exposure"),
+    ("contrast", "Contrast"),
+    ("saturation", "Saturation"),
+    ("temperature", "Temperature"),
+    ("tint", "Tint"),
+    ("highlights", "Highlights"),
+    ("shadows", "Shadows"),
+];
+
+/// The default crop mapping: the image covers the frame with its aspect ratio preserved, centered.
+pub(super) fn centered_crop(w: f64, h: f64, iw: f64, ih: f64) -> [[f64; 3]; 2] {
+    let scale = (w / iw.max(1.0)).max(h / ih.max(1.0));
+    let x = (w - iw * scale) * 0.5;
+    let y = (h - ih * scale) * 0.5;
+    [
+        [w / (iw * scale), 0.0, -x / (iw * scale)],
+        [0.0, h / (ih * scale), -y / (ih * scale)],
+    ]
+}
+
+/// Current Figma image transform as six matrix coefficients; absent means identity.
+pub(super) fn image_transform(paint: &Val) -> [[f64; 3]; 2] {
+    let t = paint.get("transform");
+    let n = |k: &str, default: f64| t.and_then(|v| v.num(k)).map_or(default, f64::from);
+    [
+        [n("m00", 1.0), n("m01", 0.0), n("m02", 0.0)],
+        [n("m10", 0.0), n("m11", 1.0), n("m12", 0.0)],
+    ]
+}
+
+/// Figma's image adjustment fields, using `saturation` as its display name for stored `vibrance`.
+fn image_filters(paint: &Val) -> BTreeMap<String, f64> {
+    let mut filters = BTreeMap::new();
+    if let Some(filter) = paint.get("paintFilter") {
+        for (key, _) in IMAGE_FILTERS {
+            let stored = if key == "saturation" { "vibrance" } else { key };
+            if let Some(value) = filter.get(stored).and_then(Val::as_f32) {
+                filters.insert(key.to_owned(), f64::from(value).clamp(-1.0, 1.0));
+            }
+        }
+    }
+    filters
+}
+
+/// Image scale mode, crop reposition, rotation, tiling, and image adjustments. A crop transform
+/// is only written when Crop is entered or the source is dragged.
+pub(super) fn image_editor(
+    ui: &mut Ui,
+    tab: &mut Tab,
+    ids: &[Guid],
+    slot: PaintSlot,
+    index: usize,
+    label: &str,
+    paint: &Val,
+) -> Option<(PaintPatch, String)> {
+    let bounds = ids.first().and_then(|id| {
+        let node = tab.doc.node(*id)?;
+        let (w, h) = figstudio_render::geom::size(&node.data);
+        Some((w, h))
+    });
     if paint.text("type") != Some("IMAGE") {
         return None;
     }
@@ -393,9 +453,11 @@ pub(super) fn image_editor(ui: &mut Ui, label: &str, paint: &Val) -> Option<(Pai
         .collect();
     let current = stored.to_string();
     let mut out = None;
+    let mut scale_patch = None;
     ui.horizontal(|ui| {
         let gap = ui.spacing().item_spacing.x;
-        let width = ui.available_width() - 56.0 - gap;
+        let tile = stored == "tile";
+        let width = ui.available_width() - 52.0 - if tile { 56.0 + gap } else { 0.0 } - gap;
         ui.allocate_ui(vec2(width.max(60.0), kit::FIELD_H), |ui| {
             if let Some(key) = kit::select(
                 ui,
@@ -406,18 +468,58 @@ pub(super) fn image_editor(ui: &mut Ui, label: &str, paint: &Val) -> Option<(Pai
                 None,
             ) && let Some((_, _, scale)) = IMAGE_SCALES.iter().find(|(k, _, _)| *k == key)
             {
-                out = Some((
-                    PaintPatch {
-                        scale: Some(*scale),
-                        ..Default::default()
-                    },
-                    format!("design:{label}:scale"),
-                ));
+                let image_transform = if key == "crop" && stored != "crop" {
+                    bounds.map(|(w, h)| {
+                        centered_crop(
+                            w,
+                            h,
+                            f64::from(paint.num("originalImageWidth").unwrap_or(w as f32)),
+                            f64::from(paint.num("originalImageHeight").unwrap_or(h as f32)),
+                        )
+                    })
+                } else {
+                    None
+                };
+                scale_patch = Some((*scale, image_transform));
             }
         });
-        ui.allocate_ui(vec2(56.0, kit::FIELD_H), |ui| {
-            let turn = paint.num("rotation").map_or(0.0, f64::from);
-            if let Some(v) = num_field(ui, "↻", &format!("{label} rotation"), Some(turn), 1.0, 40.0)
+        if tile {
+            let scale = f64::from(paint.num("scale").unwrap_or(1.0));
+            if let Some(v) = ui
+                .allocate_ui(vec2(56.0, kit::FIELD_H), |ui| {
+                    num_field(
+                        ui,
+                        "Tile",
+                        &format!("{label} tile size"),
+                        Some((scale * 100.0).round()),
+                        1.0,
+                        40.0,
+                    )
+                })
+                .inner
+            {
+                out = Some((
+                    PaintPatch {
+                        tile_scale: Some((v / 100.0).max(0.01)),
+                        ..Default::default()
+                    },
+                    format!("design:{label}:tile-scale"),
+                ));
+            }
+        } else {
+            let rotation = f64::from(paint.num("rotation").unwrap_or(0.0));
+            if let Some(v) = ui
+                .allocate_ui(vec2(56.0, kit::FIELD_H), |ui| {
+                    num_field(
+                        ui,
+                        "↻",
+                        &format!("{label} rotation"),
+                        Some(rotation),
+                        1.0,
+                        40.0,
+                    )
+                })
+                .inner
             {
                 out = Some((
                     PaintPatch {
@@ -427,7 +529,84 @@ pub(super) fn image_editor(ui: &mut Ui, label: &str, paint: &Val) -> Option<(Pai
                     format!("design:{label}:rotation"),
                 ));
             }
-        });
+        }
     });
+    if let Some((scale, image_transform)) = scale_patch {
+        if scale != ImageScale::Crop {
+            tab.image_crop = None;
+        }
+        out = Some((
+            PaintPatch {
+                scale: Some(scale),
+                image_transform,
+                ..Default::default()
+            },
+            format!("design:{label}:scale"),
+        ));
+    }
+    if stored == "crop"
+        && let [id] = ids
+        && let Some(node) = tab.doc.node(*id)
+        && node.data.flag("locked") != Some(true)
+    {
+        let key = (*id, slot, index);
+        let mut on = tab.image_crop == Some(key);
+        if kit::switch(
+            ui,
+            &format!("Edit {} crop on canvas", label.to_lowercase()),
+            &mut on,
+        )
+        .changed()
+        {
+            tab.image_crop = on.then_some(key);
+            if on {
+                tab.gradient = None;
+            }
+        }
+    }
+
+    // Seven Figma image adjustments. Update only the touched filter key so unfamiliar fields
+    // survive older figstudio versions editing a newer file.
+    let filters = image_filters(paint);
+    kit::card_with(
+        ui,
+        "Image adjustments",
+        None,
+        true,
+        filters.values().any(|v| v.abs() > f64::EPSILON),
+        |ui| {
+            // Disabled until the renderer draws them: the values stay in the file and the paint
+            // is counted as approximated meanwhile.
+            ui.weak("Not drawn yet. Kept in the file and counted as approximated.");
+            ui.add_enabled_ui(false, |ui| {
+                for (key, title) in IMAGE_FILTERS {
+                    let value = filters.get(key).copied().unwrap_or(0.0);
+                    ui.horizontal(|ui| {
+                        let width = ui.available_width() - 46.0;
+                        ui.label(title);
+                        if let Some(v) = kit::slider(
+                            ui,
+                            &format!("{label} {title}"),
+                            (value * 100.0).round(),
+                            -100.0,
+                            100.0,
+                            width.max(45.0),
+                        ) {
+                            out = Some((
+                                PaintPatch {
+                                    filter_updates: Some(BTreeMap::from([(
+                                        key.to_owned(),
+                                        Some(v / 100.0),
+                                    )])),
+                                    ..Default::default()
+                                },
+                                format!("design:{label}:filter:{key}"),
+                            ));
+                        }
+                    });
+                }
+            });
+        },
+    );
     out
 }

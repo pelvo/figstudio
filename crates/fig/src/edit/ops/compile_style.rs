@@ -252,6 +252,16 @@ pub fn set_paint_image(
     if targets.is_empty() {
         return Err(FigError::malformed("Choose a layer first"));
     }
+    if bytes.len() > crate::MAX_CHUNK_BYTES {
+        return Err(FigError::malformed(
+            "Image exceeds the document chunk size limit",
+        ));
+    }
+    let dimensions = image::ImageReader::new(std::io::Cursor::new(&bytes))
+        .with_guessed_format()
+        .map_err(|e| FigError::malformed(format!("Cannot read image header: {e}")))?
+        .into_dimensions()
+        .map_err(|e| FigError::malformed(format!("Cannot read image dimensions: {e}")))?;
     let mut txn = Txn::new("Set paint image");
     let hash = crate::edit::styles_vars::import_image_bytes(&mut txn, bytes)?;
     let image = crate::edit::styles_vars::image_paint(&hash, "FILL", 1.0)?;
@@ -270,9 +280,13 @@ pub fn set_paint_image(
                         .cloned()
                         .ok_or_else(|| FigError::malformed("Missing image reference"))?,
                 );
+                updated.set("originalImageWidth", Val::Int(i64::from(dimensions.0)));
+                updated.set("originalImageHeight", Val::Int(i64::from(dimensions.1)));
                 *paint = updated;
             } else {
                 let mut next = image.clone();
+                next.set("originalImageWidth", Val::Int(i64::from(dimensions.0)));
+                next.set("originalImageHeight", Val::Int(i64::from(dimensions.1)));
                 for key in ["opacity", "visible", "blendMode"] {
                     if let Some(value) = paint.get(key) {
                         next.set(key, value.clone());

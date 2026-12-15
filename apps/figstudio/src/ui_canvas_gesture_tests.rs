@@ -110,6 +110,59 @@ fn gradient_handles_change_the_paint_in_one_step_and_escape_cancels() {
 }
 
 #[test]
+fn dragging_image_crop_repositions_it_without_moving_the_layer_and_undoes() {
+    use figstudio_fig::edit::{EditOp, PaintSlot, PaintSpec};
+    let mut h = harness();
+    let (a, _, _) = layout(&mut h);
+    crate::editor::apply_tab_ops(
+        &mut h.state_mut().tabs[0],
+        &[EditOp::SetPaints {
+            target: a,
+            slot: PaintSlot::Fill,
+            paints: vec![PaintSpec::Image {
+                hash: "0".repeat(40),
+                scale: figstudio_fig::edit::ImageScale::Crop,
+                rotation: None,
+                tile_scale: None,
+                filters: None,
+                opacity: None,
+                visible: None,
+                blend_mode: None,
+            }],
+        }],
+        None,
+        None,
+    )
+    .unwrap();
+    h.state_mut().tabs[0].select(Some(a));
+    h.run_steps(4);
+    fold(&mut h, &["Position", "Layout", "Appearance", "Constraints"]);
+    click_label(&mut h, &mut Vec::new(), "Edit fill crop on canvas");
+    let paint = |h: &Harness<'_, App>| {
+        h.state().tabs[0]
+            .doc
+            .node(a)
+            .unwrap()
+            .data
+            .get("fillPaints")
+            .unwrap()
+            .clone()
+    };
+    let original = paint(&h);
+    let before = xy(&h, a);
+    let depth = h.state().tabs[0].history.undo_len();
+    gesture(&mut h, (30.0, 20.0), (42.0, 28.0), Modifiers::NONE);
+    let image = paint(&h);
+    let matrix = image.items()[0].get("transform").unwrap();
+    assert!((matrix.num("m02").unwrap_or_default() + 0.2).abs() < 1e-3);
+    assert!((matrix.num("m12").unwrap_or_default() + 0.2).abs() < 1e-3);
+    assert_eq!(xy(&h, a), before, "the layer did not move");
+    assert_eq!(h.state().tabs[0].history.undo_len(), depth + 1);
+    undo(&mut h);
+    assert_eq!(paint(&h), original);
+}
+
+#[test]
 fn dragging_moves_every_selected_layer_as_one_undo_step() {
     let mut h = harness();
     let (A, B, _) = layout(&mut h);

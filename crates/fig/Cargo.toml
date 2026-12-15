@@ -19,6 +19,7 @@ base64 = { workspace = true }
 hex = { workspace = true }
 html-escape = { workspace = true }
 html5ever = { workspace = true }
+image = { workspace = true }
 sha1 = { workspace = true }
 same-file = { workspace = true }
 kurbo = { workspace = true }

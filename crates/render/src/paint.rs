@@ -128,6 +128,23 @@ pub(crate) fn resolve(
             })
         }
         "IMAGE" => {
+            // Image adjustments are currently preserved in the file but are not yet applied
+            // to decoded pixels. Count a non-neutral adjustment rather than hiding the gap.
+            if p.get("paintFilter").is_some_and(|filter| {
+                [
+                    "exposure",
+                    "contrast",
+                    "vibrance",
+                    "temperature",
+                    "tint",
+                    "highlights",
+                    "shadows",
+                ]
+                .iter()
+                .any(|key| filter.num(key).is_some_and(|v| v != 0.0))
+            }) {
+                stats.approximated_paints += 1;
+            }
             let Some((decoded, natural, source)) = pick_image(p, w, h, doc, img, stats) else {
                 // Neutral placeholder so the layer stays visible.
                 return Some(ResolvedPaint {

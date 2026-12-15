@@ -421,11 +421,27 @@ fn an_image_fill_changes_its_scale_mode_and_rotation() {
     };
     assert_eq!(paint(&h).text("type"), Some("IMAGE"));
     assert!(h.query_by_label("Replace image…").is_some());
-    click_label(&mut h, &mut Vec::new(), "Fill image scale");
-    click_label(&mut h, &mut Vec::new(), "Tile");
-    assert_eq!(paint(&h).text("imageScaleMode"), Some("TILE"));
     type_into(&mut h, "Fill rotation", "90");
     assert_eq!(paint(&h).num("rotation"), Some(90.0));
+
+    click_label(&mut h, &mut Vec::new(), "Fill image scale");
+    click_label(&mut h, &mut Vec::new(), "Crop");
+    assert_eq!(paint(&h).text("imageScaleMode"), Some("STRETCH"));
+    click_label(&mut h, &mut Vec::new(), "Edit fill crop on canvas");
+    assert_eq!(h.state().tabs[0].image_crop, Some((a, PaintSlot::Fill, 0)));
+
+    // Image adjustments are shown but disabled until the renderer draws them.
+    click_label(&mut h, &mut Vec::new(), "Image adjustments");
+    assert!(
+        h.query_by_label("Not drawn yet. Kept in the file and counted as approximated.")
+            .is_some()
+    );
+
+    click_label(&mut h, &mut Vec::new(), "Fill image scale");
+    click_label(&mut h, &mut Vec::new(), "Tile");
+    type_into(&mut h, "Fill tile size", "150");
+    assert_eq!(paint(&h).text("imageScaleMode"), Some("TILE"));
+    assert_eq!(paint(&h).num("scale"), Some(1.5));
     click_label(&mut h, &mut Vec::new(), "Fill type");
     click_label(&mut h, &mut Vec::new(), "Solid");
     assert_eq!(paint(&h).text("type"), Some("SOLID"));

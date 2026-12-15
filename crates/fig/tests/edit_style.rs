@@ -218,6 +218,110 @@ fn set_paints_writes_solid_gradient_and_image_paints_that_survive_a_save() {
 }
 
 #[test]
+fn image_crop_transform_round_trips_and_rejects_singular_values() {
+    let (mut doc, mut history, id) = rect();
+    let hash = first_image_hash(&doc);
+    run(
+        &mut doc,
+        &mut history,
+        vec![EditOp::SetPaints {
+            target: id,
+            slot: PaintSlot::Fill,
+            paints: vec![PaintSpec::Image {
+                hash,
+                scale: ImageScale::Crop,
+                rotation: None,
+                tile_scale: None,
+                filters: None,
+                opacity: None,
+                visible: None,
+                blend_mode: None,
+            }],
+        }],
+    )
+    .unwrap();
+    let edit = |matrix| EditOp::UpdatePaint {
+        target: id,
+        slot: PaintSlot::Fill,
+        index: 0,
+        patch: PaintPatch {
+            image_transform: Some(matrix),
+            ..Default::default()
+        },
+    };
+    let before = doc.to_bytes().unwrap();
+    assert!(
+        run(
+            &mut doc,
+            &mut history,
+            vec![edit([[1.0, 0.0, 0.0], [0.0, 0.0, 0.0]])]
+        )
+        .is_err()
+    );
+    assert_eq!(
+        doc.to_bytes().unwrap(),
+        before,
+        "invalid crop must not change the file"
+    );
+    run(
+        &mut doc,
+        &mut history,
+        vec![edit([[0.5, 0.0, 0.2], [0.0, 1.0, -0.1]])],
+    )
+    .unwrap();
+    let reopened = Document::from_bytes(&doc.to_bytes().unwrap()).unwrap();
+    let paint = &list(&reopened, id, "fillPaints")[0];
+    assert!((paint.path(&["transform", "m02"]).unwrap().as_f32().unwrap() - 0.2).abs() < 1e-6);
+    assert_eq!(paint.text("imageScaleMode"), Some("STRETCH"));
+    history.undo(&mut doc).unwrap();
+    let paint = &list(&doc, id, "fillPaints")[0];
+    assert_eq!(
+        paint.path(&["transform", "m02"]).unwrap().as_f32(),
+        Some(0.0)
+    );
+}
+
+#[test]
+fn image_filter_updates_preserve_other_fields_and_reject_unknown_removals() {
+    let mut paint = PaintSpec::Image {
+        hash: "0".repeat(40),
+        scale: ImageScale::Fill,
+        rotation: None,
+        tile_scale: None,
+        filters: Some([("contrast".to_string(), 0.4)].into()),
+        opacity: None,
+        visible: None,
+        blend_mode: None,
+    }
+    .to_val()
+    .unwrap();
+    let patch = PaintPatch {
+        filter_updates: Some([("exposure".to_string(), Some(0.25))].into()),
+        ..Default::default()
+    };
+    patch.apply(&mut paint).unwrap();
+    assert!(
+        (paint
+            .path(&["paintFilter", "contrast"])
+            .unwrap()
+            .as_f32()
+            .unwrap()
+            - 0.4)
+            .abs()
+            < 1e-5
+    );
+    assert_eq!(
+        paint.path(&["paintFilter", "exposure"]).unwrap().as_f32(),
+        Some(0.25)
+    );
+    let unknown = PaintPatch {
+        filter_updates: Some([("unknown".to_string(), None)].into()),
+        ..Default::default()
+    };
+    assert!(unknown.apply(&mut paint).is_err());
+}
+
+#[test]
 fn paint_list_edits_keep_other_fields_and_check_indices() {
     let (mut doc, mut h, id) = rect();
     // An extra field on the existing paint must survive an update.

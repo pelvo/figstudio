@@ -363,9 +363,71 @@ fn paint_guides(
     }
 }
 
+/// Active image crop frame: the target, its node-unit-to-image transform, the crop corners and
+/// the node size.
+type CropFrame = (
+    Guid,
+    figstudio_fig::edit::PaintSlot,
+    usize,
+    [[f64; 3]; 2],
+    [Pos2; 4],
+    f64,
+    f64,
+);
+
+fn image_crop_frame(tab: &Tab, origin: Pos2) -> Option<CropFrame> {
+    let (id, slot, index) = tab.image_crop?;
+    let node = tab.doc.node(id)?;
+    if tab.selection != Some(id) || !tab.also.is_empty() || node.data.flag("locked") == Some(true) {
+        return None;
+    }
+    let paint = node.data.get(slot.field())?.items().get(index)?;
+    if paint.text("type") != Some("IMAGE") || paint.text("imageScaleMode") != Some("STRETCH") {
+        return None;
+    }
+    let (w, h) = figstudio_render::geom::size(&node.data);
+    if w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    let quad = quad(tab, origin, &[id])?;
+    Some((
+        id,
+        slot,
+        index,
+        super::design_gradient::image_transform(paint),
+        quad,
+        w,
+        h,
+    ))
+}
+
 /// Selection gestures with the Select tool. Returns the cursor when one owns the pointer.
 pub(super) fn paint(painter: &egui::Painter, tab: &Tab, origin: Pos2, frame: &GizmoFrame) {
-    if let Some((_, points)) = gradient_handles(tab, origin) {
+    if let Some((_, _, _, _, points, _, _)) = image_crop_frame(tab, origin) {
+        painter.add(egui::Shape::closed_line(
+            points.to_vec(),
+            Stroke::new(3.0, Color32::WHITE),
+        ));
+        painter.add(egui::Shape::closed_line(
+            points.to_vec(),
+            Stroke::new(1.5, theme::ACCENT),
+        ));
+        let c = Pos2::new(
+            points.iter().map(|p| p.x).sum::<f32>() / 4.0,
+            points.iter().map(|p| p.y).sum::<f32>() / 4.0,
+        );
+        painter.circle_filled(c, 8.0, Color32::WHITE);
+        painter.circle_stroke(c, 8.0, Stroke::new(1.5, theme::ACCENT));
+        let p = c;
+        painter.line_segment(
+            [pos2(p.x - 4.0, p.y), pos2(p.x + 4.0, p.y)],
+            Stroke::new(1.25, theme::ACCENT),
+        );
+        painter.line_segment(
+            [pos2(p.x, p.y - 4.0), pos2(p.x, p.y + 4.0)],
+            Stroke::new(1.25, theme::ACCENT),
+        );
+    } else if let Some((_, points)) = gradient_handles(tab, origin) {
         painter.line_segment(points, Stroke::new(3.0, Color32::WHITE));
         painter.line_segment(points, Stroke::new(1.5, theme::ACCENT));
         for (i, point) in points.into_iter().enumerate() {
@@ -464,6 +526,26 @@ pub(super) fn gestures(
         return frame;
     };
     let page = tab.view.to_page(origin, pos);
+    if let Some((target, slot, index, transform, crop, _, _)) = image_crop_frame(tab, origin) {
+        if p.pressed && inside(&crop, pos) {
+            tab.history.seal_coalesce();
+            tab.edit_drag = Some(CanvasDrag::ImageCrop {
+                start_pointer_page: page,
+                target,
+                slot,
+                index,
+                transform,
+                state: None,
+            });
+            frame.cursor = Some(CursorIcon::Grab);
+            frame.consumed_click = true;
+            frame.blocks_marquee = true;
+            frame.blocks_text = true;
+        } else if p.pressed {
+            tab.image_crop = None;
+        }
+        return frame;
+    }
     if let Some((handles, points)) = gradient_handles(tab, origin) {
         let endpoint = usize::from(pos.distance(points[1]) < pos.distance(points[0]));
         if pos.distance(points[endpoint]) <= 9. {
@@ -638,6 +720,9 @@ pub(super) fn drag_tick(
             start_pointer_page, ..
         }
         | CanvasDrag::Gradient {
+            start_pointer_page, ..
+        }
+        | CanvasDrag::ImageCrop {
             start_pointer_page, ..
         } => *start_pointer_page,
         CanvasDrag::Create { .. } => return false,
@@ -835,6 +920,57 @@ pub(super) fn drag_tick(
                     "Rotate layers"
                 },
                 format!("gui:rotate:{}", first.id),
+                state,
+            )
+        }
+        CanvasDrag::ImageCrop {
+            target,
+            slot,
+            index,
+            transform,
+            state,
+            ..
+        } => {
+            frame.cursor = Some(CursorIcon::Grabbing);
+            if state.is_none() && distance <= click_dist {
+                return true;
+            }
+            if tab.image_crop != Some((*target, *slot, *index))
+                || state.is_some_and(|s| tab.history.state_id() != s)
+            {
+                return false;
+            }
+            let Some(node) = tab.doc.node(*target) else {
+                return false;
+            };
+            if node.data.flag("locked") == Some(true) {
+                return false;
+            }
+            let (w, h) = figstudio_render::geom::size(&node.data);
+            let abs = absolute_transform(&tab.doc, *target);
+            if w <= 0.0 || h <= 0.0 || abs.determinant().abs() < 1e-12 {
+                return false;
+            }
+            let (lx, ly) = vector_in_affine(abs, dx, dy);
+            let mut next = *transform;
+            next[0][2] -= next[0][0] * lx / w + next[0][1] * ly / h;
+            next[1][2] -= next[1][0] * lx / w + next[1][1] * ly / h;
+            if next == *transform {
+                return true;
+            }
+            let op = EditOp::UpdatePaint {
+                target: *target,
+                slot: *slot,
+                index: *index,
+                patch: figstudio_fig::edit::PaintPatch {
+                    image_transform: Some(next),
+                    ..Default::default()
+                },
+            };
+            (
+                vec![op],
+                "Reposition image crop",
+                format!("gui:image-crop:{target}:{slot:?}:{index}"),
                 state,
             )
         }

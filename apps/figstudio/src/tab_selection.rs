@@ -122,6 +122,7 @@ impl Tab {
     /// the primary layer promotes the next one. Layers of another page start a new selection.
     pub fn toggle_selected(&mut self, id: Guid) {
         self.gradient = None;
+        self.image_crop = None;
         let Some(primary) = self.selection else {
             self.select(Some(id));
             return;
@@ -157,6 +158,18 @@ impl Tab {
     pub fn prune_selection(&mut self) {
         let doc = &self.doc;
         self.also.retain(|g| doc.node(*g).is_some());
+        self.image_crop = self.image_crop.filter(|&(id, slot, index)| {
+            self.selection == Some(id)
+                && self.also.is_empty()
+                && doc
+                    .node(id)
+                    .and_then(|node| node.data.get(slot.field()))
+                    .and_then(|list| list.items().get(index))
+                    .is_some_and(|paint| {
+                        paint.text("type") == Some("IMAGE")
+                            && paint.text("imageScaleMode") == Some("STRETCH")
+                    })
+        });
         self.gradient = self.gradient.filter(|&(id, slot, index)| {
             self.selection == Some(id)
                 && self.also.is_empty()
@@ -191,6 +204,7 @@ impl Tab {
     pub fn select(&mut self, id: Option<Guid>) {
         if self.selection != id {
             self.gradient = None;
+            self.image_crop = None;
             self.text_select = None;
             self.inner = None;
         }

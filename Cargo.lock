@@ -2242,6 +2242,7 @@ dependencies = [
  "hex",
  "html-escape",
  "html5ever",
+ "image",
  "kiwi-schema",
  "kurbo",
  "linesweeper",

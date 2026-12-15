@@ -107,6 +107,14 @@ pub enum CanvasDrag {
         centre: Point,
         state: Option<u64>,
     },
+    ImageCrop {
+        start_pointer_page: Pos2,
+        target: Guid,
+        slot: figstudio_fig::edit::PaintSlot,
+        index: usize,
+        transform: [[f64; 3]; 2],
+        state: Option<u64>,
+    },
     Gradient {
         start_pointer_page: Pos2,
         endpoint: usize,
@@ -156,7 +164,8 @@ pub fn cancel_edit_drag(tab: &mut Tab) -> bool {
         CanvasDrag::Move { state, .. }
         | CanvasDrag::Resize { state, .. }
         | CanvasDrag::Rotate { state, .. }
-        | CanvasDrag::Gradient { state, .. } => state,
+        | CanvasDrag::Gradient { state, .. }
+        | CanvasDrag::ImageCrop { state, .. } => state,
         CanvasDrag::Create { .. } => None,
     };
     if drag_state.is_some_and(|id| id == tab.history.state_id()) {
