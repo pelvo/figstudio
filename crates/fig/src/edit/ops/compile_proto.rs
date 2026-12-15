@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::edit::specs::color_val;
+use crate::edit::variables::{self, VarValue};
 use crate::edit::{GuidAlloc, Txn};
 use crate::{Document, FigError, Guid, Obj, Val, intern};
 
@@ -134,13 +135,20 @@ pub enum Action {
     Url {
         url: String,
     },
+    /// Figma's "Set variable" (`SET_VARIABLE`): sets `variable` to a literal of its type.
+    SetVariable {
+        #[serde(with = "crate::edit::guid_wire")]
+        variable: Guid,
+        value: VarValue,
+    },
 }
 
 /// One prototype reaction: a trigger, an action and its transition.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ReactionSpec {
     pub trigger: Trigger,
-    pub action: Action,
+    /// Run in order; a reaction has at least one.
+    pub actions: Vec<Action>,
     /// `instant` (default), `dissolve`, `smart_animate`, `move_in`, `push`, `slide_in`, …: any
     /// Figma transition name in snake case (`slide_from_left`, `push_from_right`, …).
     #[serde(default)]
@@ -438,13 +446,33 @@ fn reaction_val(doc: &Document, alloc: &mut GuidAlloc, r: &ReactionSpec) -> Resu
         }
     };
     event.insert("interactionType", Val::Enum(intern(trigger)));
+    if r.actions.is_empty() {
+        return Err(FigError::malformed("a reaction needs at least one action"));
+    }
+    let actions = r
+        .actions
+        .iter()
+        .map(|a| action_val(doc, a, r))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Val::Obj(Obj::from([
+        ("id", alloc.next_guid().to_val()),
+        ("event", Val::Obj(event)),
+        ("actions", Val::Arr(actions)),
+        ("isDeleted", Val::Bool(false)),
+        // Figma shows "Old state management in use" for an interaction without this.
+        ("stateManagementVersion", Val::Int(1)),
+    ])))
+}
+
+/// One stored action of a reaction; the reaction's transition applies to each.
+fn action_val(doc: &Document, a: &Action, r: &ReactionSpec) -> Result<Val, FigError> {
     let mut action = Obj::new();
     let target = |to: &Guid| -> Result<Val, FigError> {
         doc.node(*to)
             .map(|_| to.to_val())
             .ok_or_else(|| FigError::malformed(format!("destination {to} does not exist")))
     };
-    let (connection, navigation) = match &r.action {
+    let (connection, navigation) = match a {
         Action::Navigate { to } => {
             action.insert("transitionNodeID", target(to)?);
             ("INTERNAL_NODE", Some("NAVIGATE"))
@@ -470,6 +498,14 @@ fn reaction_val(doc: &Document, alloc: &mut GuidAlloc, r: &ReactionSpec) -> Resu
         Action::Url { url } => {
             action.insert("connectionURL", Val::Str(url.clone()));
             ("URL", None)
+        }
+        Action::SetVariable { variable, value } => {
+            action.insert("targetVariableID", variable.to_val());
+            action.insert(
+                "targetVariableData",
+                variables::literal_data(doc, *variable, value)?,
+            );
+            ("SET_VARIABLE", None)
         }
     };
     action.insert("connectionType", Val::Enum(intern(connection)));
@@ -503,18 +539,11 @@ fn reaction_val(doc: &Document, alloc: &mut GuidAlloc, r: &ReactionSpec) -> Resu
         };
         action.insert("easingType", Val::Enum(intern(&easing)));
     }
-    Ok(Val::Obj(Obj::from([
-        ("id", alloc.next_guid().to_val()),
-        ("event", Val::Obj(event)),
-        ("actions", Val::Arr(vec![Val::Obj(action)])),
-        ("isDeleted", Val::Bool(false)),
-        // Figma shows "Old state management in use" for an interaction without this.
-        ("stateManagementVersion", Val::Int(1)),
-    ])))
+    Ok(Val::Obj(action))
 }
 
 /// The layer's prototype reactions as specs, for editing; `None` when one of them holds
-/// something a spec cannot say (several actions, an unknown trigger or action), so an editor
+/// something a spec cannot say (a conditional, an unknown trigger or action), so an editor
 /// shows them without rewriting (and losing) any.
 pub fn reactions_of(doc: &Document, node: Guid) -> Option<Vec<ReactionSpec>> {
     let data = &doc.node(node)?.data;
@@ -542,23 +571,16 @@ pub fn reactions_of(doc: &Document, node: Guid) -> Option<Vec<ReactionSpec>> {
             },
             _ => return None,
         };
-        let [a] = r.get("actions")?.items() else {
+        // The reaction's transition and easing are the first action's (the writer gives each
+        // action the same ones).
+        let stored = r.get("actions")?.items();
+        let [a, ..] = stored else {
             return None;
         };
-        let to = || a.get("transitionNodeID").and_then(Val::as_guid);
-        let action = match (a.text("connectionType")?, a.text("navigationType")) {
-            ("INTERNAL_NODE", Some("NAVIGATE")) => Action::Navigate { to: to()? },
-            ("INTERNAL_NODE", Some("OVERLAY")) => Action::Overlay { to: to()? },
-            ("INTERNAL_NODE", Some("SWAP")) => Action::Swap { to: to()? },
-            ("INTERNAL_NODE", Some("SWAP_STATE")) => Action::ChangeTo { to: to()? },
-            ("INTERNAL_NODE", Some("SCROLL_TO")) => Action::ScrollTo { to: to()? },
-            ("BACK", _) => Action::Back,
-            ("CLOSE", _) => Action::Close,
-            ("URL", _) => Action::Url {
-                url: a.text("connectionURL").unwrap_or("").to_string(),
-            },
-            _ => return None,
-        };
+        let actions = stored
+            .iter()
+            .map(|s| action_of(doc, s))
+            .collect::<Option<Vec<_>>>()?;
         let transition = a.text("transitionType").map(|t| match t {
             "INSTANT_TRANSITION" => "instant".to_string(),
             other => other.to_ascii_lowercase(),
@@ -571,11 +593,38 @@ pub fn reactions_of(doc: &Document, node: Guid) -> Option<Vec<ReactionSpec>> {
         });
         out.push(ReactionSpec {
             trigger,
-            action,
+            actions,
             transition,
             duration: a.num("transitionDuration").map(f64::from),
             easing,
         });
     }
     Some(out)
+}
+
+/// The spec of one stored action; `None` for one a spec cannot say (a conditional, media or
+/// animation action, or a navigation without its destination), so the reaction is left alone.
+fn action_of(doc: &Document, a: &Val) -> Option<Action> {
+    let to = || a.get("transitionNodeID").and_then(Val::as_guid);
+    Some(
+        match (a.text("connectionType")?, a.text("navigationType")) {
+            ("INTERNAL_NODE", Some("NAVIGATE")) => Action::Navigate { to: to()? },
+            ("INTERNAL_NODE", Some("OVERLAY")) => Action::Overlay { to: to()? },
+            ("INTERNAL_NODE", Some("SWAP")) => Action::Swap { to: to()? },
+            ("INTERNAL_NODE", Some("SWAP_STATE")) => Action::ChangeTo { to: to()? },
+            ("INTERNAL_NODE", Some("SCROLL_TO")) => Action::ScrollTo { to: to()? },
+            ("BACK", _) => Action::Back,
+            ("CLOSE", _) => Action::Close,
+            ("URL", _) => Action::Url {
+                url: a.text("connectionURL").unwrap_or("").to_string(),
+            },
+            ("SET_VARIABLE", _) => {
+                let variable = a.get("targetVariableID").and_then(Val::as_guid)?;
+                let value =
+                    variables::value_of_literal(doc, variable, a.get("targetVariableData")?)?;
+                Action::SetVariable { variable, value }
+            }
+            _ => return None,
+        },
+    )
 }

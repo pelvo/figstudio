@@ -589,6 +589,54 @@ fn literal(t: VarType, v: &Value) -> Option<Val> {
     ])))
 }
 
+/// The stored `VariableData` of a literal `value` for `variable`'s type, for a prototype action
+/// that sets the variable. Aliases are refused: an action sets a value.
+pub(crate) fn literal_data(
+    doc: &Document,
+    variable: Guid,
+    value: &VarValue,
+) -> Result<Val, FigError> {
+    let t = VarType::of(node_of(doc, variable, "VARIABLE")?).ok_or_else(|| {
+        FigError::malformed(format!(
+            "{variable} is not a color, number, string or bool variable"
+        ))
+    })?;
+    if matches!(value, VarValue::Alias(_) | VarValue::UseResolved) {
+        return Err(FigError::malformed(
+            "a variable action sets a literal value",
+        ));
+    }
+    data_val(t, value, doc)
+}
+
+/// The literal a stored `VariableData` holds, read as a value of `variable`'s type; `None` for
+/// an alias, an expression or a variable that is missing.
+pub(crate) fn value_of_literal(doc: &Document, variable: Guid, data: &Val) -> Option<VarValue> {
+    let t = VarType::of(doc.node(variable).filter(|n| n.kind == "VARIABLE")?)?;
+    let v = data.get("value")?;
+    Some(match t {
+        VarType::Bool => VarValue::Bool(v.flag("boolValue")?),
+        VarType::Number => VarValue::Number(f64::from(v.num("floatValue")?)),
+        VarType::String => VarValue::String(v.text("textValue")?.to_string()),
+        VarType::Color => VarValue::Color(hex_of(v.get("colorValue")?)?),
+    })
+}
+
+/// `#RRGGBBAA` for a stored colour (`r`, `g`, `b`, `a` in 0..1).
+fn hex_of(color: &Val) -> Option<String> {
+    let byte = |k: &str| -> Option<u8> {
+        let c = f64::from(color.num(k)?);
+        Some((c.clamp(0.0, 1.0) * 255.0).round() as u8)
+    };
+    Some(format!(
+        "#{:02X}{:02X}{:02X}{:02X}",
+        byte("r")?,
+        byte("g")?,
+        byte("b")?,
+        byte("a")?
+    ))
+}
+
 /// The node fields `field` gets for resolved `value` on `node`.
 fn field_values(node: &Node, field: BindField, value: &Value) -> Result<Obj, FigError> {
     let (_, name, _) = field.spec();

@@ -486,7 +486,7 @@ async fn mcp_mask_grid_export_and_prototype_ops_run_in_one_batch() {
         { "op": "set_layout_grids", "target": f1, "grids": [{ "pattern": "columns", "count": 4 }] },
         { "op": "set_export_settings", "target": f1, "settings": [{ "format": "png", "scale": 2 }] },
         { "op": "set_reactions", "target": f1, "reactions": [
-            { "trigger": { "type": "on_click" }, "action": { "type": "navigate", "to": f2 } }] },
+            { "trigger": { "type": "on_click" }, "actions": [{ "type": "navigate", "to": f2 }] }] },
         { "op": "set_flow_start", "frame": f1, "name": "Main" },
         { "op": "set_scroll_behavior", "target": f1, "overflow": "vertical" }
     ]});

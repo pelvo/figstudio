@@ -2,14 +2,15 @@
 //! the app's Preview, the CLI `prototype` command and the MCP `get_prototype` tool.
 //!
 //! Played: links that navigate to a frame, go back, change a variant, open, swap or close an
-//! overlay.
-//! Every other interaction (hover overlays, scroll to, URLs, variables) is listed with
-//! [`Link::step`] `None`, so each surface can count it instead of hiding it.
+//! overlay, set a variable, or take a branch of a conditional.
+//! Every other interaction (hover overlays, scroll to, URLs) is listed with [`Link::step`]
+//! `None`, so each surface can count it instead of hiding it.
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::Arc;
 
 use figstudio_fig::resolve::{self, InstancePath};
+use figstudio_fig::tokens::{Tokens, Value};
 use figstudio_fig::{Document, Guid, Node, Val};
 use vello_cpu::color::{AlphaColor, Srgb};
 use vello_cpu::kurbo::{Affine, Point, Rect, Vec2};
@@ -593,6 +594,20 @@ pub enum Step {
     },
     /// Close the newest overlay.
     Close,
+    /// Figma's "Set variable": the variable takes `value` for the rest of the session.
+    SetVariable {
+        variable: Guid,
+        value: Value,
+    },
+    /// Figma's conditional actions: `then` when `variable` equals `equals`, else `otherwise`.
+    /// The variable is what the session set it to, else `default`, its value in the document.
+    Branch {
+        variable: Guid,
+        equals: Value,
+        default: Option<Value>,
+        then: Vec<Step>,
+        otherwise: Vec<Step>,
+    },
 }
 
 /// A layer's box placed on the page: `transform` maps `0..w × 0..h` to page space, so a
@@ -762,6 +777,12 @@ impl Screen {
         let data = &data;
         let bounds = area.bounds();
         let name = data.text("name").unwrap_or("");
+        let mut scope = Scope {
+            doc,
+            state,
+            definitions,
+            variants,
+        };
         for interaction in interactions(doc, data) {
             if interaction.flag("isDeleted") == Some(true) {
                 continue;
@@ -770,17 +791,7 @@ impl Screen {
                 name_of(interaction.path(&["event", "interactionType"])).unwrap_or("NONE");
             for action in interaction.get("actions").map_or(&[][..], Val::items) {
                 let destination = action.get("transitionNodeID").and_then(Val::as_guid);
-                let connection =
-                    name_of(action.get("connectionType")).unwrap_or(if destination.is_some() {
-                        "INTERNAL_NODE"
-                    } else {
-                        "NONE"
-                    });
-                let kind = if connection == "INTERNAL_NODE" {
-                    name_of(action.get("navigationType")).unwrap_or("NAVIGATE")
-                } else {
-                    connection
-                };
+                let kind = kind_of(action, destination);
                 if trigger == "NONE" || kind == "NONE" {
                     continue;
                 }
@@ -791,34 +802,15 @@ impl Screen {
                 let step = if !TRIGGERS.contains(&trigger) {
                     None
                 } else {
-                    match kind {
-                        "NAVIGATE" => destination.filter(|d| shown(doc, *d)).map(Step::Navigate),
-                        "BACK" => Some(Step::Back),
-                        "CLOSE" => Some(Step::Close),
-                        // A hover overlay lasts only while the pointer is over the layer; that
-                        // is not played, so it stays listed and counted.
-                        "OVERLAY" | "SWAP" if !HOVER.contains(&trigger) => {
-                            let at = action.get("overlayRelativePosition").and_then(|p| {
-                                Some(Point::new(
-                                    bounds.x0 + f64::from(p.num("x")?),
-                                    bounds.y0 + f64::from(p.num("y")?),
-                                ))
-                            });
-                            destination.filter(|d| shown(doc, *d)).map(|to| {
-                                if kind == "SWAP" {
-                                    Step::SwapOverlay { to, at }
-                                } else {
-                                    Step::Overlay { to, at }
-                                }
-                            })
-                        }
-                        "SWAP_STATE" => destination.and_then(|to| {
-                            let (target, to) =
-                                swap_target(doc, state, definitions, variants, &layer, to)?;
-                            Some(Step::Swap { target, to })
-                        }),
-                        _ => None,
-                    }
+                    step_of(
+                        &mut scope,
+                        &layer,
+                        bounds,
+                        trigger,
+                        action,
+                        kind,
+                        destination,
+                    )
                 };
                 self.links.push(Link {
                     layer: layer.clone(),
@@ -1316,6 +1308,9 @@ pub struct Player {
     overlays: Vec<Open>,
     /// Overlays closing with their transition mirrored.
     closing: Vec<Closing>,
+    /// Variables set during the session, by id; they are not drawn, so setting one is no change
+    /// of screen or state.
+    variables: HashMap<Guid, Value>,
 }
 
 const HOVER: &[&str] = &[
@@ -1341,6 +1336,7 @@ impl Player {
             running: None,
             overlays: Vec::new(),
             closing: Vec::new(),
+            variables: HashMap::new(),
         }
     }
 
@@ -1539,6 +1535,29 @@ impl Player {
                 true
             }
             Step::Swap { target, to } => self.state.swaps.insert(target.key(), to) != Some(to),
+            Step::SetVariable { variable, value } => {
+                self.variables.insert(variable, value);
+                false
+            }
+            Step::Branch {
+                variable,
+                equals,
+                default,
+                then,
+                otherwise,
+            } => {
+                let current = self.variables.get(&variable).or(default.as_ref());
+                let branch = if current == Some(&equals) {
+                    then
+                } else {
+                    otherwise
+                };
+                let mut changed = false;
+                for step in branch {
+                    changed |= self.go(step);
+                }
+                changed
+            }
             _ => false,
         };
         if changed {
@@ -1553,6 +1572,7 @@ impl Player {
         let moved = self.can_go_back() || !self.state.swaps.is_empty();
         self.history.truncate(1);
         self.state = State::default();
+        self.variables.clear();
         self.left_screen();
         self.since = self.now;
         moved
@@ -1852,6 +1872,168 @@ pub const TRIGGERS: &[&str] = &[
     "AFTER_TIMEOUT",
     "DRAG",
 ];
+
+/// What a stored action is resolved against while its step is read.
+struct Scope<'a> {
+    doc: &'a Document,
+    state: &'a State,
+    definitions: &'a Arc<resolve::Definitions>,
+    variants: &'a mut HashMap<Vec<Guid>, Option<Guid>>,
+}
+
+/// The kind a stored action plays as, named as [`Link::action`] names it.
+fn kind_of(action: &Val, destination: Option<Guid>) -> &'static str {
+    let connection = name_of(action.get("connectionType")).unwrap_or(if destination.is_some() {
+        "INTERNAL_NODE"
+    } else {
+        "NONE"
+    });
+    if connection == "INTERNAL_NODE" {
+        name_of(action.get("navigationType")).unwrap_or("NAVIGATE")
+    } else {
+        connection
+    }
+}
+
+/// The step a stored action of `layer` plays on `trigger`; `None` when the player does not play
+/// it.
+fn step_of(
+    scope: &mut Scope,
+    layer: &Layer,
+    bounds: Rect,
+    trigger: &'static str,
+    action: &Val,
+    kind: &str,
+    destination: Option<Guid>,
+) -> Option<Step> {
+    let doc = scope.doc;
+    match kind {
+        "NAVIGATE" => destination.filter(|d| shown(doc, *d)).map(Step::Navigate),
+        "BACK" => Some(Step::Back),
+        "CLOSE" => Some(Step::Close),
+        // A hover overlay lasts only while the pointer is over the layer; that is not played,
+        // so it stays listed and counted.
+        "OVERLAY" | "SWAP" if !HOVER.contains(&trigger) => {
+            let at = action.get("overlayRelativePosition").and_then(|p| {
+                Some(Point::new(
+                    bounds.x0 + f64::from(p.num("x")?),
+                    bounds.y0 + f64::from(p.num("y")?),
+                ))
+            });
+            destination.filter(|d| shown(doc, *d)).map(|to| {
+                if kind == "SWAP" {
+                    Step::SwapOverlay { to, at }
+                } else {
+                    Step::Overlay { to, at }
+                }
+            })
+        }
+        "SWAP_STATE" => destination.and_then(|to| {
+            let (target, to) = swap_target(
+                doc,
+                scope.state,
+                scope.definitions,
+                scope.variants,
+                layer,
+                to,
+            )?;
+            Some(Step::Swap { target, to })
+        }),
+        "SET_VARIABLE" => set_variable_step(doc, action),
+        "CONDITIONAL" => conditional_step(scope, layer, bounds, trigger, action),
+        _ => None,
+    }
+}
+
+/// The step of a "Set variable" action: the variable and the literal it is set to.
+fn set_variable_step(doc: &Document, action: &Val) -> Option<Step> {
+    let variable = action.get("targetVariableID").and_then(Val::as_guid)?;
+    if doc.node(variable).is_none_or(|n| n.kind != "VARIABLE") {
+        return None;
+    }
+    let value = Tokens::new(doc).resolve(action.get("targetVariableData")?, None)?;
+    Some(Step::SetVariable { variable, value })
+}
+
+/// The step of a conditional action: its first branch runs when its condition holds, and a
+/// second branch without a condition runs otherwise. Any other shape is not played.
+fn conditional_step(
+    scope: &mut Scope,
+    layer: &Layer,
+    bounds: Rect,
+    trigger: &'static str,
+    action: &Val,
+) -> Option<Step> {
+    let (then, otherwise) = match action.get("conditionalActions")?.items() {
+        [then] => (then, None),
+        [then, otherwise] if otherwise.get("condition").is_none() => (then, Some(otherwise)),
+        _ => return None,
+    };
+    let tokens = Tokens::new(scope.doc);
+    let (variable, equals) = equality(scope.doc, &tokens, then.get("condition")?)?;
+    let default = variable_default(&tokens, variable);
+    let then = steps_of(scope, layer, bounds, trigger, then.get("actions")?.items())?;
+    let otherwise = match otherwise {
+        Some(branch) => steps_of(
+            scope,
+            layer,
+            bounds,
+            trigger,
+            branch.get("actions")?.items(),
+        )?,
+        None => Vec::new(),
+    };
+    Some(Step::Branch {
+        variable,
+        equals,
+        default,
+        then,
+        otherwise,
+    })
+}
+
+/// The steps of a branch's actions, in order; `None` when one of them is not played.
+fn steps_of(
+    scope: &mut Scope,
+    layer: &Layer,
+    bounds: Rect,
+    trigger: &'static str,
+    actions: &[Val],
+) -> Option<Vec<Step>> {
+    actions
+        .iter()
+        .map(|a| {
+            let destination = a.get("transitionNodeID").and_then(Val::as_guid);
+            let kind = kind_of(a, destination);
+            step_of(scope, layer, bounds, trigger, a, kind, destination)
+        })
+        .collect()
+}
+
+/// The variable and the literal a condition compares for equality: an `EQUALS` expression of a
+/// variable alias and a literal.
+fn equality(doc: &Document, tokens: &Tokens, condition: &Val) -> Option<(Guid, Value)> {
+    let expression = condition.path(&["value", "expressionValue"])?;
+    if expression.text("expressionFunction")? != "EQUALS" {
+        return None;
+    }
+    let [lhs, rhs] = expression.get("expressionArguments")?.items() else {
+        return None;
+    };
+    let variable = lhs
+        .path(&["value", "alias", "guid"])
+        .and_then(Val::as_guid)?;
+    if doc.node(variable).is_none_or(|n| n.kind != "VARIABLE") {
+        return None;
+    }
+    Some((variable, tokens.resolve(rhs, None)?))
+}
+
+/// A variable's value in the document, before the session sets it.
+fn variable_default(tokens: &Tokens, variable: Guid) -> Option<Value> {
+    let stored = tokens.variables().find(|v| v.id == variable)?;
+    tokens.resolve(&stored.values.first()?.data, None)
+}
 
 /// The instance a "change to `to`" on `layer` swaps, as in Figma: the layer or the nearest
 /// instance around it whose current variant is in the same component set as `to`.

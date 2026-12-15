@@ -126,8 +126,8 @@ fn swap_overlay_and_change_to_are_separate_figma_actions() {
     let mut f = Fx::new();
     let (a, b) = (f.frame(0.0), f.frame(300.0));
     f.json(serde_json::json!({ "op": "set_reactions", "target": a.to_string(), "reactions": [
-        { "trigger": { "type": "on_click" }, "action": { "type": "swap", "to": b.to_string() } },
-        { "trigger": { "type": "on_click" }, "action": { "type": "change_to", "to": b.to_string() } }
+        { "trigger": { "type": "on_click" }, "actions": [{ "type": "swap", "to": b.to_string() }] },
+        { "trigger": { "type": "on_click" }, "actions": [{ "type": "change_to", "to": b.to_string() }] }
     ]}))
     .unwrap();
     let rs = f.data(a).get("prototypeInteractions").unwrap().items();
@@ -142,7 +142,7 @@ fn swap_overlay_and_change_to_are_separate_figma_actions() {
     );
     let read = figstudio_fig::edit::reactions_of(&f.doc, a).expect("both are readable");
     assert_eq!(
-        (read[0].action.clone(), read[1].action.clone()),
+        (read[0].actions[0].clone(), read[1].actions[0].clone()),
         (
             figstudio_fig::edit::Action::Swap { to: b },
             figstudio_fig::edit::Action::ChangeTo { to: b }
@@ -158,9 +158,9 @@ fn written_reactions_use_figmas_new_state_management() {
     let mut f = Fx::new();
     let (a, b) = (f.frame(0.0), f.frame(300.0));
     f.json(serde_json::json!({ "op": "set_reactions", "target": a.to_string(), "reactions": [
-        { "trigger": { "type": "on_click" }, "action": { "type": "navigate", "to": b.to_string() } },
-        { "trigger": { "type": "on_click" }, "action": { "type": "overlay", "to": b.to_string() } },
-        { "trigger": { "type": "on_click" }, "action": { "type": "back" } }
+        { "trigger": { "type": "on_click" }, "actions": [{ "type": "navigate", "to": b.to_string() }] },
+        { "trigger": { "type": "on_click" }, "actions": [{ "type": "overlay", "to": b.to_string() }] },
+        { "trigger": { "type": "on_click" }, "actions": [{ "type": "back" }] }
     ]}))
     .unwrap();
     let rs = f.data(a).get("prototypeInteractions").unwrap().items();
@@ -181,9 +181,9 @@ fn reactions_flow_starts_and_scrolling_are_written_and_checked() {
     let (a, b) = (f.frame(0.0), f.frame(300.0));
     let (sa, sb) = (a.to_string(), b.to_string());
     f.json(serde_json::json!({ "op": "set_reactions", "target": sa, "reactions": [
-        { "trigger": { "type": "on_click" }, "action": { "type": "navigate", "to": sb },
+        { "trigger": { "type": "on_click" }, "actions": [{ "type": "navigate", "to": sb }],
           "transition": "smart_animate", "duration": 0.3, "easing": "ease_out" },
-        { "trigger": { "type": "after_timeout", "ms": 1500 }, "action": { "type": "url", "url": "https://example.com" } }
+        { "trigger": { "type": "after_timeout", "ms": 1500 }, "actions": [{ "type": "url", "url": "https://example.com" }] }
     ]}))
     .unwrap();
     let rs = f.data(a).get("prototypeInteractions").unwrap().items();
@@ -224,9 +224,9 @@ fn reactions_flow_starts_and_scrolling_are_written_and_checked() {
     let missing = "9:9999";
     for bad in [
         serde_json::json!({ "op": "set_reactions", "target": sa, "reactions": [
-            { "trigger": { "type": "on_click" }, "action": { "type": "navigate", "to": missing } }] }),
+            { "trigger": { "type": "on_click" }, "actions": [{ "type": "navigate", "to": missing }] }] }),
         serde_json::json!({ "op": "set_reactions", "target": sa, "reactions": [
-            { "trigger": { "type": "on_click" }, "action": { "type": "back" }, "transition": "teleport" }] }),
+            { "trigger": { "type": "on_click" }, "actions": [{ "type": "back" }], "transition": "teleport" }] }),
         serde_json::json!({ "op": "set_scroll_behavior", "target": sa, "behavior": "floaty" }),
     ] {
         assert!(f.json(bad.clone()).is_err(), "{bad}");
@@ -260,7 +260,7 @@ fn overlay_settings_preserve_manual_coordinates_and_reject_invalid_edits() {
     .unwrap();
     f.json(
         serde_json::json!({"op": "set_reactions", "target": source_id, "reactions": [
-            {"trigger": {"type": "on_click"}, "action": {"type": "overlay", "to": target}}
+            {"trigger": {"type": "on_click"}, "actions": [{"type": "overlay", "to": target}]}
         ]}),
     )
     .unwrap();
@@ -313,14 +313,14 @@ fn stored_reactions_read_back_as_the_specs_that_wrote_them() {
     let specs = vec![
         ReactionSpec {
             trigger: Trigger::OnClick,
-            action: Action::Navigate { to: b },
+            actions: vec![Action::Navigate { to: b }],
             transition: Some("smart_animate".into()),
             duration: Some(0.3),
             easing: Some("ease_out".into()),
         },
         ReactionSpec {
             trigger: Trigger::AfterTimeout { ms: 1500.0 },
-            action: Action::Back,
+            actions: vec![Action::Back],
             transition: Some("instant".into()),
             duration: None,
             easing: None,
@@ -340,20 +340,131 @@ fn stored_reactions_read_back_as_the_specs_that_wrote_them() {
     .unwrap();
     let read = reactions_of(&f.doc, a).expect("readable");
     assert_eq!(read.len(), 2);
-    assert_eq!(read[0].action, specs[0].action);
+    assert_eq!(read[0].actions, specs[0].actions);
     assert_eq!(read[0].transition.as_deref(), Some("smart_animate"));
     assert!((read[0].duration.unwrap() - 0.3).abs() < 1e-6);
     assert_eq!(read[0].easing.as_deref(), Some("ease_out"));
     assert!(matches!(read[1].trigger, Trigger::AfterTimeout { ms } if (ms - 1500.0).abs() < 1e-3));
-    assert_eq!(read[1].action, Action::Back);
-    // A reaction with two actions cannot be said as a spec: nothing is offered for rewriting.
-    let mut two = f.data(a).get("prototypeInteractions").unwrap().items()[0]
+    assert_eq!(read[1].actions, vec![Action::Back]);
+}
+
+#[test]
+fn reactions_hold_several_actions_and_set_variables_round_trip() {
+    use figstudio_fig::edit::{Action, ReactionSpec, Trigger, VarValue, reactions_of};
+    let mut f = Fx::new();
+    let (a, b) = (f.frame(0.0), f.frame(300.0));
+    let set = f
+        .json(serde_json::json!({ "op": "create_variable_collection", "name": "Flow", "modes": ["Default"] }))
+        .unwrap()[0];
+    let show = f
+        .json(serde_json::json!({ "op": "create_variable", "collection": set.to_string(), "name": "show", "kind": "bool", "value": { "bool": false } }))
+        .unwrap()[0];
+    let specs = vec![ReactionSpec {
+        trigger: Trigger::OnClick,
+        actions: vec![
+            Action::SetVariable {
+                variable: show,
+                value: VarValue::Bool(true),
+            },
+            Action::Navigate { to: b },
+        ],
+        transition: Some("instant".into()),
+        duration: None,
+        easing: None,
+    }];
+    execute_edit_ops(
+        &mut f.doc,
+        &mut f.h,
+        &[EditOp::SetReactions {
+            target: a,
+            reactions: specs.clone(),
+        }],
+        None,
+        None,
+        false,
+    )
+    .unwrap();
+    assert_eq!(reactions_of(&f.doc, a), Some(specs));
+    let stored = f.data(a).get("prototypeInteractions").unwrap().items()[0]
+        .get("actions")
+        .unwrap()
+        .items();
+    assert_eq!(stored[0].text("connectionType"), Some("SET_VARIABLE"));
+    assert_eq!(
+        stored[0].get("targetVariableID").and_then(Val::as_guid),
+        Some(show)
+    );
+    assert_eq!(
+        stored[0]
+            .path(&["targetVariableData", "value"])
+            .and_then(|v| v.flag("boolValue")),
+        Some(true)
+    );
+    assert_eq!(stored[1].text("navigationType"), Some("NAVIGATE"));
+}
+
+#[test]
+fn set_variable_actions_refuse_what_is_not_a_literal_of_a_variable() {
+    let mut f = Fx::new();
+    let (a, b) = (f.frame(0.0), f.frame(300.0));
+    let set = f
+        .json(serde_json::json!({ "op": "create_variable_collection", "name": "Flow", "modes": ["Default"] }))
+        .unwrap()[0];
+    let show = f
+        .json(serde_json::json!({ "op": "create_variable", "collection": set.to_string(), "name": "show", "kind": "bool", "value": { "bool": false } }))
+        .unwrap()[0];
+    let before = f.doc.to_bytes().unwrap();
+    let set_reaction = |action: serde_json::Value| {
+        serde_json::json!({ "op": "set_reactions", "target": a.to_string(), "reactions": [
+            { "trigger": { "type": "on_click" }, "actions": [action] }] })
+    };
+    let bad = [
+        // a frame is not a variable
+        set_reaction(
+            serde_json::json!({ "type": "set_variable", "variable": b.to_string(), "value": { "bool": true } }),
+        ),
+        // no such variable
+        set_reaction(
+            serde_json::json!({ "type": "set_variable", "variable": "999:999", "value": { "bool": true } }),
+        ),
+        // a number does not fit a bool variable
+        set_reaction(
+            serde_json::json!({ "type": "set_variable", "variable": show.to_string(), "value": { "number": 1.0 } }),
+        ),
+        // an alias is not a literal
+        set_reaction(
+            serde_json::json!({ "type": "set_variable", "variable": show.to_string(), "value": { "alias": show.to_string() } }),
+        ),
+        // a reaction needs an action
+        serde_json::json!({ "op": "set_reactions", "target": a.to_string(), "reactions": [
+            { "trigger": { "type": "on_click" }, "actions": [] }] }),
+    ];
+    for op in bad {
+        assert!(f.json(op).is_err());
+    }
+    assert_eq!(f.doc.to_bytes().unwrap(), before);
+}
+
+#[test]
+fn conditional_actions_are_kept_read_only() {
+    use figstudio_fig::edit::{Txn, reactions_of};
+    use figstudio_fig::intern;
+    let mut f = Fx::new();
+    let (a, b) = (f.frame(0.0), f.frame(300.0));
+    f.json(serde_json::json!({ "op": "set_reactions", "target": a.to_string(), "reactions": [
+        { "trigger": { "type": "on_click" }, "actions": [{ "type": "navigate", "to": b.to_string() }] }] }))
+    .unwrap();
+    // A conditional has no spec, so the reaction is listed as read-only and not rewritten.
+    let mut reaction = f.data(a).get("prototypeInteractions").unwrap().items()[0]
         .clone()
         .into_owned();
-    let act = two.get("actions").unwrap().items()[0].clone().into_owned();
-    two.set("actions", Val::Arr(vec![act.clone(), act]));
-    let mut txn = figstudio_fig::edit::Txn::new("two actions");
-    txn.set_field(a, "prototypeInteractions", Val::Arr(vec![two]));
+    let mut action = reaction.get("actions").unwrap().items()[0]
+        .clone()
+        .into_owned();
+    action.set("connectionType", Val::Enum(intern("CONDITIONAL")));
+    reaction.set("actions", Val::Arr(vec![action]));
+    let mut txn = Txn::new("conditional");
+    txn.set_field(a, "prototypeInteractions", Val::Arr(vec![reaction]));
     f.h.execute(&mut f.doc, txn).unwrap();
     assert!(reactions_of(&f.doc, a).is_none());
 }
