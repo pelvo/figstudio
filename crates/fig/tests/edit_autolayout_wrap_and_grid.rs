@@ -81,7 +81,7 @@ fn child_op(
         counter_stretch,
         positioning: positioning.map(str::to_owned),
         min_size: None,
-        max_size,
+        max_size: max_size.map(|[w, h]| [Some(w), Some(h)]),
     }
 }
 

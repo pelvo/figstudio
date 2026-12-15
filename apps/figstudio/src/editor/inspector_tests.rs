@@ -184,6 +184,46 @@ fn auto_layout_frame(tab: &mut Tab, padding: [f64; 4], sizing: Option<&str>) -> 
 }
 
 #[test]
+fn auto_layout_child_max_width_field_stores_the_bound() {
+    use egui_kittest::kittest::Queryable;
+    let mut tab = fixture_tab(1);
+    let frame = auto_layout_frame(&mut tab, [0.0; 4], Some("FIXED"));
+    let child = apply_tab_ops(
+        &mut tab,
+        &[EditOp::CreateShape {
+            id: None,
+            kind: "RECTANGLE".into(),
+            parent: frame,
+            name: None,
+            x: 0.0,
+            y: 0.0,
+            width: 40.0,
+            height: 20.0,
+            corner_radius: 0.0,
+            fill_hex: None,
+            count: None,
+            star_inner_scale: None,
+        }],
+        None,
+        None,
+    )
+    .unwrap()[0];
+    tab.select(Some(child));
+    let mut h = panel_harness(panel, tab);
+
+    h.get_by_label("Max width").click();
+    h.run();
+    h.get_by_label("Max width").type_text("80");
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+    let data = &h.state().doc.node(child).unwrap().data;
+    assert_eq!(
+        data.path(&["maxSize", "value", "x"]).and_then(Val::as_f32),
+        Some(80.0)
+    );
+}
+
+#[test]
 fn autolayout_gap_and_direction_preserve_asymmetric_padding_and_fixed_sizing() {
     use egui_kittest::kittest::Queryable;
     let mut tab = fixture_tab(1);

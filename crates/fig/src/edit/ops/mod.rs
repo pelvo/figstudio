@@ -258,6 +258,7 @@ pub enum EditOp {
         wrap: Option<bool>,
     },
     /// Configures child sizing inside an Auto-Layout parent (`FIXED`, `FILL`, `ABSOLUTE`).
+    /// `min_size` / `max_size` are `[width, height]`; a `null` axis clears that bound.
     SetAutoLayoutChild {
         #[serde(with = "guid_wire")]
         target: Guid,
@@ -268,9 +269,18 @@ pub enum EditOp {
         #[serde(default)]
         positioning: Option<String>, // AUTO | ABSOLUTE
         #[serde(default)]
-        min_size: Option<[f64; 2]>,
+        min_size: Option<[Option<f64>; 2]>,
         #[serde(default)]
-        max_size: Option<[f64; 2]>,
+        max_size: Option<[Option<f64>; 2]>,
+    },
+    /// Sets a child's column and row span inside a `GRID` Auto-Layout parent (each at least 1).
+    SetAutoLayoutGridChild {
+        #[serde(with = "guid_wire")]
+        target: Guid,
+        #[serde(default)]
+        column_span: Option<u32>,
+        #[serde(default)]
+        row_span: Option<u32>,
     },
     /// Replaces solid fill colour (`#RRGGBB` / `#RRGGBBAA`), or clears fills when `hex` is `None`.
     SetSolidFill {

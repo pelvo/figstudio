@@ -215,7 +215,7 @@ fn compute_auto_layout_inner(
 /// cannot yet be rescaled, encounters an unsupported `BASELINE` alignment (non-horizontal
 /// stack, a `TEXT` flow child without stored `derivedTextData.baselines`, or a baseline-aligned
 /// `TEXT` child whose size would change and clear `derivedTextData`), encounters a `GRID`
-/// container with explicit tracks, sizing, anchors, spans, alignment, or reflow fields, or fails
+/// container with explicit tracks, sizing, anchors, alignment, or reflow fields, or fails
 /// to converge a nested `WRAP` fixed-point solve.
 pub fn try_append_auto_layout_patches(
     doc: &Document,
@@ -571,16 +571,6 @@ fn validate_grid_support(doc: &Document, id: Guid) -> Result<(), FigError> {
         let Some(cn) = doc.node(cid) else { continue };
         let has_anchor =
             cn.data.get("gridColumnAnchor").is_some() || cn.data.get("gridRowAnchor").is_some();
-        let has_span = cn
-            .data
-            .get("gridColumnSpan")
-            .and_then(Val::as_u32)
-            .is_some_and(|s| s != 1)
-            || cn
-                .data
-                .get("gridRowSpan")
-                .and_then(Val::as_u32)
-                .is_some_and(|s| s != 1);
         let has_align = cn
             .data
             .text("gridChildHorizontalAlign")
@@ -589,9 +579,9 @@ fn validate_grid_support(doc: &Document, id: Guid) -> Result<(), FigError> {
                 .data
                 .text("gridChildVerticalAlign")
                 .is_some_and(|a| a != "AUTO");
-        if has_anchor || has_span || has_align {
+        if has_anchor || has_align {
             return Err(FigError::malformed(format!(
-                "cannot solve GRID Auto-Layout on container {id}: child {cid} uses explicit grid anchors, spans, or alignment"
+                "cannot solve GRID Auto-Layout on container {id}: child {cid} uses explicit grid anchors or alignment"
             )));
         }
     }
@@ -711,10 +701,7 @@ fn measure_node(
             let raw_p = if hug_p {
                 let kids_p: f64 = kids
                     .iter()
-                    .map(|cid| {
-                        let (cw, ch) = sizes[cid];
-                        if horiz { cw } else { ch }
-                    })
+                    .map(|cid| hug_primary_size(doc, *cid, sizes[cid], horiz))
                     .sum();
                 pad_p + kids_p + gap * kids.len().saturating_sub(1) as f64
             } else if horiz {
@@ -762,24 +749,14 @@ fn measure_node(
             sizes.insert(id, clamp_min_max(&node.data, nw, nh));
         }
         AxisMode::Grid => {
-            let cols = grid_col_count(&node.data, kids.len());
-            let c_gap = f64::from(node.data.num("gridColumnGap").unwrap_or(0.0));
-            let r_gap = f64::from(node.data.num("gridRowGap").unwrap_or(0.0));
-            let rows = kids.len().div_ceil(cols);
-            let mut col_w = vec![0.0_f64; cols];
-            let mut row_h = vec![0.0_f64; rows];
-            for (idx, &cid) in kids.iter().enumerate() {
-                let (cw, ch) = sizes[&cid];
-                col_w[idx % cols] = col_w[idx % cols].max(cw);
-                row_h[idx / cols] = row_h[idx / cols].max(ch);
-            }
+            let plan = grid_plan(doc, &node.data, &kids, sizes);
             let total_w = pad.left
-                + col_w.iter().sum::<f64>()
-                + c_gap * cols.saturating_sub(1) as f64
+                + plan.col_w.iter().sum::<f64>()
+                + plan.c_gap * plan.cols.saturating_sub(1) as f64
                 + pad.right;
             let total_h = pad.top
-                + row_h.iter().sum::<f64>()
-                + r_gap * rows.saturating_sub(1) as f64
+                + plan.row_h.iter().sum::<f64>()
+                + plan.r_gap * plan.row_h.len().saturating_sub(1) as f64
                 + pad.bottom;
             let nw = if hug_p { total_w } else { cur_w };
             let nh = if hug_c { total_h } else { cur_h };
@@ -935,27 +912,17 @@ fn layout_node(
                 }
             }
             AxisMode::Grid => {
-                let cols = grid_col_count(&node.data, kids.len());
-                let rows = kids.len().div_ceil(cols).max(1);
-                let c_gap = f64::from(node.data.num("gridColumnGap").unwrap_or(0.0));
-                let r_gap = f64::from(node.data.num("gridRowGap").unwrap_or(0.0));
-                let mut col_w = vec![0.0_f64; cols];
-                let mut row_h = vec![0.0_f64; rows];
-                for (idx, &cid) in kids.iter().enumerate() {
-                    let (cw, ch) = sizes[&cid];
-                    col_w[idx % cols] = col_w[idx % cols].max(cw);
-                    row_h[idx / cols] = row_h[idx / cols].max(ch);
+                let plan = grid_plan(doc, &node.data, &kids, sizes);
+                let mut col_x = vec![pad.left; plan.cols];
+                for c in 1..plan.cols {
+                    col_x[c] = col_x[c - 1] + plan.col_w[c - 1] + plan.c_gap;
                 }
-                let mut col_x = vec![pad.left; cols];
-                for c in 1..cols {
-                    col_x[c] = col_x[c - 1] + col_w[c - 1] + c_gap;
+                let mut row_y = vec![pad.top; plan.row_h.len()];
+                for r in 1..plan.row_h.len() {
+                    row_y[r] = row_y[r - 1] + plan.row_h[r - 1] + plan.r_gap;
                 }
-                let mut row_y = vec![pad.top; rows];
-                for r in 1..rows {
-                    row_y[r] = row_y[r - 1] + row_h[r - 1] + r_gap;
-                }
-                for (idx, &cid) in kids.iter().enumerate() {
-                    positions.insert(cid, (col_x[idx % cols], row_y[idx / cols]));
+                for (&cid, &(col, row)) in kids.iter().zip(&plan.starts) {
+                    positions.insert(cid, (col_x[col], row_y[row]));
                 }
             }
         }
@@ -1231,6 +1198,137 @@ fn grid_col_count(data: &Val, n_items: usize) -> usize {
         return entries.items().len().max(1);
     }
     (n_items as f64).sqrt().ceil().max(1.0) as usize
+}
+
+/// A child's primary size as its parent's `HUG` sum counts it: a `FILL` child counts within its
+/// min and max bounds, the same bounds `distribute_primary_fill` applies.
+fn hug_primary_size(doc: &Document, cid: Guid, size: (f64, f64), horiz: bool) -> f64 {
+    let p = if horiz { size.0 } else { size.1 };
+    match doc.node(cid) {
+        Some(cn)
+            if cn
+                .data
+                .num("stackChildPrimaryGrow")
+                .is_some_and(|g| g.is_finite() && g > 0.0) =>
+        {
+            let (lo, hi) = primary_bounds(&cn.data, horiz);
+            p.clamp(lo, hi)
+        }
+        _ => p,
+    }
+}
+
+/// Column count and child count of a `GRID` parent, for validating a child's span.
+pub(crate) fn grid_track_counts(doc: &Document, parent: Guid) -> Result<(usize, usize), FigError> {
+    let node = doc
+        .node(parent)
+        .ok_or_else(|| FigError::malformed(format!("node {parent} does not exist")))?;
+    if stack_mode(&node.data) != Some(AxisMode::Grid) {
+        return Err(FigError::malformed(format!(
+            "node {parent} is not a GRID Auto-Layout container"
+        )));
+    }
+    let children = flow_children(doc, parent).len();
+    Ok((grid_col_count(&node.data, children), children))
+}
+
+/// Where a `GRID` container puts its children and how wide and tall each track is.
+struct GridPlan {
+    cols: usize,
+    c_gap: f64,
+    r_gap: f64,
+    /// Top-left `(column, row)` cell of each child, in `kids` order.
+    starts: Vec<(usize, usize)>,
+    col_w: Vec<f64>,
+    row_h: Vec<f64>,
+}
+
+/// Auto-places children row by row into `cols` columns; a child with a span takes that many
+/// adjacent free cells in one row. Tracks then grow so each child fits its span.
+fn grid_plan(
+    doc: &Document,
+    data: &Val,
+    kids: &[Guid],
+    sizes: &HashMap<Guid, (f64, f64)>,
+) -> GridPlan {
+    let cols = grid_col_count(data, kids.len());
+    let c_gap = f64::from(data.num("gridColumnGap").unwrap_or(0.0));
+    let r_gap = f64::from(data.num("gridRowGap").unwrap_or(0.0));
+    let mut occupied: Vec<Vec<bool>> = Vec::new();
+    let mut starts = Vec::with_capacity(kids.len());
+    let mut spans = Vec::with_capacity(kids.len());
+    let (mut row, mut col) = (0_usize, 0_usize);
+    for &cid in kids {
+        let (cs, rs) = grid_span(doc, cid, cols, kids.len());
+        loop {
+            if col + cs > cols {
+                col = 0;
+                row += 1;
+                continue;
+            }
+            while occupied.len() < row + rs {
+                occupied.push(vec![false; cols]);
+            }
+            if (row..row + rs).all(|r| occupied[r][col..col + cs].iter().all(|taken| !taken)) {
+                break;
+            }
+            col += 1;
+        }
+        for taken_row in &mut occupied[row..row + rs] {
+            taken_row[col..col + cs].fill(true);
+        }
+        starts.push((col, row));
+        spans.push((cs, rs));
+        col += cs;
+    }
+
+    let mut col_w = vec![0.0_f64; cols];
+    let mut row_h = vec![0.0_f64; occupied.len().max(1)];
+    // Single-track children first, so spanning children only grow what they still need.
+    let mut by_col_span: Vec<usize> = (0..kids.len()).collect();
+    by_col_span.sort_by_key(|&i| spans[i].0);
+    for i in by_col_span {
+        let (cw, _) = sizes[&kids[i]];
+        grow_tracks(&mut col_w, starts[i].0, spans[i].0, c_gap, cw);
+    }
+    let mut by_row_span: Vec<usize> = (0..kids.len()).collect();
+    by_row_span.sort_by_key(|&i| spans[i].1);
+    for i in by_row_span {
+        let (_, ch) = sizes[&kids[i]];
+        grow_tracks(&mut row_h, starts[i].1, spans[i].1, r_gap, ch);
+    }
+    GridPlan {
+        cols,
+        c_gap,
+        r_gap,
+        starts,
+        col_w,
+        row_h,
+    }
+}
+
+/// Grows the tracks a child covers until they, with their gaps, fit `need`. As in CSS grid the
+/// shortfall is split evenly across the spanned tracks.
+fn grow_tracks(tracks: &mut [f64], start: usize, span: usize, gap: f64, need: f64) {
+    let have: f64 = tracks[start..start + span].iter().sum::<f64>() + gap * (span - 1) as f64;
+    if need > have {
+        let add = (need - have) / span as f64;
+        for t in &mut tracks[start..start + span] {
+            *t += add;
+        }
+    }
+}
+
+/// A child's column and row span, clamped to the grid. File data may hold any value, so a span
+/// below 1 reads as 1 and a span past the grid is cut to it.
+fn grid_span(doc: &Document, cid: Guid, cols: usize, kid_count: usize) -> (usize, usize) {
+    let read = |key: &str, max: usize| {
+        doc.node(cid)
+            .and_then(|n| n.data.get(key))
+            .and_then(Val::as_u32)
+            .map_or(1, |s| (s as usize).clamp(1, max.max(1)))
+    };
+    (read("gridColumnSpan", cols), read("gridRowSpan", kid_count))
 }
 
 fn read_size(data: &Val) -> (f64, f64) {

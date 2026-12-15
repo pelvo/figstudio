@@ -61,7 +61,7 @@ fn child_op(
         primary_fill,
         counter_stretch,
         positioning: positioning.map(str::to_string),
-        min_size,
+        min_size: min_size.map(|[w, h]| [Some(w), Some(h)]),
         max_size: None,
     }
 }
@@ -1123,8 +1123,8 @@ fn constrained_primary_fill_is_independent_of_sibling_order() {
                     primary_fill: Some(true),
                     counter_stretch: None,
                     positioning: None,
-                    min_size: min_w.map(|m| [m, 0.0]),
-                    max_size: max_w.map(|m| [m, 1000.0]),
+                    min_size: min_w.map(|m| [Some(m), Some(0.0)]),
+                    max_size: max_w.map(|m| [Some(m), Some(1000.0)]),
                 }],
             );
             ids.push((label.to_string(), cid));

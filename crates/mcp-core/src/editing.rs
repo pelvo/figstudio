@@ -17,7 +17,7 @@ pub fn describe_ops() -> Output {
             "create_shape", "create_text", "create_page", "delete_node", "duplicate_node",
             "rename", "set_layer_props", "move", "resize", "rotate", "reparent",
             "set_corner_radii", "set_constraints", "set_auto_layout", "set_auto_layout_child",
-            "set_solid_fill", "set_image_fill", "set_stroke", "set_effects",
+            "set_auto_layout_grid_child",            "set_solid_fill", "set_image_fill", "set_stroke", "set_effects",
             "set_text", "splice_text", "style_text_range", "set_typography",
             "set_instance_override", "reset_instance_override", "set_component_prop",
             "switch_variant", "swap_instance", "detach_instance", "create_component",

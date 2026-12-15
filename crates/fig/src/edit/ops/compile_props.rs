@@ -1,5 +1,6 @@
 //! Appearance, Auto-Layout, constraint, and typography [`EditOp`] compilation.
 
+use crate::edit::autolayout::grid_track_counts;
 use crate::edit::schema_check::{intern_node_enum, intern_node_enum_path, require_finite_f32};
 use crate::edit::styles_vars::{
     blur_effect, hex_paint, image_paint_with_scale_mode, shadow_effect,
@@ -224,34 +225,71 @@ pub(super) fn compile_prop_op(
                     intern_node_enum(&schema, "stackPositioning", pos, &at)?,
                 );
             }
-            if let Some([mw, mh]) = min_size {
-                require_finite_f32(*mw, "set_auto_layout_child min_size[0]")?;
-                require_finite_f32(*mh, "set_auto_layout_child min_size[1]")?;
-                set.insert(
-                    "minSize",
-                    Val::Obj(Obj::from([(
-                        "value",
-                        Val::Obj(Obj::from([("x", Val::Float(*mw)), ("y", Val::Float(*mh))])),
-                    )])),
-                );
+            let min = min_size
+                .map(|axes| bound_axes(axes, 0.0, "min_size"))
+                .transpose()?;
+            let max = max_size
+                .map(|axes| bound_axes(axes, UNBOUNDED_SIZE, "max_size"))
+                .transpose()?;
+            let eff_min = min.unwrap_or_else(|| bound_pair(&node.data, "minSize", 0.0));
+            let eff_max = max.unwrap_or_else(|| bound_pair(&node.data, "maxSize", UNBOUNDED_SIZE));
+            for (axis, name) in [(0, "width"), (1, "height")] {
+                if eff_min[axis] > eff_max[axis] {
+                    return Err(FigError::malformed(format!(
+                        "cannot set Auto-Layout bounds on {target}: min {name} {} exceeds max {name} {}",
+                        eff_min[axis], eff_max[axis]
+                    )));
+                }
             }
-            if let Some([xw, xh]) = max_size {
-                require_finite_f32(*xw, "set_auto_layout_child max_size[0]")?;
-                require_finite_f32(*xh, "set_auto_layout_child max_size[1]")?;
-                set.insert(
-                    "maxSize",
-                    Val::Obj(Obj::from([(
-                        "value",
-                        Val::Obj(Obj::from([("x", Val::Float(*xw)), ("y", Val::Float(*xh))])),
-                    )])),
-                );
-            } else if max_size.is_none() {
-                let _ = &mut unset;
+            if let Some(axes) = min_size {
+                if axes.iter().all(Option::is_none) {
+                    unset.push("minSize".to_string());
+                } else {
+                    set.insert("minSize", bound_val(eff_min));
+                }
+            }
+            if let Some(axes) = max_size {
+                if axes.iter().all(Option::is_none) {
+                    unset.push("maxSize".to_string());
+                } else {
+                    set.insert("maxSize", bound_val(eff_max));
+                }
             }
             txn.modify(*target, set, unset);
             if let Some(p) = node.parent {
                 layout_touched.push(p);
             }
+        }
+        EditOp::SetAutoLayoutGridChild {
+            target,
+            column_span,
+            row_span,
+        } => {
+            let node = ensure_exists(doc, *target)?;
+            let parent = node.parent.ok_or_else(|| {
+                FigError::malformed(format!("node {target} has no GRID Auto-Layout parent"))
+            })?;
+            let (cols, children) = grid_track_counts(doc, parent)?;
+            let mut set = Obj::new();
+            if let Some(cs) = column_span {
+                if *cs < 1 || *cs as usize > cols {
+                    return Err(FigError::malformed(format!(
+                        "set_auto_layout_grid_child column_span {cs} must be between 1 and the {cols} columns of {parent}"
+                    )));
+                }
+                set.insert("gridColumnSpan", Val::Int(i64::from(*cs)));
+            }
+            if let Some(rs) = row_span {
+                // Rows are not fixed in a GRID, so a row span is bounded by the child count.
+                if *rs < 1 || *rs as usize > children {
+                    return Err(FigError::malformed(format!(
+                        "set_auto_layout_grid_child row_span {rs} must be between 1 and the {children} children of {parent}"
+                    )));
+                }
+                set.insert("gridRowSpan", Val::Int(i64::from(*rs)));
+            }
+            txn.modify(*target, set, Vec::new());
+            layout_touched.push(parent);
         }
         EditOp::SetSolidFill { target, hex } => {
             let node = ensure_exists(doc, *target)?;
@@ -574,4 +612,46 @@ fn unset_present(data: &Val, keys: &[&str], out: &mut Vec<String>) {
             out.push(key.to_string());
         }
     }
+}
+
+/// The stored size of an unbounded `maxSize` axis.
+// shortcut: an unbounded max axis is stored as f32::MAX, not omitted, because this writer has no per-axis absent Vector form; upgrade when Figma's OptionalVector per-axis shape is confirmed.
+const UNBOUNDED_SIZE: f64 = f32::MAX as f64;
+
+/// Resolves a `minSize` / `maxSize` argument: a `null` axis takes `absent`, a given axis must be
+/// finite and not negative.
+fn bound_axes(axes: [Option<f64>; 2], absent: f64, label: &str) -> Result<[f64; 2], FigError> {
+    let mut out = [absent; 2];
+    for (axis, value) in axes.into_iter().enumerate() {
+        if let Some(v) = value {
+            let v = require_finite_f32(v, &format!("set_auto_layout_child {label}[{axis}]"))?;
+            if v < 0.0 {
+                return Err(FigError::malformed(format!(
+                    "set_auto_layout_child {label}[{axis}] must not be negative"
+                )));
+            }
+            out[axis] = v;
+        }
+    }
+    Ok(out)
+}
+
+/// The stored `minSize` or `maxSize` axes of a node, or `absent` for a missing axis.
+fn bound_pair(data: &Val, field: &str, absent: f64) -> [f64; 2] {
+    let axis = |name: &str| {
+        data.path(&[field, "value", name])
+            .and_then(Val::as_f32)
+            .map_or(absent, f64::from)
+    };
+    [axis("x"), axis("y")]
+}
+
+fn bound_val(axes: [f64; 2]) -> Val {
+    Val::Obj(Obj::from([(
+        "value",
+        Val::Obj(Obj::from([
+            ("x", Val::Float(axes[0])),
+            ("y", Val::Float(axes[1])),
+        ])),
+    )]))
 }

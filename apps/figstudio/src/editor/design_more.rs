@@ -97,6 +97,7 @@ pub(super) fn kind_sections(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
         auto_layout(ui, tab, ids);
     }
     child(ui, tab, ids);
+    child_bounds(ui, tab, ids);
     if kinds_all(tab, ids, &["TEXT"]) {
         text(ui, tab, ids);
     }
@@ -310,6 +311,117 @@ fn arc(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
 
 fn stack_mode(d: &Val) -> String {
     d.text("stackMode").unwrap_or("NONE").to_string()
+}
+
+/// The auto-layout mode of a node's parent, if it has one.
+fn parent_stack_mode(tab: &Tab, id: Guid) -> Option<String> {
+    tab.doc
+        .node(id)
+        .and_then(|n| n.parent)
+        .and_then(|p| tab.doc.node(p))
+        .map(|p| stack_mode(&p.data))
+}
+
+/// One axis of a child's stored `minSize` or `maxSize`; `None` when unset. The unbounded max
+/// stored as `f32::MAX` reads as unset.
+fn bound_axis(d: &Val, field: &str, axis: &str) -> Option<f64> {
+    d.path(&[field, "value", axis])
+        .and_then(Val::as_f32)
+        .map(f64::from)
+        .filter(|v| *v < f64::from(f32::MAX))
+}
+
+/// Sets one axis of each child's min or max size and keeps its other axis as stored.
+fn set_child_bound(
+    tab: &mut Tab,
+    ids: &[Guid],
+    key: &str,
+    (max, width): (bool, bool),
+    value: Option<f64>,
+) {
+    let field = if max { "maxSize" } else { "minSize" };
+    let ops: Vec<EditOp> = ids
+        .iter()
+        .filter_map(|&id| {
+            let d = &tab.doc.node(id)?.data;
+            let mut axes = [bound_axis(d, field, "x"), bound_axis(d, field, "y")];
+            axes[if width { 0 } else { 1 }] = value;
+            Some(EditOp::SetAutoLayoutChild {
+                target: id,
+                primary_fill: None,
+                counter_stretch: None,
+                positioning: None,
+                min_size: (!max).then_some(axes),
+                max_size: max.then_some(axes),
+            })
+        })
+        .collect();
+    if !ops.is_empty() {
+        let _ = apply_tab_ops_ui(tab, &ops, Some("Child size bounds"), Some(key));
+    }
+}
+
+/// Min and max size of children of an auto-layout parent, shown as Figma's "Add min/max" fields.
+/// The Auto layout card body is drawn only for containers, so this sits in its own section.
+fn child_bounds(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
+    let in_stack = ids
+        .iter()
+        .all(|id| parent_stack_mode(tab, *id).is_some_and(|m| m != "NONE"));
+    if in_stack {
+        design_section(ui, "Min and max", |ui| child_bound_fields(ui, tab, ids));
+    }
+}
+
+/// The min and max fields, and grid spans when the parent is a `GRID`.
+fn child_bound_fields(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
+    // (badge, accessible name, key, (max, width))
+    let bounds = [
+        ("Min W", "Min width", "design:min-width", (false, true)),
+        ("Max W", "Max width", "design:max-width", (true, true)),
+        ("Min H", "Min height", "design:min-height", (false, false)),
+        ("Max H", "Max height", "design:max-height", (true, false)),
+    ];
+    for row in bounds.chunks(2) {
+        ui.columns(2, |cols| {
+            for (col, &(badge, name, key, flags)) in cols.iter_mut().zip(row) {
+                let (max, width) = flags;
+                let field = if max { "maxSize" } else { "minSize" };
+                let axis = if width { "x" } else { "y" };
+                let v = same(tab, ids, |d| bound_axis(d, field, axis)).flatten();
+                if let Some(nv) = num_field_or(col, badge, name, v, 1.0, 44.0, "None") {
+                    set_child_bound(tab, ids, key, flags, Some(nv.max(0.0)));
+                }
+            }
+        });
+    }
+    let in_grid = ids
+        .iter()
+        .all(|id| parent_stack_mode(tab, *id).as_deref() == Some("GRID"));
+    if in_grid {
+        // (accessible name, field, is column span)
+        let spans = [
+            ("Column span", "gridColumnSpan", true),
+            ("Row span", "gridRowSpan", false),
+        ];
+        ui.columns(2, |cols| {
+            for (col, (name, field, column)) in cols.iter_mut().zip(spans) {
+                let v = same(tab, ids, |d| {
+                    d.get(field).and_then(Val::as_u32).unwrap_or(1)
+                })
+                .map(f64::from);
+                if let Some(nv) = num_field_or(col, name, name, v, 1.0, 44.0, "1") {
+                    let span = nv.round().max(1.0) as u32;
+                    each(tab, ids, "Grid span", None, move |id| {
+                        EditOp::SetAutoLayoutGridChild {
+                            target: id,
+                            column_span: column.then_some(span),
+                            row_span: (!column).then_some(span),
+                        }
+                    });
+                }
+            }
+        });
+    }
 }
 
 fn sizing(d: &Val, field: &str) -> &'static str {
