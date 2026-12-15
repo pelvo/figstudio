@@ -732,3 +732,102 @@ fn star_and_polygon_shortcuts_and_panel_set_the_points_and_inner_radius() {
         }
     }
 }
+
+/// One ellipse on the page of the multi-select fixture's rectangles, with no `arcData`.
+fn ellipse_on_page(h: &mut Harness<'_, App>, rect: Guid) -> Guid {
+    use figstudio_fig::edit::EditOp;
+    let page = h.state().tabs[0].doc.node(rect).unwrap().parent.unwrap();
+    let ids = crate::editor::apply_tab_ops(
+        &mut h.state_mut().tabs[0],
+        &[EditOp::CreateShape {
+            id: None,
+            kind: "ELLIPSE".into(),
+            parent: page,
+            name: None,
+            x: 300.0,
+            y: 0.0,
+            width: 60.0,
+            height: 60.0,
+            corner_radius: 0.0,
+            fill_hex: Some("#3366FF".into()),
+            count: None,
+            star_inner_scale: None,
+        }],
+        None,
+        None,
+    )
+    .unwrap();
+    ids[0]
+}
+
+#[test]
+fn an_ellipse_arc_card_sets_start_sweep_and_ratio_and_undoes() {
+    let mut h = harness();
+    let (rect, _, _) = layout(&mut h);
+    let ellipse = ellipse_on_page(&mut h, rect);
+    h.state_mut().tabs[0].select_all_of(&[ellipse]);
+    h.run_steps(3);
+    // Absent `arcData` reads as a full, solid ellipse.
+    let arc = |h: &Harness<'_, App>| {
+        let or = |k: &str, default: f32| {
+            let v = num(h, ellipse, &["arcData", k]);
+            if v.is_nan() { default } else { v }
+        };
+        (
+            or("startingAngle", 0.0),
+            or("endingAngle", std::f32::consts::TAU),
+            or("innerRadius", 0.0),
+        )
+    };
+    let before = arc(&h);
+    let depth = h.state().tabs[0].history.undo_len();
+
+    // Start wraps: 370 degrees is 10. Start keeps the sweep, so the end moves with it.
+    type_into(&mut h, "Arc start", "370");
+    let start = 10f32.to_radians();
+    assert!(
+        (arc(&h).0 - start).abs() < 1e-4,
+        "start wraps to 10 degrees"
+    );
+    type_into(&mut h, "Arc sweep", "50");
+    assert!(
+        (arc(&h).1 - (start + std::f32::consts::PI)).abs() < 1e-4,
+        "a 50 percent sweep is half a turn from the start"
+    );
+    type_into(&mut h, "Arc ratio", "40");
+    assert!(
+        (arc(&h).2 - 0.4).abs() < 1e-4,
+        "ratio 40 is an inner radius of 0.4"
+    );
+    assert_eq!(
+        h.state().tabs[0].history.undo_len(),
+        depth + 3,
+        "one undo step per edit"
+    );
+
+    for _ in 0..3 {
+        crate::editor::undo_tab(&mut h.state_mut().tabs[0]).unwrap();
+        h.run_steps(2);
+    }
+    assert_eq!(arc(&h), before, "undo restores the arc");
+}
+
+#[test]
+fn the_arc_card_shows_only_for_ellipses() {
+    let mut h = harness();
+    let (rect, _, _) = layout(&mut h);
+    let ellipse = ellipse_on_page(&mut h, rect);
+    let has_arc = |h: &Harness<'_, App>| h.query_by_label("Arc sweep").is_some();
+
+    h.state_mut().tabs[0].select_all_of(&[ellipse]);
+    h.run_steps(3);
+    assert!(has_arc(&h), "an ellipse shows the Arc card");
+
+    h.state_mut().tabs[0].select_all_of(&[rect]);
+    h.run_steps(3);
+    assert!(!has_arc(&h), "a rectangle shows no Arc card");
+
+    h.state_mut().tabs[0].select_all_of(&[ellipse, rect]);
+    h.run_steps(3);
+    assert!(!has_arc(&h), "a mixed selection shows no Arc card");
+}

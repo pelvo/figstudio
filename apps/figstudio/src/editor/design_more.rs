@@ -2,6 +2,8 @@
 //! constraints, text, instance and export. Like `design.rs`, every control builds `EditOp`s
 //! for each selected layer as one undo step.
 
+use std::f64::consts::TAU;
+
 use egui::{Ui, vec2};
 use figstudio_fig::edit::{EditOp, ExportSpec, TextLength, TypographyExtra};
 use figstudio_fig::{Guid, Val};
@@ -100,6 +102,9 @@ pub(super) fn kind_sections(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
     }
     if kinds_all(tab, ids, &["STAR", "REGULAR_POLYGON"]) {
         shape_points(ui, tab, ids);
+    }
+    if kinds_all(tab, ids, &["ELLIPSE"]) {
+        arc(ui, tab, ids);
     }
     if kinds_all(tab, ids, &["INSTANCE"]) {
         super::design_component::instance(ui, tab, ids);
@@ -208,6 +213,98 @@ fn shape_points(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
                 unset: Vec::new(),
             }
         });
+    }
+}
+
+/// An ellipse's `arcData` in radians: start, end and inner radius (0..1), with the engine's
+/// defaults for absent fields (a whole ellipse, no hole).
+fn arc_of(d: &Val) -> (f64, f64, f64) {
+    let arc = d.get("arcData");
+    let num = |k: &str, default: f64| arc.and_then(|a| a.num(k)).map_or(default, f64::from);
+    (
+        num("startingAngle", 0.0),
+        num("endingAngle", TAU),
+        num("innerRadius", 0.0),
+    )
+}
+
+/// The sweep as a percent of a full turn: the engine's sweep magnitude, capped at a full turn.
+fn sweep_percent(start: f64, end: f64) -> f64 {
+    ((end - start).abs() / TAU).min(1.0) * 100.0
+}
+
+#[derive(Clone, Copy)]
+enum ArcField {
+    Start,
+    Sweep,
+    Ratio,
+}
+
+/// The arc after one typed value. Start keeps the sweep, Sweep and Ratio clamp to 0..100.
+fn arc_edit((start, end, inner): (f64, f64, f64), field: ArcField, value: f64) -> (f64, f64, f64) {
+    match field {
+        ArcField::Start => {
+            let next = value.rem_euclid(360.0).to_radians();
+            (next, next + (end - start), inner)
+        }
+        ArcField::Sweep => (start, start + value.clamp(0.0, 100.0) / 100.0 * TAU, inner),
+        ArcField::Ratio => (start, end, value.clamp(0.0, 100.0) / 100.0),
+    }
+}
+
+/// The Arc card for ellipses: start angle (degrees), sweep (percent of a turn), ratio (inner
+/// radius percent). Each edit writes all of `arcData` as one undo step.
+fn arc(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
+    let start = nums(tab, ids, |d| arc_of(d).0.to_degrees().rem_euclid(360.0));
+    let sweep = nums(tab, ids, |d| {
+        let (s, e, _) = arc_of(d);
+        sweep_percent(s, e)
+    });
+    let ratio = nums(tab, ids, |d| arc_of(d).2 * 100.0);
+    let mut edit: Option<(ArcField, f64)> = None;
+    design_section(ui, "Arc", |ui| {
+        ui.columns(3, |cols| {
+            if let Some(v) = num_field(&mut cols[0], "Start", "Arc start", start, 1.0, 40.0) {
+                edit = Some((ArcField::Start, v));
+            }
+            if let Some(v) = num_field(&mut cols[1], "Sweep", "Arc sweep", sweep, 1.0, 40.0) {
+                edit = Some((ArcField::Sweep, v));
+            }
+            if let Some(v) = num_field(&mut cols[2], "Ratio", "Arc ratio", ratio, 1.0, 40.0) {
+                edit = Some((ArcField::Ratio, v));
+            }
+        });
+    });
+    if let Some((field, value)) = edit {
+        let (label, key) = match field {
+            ArcField::Start => ("Arc start", "design:arcStart"),
+            ArcField::Sweep => ("Arc sweep", "design:arcSweep"),
+            ArcField::Ratio => ("Arc ratio", "design:arcRatio"),
+        };
+        let ops: Vec<EditOp> = ids
+            .iter()
+            .filter_map(|&id| {
+                let current = arc_of(&tab.doc.node(id)?.data);
+                let (next_start, next_end, next_inner) = arc_edit(current, field, value);
+                let mut set = serde_json::Map::new();
+                set.insert(
+                    "arcData".to_owned(),
+                    serde_json::json!({
+                        "startingAngle": next_start,
+                        "endingAngle": next_end,
+                        "innerRadius": next_inner,
+                    }),
+                );
+                Some(EditOp::PatchRaw {
+                    target: id,
+                    set,
+                    unset: Vec::new(),
+                })
+            })
+            .collect();
+        if !ops.is_empty() {
+            let _ = apply_tab_ops_ui(tab, &ops, Some(label), Some(key));
+        }
     }
 }
 
