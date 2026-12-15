@@ -468,3 +468,19 @@ fn conditional_actions_are_kept_read_only() {
     f.h.execute(&mut f.doc, txn).unwrap();
     assert!(reactions_of(&f.doc, a).is_none());
 }
+
+#[test]
+fn a_reaction_written_with_the_old_single_action_field_still_reads() {
+    // Clients written before reactions took several actions send `action`, not `actions`.
+    let old: figstudio_fig::edit::ReactionSpec = serde_json::from_value(serde_json::json!({
+        "trigger": { "type": "on_click" },
+        "action": { "type": "back" }
+    }))
+    .expect("the old single-action form is accepted");
+    let new: figstudio_fig::edit::ReactionSpec = serde_json::from_value(serde_json::json!({
+        "trigger": { "type": "on_click" },
+        "actions": [{ "type": "back" }]
+    }))
+    .unwrap();
+    assert_eq!(old, new);
+}

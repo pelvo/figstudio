@@ -147,7 +147,8 @@ pub enum Action {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ReactionSpec {
     pub trigger: Trigger,
-    /// Run in order; a reaction has at least one.
+    /// Run in order; a reaction has at least one. The older single `action` field is read too.
+    #[serde(alias = "action", deserialize_with = "one_or_many")]
     pub actions: Vec<Action>,
     /// `instant` (default), `dissolve`, `smart_animate`, `move_in`, `push`, `slide_in`, …: any
     /// Figma transition name in snake case (`slide_from_left`, `push_from_right`, …).
@@ -159,6 +160,20 @@ pub struct ReactionSpec {
     /// `linear`, `ease_in`, `ease_out` (`out_cubic`), `ease_in_and_out` (`inout_cubic`), …
     #[serde(default)]
     pub easing: Option<String>,
+}
+
+/// Reads `actions` as a list, or as one action (the form before reactions took several).
+fn one_or_many<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Action>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        Many(Vec<Action>),
+        One(Box<Action>),
+    }
+    Ok(match OneOrMany::deserialize(d)? {
+        OneOrMany::Many(all) => all,
+        OneOrMany::One(one) => vec![*one],
+    })
 }
 
 pub(super) fn compile_proto_op(
