@@ -127,13 +127,13 @@ fn bool_and_text_properties_drive_bound_layers_in_instances() {
                 component: button,
                 name: "Show icon".into(),
                 kind: ComponentPropKind::Bool,
-                default: ComponentPropVal::Bool(true),
+                default: Some(ComponentPropVal::Bool(true)),
             },
             EditOp::AddComponentProp {
                 component: button,
                 name: "Label".into(),
                 kind: ComponentPropKind::Text,
-                default: ComponentPropVal::Text("Click".into()),
+                default: Some(ComponentPropVal::Text("Click".into())),
             },
             EditOp::BindComponentProp {
                 node: icon,
@@ -421,7 +421,7 @@ fn panels_read_component_and_instance_properties_with_variant_options() {
         component: set,
         name: "Icon".into(),
         kind: ComponentPropKind::Bool,
-        default: ComponentPropVal::Bool(true),
+        default: Some(ComponentPropVal::Bool(true)),
     }])
     .unwrap();
     let props = component_props(&f.doc, large);

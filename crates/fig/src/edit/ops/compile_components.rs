@@ -304,7 +304,15 @@ pub(super) fn compile_component_or_vector_op(
             kind,
             default,
         } => {
-            let id = component_props::add_prop(doc, txn, alloc, *component, name, *kind, default)?;
+            let id = component_props::add_prop(
+                doc,
+                txn,
+                alloc,
+                *component,
+                name,
+                *kind,
+                default.as_ref(),
+            )?;
             created_ids.push(id);
             layout_touched.push(*component);
         }
@@ -322,6 +330,14 @@ pub(super) fn compile_component_or_vector_op(
                 name.as_deref(),
                 default.as_ref(),
             )?;
+            layout_touched.push(*component);
+        }
+        EditOp::SetPreferredValues {
+            component,
+            prop,
+            values,
+        } => {
+            component_props::set_preferred_values(doc, txn, *component, prop, values)?;
             layout_touched.push(*component);
         }
         EditOp::RemoveComponentProp { component, prop } => {

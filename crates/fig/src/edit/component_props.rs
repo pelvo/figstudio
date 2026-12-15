@@ -22,6 +22,8 @@ pub enum PropKind {
     Bool,
     Text,
     InstanceSwap,
+    /// A slot: content that instances fill. Only definitions are written; it is not assigned.
+    Slot,
 }
 
 impl PropKind {
@@ -30,6 +32,7 @@ impl PropKind {
             PropKind::Bool => "BOOL",
             PropKind::Text => "TEXT",
             PropKind::InstanceSwap => "INSTANCE_SWAP",
+            PropKind::Slot => "SLOT",
         }
     }
 
@@ -39,6 +42,7 @@ impl PropKind {
             PropKind::Bool => "VISIBLE",
             PropKind::Text => "TEXT_DATA",
             PropKind::InstanceSwap => "OVERRIDDEN_SYMBOL_ID",
+            PropKind::Slot => "SLOT_CONTENT_ID",
         }
     }
 
@@ -47,6 +51,7 @@ impl PropKind {
             "BOOL" => Some(PropKind::Bool),
             "TEXT" => Some(PropKind::Text),
             "INSTANCE_SWAP" => Some(PropKind::InstanceSwap),
+            "SLOT" => Some(PropKind::Slot),
             _ => None,
         }
     }
@@ -62,6 +67,9 @@ fn prop_value(kind: PropKind, value: &ComponentPropVal) -> Result<Val, FigError>
         )]),
         (PropKind::InstanceSwap, ComponentPropVal::InstanceSwap(g)) => {
             Obj::from([("guidValue", g.to_val())])
+        }
+        (PropKind::Slot, _) => {
+            return Err(FigError::malformed("a SLOT property has no default value"));
         }
         _ => {
             return Err(FigError::malformed(format!(
@@ -129,7 +137,29 @@ fn next_sort_position(defs: &[Val]) -> String {
     fractional::between(last, None)
 }
 
-/// Adds a property to `component` and returns its id.
+/// The `varValue` a slot definition starts with: no slot content (a null `SLOT_CONTENT_ID`).
+fn empty_slot_var_value() -> Val {
+    let content_id = Val::Obj(Obj::from([("guid", Guid(u32::MAX, u32::MAX).to_val())]));
+    Val::Obj(Obj::from([
+        (
+            "value",
+            Val::Obj(Obj::from([("slotContentIdValue", content_id)])),
+        ),
+        ("dataType", Val::Enum(intern("SLOT_CONTENT_ID"))),
+        ("resolvedDataType", Val::Enum(intern("SLOT_CONTENT_ID"))),
+    ]))
+}
+
+/// Whether the file's schema stores slot properties (the `SLOT` property type).
+pub fn stores_slot_props(doc: &Document) -> bool {
+    doc.decoded_schema().is_ok_and(|s| {
+        s.def("ComponentPropType")
+            .is_some_and(|d| d.field("SLOT").is_some())
+    })
+}
+
+/// Adds a property to `component` and returns its id. A `SLOT` takes no default (`None`);
+/// every other kind needs one.
 pub fn add_prop(
     doc: &Document,
     txn: &mut Txn,
@@ -137,11 +167,16 @@ pub fn add_prop(
     component: Guid,
     name: &str,
     kind: PropKind,
-    default: &ComponentPropVal,
+    default: Option<&ComponentPropVal>,
 ) -> Result<Guid, FigError> {
     let name = name.trim();
     if name.is_empty() {
         return Err(FigError::malformed("a property needs a name"));
+    }
+    if kind == PropKind::Slot && !stores_slot_props(doc) {
+        return Err(FigError::malformed(
+            "this file's schema has no SLOT property type",
+        ));
     }
     let owner = owner(doc, component)?;
     let mut list = defs(owner);
@@ -151,14 +186,28 @@ pub fn add_prop(
             owner.id
         )));
     }
+    let initial = match (default, kind) {
+        (Some(v), _) => prop_value(kind, v)?,
+        (None, PropKind::Slot) => Val::Obj(Obj::new()),
+        (None, _) => {
+            return Err(FigError::malformed(format!(
+                "a {} property needs a default",
+                kind.stored()
+            )));
+        }
+    };
     let id = alloc.next_guid();
-    list.push(Val::Obj(Obj::from([
+    let mut def = Obj::from([
         ("id", id.to_val()),
         ("name", Val::Str(name.to_string())),
-        ("initialValue", prop_value(kind, default)?),
+        ("initialValue", initial),
         ("sortPosition", Val::Str(next_sort_position(&list))),
         ("type", Val::Enum(intern(kind.stored()))),
-    ])));
+    ]);
+    if kind == PropKind::Slot {
+        def.insert("varValue", empty_slot_var_value());
+    }
+    list.push(Val::Obj(def));
     txn.set_field(owner.id, "componentPropDefs", Val::Arr(list));
     Ok(id)
 }
@@ -245,6 +294,92 @@ pub fn remove_prop(
     Ok(())
 }
 
+/// The local components and sets an `INSTANCE_SWAP` definition prefers, found by library key.
+fn preferred_nodes(doc: &Document, def: &Val) -> Vec<Guid> {
+    let Some(entries) = def.path(&["preferredValues", "instanceSwapValues"]) else {
+        return Vec::new();
+    };
+    entries
+        .items()
+        .iter()
+        .filter_map(|e| {
+            let key = e.text("key")?;
+            doc.nodes
+                .iter()
+                .find(|n| {
+                    (n.kind == "SYMBOL" || is_variant_set(n)) && n.data.text("key") == Some(key)
+                })
+                .map(|n| n.id)
+        })
+        .collect()
+}
+
+/// Sets the preferred values of the `INSTANCE_SWAP` property `prop` to the components or sets
+/// `values` (empty clears them). Each must carry a library `key`, the only way the file names a
+/// component; one bad value refuses the whole change. Other fields of `preferredValues` stay.
+pub fn set_preferred_values(
+    doc: &Document,
+    txn: &mut Txn,
+    component: Guid,
+    prop: &str,
+    values: &[Guid],
+) -> Result<(), FigError> {
+    let owner = owner(doc, component)?;
+    let mut list = defs(owner);
+    let i = find_def(&list, prop).ok_or_else(|| missing(owner.id, prop))?;
+    if PropKind::of(&list[i]) != Some(PropKind::InstanceSwap) {
+        return Err(FigError::malformed(
+            "only INSTANCE_SWAP properties have preferred values",
+        ));
+    }
+    let mut entries = Vec::with_capacity(values.len());
+    for (n, &v) in values.iter().enumerate() {
+        if values[..n].contains(&v) {
+            return Err(FigError::malformed(format!(
+                "{v} is a preferred value more than once"
+            )));
+        }
+        let node = doc
+            .node(v)
+            .ok_or_else(|| FigError::malformed(format!("node {v} does not exist")))?;
+        if node.kind != "SYMBOL" && !is_variant_set(node) {
+            return Err(FigError::malformed(format!(
+                "{v} is {}, not a component or component set",
+                node.kind
+            )));
+        }
+        let key = node
+            .data
+            .text("key")
+            .filter(|k| !k.is_empty())
+            .ok_or_else(|| {
+                FigError::malformed(format!(
+                    "{v} has no library key, so it cannot be a preferred value"
+                ))
+            })?;
+        let ty = if is_variant_set(node) {
+            "STATE_GROUP"
+        } else {
+            "COMPONENT"
+        };
+        entries.push(Val::Obj(Obj::from([
+            ("type", Val::Enum(intern(ty))),
+            ("key", Val::Str(key.to_string())),
+        ])));
+    }
+    let mut pref = match list[i]
+        .get("preferredValues")
+        .map(|p| p.clone().into_owned())
+    {
+        Some(Val::Obj(o)) => o,
+        _ => Obj::new(),
+    };
+    pref.insert("instanceSwapValues", Val::Arr(entries));
+    list[i].set("preferredValues", Val::Obj(pref));
+    txn.set_field(owner.id, "componentPropDefs", Val::Arr(list));
+    Ok(())
+}
+
 /// Binds `node`'s field for `prop`'s kind to `prop` (or, with `prop: None`, unbinds `field`).
 pub fn bind_prop(
     doc: &Document,
@@ -269,9 +404,13 @@ pub fn bind_prop(
             let owner = owner(doc, component)?;
             let list = defs(owner);
             let i = find_def(&list, prop).ok_or_else(|| missing(owner.id, prop))?;
-            let kind = PropKind::of(&list[i]).ok_or_else(|| {
-                FigError::malformed("only BOOL, TEXT and INSTANCE_SWAP properties bind to layers")
-            })?;
+            let kind = PropKind::of(&list[i])
+                .filter(|k| *k != PropKind::Slot)
+                .ok_or_else(|| {
+                    FigError::malformed(
+                        "only BOOL, TEXT and INSTANCE_SWAP properties bind to layers",
+                    )
+                })?;
             match kind {
                 PropKind::Text if node.kind != "TEXT" => {
                     return Err(FigError::malformed(format!(
@@ -529,6 +668,8 @@ pub struct PropView {
     pub id: Option<Guid>,
     pub name: String,
     pub value: PropViewValue,
+    /// The local components and sets an instance-swap property prefers, in the file's order.
+    pub preferred: Vec<Guid>,
 }
 
 /// A property's value, and for a variant property the values its set offers.
@@ -537,7 +678,12 @@ pub enum PropViewValue {
     Bool(bool),
     Text(String),
     InstanceSwap(Option<Guid>),
-    Variant { value: String, options: Vec<String> },
+    Variant {
+        value: String,
+        options: Vec<String>,
+    },
+    /// A slot: its content is set in Figma, so an editor only lists it.
+    Slot,
 }
 
 fn stored_value(def_type: &str, v: Option<&Val>) -> Option<PropViewValue> {
@@ -552,6 +698,7 @@ fn stored_value(def_type: &str, v: Option<&Val>) -> Option<PropViewValue> {
         "INSTANCE_SWAP" => {
             PropViewValue::InstanceSwap(v.and_then(|v| v.get("guidValue")).and_then(Val::as_guid))
         }
+        "SLOT" => PropViewValue::Slot,
         _ => return None,
     })
 }
@@ -641,7 +788,13 @@ fn props(
                 let stored = id.and_then(&assigned);
                 stored_value(ty, stored.as_ref().or(d.get("initialValue")))?
             };
-            Some(PropView { id, name, value })
+            let preferred = preferred_nodes(doc, d);
+            Some(PropView {
+                id,
+                name,
+                value,
+                preferred,
+            })
         })
         .collect()
 }

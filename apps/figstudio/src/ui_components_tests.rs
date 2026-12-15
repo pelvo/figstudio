@@ -1,8 +1,10 @@
 //! Components and assets on the real app: the Assets tab places components, applies styles
 //! and edits variables; the Design panel sets instance properties and variants, defines a
 //! component's properties and binds a layer to one.
+use figstudio_fig::Val;
+use figstudio_fig::edit::component_props::component_props;
 use figstudio_fig::edit::instances::ComponentPropVal;
-use figstudio_fig::edit::{ComponentPropKind, EditOp};
+use figstudio_fig::edit::{ComponentPropKind, EditOp, Txn};
 
 use super::design::type_into;
 use super::multi_select::layout;
@@ -504,7 +506,7 @@ fn button_set(h: &mut Harness<'_, App>) -> (Guid, Guid, Guid) {
             component: set,
             name: "Icon".into(),
             kind: ComponentPropKind::Bool,
-            default: ComponentPropVal::Bool(true),
+            default: Some(ComponentPropVal::Bool(true)),
         }],
     );
     let inst = ops(
@@ -519,6 +521,37 @@ fn button_set(h: &mut Harness<'_, App>) -> (Guid, Guid, Guid) {
     h.state_mut().tabs[0].select(Some(inst));
     h.run_steps(3);
     (f[0], f[1], inst)
+}
+
+#[test]
+fn the_component_section_stores_a_preferred_value_for_a_swap_property() {
+    let mut h = harness_fixture("shaders.fig", 0.25);
+    let (small, large, _) = button_set(&mut h);
+    // Only a component with a library key can be preferred, so give `large` one.
+    let mut txn = Txn::new("test key");
+    txn.set_field(large, "key", Val::Str("2".repeat(40)));
+    std::sync::Arc::make_mut(&mut h.state_mut().tabs[0].doc)
+        .apply_txn(&txn)
+        .unwrap();
+    let swap = ops(
+        &mut h,
+        &[EditOp::AddComponentProp {
+            component: small,
+            name: "Swap".into(),
+            kind: ComponentPropKind::InstanceSwap,
+            default: Some(ComponentPropVal::InstanceSwap(large)),
+        }],
+    )[0];
+    h.state_mut().tabs[0].select(Some(small));
+    h.run_steps(3);
+    click(&mut h, "Swap preferred add");
+    click(&mut h, "Button / Size=Large");
+    let preferred = component_props(&h.state().tabs[0].doc, small)
+        .into_iter()
+        .find(|p| p.id == Some(swap))
+        .unwrap()
+        .preferred;
+    assert_eq!(preferred, vec![large]);
 }
 
 #[test]

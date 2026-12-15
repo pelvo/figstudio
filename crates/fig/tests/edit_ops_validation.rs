@@ -1017,6 +1017,7 @@ fn edit_help_documents_boolean_operation_field_and_text_restrictions() {
         AddComponentProp => "add_component_prop",
         EditComponentProp => "edit_component_prop",
         RemoveComponentProp => "remove_component_prop",
+        SetPreferredValues => "set_preferred_values",
         BindComponentProp => "bind_component_prop",
         UnbindComponentProp => "unbind_component_prop",
         CombineAsVariants => "combine_as_variants",

@@ -4,7 +4,7 @@
 
 use egui::Ui;
 use figstudio_fig::edit::component_props::{
-    PropView, PropViewValue, component_props, instance_props,
+    PropView, PropViewValue, component_props, instance_props, stores_slot_props,
 };
 use figstudio_fig::edit::instances::ComponentPropVal;
 use figstudio_fig::edit::{ComponentPropKind, EditOp};
@@ -140,6 +140,41 @@ enum Change {
     Value(ComponentPropVal),
 }
 
+/// Whether `g` has a library key, the only way it can be a preferred value.
+fn has_key(doc: &Document, g: Guid) -> bool {
+    doc.node(g)
+        .is_some_and(|n| n.data.text("key").is_some_and(|k| !k.is_empty()))
+}
+
+/// A component's picker label: its `Set / Variant` label when it is a local component.
+fn swap_label(doc: &Document, g: Guid, components: &[(Guid, String)]) -> String {
+    components
+        .iter()
+        .find(|(c, _)| *c == g)
+        .map(|(_, l)| l.clone())
+        .or_else(|| doc.node(g).map(|n| n.name.clone()))
+        .unwrap_or_default()
+}
+
+/// The instance-swap choices: the preferred components first, in the file's order, then the rest.
+pub(crate) fn swap_options(
+    doc: &Document,
+    preferred: &[Guid],
+    components: &[(Guid, String)],
+) -> Vec<(Guid, String)> {
+    let mut out: Vec<(Guid, String)> = preferred
+        .iter()
+        .map(|&g| (g, swap_label(doc, g, components)))
+        .collect();
+    out.extend(
+        components
+            .iter()
+            .filter(|(g, _)| !preferred.contains(g))
+            .cloned(),
+    );
+    out
+}
+
 /// One property: a variant drop-down, a checkbox, a text field or a component drop-down.
 fn value_row(
     ui: &mut Ui,
@@ -168,14 +203,89 @@ fn value_row(
                 }
                 PropViewValue::Text(t) => text_field(ui, &label, t, ui.available_width())
                     .map(|t| Change::Value(ComponentPropVal::Text(t))),
-                PropViewValue::InstanceSwap(g) => pick(ui, &label, g.as_ref(), components)
-                    .map(|g| Change::Value(ComponentPropVal::InstanceSwap(g))),
+                PropViewValue::InstanceSwap(g) => {
+                    let options = swap_options(&tab.doc, &p.preferred, components);
+                    pick(ui, &label, g.as_ref(), &options)
+                        .map(|g| Change::Value(ComponentPropVal::InstanceSwap(g)))
+                }
+                PropViewValue::Slot => {
+                    ui.label("Set in Figma");
+                    None
+                }
             }
         })
         .inner;
     if let Some(c) = change {
         run(tab, op(c), "Set property");
     }
+}
+
+/// A swap property's preferred components: each with a remove button, and a picker that adds a
+/// component with a library key. Components without one are counted, as they cannot be preferred.
+fn preferred_row(
+    ui: &mut Ui,
+    tab: &mut Tab,
+    id: Guid,
+    p: &PropView,
+    components: &[(Guid, String)],
+) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(egui::RichText::new("Preferred").color(crate::theme::of(ui).text_dim));
+        for &g in &p.preferred {
+            let name = swap_label(&tab.doc, g, components);
+            if button(
+                ui,
+                &format!("{name} ×"),
+                &format!("Remove preferred {name}"),
+            )
+            .clicked()
+            {
+                let values: Vec<Guid> = p.preferred.iter().copied().filter(|&v| v != g).collect();
+                run(
+                    tab,
+                    EditOp::SetPreferredValues {
+                        component: id,
+                        prop: prop_key(p),
+                        values,
+                    },
+                    "Set preferred values",
+                );
+            }
+        }
+    });
+    let addable: Vec<(Guid, String)> = components
+        .iter()
+        .filter(|(g, _)| !p.preferred.contains(g) && has_key(&tab.doc, *g))
+        .cloned()
+        .collect();
+    let keyless = components
+        .iter()
+        .filter(|(g, _)| !has_key(&tab.doc, *g))
+        .count();
+    ui.horizontal(|ui| {
+        let width = ui.available_width().max(120.0);
+        let name = format!("{} preferred add", p.name);
+        if let Some(g) = crate::kit::select(ui, &name, "Add preferred", None, &addable, Some(width))
+        {
+            let mut values = p.preferred.clone();
+            values.push(g);
+            run(
+                tab,
+                EditOp::SetPreferredValues {
+                    component: id,
+                    prop: prop_key(p),
+                    values,
+                },
+                "Set preferred values",
+            );
+        }
+        if keyless > 0 {
+            ui.add_enabled(false, egui::Label::new(format!("{keyless} without a key")))
+                .on_disabled_hover_text(
+                    "Only a component with a library key can be a preferred value",
+                );
+        }
+    });
 }
 
 /// The component (or variant set) section: its properties (rename, default, remove, add)
@@ -236,18 +346,21 @@ pub(super) fn component(ui: &mut Ui, tab: &mut Tab, id: Guid) {
                     Change::Variant(_) => None,
                 },
             });
+            if matches!(p.value, PropViewValue::InstanceSwap(_)) {
+                preferred_row(ui, tab, id, &p, &components);
+            }
         }
         ui.horizontal(|ui| {
             for (text, kind, default) in [
                 (
                     "+ Boolean",
                     ComponentPropKind::Bool,
-                    ComponentPropVal::Bool(true),
+                    Some(ComponentPropVal::Bool(true)),
                 ),
                 (
                     "+ Text",
                     ComponentPropKind::Text,
-                    ComponentPropVal::Text("Text".into()),
+                    Some(ComponentPropVal::Text("Text".into())),
                 ),
             ] {
                 if button(ui, text, &format!("Add {} property", &text[2..])).clicked() {
@@ -274,7 +387,19 @@ pub(super) fn component(ui: &mut Ui, tab: &mut Tab, id: Guid) {
                         component: id,
                         name: format!("Instance {}", component_props(&tab.doc, id).len() + 1),
                         kind: ComponentPropKind::InstanceSwap,
-                        default: ComponentPropVal::InstanceSwap(first),
+                        default: Some(ComponentPropVal::InstanceSwap(first)),
+                    },
+                    "Add property",
+                );
+            }
+            if stores_slot_props(&tab.doc) && button(ui, "+ Slot", "Add Slot property").clicked() {
+                run(
+                    tab,
+                    EditOp::AddComponentProp {
+                        component: id,
+                        name: format!("Slot {}", component_props(&tab.doc, id).len() + 1),
+                        kind: ComponentPropKind::Slot,
+                        default: None,
                     },
                     "Add property",
                 );
@@ -359,6 +484,7 @@ pub(super) fn bindings(ui: &mut Ui, tab: &mut Tab, id: Guid) {
         ComponentPropKind::Text => kind == "TEXT",
         ComponentPropKind::InstanceSwap => kind == "INSTANCE",
         ComponentPropKind::Bool => true,
+        ComponentPropKind::Slot => false,
     })
     .filter(|(_, _, k)| props.iter().any(|p| matches_kind(&p.value, *k)))
     .collect();
@@ -412,4 +538,29 @@ fn matches_kind(v: &PropViewValue, k: ComponentPropKind) -> bool {
                 ComponentPropKind::InstanceSwap
             )
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn swap_options_list_preferred_components_first() {
+        let doc = Document::open(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/structure.fig"
+        ))
+        .unwrap();
+        let (a, b, c) = (Guid(1, 1), Guid(1, 2), Guid(1, 3));
+        let components = vec![
+            (a, "A".to_string()),
+            (b, "B".to_string()),
+            (c, "C".to_string()),
+        ];
+        let order: Vec<Guid> = swap_options(&doc, &[c, b], &components)
+            .iter()
+            .map(|(g, _)| *g)
+            .collect();
+        assert_eq!(order, vec![c, b, a]);
+    }
 }

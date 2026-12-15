@@ -460,14 +460,16 @@ pub enum EditOp {
         #[serde(default)]
         fields: Option<serde_json::Map<String, serde_json::Value>>,
     },
-    /// Adds a `BOOL`, `TEXT` or `INSTANCE_SWAP` property to a component (or its variant set).
-    /// Its id is reported in `created_ids`.
+    /// Adds a `BOOL`, `TEXT`, `INSTANCE_SWAP` or `SLOT` property to a component (or its variant
+    /// set). `default` is required except for a `SLOT`, which takes none. Its id is reported in
+    /// `created_ids`.
     AddComponentProp {
         #[serde(with = "guid_wire")]
         component: Guid,
         name: String,
         kind: PropKind,
-        default: ComponentPropVal,
+        #[serde(default)]
+        default: Option<ComponentPropVal>,
     },
     /// Renames a component property and/or changes its default (`prop`: name or id).
     EditComponentProp {
@@ -528,6 +530,15 @@ pub enum EditOp {
         prop: String,
         #[serde(flatten)]
         val: ComponentPropVal,
+    },
+    /// Sets the preferred components of an `INSTANCE_SWAP` property (`values` empty clears them).
+    /// Each must be a local component or set with a library key.
+    SetPreferredValues {
+        #[serde(with = "guid_wire")]
+        component: Guid,
+        prop: String,
+        #[serde(with = "guid_wire::vec")]
+        values: Vec<Guid>,
     },
     /// Switches an `INSTANCE` to another variant in its `STATE_GROUP` by `("Property", "Value")` pairs.
     SwitchVariant {
