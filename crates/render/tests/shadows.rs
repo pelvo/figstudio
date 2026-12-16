@@ -201,7 +201,7 @@ fn transparent_fills_do_not_cast_opaque_shadows() {
 }
 
 #[test]
-fn complex_fill_silhouettes_are_counted() {
+fn complex_fill_shadows_follow_the_whole_layer() {
     for case in [
         "translucent",
         "gradient",
@@ -242,8 +242,8 @@ fn complex_fill_silhouettes_are_counted() {
         doc.set_nodes(nodes).unwrap();
         let (_, stats) = render(&doc);
         assert_eq!(
-            stats.approximated_effects, 1,
-            "{case}: opaque fill mask is not exact"
+            stats.approximated_effects, 0,
+            "{case}: shadow is cast from the drawn layer"
         );
     }
 }
@@ -377,6 +377,102 @@ fn unapplied_blend_mode_is_counted() {
     multiply.set("blendMode", Val::Str("MULTIPLY".into()));
     let (_, stats) = render(&with_effects(vec![multiply]));
     assert_eq!(stats.approximated_effects, 1);
+}
+
+/// A white 40x40 frame at (20,20) whose unclipped black 30x30 child sticks out past its right edge.
+fn frame_with_child(effects: Vec<Val>) -> Document {
+    let mut frame = node(2, 1, "FRAME");
+    frame.data.set(
+        "transform",
+        obj(&[("m02", Val::Float(20.0)), ("m12", Val::Float(20.0))]),
+    );
+    frame.data.set("size", size(40.0, 40.0));
+    frame.data.set("fillPaints", paint(1.0, 1.0, 1.0));
+    frame.data.set("frameMaskDisabled", Val::Bool(true));
+    frame.data.set("effects", Val::Arr(effects));
+    let mut child = node(3, 2, "RECTANGLE");
+    child
+        .data
+        .set("transform", obj(&[("m02", Val::Float(20.0))]));
+    child.data.set("size", size(30.0, 30.0));
+    child.data.set("fillPaints", paint(0.0, 0.0, 0.0));
+    document(vec![node(1, 0, "CANVAS"), frame, child])
+}
+
+#[test]
+fn stroke_only_shadow_follows_the_stroke_alpha() {
+    let mut doc = with_effects(vec![shadow("DROP_SHADOW", 10.0, 0.0, 0.0)]);
+    let mut nodes = doc.nodes.clone();
+    nodes[1].data.set("fillPaints", Val::Arr(vec![]));
+    nodes[1].data.set("strokePaints", paint(0.0, 0.0, 0.0));
+    nodes[1].data.set("strokeWeight", Val::Float(16.0));
+    doc.set_nodes(nodes).unwrap();
+    let (px, stats) = render(&doc);
+    assert_eq!(pixel(&px, 75, 40)[3], 255, "shadow of the stroke band");
+    assert_eq!(
+        pixel(&px, 40, 40)[3],
+        0,
+        "no fill silhouette inside the outline"
+    );
+    assert_eq!(stats.approximated_effects, 0);
+}
+
+#[test]
+fn stroke_outside_the_fill_casts_the_shadow() {
+    let mut doc = with_effects(vec![shadow("DROP_SHADOW", 10.0, 0.0, 0.0)]);
+    let mut nodes = doc.nodes.clone();
+    nodes[1].data.set("strokePaints", paint(0.0, 0.0, 0.0));
+    nodes[1].data.set("strokeWeight", Val::Float(16.0));
+    doc.set_nodes(nodes).unwrap();
+    let (px, stats) = render(&doc);
+    assert_eq!(
+        pixel(&px, 75, 40)[3],
+        255,
+        "the centred stroke reaches x 68, so its shadow reaches x 78"
+    );
+    assert_eq!(stats.approximated_effects, 0, "the whole layer is exact");
+}
+
+#[test]
+fn child_shadow_follows_the_whole_layer() {
+    let (px, stats) = render(&frame_with_child(vec![shadow(
+        "DROP_SHADOW",
+        10.0,
+        0.0,
+        0.0,
+    )]));
+    assert_eq!(
+        pixel(&px, 75, 30)[3],
+        255,
+        "the child reaches x 70, its shadow x 80"
+    );
+    assert_eq!((stats.shadows, stats.approximated_effects), (1, 0));
+}
+
+#[test]
+fn two_shadows_on_a_child_layer_both_draw_and_stay_counted() {
+    let effects = vec![
+        shadow("DROP_SHADOW", 10.0, 0.0, 0.0),
+        shadow("DROP_SHADOW", 0.0, 0.0, 0.0),
+    ];
+    let (_, stats) = render(&frame_with_child(effects));
+    assert_eq!((stats.shadows, stats.approximated_effects), (2, 2));
+}
+
+#[test]
+fn a_blur_listed_after_a_drop_shadow_still_blurs_the_layer() {
+    // A translucent fill casts its shadow from the whole layer; the blur after it must still apply.
+    let mut doc = with_effects(vec![
+        shadow("DROP_SHADOW", 10.0, 0.0, 0.0),
+        shadow("LAYER_BLUR", 0.0, 0.0, 16.0),
+    ]);
+    let mut nodes = doc.nodes.clone();
+    let mut fill = nodes[1].data.get("fillPaints").unwrap().items()[0].clone();
+    fill.set("opacity", Val::Float(0.5));
+    nodes[1].data.set("fillPaints", Val::Arr(vec![fill]));
+    doc.set_nodes(nodes).unwrap();
+    let (_, stats) = render(&doc);
+    assert_eq!((stats.blurs, stats.skipped_effects), (1, 0));
 }
 
 #[test]

@@ -70,6 +70,21 @@ pub(crate) fn approximate_silhouette(data: &Val, has_children: bool) -> bool {
         })
 }
 
+/// Whether a filter over the whole drawn layer (fills, strokes, children) casts the node's only
+/// drop shadow exactly. Several shadows would each see the others' alpha, a spread is not a
+/// filter primitive, the opacity layer sits inside the filter so it would not fade the shadow,
+/// and a blur after the shadow would find the shadow's filter layer already open.
+pub(crate) fn casts_from_layer(data: &Val, opacity: f32) -> bool {
+    let effects = data.get("effects").map(Val::items).unwrap_or_default();
+    let visible = || effects.iter().filter(|e| e.flag("visible") != Some(false));
+    let mut drops = visible().filter(|e| e.text("type") == Some("DROP_SHADOW"));
+    let blurred =
+        visible().any(|e| matches!(e.text("type"), Some("FOREGROUND_BLUR" | "LAYER_BLUR")));
+    opacity >= 1.0
+        && !blurred
+        && matches!((drops.next(), drops.next()), (Some(e), None) if e.num("spread").unwrap_or(0.0) == 0.0)
+}
+
 /// Combined path for the approximate inner mask; drop masks draw paths separately.
 fn union(fill: &[GeomPath]) -> (BezPath, Fill) {
     let mut path = BezPath::new();

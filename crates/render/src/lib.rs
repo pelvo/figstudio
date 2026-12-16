@@ -1864,6 +1864,7 @@ impl Ctx<'_> {
             self.rc.push_blend_layer(mode);
             layers += 1;
         }
+        let opacity = data.num("opacity").unwrap_or(1.0).clamp(0.0, 1.0);
         let mut shadow_layers = 0;
         let outer_reach = self.inherited_reach;
         let silhouette = casts
@@ -1875,6 +1876,9 @@ impl Ctx<'_> {
                     (!boolean_result && !self.doc.children(node.id).is_empty())
                         || kind == "INSTANCE",
                 ));
+        // Text keeps the silhouette: its run and decoration paints and its emoji rectangles are
+        // not yet part of the layer's alpha, so those shadows stay counted.
+        let layer_cast = silhouette && kind != "TEXT" && effects::casts_from_layer(data, opacity);
 
         for effect in data.get("effects").map(Val::items).unwrap_or_default() {
             if effect.flag("visible") == Some(false) {
@@ -1885,6 +1889,14 @@ impl Ctx<'_> {
             }
             let radius = effect.num("radius").unwrap_or(0.0).max(0.0);
             let primitive = match effect.text("type") {
+                // Cast over the drawn layer when `layer_cast` (the fallback below); a layer with
+                // a blend or filter before it keeps the fill silhouette.
+                Some("DROP_SHADOW") if layers == 0 && (!casts || layer_cast) => {
+                    self.stats.shadows += 1;
+                    self.stats.approximated_effects +=
+                        usize::from(effects::is_approximate(effect, &[], world, false, true));
+                    self.fallback_shadow(effect)
+                }
                 Some("DROP_SHADOW" | "INNER_SHADOW") if casts => {
                     self.stats.approximated_effects += usize::from(effects::is_approximate(
                         effect,
@@ -1895,12 +1907,6 @@ impl Ctx<'_> {
                     ));
                     shadows.push(effect);
                     continue;
-                }
-                Some("DROP_SHADOW") if layers == 0 => {
-                    self.stats.shadows += 1;
-                    self.stats.approximated_effects +=
-                        usize::from(effects::is_approximate(effect, &[], world, false, true));
-                    self.fallback_shadow(effect)
                 }
                 // Progressive blur fades in across the layer; a uniform blur looks far worse
                 // than none, so it is skipped (and counted) until it is implemented.
@@ -1934,7 +1940,6 @@ impl Ctx<'_> {
             );
             self.inherited_reach += effect_reach(effect) * paint::linear_scale(world);
         }
-        let opacity = data.num("opacity").unwrap_or(1.0).clamp(0.0, 1.0);
         if opacity < 1.0 {
             self.rc.set_transform(world);
             self.rc.push_opacity_layer(opacity);

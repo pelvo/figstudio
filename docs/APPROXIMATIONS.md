@@ -87,11 +87,34 @@ Code: `effects::is_approximate`, `effects::approximate_silhouette` (`crates/rend
 Silhouette reasons seen on shadow-casting nodes (a node can have several): children ~96k,
 strokes ~107k, style-override fills ~44k, translucent or non-solid fills ~5k.
 
-**Exact fix:** draw the node (fills, strokes and children) into an offscreen layer and build
-the shadow from that layer's alpha. vello_cpu 0.3 has `FilterPrimitive::DropShadowOnly`
-(shadow of a layer's alpha without the layer). Spread needs an alpha dilate/erode. Inner
-shadow needs the inverted alpha clipped to the layer. Cost must be measured: about 800
-shadows on one page.
+**Status (2026-12-16, not re-measured on the large file):** a drop shadow now casts from the
+whole drawn layer (fills, strokes, children) when it is the node's only visible drop shadow, has
+no spread, the node's opacity is 1, the node has no visible blur, and the node is not `TEXT`
+(`effects::casts_from_layer`, used by the drop-shadow arm in `Ctx::draw_node`). Such a shadow is
+not counted. It uses vello_cpu's filter over the layer with the existing reach, so there is no
+new size cap and no alpha dilate/erode. Cost is not measured.
+
+Still approximated (counted in "effects approximated"). Each line gives a test recipe; where a
+named test exists it is in `crates/render/tests/shadows.rs` unless noted, otherwise the recipe is a
+test still to be written:
+- Spread on a drop shadow of a node with children or other silhouette reasons: a frame with a
+  child and one drop shadow with `spread: 4` gives `approximated_effects == 1`.
+- Negative spread: a rectangle with a drop shadow of `spread: -2` gives 1 (`one_effect_with_multiple_limitations_is_counted_once` covers the inner form).
+- Two or more drop shadows on a node with a fill and children or strokes: `two_shadows_on_a_child_layer_both_draw_and_stay_counted` (count 2 -> 2, both draw).
+- Node opacity below 1 with children: a frame with a child, `opacity: 0.5`, one drop shadow gives 1.
+- A visible blur on the node: a translucent rectangle with `[DROP_SHADOW, LAYER_BLUR]` gives 1 (the blur still applies, `a_blur_listed_after_a_drop_shadow_still_blurs_the_layer`).
+- Inner shadow on a node with children or another silhouette reason: a frame with a child and `INNER_SHADOW` gives 1. Inner shadows are still drawn from the fill shape, not from the layer's inverted alpha.
+- `TEXT` with run or decoration paint overrides, or emoji: `run_only_fill_paints_render_without_decoration_geometry` (`text_decoration.rs`) gives 1.
+- Blend mode on a shadow, anisotropic transform, compound inner shape: `unapplied_blend_mode_is_counted`, `anisotropic_blur_is_counted_for_fill_and_fallback_shadows`, `overlapping_nonzero_inner_mask_is_reported_as_approximate`.
+
+Now exact and not counted: a single drop shadow of a stroke-only node (the fallback path already
+followed the stroke alpha: `stroke_only_shadow_follows_the_stroke_alpha`); a single drop shadow of
+a node with a child or a translucent fill (`child_shadow_follows_the_whole_layer`,
+`complex_fill_shadows_follow_the_whole_layer`); a centred stroke outside the fill
+(`stroke_outside_the_fill_casts_the_shadow`).
+
+Not done: spread as an alpha dilate/erode (spread stays on the silhouette), and inner shadows from
+the inverted layer alpha.
 
 ### C2. effects skipped (483)
 
@@ -105,8 +128,10 @@ Code: the effects loop in `Ctx::draw_node` (`crates/render/src/lib.rs`).
 | Progressive or other blurs | 0 |
 | Glass (`GLASS`, needs the backdrop; not drawn) | not measured |
 
-**Exact fix:** the same offscreen-layer shadow as C1. It clears both counters. Glass is in
-the section below.
+**Status:** the single-shadow part of the C1 fix is in; the remaining skipped cases are the
+second drop shadow and the inner shadow on a node without a fill shape, which still take the
+fallback path with one whole-node filter. Recipe: `fallback_counts_unsupported_properties_and_each_skipped_shadow`
+(two skipped, one counted). Glass is in the section below.
 
 ### Noise, texture and glass (`NOISE`, `GRAIN`, `GLASS`)
 
@@ -384,7 +409,7 @@ seen failing first, a review by a different model family, and a re-measurement h
 
 | # | Fix | Clears | Size | Status |
 |---|---|---|---|---|
-| 1 | Shadows from an offscreen layer of the whole node | C1, C2 (~5800) | large, measure speed | open |
+| 1 | Shadows from an offscreen layer of the whole node | C1, C2 (~5800) | large, measure speed | partly done: single drop shadow, no spread/blur/opacity; spread, inner, multiple and no-fill cases open (see C1, C2) |
 | 2 | Scale inherited radius, dash, outlines and glyphs | C3 (436) | medium | open |
 | 3 | Clip inside/outside strokes on open vectors (A14) | C4 (245) | medium | open |
 | 4 | Vertex/segment styles in rebuilt network fills | C5 (189) | small | open |
@@ -398,3 +423,6 @@ sigma), and anything whose exact form costs too much time on large pages.
 - 2026-10-11 — First measurement and breakdown recorded (this file).
 - 2026-11-04 — Blend modes drawn (all but `LINEAR_BURN`); `PASS_THROUGH` and `NORMAL` no
   longer counted. Not re-measured on the large file.
+- 2026-12-16 — Single drop shadows cast from the whole drawn layer (`effects::casts_from_layer`)
+  and no longer count as approximate. Spread, inner shadows from the inverted alpha, and
+  several shadows on one node stay open. Synthetic tests only; not re-measured.
