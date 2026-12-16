@@ -94,8 +94,9 @@ strokes ~107k, style-override fills ~44k, translucent or non-solid fills ~5k.
 **Status (2026-12-16, not re-measured on the large file):** a drop shadow now casts from the
 whole drawn layer (fills, strokes, children) when it is the node's only visible drop shadow, has
 no spread, the node's opacity is 1, the node has no visible blur, and the node is not `TEXT`
-(`effects::casts_from_layer`, used by the drop-shadow arm in `Ctx::draw_node`). Such a shadow is
-not counted. It uses vello_cpu's filter over the layer with the existing reach, so there is no
+(`effects::casts_from_layer`, used by the drop-shadow arm in `Ctx::draw_node`). For a normal blend
+and an isotropic transform this avoids the silhouette approximation. It uses vello_cpu's
+filter over the layer with the existing reach, so there is no
 new size cap and no alpha dilate/erode. Cost is not measured.
 
 Still approximated (counted in "effects approximated"). Each line gives a test recipe; where a
@@ -109,7 +110,7 @@ test still to be written:
 - A visible blur on the node: a translucent rectangle with `[DROP_SHADOW, LAYER_BLUR]` gives 1 (the blur still applies, `a_blur_listed_after_a_drop_shadow_still_blurs_the_layer`).
 - Inner shadow on a node with children or another silhouette reason: a frame with a child and `INNER_SHADOW` gives 1. Inner shadows are still drawn from the fill shape, not from the layer's inverted alpha.
 - `TEXT` with run or decoration paint overrides, or emoji: `run_only_fill_paints_render_without_decoration_geometry` (`text_decoration.rs`) gives 1.
-- Blend mode on a shadow, anisotropic transform, compound inner shape: `unapplied_blend_mode_is_counted`, `anisotropic_blur_is_counted_for_fill_and_fallback_shadows`, `overlapping_nonzero_inner_mask_is_reported_as_approximate`.
+- Unsupported shadow blends, non-normal blends on the whole-layer fallback, anisotropic transforms and compound inner shapes are covered by `unapplied_blend_mode_is_counted`, `fallback_counts_unsupported_properties_and_each_skipped_shadow`, `anisotropic_blur_is_counted_for_fill_and_fallback_shadows` and `overlapping_nonzero_inner_mask_is_reported_as_approximate`.
 
 Now exact and not counted: a single drop shadow of a stroke-only node (the fallback path already
 followed the stroke alpha: `stroke_only_shadow_follows_the_stroke_alpha`); a single drop shadow of
@@ -432,7 +433,10 @@ non-isolating clip path, so its children still blend with what is below the fram
 clip paths do not clip what a filter spreads, so a shadow or blur inside such a frame or
 under a mask is drawn in a clip layer of the innermost clip (`Ctx::push_filter_layer`). Each layer
 or drawn paint with an unknown mode counts once and is drawn as normal.
-Shadow `blendMode` is counted in C1.
+For separately drawn drop and inner shadows the blend layer wraps the filtered result,
+including the inner clip. Unsupported shadow modes and non-normal modes on the whole-layer
+fallback still count in C1. A whole-layer filter combines the source and its shadow, so
+applying the blend to that entire group would also change the source.
 
 `LINEAR_BURN` (`max(0, backdrop + source - 1)` per channel) is exact when its source is one
 opaque solid colour: a node whose only drawing is one opaque solid fill (no children, effects,

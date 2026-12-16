@@ -124,7 +124,10 @@ pub(crate) fn is_approximate(
             }));
     silhouette
         || compound_inner
-        || effect.text("blendMode").is_some_and(|m| m != "NORMAL")
+        || effect.text("blendMode").is_some_and(|m| {
+            m != "NORMAL"
+                && (fallback || m == "PASS_THROUGH" || paint::blend_mode(Some(m)).is_none())
+        })
         || effect.num("spread").unwrap_or(0.0) < 0.0
         || (fallback && effect.num("spread").unwrap_or(0.0) > 0.0)
         || (anisotropic && effect.num("radius").unwrap_or(0.0) > 0.0)
@@ -262,10 +265,24 @@ impl Ctx<'_> {
         }
     }
 
+    // Blend the filtered result with the backdrop outside any shadow mask or inner clip.
+    fn push_effect_blend(&mut self, effect: &Val, world: Affine) -> usize {
+        if let Some(mode) =
+            paint::blend_mode(effect.text("blendMode")).filter(|m| *m != BlendMode::default())
+        {
+            self.rc.set_transform(world);
+            self.rc.push_blend_layer(mode);
+            1
+        } else {
+            0
+        }
+    }
+
     pub(crate) fn draw_drop_shadow(&mut self, effect: &Val, fill: &[GeomPath], world: Affine) {
         let s = self.shadow(effect);
         self.stats.shadows += 1;
-        let layers = self.push_shadow_layer(&s, effect, world);
+        let blend = self.push_effect_blend(effect, world);
+        let layers = blend + self.push_shadow_layer(&s, effect, world);
         for g in fill {
             self.rc.set_fill_rule(g.rule);
             self.rc.fill_path(&g.path);
@@ -282,6 +299,7 @@ impl Ctx<'_> {
     pub(crate) fn draw_inner_shadow(&mut self, effect: &Val, fill: &[GeomPath], world: Affine) {
         let s = self.shadow(effect);
         self.stats.inner_shadows += 1;
+        let blend = self.push_effect_blend(effect, world);
         // shortcut: compound nonzero complements and multi-path clips are approximate
         // (counted by the caller); use a boolean mask compositor when exactness is needed.
         let (path, rule) = union(fill);
@@ -307,7 +325,7 @@ impl Ctx<'_> {
             self.rc.set_fill_rule(Fill::NonZero);
             self.rc.fill_path(&spread_outline(&path, s.spread));
         }
-        for _ in 0..=layers {
+        for _ in 0..=layers + blend {
             self.rc.pop_layer();
         }
     }
@@ -318,15 +336,11 @@ impl Ctx<'_> {
         // the stored colours, density and cell size. Radius, offset, spread and clip-to-shape are
         // not drawn, and the speck pattern differs from Figma's (counted as approximated).
         self.stats.approximated_effects += 1;
-        let blend =
-            paint::blend_mode(effect.text("blendMode")).filter(|m| *m != BlendMode::default());
+        let blend = self.push_effect_blend(effect, world);
         let (path, rule) = union(fill);
         // One texel is one speck: `noiseSize` is the size of a speck in local units.
         let cell = Affine::scale_non_uniform(cell_size(effect, "x"), cell_size(effect, "y"));
         self.rc.set_transform(world);
-        if let Some(mode) = blend {
-            self.rc.push_blend_layer(mode);
-        }
         self.rc.set_fill_rule(rule);
         self.rc.push_clip_layer(&path);
         self.rc.set_paint(PaintType::Image(Image {
@@ -342,8 +356,7 @@ impl Ctx<'_> {
         self.rc.fill_path(&path);
         self.rc.set_paint_transform(Affine::IDENTITY);
         self.rc.set_paint(PaintType::Solid(AlphaColor::BLACK));
-        self.rc.pop_layer();
-        if blend.is_some() {
+        for _ in 0..=blend {
             self.rc.pop_layer();
         }
     }

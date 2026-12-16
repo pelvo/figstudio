@@ -1105,3 +1105,9 @@ Engine first (E0–E3), then the controls (U1–U8). Stacked on PR #90 (`feat/ed
 ### 2026-12-16T143351Z effect-order
 - [x] Add accessible effect reorder controls with disabled endpoints. The inspector test failed before the change and now covers multi-selection, a single undo step and save/reopen. Three focused app tests and Clippy passed. The full Rust 1.99.0 gate finished with exit 0 and `== all checks passed`, including the GPU and Wasm checks.
 - Figma import and native visual verification remain open.
+
+### 2026-12-16T143947Z effect-blends
+- [x] Edit blend modes on shadows, noise and texture. Apply supported modes to separately filtered drop and inner shadows. The whole-layer fallback and unsupported shadow modes still count as approximations.
+- The inspector initially lacked the controls, and the overlap of a blue Multiply shadow and a red shadow rendered blue. All 50 focused tests and workspace Clippy passed after the fix, including undo and reopen. The overlap rendered black, and rasterizing the synthetic SVG gave the same pixels as the PNG.
+- The full Rust 1.99.0 gate passed with exit 0. Release PNG and rasterized SVG matched at all 102,400 pixels, and the release CLI reproduced the previous ten-fixture sheet at 0.4 scale byte for byte.
+- Figma import, native visual checks and full-layer shadow blending remain open.

@@ -372,10 +372,45 @@ fn one_effect_with_multiple_limitations_is_counted_once() {
 }
 
 #[test]
+fn supported_shadow_blends_use_the_backdrop_and_keep_the_inner_clip() {
+    let mut red = shadow("DROP_SHADOW", 10.0, 0.0, 0.0);
+    red.set(
+        "color",
+        obj(&[("r", Val::Float(1.0)), ("a", Val::Float(1.0))]),
+    );
+    let mut blue = shadow("DROP_SHADOW", 14.0, 0.0, 0.0);
+    blue.set(
+        "color",
+        obj(&[("b", Val::Float(1.0)), ("a", Val::Float(1.0))]),
+    );
+    blue.set("blendMode", Val::Str("MULTIPLY".into()));
+    let mut inner = shadow("INNER_SHADOW", 6.0, 0.0, 0.0);
+    inner.set("blendMode", Val::Str("SCREEN".into()));
+    let (px, stats) = render(&with_effects(vec![red, blue, inner]));
+    assert_eq!(
+        pixel(&px, 65, 40),
+        [0, 0, 0, 255],
+        "blue multiplied over red"
+    );
+    assert_eq!(
+        pixel(&px, 72, 40),
+        [0, 0, 255, 255],
+        "blue over transparency"
+    );
+    assert_eq!(
+        pixel(&px, 23, 40),
+        [255, 255, 255, 255],
+        "black screened over white"
+    );
+    assert_eq!(pixel(&px, 15, 40)[3], 0, "inner shadow stays clipped");
+    assert_eq!(stats.approximated_effects, 0);
+}
+
+#[test]
 fn unapplied_blend_mode_is_counted() {
-    let mut multiply = shadow("DROP_SHADOW", 10.0, 0.0, 0.0);
-    multiply.set("blendMode", Val::Str("MULTIPLY".into()));
-    let (_, stats) = render(&with_effects(vec![multiply]));
+    let mut burn = shadow("DROP_SHADOW", 10.0, 0.0, 0.0);
+    burn.set("blendMode", Val::Str("LINEAR_BURN".into()));
+    let (_, stats) = render(&with_effects(vec![burn]));
     assert_eq!(stats.approximated_effects, 1);
 }
 

@@ -724,6 +724,24 @@ fn the_effects_menu_adds_each_effect_kind_and_inner_shadows_keep_their_offset() 
     click_label(&mut h, &mut Vec::new(), "Add effect");
     click_label(&mut h, &mut Vec::new(), "Background blur");
     let kinds = effects(&h);
+    assert!(h.query_by_label("Layer blur 2 blend mode").is_none());
+    let before = data(&h, a).get("effects").unwrap().clone().into_owned();
+    click_label(&mut h, &mut Vec::new(), "Inner shadow 1 blend mode");
+    assert!(h.query_by_label("Pass through").is_none());
+    click_label(&mut h, &mut Vec::new(), "Multiply");
+    let reopened =
+        figstudio_fig::Document::from_bytes(&h.state().tabs[0].doc.to_bytes().unwrap()).unwrap();
+    let saved = reopened
+        .node(a)
+        .unwrap()
+        .data
+        .get("effects")
+        .unwrap()
+        .items();
+    assert_eq!(saved[0].text("blendMode"), Some("MULTIPLY"));
+    assert_eq!(saved[1].text("type"), Some("FOREGROUND_BLUR"));
+    crate::editor::undo_tab(&mut h.state_mut().tabs[0]).unwrap();
+    assert_eq!(data(&h, a).get("effects"), Some(&before));
     assert!(kinds.contains(&"INNER_SHADOW".to_string()), "{kinds:?}");
     assert!(kinds.contains(&"FOREGROUND_BLUR".to_string()), "{kinds:?}");
     assert!(kinds.contains(&"BACKGROUND_BLUR".to_string()), "{kinds:?}");
@@ -750,6 +768,10 @@ fn the_effects_menu_adds_noise_and_texture_with_editable_parameters() {
     click_label(&mut h, &mut Vec::new(), "Add effect");
     click_label(&mut h, &mut Vec::new(), "Texture");
     assert_eq!(effect(&h, 1).text("type"), Some("GRAIN"));
+    click_label(&mut h, &mut Vec::new(), "Texture 2 blend mode");
+    click_label(&mut h, &mut Vec::new(), "Screen");
+    assert_eq!(effect(&h, 1).text("blendMode"), Some("SCREEN"));
+    assert_eq!(effect(&h, 0).num("density"), Some(0.25));
 }
 
 #[test]

@@ -1950,6 +1950,33 @@ fn effect_row(ui: &mut Ui, tab: &mut Tab, ids: &[Guid], index: usize, count: usi
         });
     }
     if shadow || speckle {
+        let mode = effect.text("blendMode").unwrap_or("NORMAL");
+        let choices = &BLENDS[1..]; // Pass through is only for containers.
+        let shown = choices
+            .iter()
+            .find(|(k, _)| *k == mode)
+            .map_or(mode, |(_, text)| *text);
+        let options: Vec<_> = choices
+            .iter()
+            .map(|(k, text)| (*k, text.to_string()))
+            .collect();
+        if let Some(next) = crate::kit::select(
+            ui,
+            &format!("{label} blend mode"),
+            shown,
+            Some(&mode),
+            &options,
+            None,
+        ) {
+            update(
+                tab,
+                EffectPatch {
+                    blend_mode: Some(next.into()),
+                    ..Default::default()
+                },
+                None,
+            );
+        }
         let alpha = effect
             .path(&["color", "a"])
             .and_then(Val::as_f32)
