@@ -363,6 +363,10 @@ pub fn approximations(stats: &Stats) -> Vec<String> {
             stats.text_features_unapplied,
             "text OpenType features not drawn",
         ),
+        (
+            stats.smart_animate_approximated,
+            "smart animate layers cross-faded",
+        ),
         (stats.emoji_approximated, "emoji approximated"),
         (stats.emoji_skipped, "emoji skipped"),
         (stats.approximated_effects, "effects approximated"),
