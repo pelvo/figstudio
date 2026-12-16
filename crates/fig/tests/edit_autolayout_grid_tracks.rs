@@ -103,6 +103,7 @@ fn invalid_grid_track_settings_are_refused_and_change_nothing() {
         track_op(first, "COLUMN", "FIXED", -1.0),
         track_op(first, "COLUMN", "FIXED", f64::NAN),
         track_op(first, "COLUMN", "FIXED", f64::INFINITY),
+        track_op(first, "COLUMN", "FIXED", f64::MAX),
         track_op(first, "COLUMN", "BOGUS", 10.0),
         track_op(first, "DIAGONAL", "FIXED", 10.0),
         // Both children sit in row 0, so the second is not that row's anchor.
@@ -169,6 +170,29 @@ fn flexible_columns_share_the_frame_by_weight() {
         (75.0, 0.0),
         "second column starts at 1/4 of 300px",
     );
+}
+
+#[test]
+fn a_flexible_track_reserves_space_for_its_neighbours_content() {
+    let (mut doc, page, mut history) = open_doc("stacks_wrap.fig");
+    let (grid, first, second) = two_column_grid(&mut doc, &mut history, page);
+    for weight in [1.0, 0.0] {
+        run_ops(
+            &mut doc,
+            &mut history,
+            &[
+                grid_op(grid, "FIXED"),
+                track_op(first, "COLUMN", "FLEX", 3.0),
+                track_op(second, "COLUMN", "FLEX", weight),
+            ],
+        );
+        // The second child needs 100 px even if its weighted share is only 75 px or zero.
+        assert_pair_near(
+            pos_of(&doc, second),
+            (200.0, 0.0),
+            "right edge stays inside the frame",
+        );
+    }
 }
 
 /// A HUG frame has no free space for a flexible column, so that column is as wide as its child.

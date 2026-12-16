@@ -1046,3 +1046,9 @@ Engine first (E0–E3), then the controls (U1–U8). Stacked on PR #90 (`feat/ed
 - What changed and how it was checked: d759cfc binds colour variables to solid Fill and Stroke paints from a control on the colour row, listing only COLOR variables whose scopes allow the paint (fill or stroke scope); unbind keeps the last colour. A Variables button in the top bar opens the Assets Variables section. Built by a swarm worker.
 - Tests: `a_fill_colour_offers_only_the_colour_variables_its_scopes_allow`, `a_fill_colour_binds_a_variable_and_unbind_keeps_the_colour`, `the_variables_button_opens_the_assets_variables_section` (ui_components_tests / ui_tests); the first two and the button test failed before (no control). Gate: `FIGSTUDIO_TOOLCHAIN=1.99.0 scripts/check.sh` ended `== all checks passed`, exit 0.
 - Not verified: a screenshot of the new controls, gradient and image paints (not covered), editing hex of a bound paint.
+
+### 2026-12-16T084002Z grid-track-sizing
+- [x] Add Fixed, Fill and Hug controls for columns and rows with an anchor child. The engine checks the anchor and sizing, updates one track and relays out the children. The first child starting in a track supplies its key.
+- [x] Reserve content minima before distributing flexible space. In a 300 px frame with 3:1 weights the second 100 px child used to start at 225 and lose 25 px. It now starts at 200. A zero-weight neighbour keeps its content width.
+- All six engine track tests, the grid pixel test and the Layout card test passed. Both full runs of `scripts/check.sh` ended with `== all checks passed` and exit 0. Inspected the ten-fixture thumbnail sheet and a separate grid render before and after saving and reopening. The right child now covers pixels 200–299.
+- No public fixture confirms the anchor mapping in Figma. Empty tracks without anchors, explicit track lists and separate minimum and maximum sizing remain open. The panel has no manual visual check yet.

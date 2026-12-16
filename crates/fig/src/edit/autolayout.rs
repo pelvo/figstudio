@@ -1600,8 +1600,6 @@ fn initial_track_sizes(sizing: &[GridTrackSizing]) -> Vec<f64> {
 /// Flexible tracks take their weight's share of the space the other tracks and the gaps leave. A
 /// flexible track never shrinks below its children. With no `available` size (a hugging axis)
 /// they keep their content size.
-// shortcut: a flexible track's content floor is not re-shared among the others when it bites, as
-// CSS `fr` does; upgrade if a fill track's children overflow in practice.
 fn share_flex_tracks(
     tracks: &mut [f64],
     sizing: &[GridTrackSizing],
@@ -1611,28 +1609,25 @@ fn share_flex_tracks(
     let Some(available) = available else {
         return;
     };
-    let weight: f64 = sizing
-        .iter()
-        .map(|s| match s {
-            GridTrackSizing::Flex(w) => *w,
-            GridTrackSizing::Fixed(_) | GridTrackSizing::Hug => 0.0,
-        })
-        .sum();
-    if weight <= 0.0 {
-        return;
-    }
-    let fixed_and_hug: f64 = tracks
-        .iter()
-        .zip(sizing)
-        .filter(|(_, s)| !matches!(s, GridTrackSizing::Flex(_)))
-        .map(|(t, _)| t)
-        .sum();
-    let gaps = gap * tracks.len().saturating_sub(1) as f64;
-    let leftover = (available - gaps - fixed_and_hug).max(0.0);
-    for (t, s) in tracks.iter_mut().zip(sizing) {
-        if let GridTrackSizing::Flex(w) = s {
-            *t = t.max(leftover * w / weight);
+    let mut remaining = available - gap * tracks.len().saturating_sub(1) as f64;
+    let mut flexible = Vec::new();
+    for (size, kind) in tracks.iter_mut().zip(sizing) {
+        match *kind {
+            GridTrackSizing::Flex(weight) if weight > 0.0 => flexible.push((size, weight)),
+            _ => remaining -= *size,
         }
+    }
+    // Reserve the most constrained tracks first. Once a share fits its minimum,
+    // every smaller minimum per unit of weight also fits.
+    flexible.sort_unstable_by(|(a, wa), (b, wb)| (**b / wb).total_cmp(&(**a / wa)));
+    let mut weight: f64 = flexible.iter().map(|(_, w)| w).sum();
+    for (size, w) in flexible {
+        if remaining <= 0.0 || weight <= 0.0 {
+            break;
+        }
+        *size = size.max(remaining * (w / weight));
+        remaining -= *size;
+        weight -= w;
     }
 }
 
