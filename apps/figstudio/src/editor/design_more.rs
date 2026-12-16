@@ -7,13 +7,14 @@ use std::f64::consts::TAU;
 
 use egui::{Rect, Ui, vec2};
 use figstudio_fig::edit::text_runs::{font_axis_value, opentype_feature_state};
-use figstudio_fig::edit::{EditOp, ExportSpec, TextLength, TypographyExtra};
+use figstudio_fig::edit::{BindField, EditOp, ExportSpec, TextLength, TypographyExtra};
 use figstudio_fig::{Guid, Val};
 
 use crate::panels::design_section;
 use crate::tab::Tab;
 
 use super::apply_tab_ops_ui;
+use super::design::bind_beside;
 use super::design_styles::{self, Slot, StyleCard};
 use super::widgets::{
     Badge, button, num_field, num_field_badge, num_field_or, shared, text_field_with, toggle,
@@ -581,15 +582,11 @@ fn auto_layout(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
                 Icon::ArrowRight
             };
             let name = if grid { "Column gap" } else { "Gap" };
-            if let Some(v) = num_field_badge(
-                &mut cols[0],
-                Badge::Icon(icon),
-                name,
-                gap,
-                1.0,
-                44.0,
-                "Mixed",
-            ) {
+            // A grid's column gap is not the stack spacing, so it takes no variable.
+            let bind = (!grid).then_some((BindField::ItemSpacing, name));
+            if let Some(v) = bind_beside(&mut cols[0], tab, ids, bind, |ui| {
+                num_field_badge(ui, Badge::Icon(icon), name, gap, 1.0, 44.0, "Mixed")
+            }) {
                 set_stack(
                     tab,
                     ids,
@@ -639,7 +636,15 @@ fn auto_layout(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
                 for (col, i) in cols.iter_mut().zip(pair) {
                     let (label, name) = sides[i];
                     let v = shared(&pads.iter().map(|p| p[i]).collect::<Vec<_>>());
-                    if let Some(nv) = num_field(col, label, name, v, 1.0, 28.0) {
+                    let field = [
+                        BindField::PaddingTop,
+                        BindField::PaddingRight,
+                        BindField::PaddingBottom,
+                        BindField::PaddingLeft,
+                    ][i];
+                    if let Some(nv) = bind_beside(col, tab, ids, Some((field, name)), |ui| {
+                        num_field(ui, label, name, v, 1.0, 28.0)
+                    }) {
                         let mut p = [None; 4];
                         p[i] = Some(nv.max(0.0));
                         set_stack(

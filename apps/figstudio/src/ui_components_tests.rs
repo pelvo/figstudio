@@ -114,6 +114,67 @@ fn a_design_field_binds_and_unbinds_a_variable_in_one_undo_step() {
 }
 
 #[test]
+fn a_corner_radius_offers_only_the_variables_its_scopes_allow_and_binds_one() {
+    use figstudio_fig::edit::BindField;
+    use figstudio_fig::edit::variables::{VarScope, VarType, VarValue};
+
+    let mut h = harness();
+    let (target, _, _) = layout(&mut h);
+    let collection = ops(
+        &mut h,
+        &[EditOp::CreateVariableCollection {
+            name: "Theme".into(),
+            modes: vec![],
+        }],
+    )[0];
+    let radius = ops(
+        &mut h,
+        &[EditOp::CreateVariable {
+            collection,
+            name: "Radius token".into(),
+            kind: VarType::Number,
+            value: VarValue::Number(12.0),
+        }],
+    )[0];
+    let gap = ops(
+        &mut h,
+        &[EditOp::CreateVariable {
+            collection,
+            name: "Gap token".into(),
+            kind: VarType::Number,
+            value: VarValue::Number(8.0),
+        }],
+    )[0];
+    ops(
+        &mut h,
+        &[
+            EditOp::SetVariableScopes {
+                variable: radius,
+                scopes: vec![VarScope::CornerRadius],
+            },
+            EditOp::SetVariableScopes {
+                variable: gap,
+                scopes: vec![VarScope::Gap],
+            },
+        ],
+    );
+    h.state_mut().tabs[0].select(Some(target));
+    h.run_steps(3);
+    click(&mut h, "Bind variable to Corner radius");
+    assert!(h.query_by_label("Theme / Gap token").is_none());
+    assert!(h.query_by_label("Theme / Radius token").is_some());
+    h.get_by_label("Theme / Radius token").click();
+    h.run_steps(3);
+    let data = &h.state().tabs[0].doc.node(target).unwrap().data;
+    assert_eq!(BindField::CornerRadius.bound_variable(data), Some(radius));
+    assert_eq!(data.num("cornerRadius"), Some(12.0));
+    click(&mut h, "Unbind Corner radius");
+    let data = &h.state().tabs[0].doc.node(target).unwrap().data;
+    assert_eq!(BindField::CornerRadius.bound_variable(data), None);
+    assert_eq!(data.num("cornerRadius"), Some(12.0));
+}
+
+#[test]
 fn a_fill_style_can_be_created_from_the_selected_layer() {
     let mut h = harness();
     let (target, other, _) = layout(&mut h);

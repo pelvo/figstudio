@@ -141,6 +141,79 @@ fn variable_binding(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
     });
 }
 
+/// A number field with a variable control beside it, when one layer is selected and `bind`
+/// names the field it drives. Several layers, or a field without `bind`, get the plain field.
+pub(super) fn bind_beside(
+    ui: &mut Ui,
+    tab: &mut Tab,
+    ids: &[Guid],
+    bind: Option<(BindField, &str)>,
+    field: impl FnOnce(&mut Ui) -> Option<f64>,
+) -> Option<f64> {
+    let (&[target], Some((bind, label))) = (ids, bind) else {
+        return field(ui);
+    };
+    let mut out = None;
+    ui.horizontal(|ui| {
+        // Two square slots (the control and unbind) stay reserved so the field does not move.
+        let slots = 2.0 * crate::kit::FIELD_H + 2.0 * ui.spacing().item_spacing.x;
+        let field_w = (ui.available_width() - slots).max(40.0);
+        ui.allocate_ui(vec2(field_w, crate::kit::FIELD_H), |ui| out = field(ui));
+        bind_menu(ui, tab, target, bind, label);
+    });
+    out
+}
+
+/// The variable control for one number field: a menu of the variables whose scopes allow
+/// `field`, the bound one marked. A bound field also gets an unbind button that keeps its value.
+fn bind_menu(ui: &mut Ui, tab: &mut Tab, target: Guid, field: BindField, label: &str) {
+    let Some(node) = tab.doc.node(target) else {
+        return;
+    };
+    let current = field.bound_variable(&node.data);
+    let options =
+        crate::assets::index(ui.ctx(), tab).binding_options(&tab.doc, VarType::Number, field);
+    let shown = current
+        .and_then(|c| options.iter().find(|(v, _)| *v == Some(c)))
+        .map_or("Unbound", |(_, name)| name.as_str())
+        .to_string();
+    let opener = crate::kit::icon_toggle(
+        ui,
+        Icon::Variable,
+        &format!("Bind variable to {label}"),
+        current.is_some(),
+    )
+    .on_hover_text(shown);
+    egui::Popup::from_toggle_button_response(&opener)
+        .style(crate::theme::menu_style)
+        .show(|ui| {
+            for (variable, name) in &options {
+                if ui.radio(*variable == current, name.as_str()).clicked() {
+                    bind_field(tab, target, field, *variable);
+                    ui.close();
+                }
+            }
+        });
+    if current.is_some()
+        && crate::kit::icon_action(ui, Icon::Close, &format!("Unbind {label}")).clicked()
+    {
+        bind_field(tab, target, field, None);
+    }
+}
+
+fn bind_field(tab: &mut Tab, target: Guid, field: BindField, variable: Option<Guid>) {
+    let _ = apply_tab_ops_ui(
+        tab,
+        &[EditOp::BindVariable {
+            target,
+            field,
+            variable,
+        }],
+        Some("Variable binding"),
+        None,
+    );
+}
+
 /// A number from each target's data.
 fn nums(tab: &Tab, ids: &[Guid], f: impl Fn(&Val) -> Option<f64>) -> Vec<f64> {
     ids.iter()
@@ -454,8 +527,20 @@ fn layout(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
         });
         let (mut new_w, mut new_h) = (None, None);
         ui.columns(2, |cols| {
-            new_w = num_field(&mut cols[0], "W", "Width", w, 1.0, 56.0);
-            new_h = num_field(&mut cols[1], "H", "Height", h, 1.0, 56.0);
+            new_w = bind_beside(
+                &mut cols[0],
+                tab,
+                ids,
+                Some((BindField::Width, "Width")),
+                |ui| num_field(ui, "W", "Width", w, 1.0, 56.0),
+            );
+            new_h = bind_beside(
+                &mut cols[1],
+                tab,
+                ids,
+                Some((BindField::Height, "Height")),
+                |ui| num_field(ui, "H", "Height", h, 1.0, 56.0),
+            );
         });
         if new_w.is_some() || new_h.is_some() {
             each(tab, ids, "Resize layer", Some("design:size"), |id, d| {
@@ -669,14 +754,22 @@ fn corners(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
     } else {
         let v = shared(&sets.iter().map(|c| c[0]).collect::<Vec<_>>());
         ui.columns(2, |cols| {
-            if let Some(nv) = num_field_badge(
+            if let Some(nv) = bind_beside(
                 &mut cols[0],
-                Badge::Icon(Icon::Corner),
-                "Corner radius",
-                v,
-                0.5,
-                44.0,
-                "Mixed",
+                tab,
+                ids,
+                Some((BindField::CornerRadius, "Corner radius")),
+                |ui| {
+                    num_field_badge(
+                        ui,
+                        Badge::Icon(Icon::Corner),
+                        "Corner radius",
+                        v,
+                        0.5,
+                        44.0,
+                        "Mixed",
+                    )
+                },
             ) {
                 set_all(tab, &|_| [nv; 4]);
             }
