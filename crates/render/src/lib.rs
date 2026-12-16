@@ -47,6 +47,7 @@ mod record;
 #[cfg(feature = "parallel")]
 mod replay;
 pub mod shader;
+pub mod smart_animate;
 mod stroke;
 pub mod svg;
 mod text;
@@ -147,6 +148,10 @@ pub struct Stats {
     /// Tiles drawn on the CPU because `vello_gpu` cannot draw something in them (feature
     /// `gpu`, `GpuUnsupported`; set by the app).
     pub gpu_fallback_tiles: usize,
+    /// Smart Animate layers drawn as an estimate on a transition frame (see
+    /// [`smart_animate`]): matched layers that cross-fade, and unmatched layers nested in a
+    /// moved layer that swap at once. Set on the frame the app draws mid-transition.
+    pub smart_animate_approximated: usize,
 }
 
 impl Stats {
@@ -188,6 +193,7 @@ impl Stats {
             attempted_work,
             unrecorded_tiles,
             gpu_fallback_tiles,
+            smart_animate_approximated,
         } = other;
         self.nodes = self.nodes.max(*nodes);
         self.instances = self.instances.max(*instances);
@@ -226,6 +232,9 @@ impl Stats {
         self.attempted_work = self.attempted_work.max(*attempted_work);
         self.unrecorded_tiles = self.unrecorded_tiles.max(*unrecorded_tiles);
         self.gpu_fallback_tiles = self.gpu_fallback_tiles.max(*gpu_fallback_tiles);
+        self.smart_animate_approximated = self
+            .smart_animate_approximated
+            .max(*smart_animate_approximated);
     }
 }
 
@@ -280,6 +289,10 @@ impl fmt::Display for Stats {
         note(
             self.gpu_fallback_tiles,
             "tiles drawn on the CPU (GPU unsupported)",
+        )?;
+        note(
+            self.smart_animate_approximated,
+            "smart animate layers approximated",
         )
     }
 }

@@ -34,6 +34,30 @@ estimates, not checked against Figma's playback:
 
 No public fixture has prototype actions, so none of these is checked against Figma playback.
 
+## Prototype Smart Animate
+
+Code: `smart_animate` (`crates/render/src/smart_animate.rs`). Counter: `Stats::smart_animate_approximated`
+("smart animate layers approximated"). An estimate of Figma's playback, not checked against it:
+
+- Matching (estimate): children of the same parent match when they have the same name and type,
+  first with first; a matched layer's children match the same way. Hidden layers are skipped.
+  Figma's exact rule is not published; this is the name-and-type form of "match by name, then by
+  position".
+- A matched pair moves (x, y), resizes (width, height), turns (the shorter way), fades (opacity)
+  and blends its single solid fill (colour and alpha), and its corner radius, with the
+  transition's eased progress. A layer without a size keeps the other layer's size.
+- Cross-fades instead (counted): a pair with a gradient or image fill, a fill that is not solid
+  or is more than one, a text layer whose characters differ, and a vector or boolean operation
+  (its geometry is not interpolated).
+- Layers only on the old screen fade out and layers only on the new one fade in, with their
+  screen's own dissolve.
+- Counted and drawn at once: an unmatched layer nested inside a moved layer swaps at once with
+  its parent, instead of fading.
+- Not drawn: a moved layer's own paint beyond one solid fill (strokes and effects keep the
+  stored values at the pose).
+- The app does not yet play Smart Animate: `Transition::placement` still cross-fades the two
+  screens, as it did before. `smart_animate::render` draws the composite frame for a caller.
+
 ## Measurement (2026-10-11, branch `fix/known-gaps` at `4e36127`)
 
 Totals over all 42 pages, `figstudio-cli render --page N --scale 0.1`:
