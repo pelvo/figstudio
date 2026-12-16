@@ -153,19 +153,27 @@ pub(super) fn bind_beside(
     let (&[target], Some((bind, label))) = (ids, bind) else {
         return field(ui);
     };
+    beside_control(ui, |ui| bind_menu(ui, tab, target, bind, label), field)
+}
+
+/// Lays `field` beside `control`. Two square slots (the control and unbind) stay reserved so
+/// the field does not move.
+fn beside_control<T>(
+    ui: &mut Ui,
+    control: impl FnOnce(&mut Ui),
+    field: impl FnOnce(&mut Ui) -> Option<T>,
+) -> Option<T> {
     let mut out = None;
     ui.horizontal(|ui| {
-        // Two square slots (the control and unbind) stay reserved so the field does not move.
         let slots = 2.0 * crate::kit::FIELD_H + 2.0 * ui.spacing().item_spacing.x;
         let field_w = (ui.available_width() - slots).max(40.0);
         ui.allocate_ui(vec2(field_w, crate::kit::FIELD_H), |ui| out = field(ui));
-        bind_menu(ui, tab, target, bind, label);
+        control(ui);
     });
     out
 }
 
-/// The variable control for one number field: a menu of the variables whose scopes allow
-/// `field`, the bound one marked. A bound field also gets an unbind button that keeps its value.
+/// The variable control for one number field, offering the variables whose scopes allow `field`.
 fn bind_menu(ui: &mut Ui, tab: &mut Tab, target: Guid, field: BindField, label: &str) {
     let Some(node) = tab.doc.node(target) else {
         return;
@@ -173,10 +181,59 @@ fn bind_menu(ui: &mut Ui, tab: &mut Tab, target: Guid, field: BindField, label: 
     let current = field.bound_variable(&node.data);
     let options =
         crate::assets::index(ui.ctx(), tab).binding_options(&tab.doc, VarType::Number, field);
+    if let Some(variable) = variable_control(ui, label, current, &options) {
+        bind_field(tab, target, field, variable);
+    }
+}
+
+/// The variable control for a paint's colour: the colour variables whose scopes allow the
+/// paint list `slot` on `target`, the bound one marked.
+fn paint_bind_menu(
+    ui: &mut Ui,
+    tab: &mut Tab,
+    target: Guid,
+    slot: PaintSlot,
+    index: usize,
+    label: &str,
+    paint: &Val,
+) {
+    let Some(node) = tab.doc.node(target) else {
+        return;
+    };
+    let list = slot.field();
+    let current = paint
+        .path(&["colorVar", "value", "alias", "guid"])
+        .and_then(Val::as_guid);
+    let options = crate::assets::index(ui.ctx(), tab).paint_binding_options(&tab.doc, node, list);
+    if let Some(variable) = variable_control(ui, label, current, &options) {
+        let _ = apply_tab_ops_ui(
+            tab,
+            &[EditOp::BindPaintVariable {
+                target,
+                field: list.to_string(),
+                paint_index: index,
+                variable,
+            }],
+            Some("Variable binding"),
+            None,
+        );
+    }
+}
+
+/// A toggle that opens a menu of `options` with `current` marked, and an unbind button when
+/// bound. Returns `Some(Some(v))` to bind `v`, `Some(None)` to unbind, and `None` when nothing
+/// was picked.
+fn variable_control(
+    ui: &mut Ui,
+    label: &str,
+    current: Option<Guid>,
+    options: &[(Option<Guid>, String)],
+) -> Option<Option<Guid>> {
     let shown = current
         .and_then(|c| options.iter().find(|(v, _)| *v == Some(c)))
         .map_or("Unbound", |(_, name)| name.as_str())
         .to_string();
+    let mut picked = None;
     let opener = crate::kit::icon_toggle(
         ui,
         Icon::Variable,
@@ -187,9 +244,9 @@ fn bind_menu(ui: &mut Ui, tab: &mut Tab, target: Guid, field: BindField, label: 
     egui::Popup::from_toggle_button_response(&opener)
         .style(crate::theme::menu_style)
         .show(|ui| {
-            for (variable, name) in &options {
+            for (variable, name) in options {
                 if ui.radio(*variable == current, name.as_str()).clicked() {
-                    bind_field(tab, target, field, *variable);
+                    picked = Some(*variable);
                     ui.close();
                 }
             }
@@ -197,8 +254,9 @@ fn bind_menu(ui: &mut Ui, tab: &mut Tab, target: Guid, field: BindField, label: 
     if current.is_some()
         && crate::kit::icon_action(ui, Icon::Close, &format!("Unbind {label}")).clicked()
     {
-        bind_field(tab, target, field, None);
+        picked = Some(None);
     }
+    picked
 }
 
 fn bind_field(tab: &mut Tab, target: Guid, field: BindField, variable: Option<Guid>) {
@@ -1072,7 +1130,16 @@ fn paint_row(
         // The colour (solid) or the stops and handles (gradient).
         if kind == "SOLID" {
             let rgba = rgba_of(paint.get("color"), opacity);
-            match colour_row(ui, &label, rgba, tab.doc.revision) {
+            let revision = tab.doc.revision;
+            let change = match ids {
+                [target] => beside_control(
+                    ui,
+                    |ui| paint_bind_menu(ui, tab, *target, slot, index, &label, paint),
+                    |ui| colour_row(ui, &label, rgba, revision),
+                ),
+                _ => colour_row(ui, &label, rgba, revision),
+            };
+            match change {
                 Some(ColourChange::Hex(hex)) => update(
                     tab,
                     PaintPatch {

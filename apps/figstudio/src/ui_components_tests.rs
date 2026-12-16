@@ -175,6 +175,169 @@ fn a_corner_radius_offers_only_the_variables_its_scopes_allow_and_binds_one() {
 }
 
 #[test]
+fn a_fill_colour_offers_only_the_colour_variables_its_scopes_allow() {
+    use figstudio_fig::edit::variables::{VarScope, VarType, VarValue};
+    use figstudio_fig::edit::{PaintSlot, PaintSpec};
+
+    let mut h = harness();
+    let (target, _, _) = layout(&mut h);
+    let collection = ops(
+        &mut h,
+        &[EditOp::CreateVariableCollection {
+            name: "Theme".into(),
+            modes: vec![],
+        }],
+    )[0];
+    let fill = ops(
+        &mut h,
+        &[EditOp::CreateVariable {
+            collection,
+            name: "Fill token".into(),
+            kind: VarType::Color,
+            value: VarValue::Color("#FF0000".into()),
+        }],
+    )[0];
+    let stroke = ops(
+        &mut h,
+        &[EditOp::CreateVariable {
+            collection,
+            name: "Stroke token".into(),
+            kind: VarType::Color,
+            value: VarValue::Color("#00FF00".into()),
+        }],
+    )[0];
+    ops(
+        &mut h,
+        &[
+            EditOp::SetVariableScopes {
+                variable: fill,
+                scopes: vec![VarScope::AllFills],
+            },
+            EditOp::SetVariableScopes {
+                variable: stroke,
+                scopes: vec![VarScope::Stroke],
+            },
+        ],
+    );
+    h.state_mut().tabs[0].select(Some(target));
+    h.run_steps(3);
+    click(&mut h, "Bind variable to Fill");
+    assert!(h.query_by_label("Theme / Fill token").is_some());
+    assert!(
+        h.query_by_label("Theme / Stroke token").is_none(),
+        "a stroke-only variable does not drive a fill"
+    );
+    ops(
+        &mut h,
+        &[EditOp::AddPaint {
+            target,
+            slot: PaintSlot::Stroke,
+            paint: PaintSpec::Solid {
+                hex: "#000000".into(),
+                opacity: None,
+                visible: None,
+                blend_mode: None,
+            },
+            index: None,
+        }],
+    );
+    click(&mut h, "Bind variable to Stroke");
+    assert!(h.query_by_label("Theme / Stroke token").is_some());
+    assert!(
+        h.query_by_label("Theme / Fill token").is_none(),
+        "a fill-only variable does not drive a stroke"
+    );
+}
+
+#[test]
+fn a_fill_colour_binds_a_variable_and_unbind_keeps_the_colour() {
+    use figstudio_fig::edit::variables::{VarScope, VarType, VarValue};
+
+    let mut h = harness();
+    let (target, _, _) = layout(&mut h);
+    let collection = ops(
+        &mut h,
+        &[EditOp::CreateVariableCollection {
+            name: "Theme".into(),
+            modes: vec![],
+        }],
+    )[0];
+    let fill = ops(
+        &mut h,
+        &[EditOp::CreateVariable {
+            collection,
+            name: "Fill token".into(),
+            kind: VarType::Color,
+            value: VarValue::Color("#FF0000".into()),
+        }],
+    )[0];
+    ops(
+        &mut h,
+        &[EditOp::SetVariableScopes {
+            variable: fill,
+            scopes: vec![VarScope::AllFills],
+        }],
+    );
+    h.state_mut().tabs[0].select(Some(target));
+    h.run_steps(3);
+    click(&mut h, "Bind variable to Fill");
+    h.get_by_label("Theme / Fill token").click();
+    h.run_steps(3);
+    // The paint stores the variable and takes its colour.
+    let paint = |h: &Harness<'_, App>| {
+        h.state().tabs[0]
+            .doc
+            .node(target)
+            .unwrap()
+            .data
+            .get("fillPaints")
+            .unwrap()
+            .items()[0]
+            .clone()
+            .into_owned()
+    };
+    let bound = paint(&h);
+    assert_eq!(
+        bound
+            .path(&["colorVar", "value", "alias", "guid"])
+            .and_then(figstudio_fig::Val::as_guid),
+        Some(fill)
+    );
+    let rgb = |p: &figstudio_fig::Val| {
+        let c = p.get("color").unwrap();
+        (
+            c.num("r").unwrap(),
+            c.num("g").unwrap(),
+            c.num("b").unwrap(),
+        )
+    };
+    assert_eq!(rgb(&bound), (1.0, 0.0, 0.0));
+    click(&mut h, "Unbind Fill");
+    let unbound = paint(&h);
+    assert!(unbound.path(&["colorVar"]).is_none());
+    assert_eq!(
+        rgb(&unbound),
+        (1.0, 0.0, 0.0),
+        "unbinding keeps the last colour"
+    );
+}
+
+#[test]
+fn the_variables_button_opens_the_assets_variables_section() {
+    let mut h = harness();
+    layout(&mut h);
+    h.state_mut().show_left = false;
+    h.run_steps(3);
+    assert!(h.query_by_label("+ Collection").is_none());
+    h.get_by_label("Variables").click();
+    h.run_steps(3);
+    assert!(
+        h.query_by_label("+ Collection").is_some(),
+        "the Variables section is open and the sidebar shows the Assets tab"
+    );
+}
+
+#[test]
 fn a_fill_style_can_be_created_from_the_selected_layer() {
     let mut h = harness();
     let (target, other, _) = layout(&mut h);

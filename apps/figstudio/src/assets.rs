@@ -5,13 +5,12 @@
 use std::sync::Arc;
 
 use egui::{Color32, Id, Pos2, RichText, Sense, Ui, vec2};
-use figstudio_fig::Document;
 use figstudio_fig::edit::variables::{
-    CodePlatform, VarScope, VarType, VarValue, code_syntax_of, scopes_of,
+    CodePlatform, VarScope, VarType, VarValue, code_syntax_of, paint_scopes_allow, scopes_of,
 };
 use figstudio_fig::edit::{BindField, EditOp, StyleKind as EditStyleKind};
 use figstudio_fig::tokens::{Style, StyleKind, Tokens};
-use figstudio_fig::{Guid, Val};
+use figstudio_fig::{Document, Guid, Node, Val};
 
 use crate::editor::apply_tab_ops;
 use crate::tab::Tab;
@@ -62,10 +61,32 @@ impl Index {
         kind: VarType,
         field: BindField,
     ) -> Vec<(Option<Guid>, String)> {
+        self.options_where(doc, kind, |n| field.accepted_by(n))
+    }
+
+    /// The colour variables whose scopes let them drive `node`'s paint list `paint_field`, plus
+    /// unbound.
+    pub(crate) fn paint_binding_options(
+        &self,
+        doc: &Document,
+        node: &Node,
+        paint_field: &str,
+    ) -> Vec<(Option<Guid>, String)> {
+        self.options_where(doc, VarType::Color, |variable| {
+            paint_scopes_allow(variable, node, paint_field)
+        })
+    }
+
+    fn options_where(
+        &self,
+        doc: &Document,
+        kind: VarType,
+        allows: impl Fn(&Node) -> bool,
+    ) -> Vec<(Option<Guid>, String)> {
         let mut options = vec![(None, "Unbound".into())];
         options.extend(
             self.variables_of_kind(kind)
-                .filter(|(id, _)| doc.node(*id).is_some_and(|n| field.accepted_by(n)))
+                .filter(|(id, _)| doc.node(*id).is_some_and(&allows))
                 .map(|(id, label)| (Some(id), label)),
         );
         options
@@ -80,6 +101,12 @@ impl Index {
                 .map(|var| (var.id, format!("{} / {}", collection.name, var.name)))
         })
     }
+}
+
+/// Asks the Assets tab of `tab` to open its Variables section, scrolled into view, on its next
+/// frame.
+pub(crate) fn show_variables(ctx: &egui::Context, tab: u64) {
+    ctx.data_mut(|d| d.insert_temp(Id::new(("assets-show-variables", tab)), true));
 }
 
 /// The index for `tab`'s document, rebuilt when the document changes.
@@ -284,8 +311,12 @@ pub fn assets(ui: &mut Ui, tab: &mut Tab, filter: &str) {
                     }
                     create_styles(ui, tab);
                 });
-            egui::CollapsingHeader::new(RichText::new("Variables").strong())
+            let reveal = ui
+                .data_mut(|d| d.remove_temp::<bool>(Id::new(("assets-show-variables", tab.id))))
+                .is_some();
+            let variables = egui::CollapsingHeader::new(RichText::new("Variables").strong())
                 .default_open(true)
+                .open(reveal.then_some(true))
                 .show(ui, |ui| {
                     for c in &index.collections {
                         collection(ui, tab, &index, c, &shown);
@@ -305,6 +336,11 @@ pub fn assets(ui: &mut Ui, tab: &mut Tab, filter: &str) {
                         );
                     }
                 });
+            if reveal {
+                variables
+                    .header_response
+                    .scroll_to_me(Some(egui::Align::TOP));
+            }
         });
 }
 

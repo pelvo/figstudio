@@ -920,7 +920,12 @@ impl App {
                 self.show_left = show;
             }
             let menu = self.show_drawn_menu();
-            let rest = ui.available_width() - if menu { 30.0 } else { 0.0 };
+            // The title strip's Variables button, shown with a file open.
+            let tab_id = self.tabs.get(self.active).map(|tab| tab.id);
+            let variables = !sidebar && tab_id.is_some();
+            let rest = ui.available_width()
+                - if menu { 30.0 } else { 0.0 }
+                - if variables { 30.0 } else { 0.0 };
             let (rect, r) = ui.allocate_exact_size(vec2(rest.max(0.0), 28.0), WINDOW_DRAG);
             crate::a11y::hide(&r);
             self.drag_window(ui, &r);
@@ -939,6 +944,14 @@ impl App {
                     rect.center().y - g.size().y / 2.0,
                 );
                 ui.painter().galley(at, g, p.text_dim);
+            }
+            if variables
+                && let Some(tab_id) = tab_id
+                && icons::button(ui, Icon::Variable, "Variables", false).clicked()
+            {
+                self.show_left = true;
+                self.show_assets = true;
+                crate::assets::show_variables(ui.ctx(), tab_id);
             }
             if menu {
                 self.menu_button(ui);
