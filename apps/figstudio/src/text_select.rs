@@ -56,6 +56,17 @@ fn glyphs(data: &Val) -> Vec<Glyph> {
         .filter_map(|g| start(g).map(|(i, _)| i))
         .collect();
     starts.push(text.len());
+    // Fallback layout omits hidden glyphs. End the final visible scalar before the hidden suffix.
+    if let Some(last) = stored.last().filter(|g| g.get("firstCharacter").is_none())
+        && last.get("position").is_some()
+        && data
+            .path(&["derivedTextData", "truncationStartIndex"])
+            .and_then(Val::as_u32)
+            .is_some_and(|n| n as usize == stored.len())
+        && let Some((i, ch)) = stored.iter().rev().find_map(start)
+    {
+        starts.push(i + ch.len_utf8());
+    }
     // A line break has no glyph; it still ends the cluster before it.
     starts.extend(text.match_indices('\n').map(|(i, _)| i));
     starts.sort_unstable();
@@ -111,11 +122,10 @@ fn laid_out(data: &Val) -> Vec<Glyph> {
     glyphs
 }
 
-fn glyph_at(data: &Val, x: f64, y: f64) -> Option<Glyph> {
+fn glyph_at(glyphs: &[Glyph], x: f64, y: f64) -> Option<Glyph> {
     if !x.is_finite() || !y.is_finite() {
         return None;
     }
-    let glyphs = laid_out(data);
     let line = glyphs
         .iter()
         .filter(|g| y >= g.rect.y0 && y <= g.rect.y1)
@@ -137,7 +147,20 @@ fn glyph_at(data: &Val, x: f64, y: f64) -> Option<Glyph> {
 /// Hit the nearest cluster boundary; points past either end clamp to that line's boundaries.
 /// `data` is the TEXT node's data, including its characters and derived glyphs.
 pub fn char_at(data: &Val, x: f64, y: f64) -> Option<(usize, char)> {
-    let hit = glyph_at(data, x, y)?;
+    let glyphs = laid_out(data);
+    if !x.is_finite() || !y.is_finite() {
+        return None;
+    }
+    let Some(hit) = glyph_at(&glyphs, x, y) else {
+        let truncated = data
+            .path(&["derivedTextData", "truncationStartIndex"])
+            .and_then(Val::as_u32)
+            .is_some();
+        let last = glyphs
+            .iter()
+            .max_by(|a, b| a.baseline.total_cmp(&b.baseline))?;
+        return (truncated && y > last.rect.y1).then_some((last.end, '\0'));
+    };
     if x < (hit.rect.x0 + hit.rect.x1) * 0.5 {
         Some((hit.index, hit.ch))
     } else {
@@ -147,7 +170,7 @@ pub fn char_at(data: &Val, x: f64, y: f64) -> Option<(usize, char)> {
 
 /// The byte range of the Unicode word under a point in node space.
 pub(crate) fn word_at(data: &Val, point: Point) -> Option<(usize, usize)> {
-    let hit = glyph_at(data, point.x, point.y)?;
+    let hit = glyph_at(&laid_out(data), point.x, point.y)?;
     if !hit.rect.contains(point) {
         return None;
     }
@@ -165,6 +188,23 @@ pub fn caret(data: &Val, index: usize) -> Option<(f64, f64, f64)> {
     let glyphs = laid_out(data);
     let text = characters(data);
     let index = text.floor_char_boundary(index.min(text.len()));
+    if let Some(start) = data
+        .path(&["derivedTextData", "truncationStartIndex"])
+        .and_then(Val::as_u32)
+        .and_then(|n| (n as usize).checked_sub(1))
+        && index >= glyphs.last().map_or(0, |g| g.end)
+        && let Some(ellipsis) = data
+            .path(&["derivedTextData", "glyphs"])
+            .and_then(|g| g.items().get(start))
+        && ellipsis.get("firstCharacter").is_none()
+        && let (Some(p), Some(size)) = (
+            ellipsis.get("position"),
+            ellipsis.num("fontSize").map(f64::from),
+        )
+        && let (Some(x), Some(y)) = (p.num("x"), p.num("y"))
+    {
+        return Some((f64::from(x), f64::from(y) - size, f64::from(y) + size * 0.2));
+    }
     let Some(last) = glyphs
         .iter()
         .filter(|g| g.index < index)

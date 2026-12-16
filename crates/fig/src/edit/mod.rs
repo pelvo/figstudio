@@ -8,6 +8,7 @@ pub mod groups;
 pub mod guid;
 pub mod guid_wire;
 pub mod instances;
+pub mod keyframes;
 pub mod ops;
 pub mod outline;
 pub mod schema_check;
@@ -24,10 +25,10 @@ pub mod vector_ops;
 pub use guid::{EDIT_SESSION_BASE, GuidAlloc};
 pub use ops::{
     Action, AlignEdge, AlignTo, AnnotationColor, AnnotationSide, Axis, BindField, CodePlatform,
-    ComponentPropKind, EditBatchReport, EditOp, EffectPatch, EffectSpec, ExportSpec, GradientKind,
-    GridSpec, ImageScale, MaskKind, PaintPatch, PaintSlot, PaintSpec, Pivot, ReactionSpec,
-    ShadowSpec, StopSpec, StripeSpec, StyleKind, TextLength, Trigger, TypographyExtra, VarScope,
-    VarType, VarValue, VectorEdit, ZOrder, describe_edit_ops_markdown, execute_edit_ops,
-    execute_import_image, execute_paste_html, reactions_of,
+    Comparison, ComponentPropKind, EditBatchReport, EditOp, EffectPatch, EffectSpec, ExportSpec,
+    GradientKind, GridSpec, ImageScale, MaskKind, PaintPatch, PaintSlot, PaintSpec, Pivot,
+    ReactionSpec, ShadowSpec, StopSpec, StripeSpec, StyleKind, TextLength, Trigger,
+    TypographyExtra, VarScope, VarType, VarValue, VectorEdit, ZOrder, describe_edit_ops_markdown,
+    execute_edit_ops, execute_import_image, execute_paste_html, reactions_of,
 };
 pub use txn::{Dirty, History, NodePatch, Txn};

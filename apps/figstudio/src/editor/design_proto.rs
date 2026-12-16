@@ -158,6 +158,7 @@ fn action_key(a: &Action) -> String {
         Action::Close => "close",
         Action::Url { .. } => "url",
         Action::SetVariable { .. } => "set_variable",
+        Action::Conditional { .. } => "conditional",
     }
     .into()
 }
@@ -483,6 +484,302 @@ pub(super) fn prototype(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
     }
 }
 
+/// Top-level and conditional actions share controls. Only clone the edited path.
+fn action_rows(
+    ui: &mut Ui,
+    tab: &Tab,
+    id: Guid,
+    rows: &[Action],
+    settable: &[(Guid, VarType, String)],
+    prefix: &str,
+    interaction: Option<usize>,
+) -> Option<(Vec<Action>, &'static str)> {
+    let branch = interaction.is_none();
+    for (j, a) in rows.iter().enumerate() {
+        let tag = match interaction {
+            Some(_) if j == 0 => prefix.to_owned(),
+            Some(_) => format!("{prefix} action {}", j + 1),
+            None => format!("{prefix} {}", j + 1),
+        };
+        let remove_label = match interaction {
+            Some(n) => format!("Remove action {} of interaction {n}", j + 1),
+            None => format!("Remove {tag}"),
+        };
+        let mut remove = false;
+        let mut edit = None;
+        let mut write_action = |action: Action, label: &'static str| {
+            edit = Some((action, label));
+        };
+        let mut actions: Vec<(String, String)> = [
+            ("navigate", "Navigate to"),
+            ("overlay", "Open overlay"),
+            ("swap", "Swap overlay"),
+            ("scroll_to", "Scroll to"),
+            ("back", "Back"),
+            ("close", "Close overlay"),
+            ("url", "Open link"),
+        ]
+        .iter()
+        .map(|(k, l)| (k.to_string(), l.to_string()))
+        .collect();
+        // "Change to" needs the layer's component variants: kept where a file already has it,
+        // not offered for a new interaction (Figma greys it out outside a component set too).
+        if matches!(a, Action::ChangeTo { .. }) {
+            actions.insert(2, ("change_to".into(), "Change to".into()));
+        }
+        // Offered only where the document has a variable to set, or the action already sets one.
+        if !settable.is_empty() || matches!(a, Action::SetVariable { .. }) {
+            actions.push(("set_variable".into(), "Set variable".into()));
+        }
+        if !settable.is_empty() || matches!(a, Action::Conditional { .. }) {
+            actions.push(("conditional".into(), "Add condition".into()));
+        }
+        let key = action_key(a);
+        let removable = branch || rows.len() > 1;
+        ui.horizontal(|ui| {
+            let gap = ui.spacing().item_spacing.x;
+            let width = ui.available_width()
+                - if removable {
+                    crate::kit::FIELD_H + gap
+                } else {
+                    0.0
+                };
+            if let Some(k) = pick_w(ui, &format!("{tag} action"), Some(&key), &actions, width) {
+                let first = destinations(tab, id, k == "scroll_to")
+                    .into_iter()
+                    .map(|(g, _)| g)
+                    .find(|g| Some(*g) != top_frame(&tab.doc, id));
+                let to = destination(a).or(first);
+                let action = match (k.as_str(), to) {
+                    ("navigate", Some(to)) => Action::Navigate { to },
+                    ("overlay", Some(to)) => Action::Overlay { to },
+                    ("swap", Some(to)) => Action::Swap { to },
+                    ("change_to", Some(to)) => Action::ChangeTo { to },
+                    ("scroll_to", Some(to)) => Action::ScrollTo { to },
+                    ("close", _) => Action::Close,
+                    ("url", _) => Action::Url {
+                        url: "https://".into(),
+                    },
+                    ("set_variable", _) => match settable.first() {
+                        Some((variable, t, _)) => Action::SetVariable {
+                            variable: *variable,
+                            value: default_value(*t),
+                        },
+                        None => Action::Back,
+                    },
+                    ("conditional", _) => match settable.first() {
+                        Some((variable, t, _)) => Action::Conditional {
+                            variable: *variable,
+                            comparison: figstudio_fig::edit::Comparison::Equals,
+                            value: default_value(*t),
+                            then: vec![default_navigation(tab, id)],
+                            otherwise: Vec::new(),
+                        },
+                        None => Action::Back,
+                    },
+                    _ => Action::Back,
+                };
+                write_action(action, "Interaction action");
+            }
+            if removable && crate::kit::icon_action(ui, Icon::Minus, &remove_label).clicked() {
+                remove = true;
+            }
+        });
+        match a {
+            Action::Conditional {
+                variable,
+                comparison,
+                value,
+                then,
+                otherwise,
+            } => {
+                let names: Vec<(Guid, String)> = settable
+                    .iter()
+                    .map(|(g, _, name)| (*g, name.clone()))
+                    .collect();
+                if let Some(variable) = pick(ui, &format!("{tag} variable"), Some(variable), &names)
+                    && let Some((_, t, _)) = settable.iter().find(|(g, _, _)| *g == variable)
+                {
+                    write_action(
+                        Action::Conditional {
+                            variable,
+                            comparison: *comparison,
+                            value: default_value(*t),
+                            then: then.clone(),
+                            otherwise: otherwise.clone(),
+                        },
+                        "Condition variable",
+                    );
+                }
+                if let Some(next) = pick(
+                    ui,
+                    &format!("{tag} operator"),
+                    Some(comparison),
+                    &[
+                        (figstudio_fig::edit::Comparison::Equals, "Equals".into()),
+                        (
+                            figstudio_fig::edit::Comparison::NotEquals,
+                            "Does not equal".into(),
+                        ),
+                    ],
+                ) {
+                    write_action(
+                        Action::Conditional {
+                            variable: *variable,
+                            comparison: next,
+                            value: value.clone(),
+                            then: then.clone(),
+                            otherwise: otherwise.clone(),
+                        },
+                        "Condition operator",
+                    );
+                }
+                let value_name = format!("{tag} value");
+                let new_value = match value {
+                    VarValue::Bool(b) => pick(
+                        ui,
+                        &value_name,
+                        Some(b),
+                        &[(true, "True".into()), (false, "False".into())],
+                    )
+                    .map(VarValue::Bool),
+                    VarValue::Number(x) => num_field(ui, "value", &value_name, Some(*x), 0.1, 72.0)
+                        .map(VarValue::Number),
+                    VarValue::String(s) => {
+                        text_field(ui, &value_name, s, ui.available_width()).map(VarValue::String)
+                    }
+                    VarValue::Color(hex) => {
+                        text_field(ui, &value_name, hex, ui.available_width()).map(VarValue::Color)
+                    }
+                    VarValue::Alias(_) | VarValue::UseResolved => None,
+                };
+                if let Some(value) = new_value {
+                    write_action(
+                        Action::Conditional {
+                            variable: *variable,
+                            comparison: *comparison,
+                            value,
+                            then: then.clone(),
+                            otherwise: otherwise.clone(),
+                        },
+                        "Condition value",
+                    );
+                }
+                for (label, children) in [("Then", then), ("Else", otherwise)] {
+                    ui.label(label);
+                    let path = format!("{tag} {label}");
+                    let mut change = action_rows(ui, tab, id, children, settable, &path, None);
+                    if button(
+                        ui,
+                        &format!("Add {label} action"),
+                        &format!("{tag} add {label} action"),
+                    )
+                    .clicked()
+                    {
+                        let mut next = children.clone();
+                        next.push(default_navigation(tab, id));
+                        change = Some((next, "Add branch action"));
+                    }
+                    if let Some((actions, description)) = change {
+                        let mut next = a.clone();
+                        if let Action::Conditional {
+                            then, otherwise, ..
+                        } = &mut next
+                        {
+                            if label == "Then" {
+                                *then = actions;
+                            } else {
+                                *otherwise = actions;
+                            }
+                        }
+                        write_action(next, description);
+                    }
+                }
+            }
+            Action::Url { url } => {
+                if let Some(u) = text_field(ui, &format!("{tag} link"), url, ui.available_width()) {
+                    write_action(Action::Url { url: u }, "Interaction link");
+                }
+            }
+            Action::SetVariable { variable, value } => {
+                let names: Vec<(Guid, String)> = settable
+                    .iter()
+                    .map(|(g, _, name)| (*g, name.clone()))
+                    .collect();
+                if let Some(v) = pick(ui, &format!("{tag} variable"), Some(variable), &names)
+                    && let Some((_, t, _)) = settable.iter().find(|(g, _, _)| *g == v)
+                {
+                    let value = default_value(*t);
+                    write_action(
+                        Action::SetVariable { variable: v, value },
+                        "Interaction variable",
+                    );
+                }
+                let value_name = format!("{tag} value");
+                let new_value = match value {
+                    VarValue::Bool(b) => pick(
+                        ui,
+                        &value_name,
+                        Some(b),
+                        &[(true, "True".to_string()), (false, "False".to_string())],
+                    )
+                    .map(VarValue::Bool),
+                    VarValue::Number(x) => num_field(ui, "value", &value_name, Some(*x), 0.1, 72.0)
+                        .map(VarValue::Number),
+                    VarValue::String(s) => {
+                        text_field(ui, &value_name, s, ui.available_width()).map(VarValue::String)
+                    }
+                    VarValue::Color(hex) => {
+                        text_field(ui, &value_name, hex, ui.available_width()).map(VarValue::Color)
+                    }
+                    // A stored action holds a literal value; aliases are not read from one.
+                    VarValue::Alias(_) | VarValue::UseResolved => None,
+                };
+                if let Some(value) = new_value {
+                    write_action(
+                        Action::SetVariable {
+                            variable: *variable,
+                            value,
+                        },
+                        "Interaction value",
+                    );
+                }
+            }
+            a => {
+                if let Some(to) = destination(a) {
+                    let opts = if matches!(a, Action::ChangeTo { .. }) {
+                        variants(tab, to)
+                    } else {
+                        destinations(tab, id, matches!(a, Action::ScrollTo { .. }))
+                    };
+                    if let Some(g) = pick(ui, &format!("{tag} destination"), Some(&to), &opts) {
+                        let action = match a {
+                            Action::Navigate { .. } => Action::Navigate { to: g },
+                            Action::Overlay { .. } => Action::Overlay { to: g },
+                            Action::Swap { .. } => Action::Swap { to: g },
+                            Action::ChangeTo { .. } => Action::ChangeTo { to: g },
+                            _ => Action::ScrollTo { to: g },
+                        };
+                        write_action(action, "Interaction destination");
+                    }
+                }
+            }
+        }
+
+        if remove {
+            let mut next = rows.to_vec();
+            next.remove(j);
+            return Some((next, "Remove action"));
+        }
+        if let Some((action, label)) = edit {
+            let mut next = rows.to_vec();
+            next[j] = action;
+            return Some((next, label));
+        }
+    }
+    None
+}
+
 /// One interaction: trigger, action and destination, transition and duration, remove.
 fn interaction(
     ui: &mut Ui,
@@ -580,165 +877,18 @@ fn interaction(
     });
     ui.vertical(|ui| {
         let settable = settable_variables(tab);
-        for (j, a) in r.actions.iter().enumerate() {
-            // The first action keeps the names it always had; later ones are numbered.
-            let tag = if j == 0 {
-                format!("Interaction {n}")
-            } else {
-                format!("Interaction {n} action {}", j + 1)
-            };
-            let write_action = |tab: &mut Tab, action: Action, label: &str| {
-                let mut next = r.clone();
-                next.actions[j] = action;
-                write(tab, next, label);
-            };
-            let mut actions: Vec<(String, String)> = [
-                ("navigate", "Navigate to"),
-                ("overlay", "Open overlay"),
-                ("swap", "Swap overlay"),
-                ("scroll_to", "Scroll to"),
-                ("back", "Back"),
-                ("close", "Close overlay"),
-                ("url", "Open link"),
-            ]
-            .iter()
-            .map(|(k, l)| (k.to_string(), l.to_string()))
-            .collect();
-            // "Change to" needs the layer's component variants: kept where a file already has it,
-            // not offered for a new interaction (Figma greys it out outside a component set too).
-            if matches!(a, Action::ChangeTo { .. }) {
-                actions.insert(2, ("change_to".into(), "Change to".into()));
-            }
-            // Offered only where the document has a variable to set, or the action already sets one.
-            if !settable.is_empty() || matches!(a, Action::SetVariable { .. }) {
-                actions.push(("set_variable".into(), "Set variable".into()));
-            }
-            let key = action_key(a);
-            let removable = r.actions.len() > 1;
-            ui.horizontal(|ui| {
-                let gap = ui.spacing().item_spacing.x;
-                let width = ui.available_width()
-                    - if removable {
-                        crate::kit::FIELD_H + gap
-                    } else {
-                        0.0
-                    };
-                if let Some(k) = pick_w(ui, &format!("{tag} action"), Some(&key), &actions, width) {
-                    let first = destinations(tab, id, k == "scroll_to")
-                        .into_iter()
-                        .map(|(g, _)| g)
-                        .find(|g| Some(*g) != top_frame(&tab.doc, id));
-                    let to = destination(a).or(first);
-                    let action = match (k.as_str(), to) {
-                        ("navigate", Some(to)) => Action::Navigate { to },
-                        ("overlay", Some(to)) => Action::Overlay { to },
-                        ("swap", Some(to)) => Action::Swap { to },
-                        ("change_to", Some(to)) => Action::ChangeTo { to },
-                        ("scroll_to", Some(to)) => Action::ScrollTo { to },
-                        ("close", _) => Action::Close,
-                        ("url", _) => Action::Url {
-                            url: "https://".into(),
-                        },
-                        ("set_variable", _) => match settable.first() {
-                            Some((variable, t, _)) => Action::SetVariable {
-                                variable: *variable,
-                                value: default_value(*t),
-                            },
-                            None => Action::Back,
-                        },
-                        _ => Action::Back,
-                    };
-                    write_action(tab, action, "Interaction action");
-                }
-                if removable
-                    && crate::kit::icon_action(
-                        ui,
-                        Icon::Minus,
-                        &format!("Remove action {} of interaction {n}", j + 1),
-                    )
-                    .clicked()
-                {
-                    let mut next = r.clone();
-                    next.actions.remove(j);
-                    write(tab, next, "Remove action");
-                }
-            });
-            match a {
-                Action::Url { url } => {
-                    if let Some(u) =
-                        text_field(ui, &format!("{tag} link"), url, ui.available_width())
-                    {
-                        write_action(tab, Action::Url { url: u }, "Interaction link");
-                    }
-                }
-                Action::SetVariable { variable, value } => {
-                    let names: Vec<(Guid, String)> = settable
-                        .iter()
-                        .map(|(g, _, name)| (*g, name.clone()))
-                        .collect();
-                    if let Some(v) = pick(ui, &format!("{tag} variable"), Some(variable), &names)
-                        && let Some((_, t, _)) = settable.iter().find(|(g, _, _)| *g == v)
-                    {
-                        let value = default_value(*t);
-                        write_action(
-                            tab,
-                            Action::SetVariable { variable: v, value },
-                            "Interaction variable",
-                        );
-                    }
-                    let value_name = format!("{tag} value");
-                    let new_value = match value {
-                        VarValue::Bool(b) => pick(
-                            ui,
-                            &value_name,
-                            Some(b),
-                            &[(true, "True".to_string()), (false, "False".to_string())],
-                        )
-                        .map(VarValue::Bool),
-                        VarValue::Number(x) => {
-                            num_field(ui, "value", &value_name, Some(*x), 0.1, 72.0)
-                                .map(VarValue::Number)
-                        }
-                        VarValue::String(s) => text_field(ui, &value_name, s, ui.available_width())
-                            .map(VarValue::String),
-                        VarValue::Color(hex) => {
-                            text_field(ui, &value_name, hex, ui.available_width())
-                                .map(VarValue::Color)
-                        }
-                        // A stored action holds a literal value; aliases are not read from one.
-                        VarValue::Alias(_) | VarValue::UseResolved => None,
-                    };
-                    if let Some(value) = new_value {
-                        write_action(
-                            tab,
-                            Action::SetVariable {
-                                variable: *variable,
-                                value,
-                            },
-                            "Interaction value",
-                        );
-                    }
-                }
-                a => {
-                    if let Some(to) = destination(a) {
-                        let opts = if matches!(a, Action::ChangeTo { .. }) {
-                            variants(tab, to)
-                        } else {
-                            destinations(tab, id, matches!(a, Action::ScrollTo { .. }))
-                        };
-                        if let Some(g) = pick(ui, &format!("{tag} destination"), Some(&to), &opts) {
-                            let action = match a {
-                                Action::Navigate { .. } => Action::Navigate { to: g },
-                                Action::Overlay { .. } => Action::Overlay { to: g },
-                                Action::Swap { .. } => Action::Swap { to: g },
-                                Action::ChangeTo { .. } => Action::ChangeTo { to: g },
-                                _ => Action::ScrollTo { to: g },
-                            };
-                            write_action(tab, action, "Interaction destination");
-                        }
-                    }
-                }
-            }
+        if let Some((actions, label)) = action_rows(
+            ui,
+            tab,
+            id,
+            &r.actions,
+            &settable,
+            &format!("Interaction {n}"),
+            Some(n),
+        ) {
+            let mut next = r.clone();
+            next.actions = actions;
+            write(tab, next, label);
         }
         if button(ui, "Add action", &format!("Add action to interaction {n}")).clicked() {
             let mut next = r.clone();

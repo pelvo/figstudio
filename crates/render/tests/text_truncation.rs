@@ -117,6 +117,33 @@ fn ink_bands(px: &[u8]) -> usize {
 }
 
 #[test]
+fn caret_layout_reserves_the_drawn_ellipsis_for_both_limits() {
+    let mut renderer = Renderer::new();
+    renderer.add_font_data(Arc::new(epaint_default_fonts::HACK_REGULAR.to_vec()), 0);
+    for limit in [None, Some(2)] {
+        let doc = long_text_doc("ENDING", limit);
+        let mut text = doc.node(id(2)).unwrap().data.clone().into_owned();
+        if limit.is_none() {
+            text.set("textAutoResize", Val::Enum("NONE"));
+            text.set("size", size(120.0, 80.0));
+        }
+        let layout = renderer.text_glyph_layout(&text).unwrap();
+        let glyphs = layout.get("glyphs").unwrap().items();
+        assert_eq!(
+            layout.num("truncationStartIndex"),
+            Some(glyphs.len() as f32)
+        );
+        let ellipsis = glyphs.last().unwrap();
+        assert!(ellipsis.get("firstCharacter").is_none());
+        assert!(ellipsis.num("advance").unwrap() > 0.0);
+        let position = ellipsis.get("position").unwrap();
+        assert!(position.num("x").unwrap() + 20.0 * ellipsis.num("advance").unwrap() <= 120.5);
+        let first_y = glyphs[0].get("position").unwrap().num("y").unwrap();
+        assert!((position.num("y").unwrap() - first_y - 40.0).abs() < 0.01);
+    }
+}
+
+#[test]
 fn fallback_text_stops_at_max_lines_with_an_ellipsis() {
     let (px, stats) = render_text(&long_text_doc("ENDING", Some(2)));
     assert_eq!(ink_bands(&px), 2, "only two lines are drawn");

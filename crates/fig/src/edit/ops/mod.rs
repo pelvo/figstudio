@@ -11,6 +11,7 @@ mod compile_annotations;
 mod compile_arrange;
 mod compile_components;
 mod compile_design;
+mod compile_motion;
 mod compile_props;
 mod compile_proto;
 mod compile_style;
@@ -41,7 +42,8 @@ use crate::edit::text_runs::TextStyleRunPatch;
 use crate::edit::vector_net::{BooleanOp, VectorNetwork};
 pub use crate::edit::vector_ops::VectorEdit;
 pub use compile_proto::{
-    Action, ExportSpec, GridSpec, MaskKind, ReactionSpec, StripeSpec, Trigger, reactions_of,
+    Action, Comparison, ExportSpec, GridSpec, MaskKind, ReactionSpec, StripeSpec, Trigger,
+    reactions_of,
 };
 
 /// Complete, self-describing semantic edit operation across all Figma capabilities.
@@ -899,6 +901,33 @@ pub enum EditOp {
         #[serde(with = "guid_wire")]
         target: Guid,
         index: usize,
+    },
+    /// Sets the keyframe of a `KEYFRAME_TRACK` at `time_us` (µs): updates its value (and `easing`
+    /// when given), or inserts one there, which needs `easing`. `easing` is the cubic bezier
+    /// handles `[p1x, p1y, p2x, p2y]`. The track's keyframes must be `FLOAT`. Use `MoveKeyframe`
+    /// to move while keeping the node; delete and insert to replace it. The new keyframe's id
+    /// is in `created_ids`.
+    SetKeyframe {
+        #[serde(with = "guid_wire")]
+        track: Guid,
+        time_us: i64,
+        value: f64,
+        #[serde(default)]
+        easing: Option<[f64; 4]>,
+    },
+    /// Removes the keyframe of a `KEYFRAME_TRACK` at `time_us`; a track keeps at least one.
+    DeleteKeyframe {
+        #[serde(with = "guid_wire")]
+        track: Guid,
+        time_us: i64,
+    },
+    /// Moves an existing keyframe without replacing its node, value, easing, or other fields.
+    /// Refuses to move it onto another keyframe's time.
+    MoveKeyframe {
+        #[serde(with = "guid_wire")]
+        track: Guid,
+        time_us: i64,
+        new_time_us: i64,
     },
     /// Raw escape hatch: sets or unsets arbitrary Kiwi-validated `NodeChange` fields directly.
     PatchRaw {

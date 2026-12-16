@@ -103,6 +103,14 @@ pub enum Trigger {
     },
 }
 
+/// How a conditional compares its variable with its value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Comparison {
+    Equals,
+    NotEquals,
+}
+
 /// What a prototype reaction does.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -140,6 +148,17 @@ pub enum Action {
         #[serde(with = "crate::edit::guid_wire")]
         variable: Guid,
         value: VarValue,
+    },
+    /// Figma's "Conditional" (`CONDITIONAL`): runs `then` when `variable` compares to `value` as
+    /// `comparison` says, else `otherwise`.
+    Conditional {
+        #[serde(with = "crate::edit::guid_wire")]
+        variable: Guid,
+        comparison: Comparison,
+        value: VarValue,
+        then: Vec<Action>,
+        #[serde(default)]
+        otherwise: Vec<Action>,
     },
 }
 
@@ -522,6 +541,54 @@ fn action_val(doc: &Document, a: &Action, r: &ReactionSpec) -> Result<Val, FigEr
             );
             ("SET_VARIABLE", None)
         }
+        Action::Conditional {
+            variable,
+            comparison,
+            value,
+            then,
+            otherwise,
+        } => {
+            let literal = variables::literal_data(doc, *variable, value)?;
+            let function = match comparison {
+                Comparison::Equals => "EQUALS",
+                Comparison::NotEquals => "NOT_EQUAL",
+            };
+            let variable_arg = Val::Obj(Obj::from([(
+                "value",
+                Val::Obj(Obj::from([(
+                    "alias",
+                    Val::Obj(Obj::from([("guid", variable.to_val())])),
+                )])),
+            )]));
+            let expression = Obj::from([
+                ("expressionFunction", Val::Enum(intern(function))),
+                ("expressionArguments", Val::Arr(vec![variable_arg, literal])),
+            ]);
+            let condition = Val::Obj(Obj::from([
+                (
+                    "value",
+                    Val::Obj(Obj::from([("expressionValue", Val::Obj(expression))])),
+                ),
+                ("dataType", Val::Enum(intern("EXPRESSION"))),
+                ("resolvedDataType", Val::Enum(intern("BOOLEAN"))),
+            ]));
+            let branch = |list: &[Action]| -> Result<Val, FigError> {
+                let list = list
+                    .iter()
+                    .map(|x| action_val(doc, x, r))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(Val::Arr(list))
+            };
+            let mut branches = vec![Val::Obj(Obj::from([
+                ("condition", condition),
+                ("actions", branch(then)?),
+            ]))];
+            if !otherwise.is_empty() {
+                branches.push(Val::Obj(Obj::from([("actions", branch(otherwise)?)])));
+            }
+            action.insert("conditionalActions", Val::Arr(branches));
+            ("CONDITIONAL", None)
+        }
     };
     action.insert("connectionType", Val::Enum(intern(connection)));
     if let Some(n) = navigation {
@@ -558,8 +625,8 @@ fn action_val(doc: &Document, a: &Action, r: &ReactionSpec) -> Result<Val, FigEr
 }
 
 /// The layer's prototype reactions as specs, for editing; `None` when one of them holds
-/// something a spec cannot say (a conditional, an unknown trigger or action), so an editor
-/// shows them without rewriting (and losing) any.
+/// something a spec cannot say (an unknown trigger or action, or a conditional that writing its
+/// spec back would not reproduce), so an editor shows them without rewriting (and losing) any.
 pub fn reactions_of(doc: &Document, node: Guid) -> Option<Vec<ReactionSpec>> {
     let data = &doc.node(node)?.data;
     let mut out = Vec::new();
@@ -592,10 +659,7 @@ pub fn reactions_of(doc: &Document, node: Guid) -> Option<Vec<ReactionSpec>> {
         let [a, ..] = stored else {
             return None;
         };
-        let actions = stored
-            .iter()
-            .map(|s| action_of(doc, s))
-            .collect::<Option<Vec<_>>>()?;
+        let actions = actions_of(doc, stored)?;
         let transition = a.text("transitionType").map(|t| match t {
             "INSTANT_TRANSITION" => "instant".to_string(),
             other => other.to_ascii_lowercase(),
@@ -606,19 +670,34 @@ pub fn reactions_of(doc: &Document, node: Guid) -> Option<Vec<ReactionSpec>> {
             "INOUT_CUBIC" => "ease_in_and_out".to_string(),
             other => other.to_ascii_lowercase(),
         });
-        out.push(ReactionSpec {
+        let spec = ReactionSpec {
             trigger,
             actions,
             transition,
             duration: a.num("transitionDuration").map(f64::from),
             easing,
-        });
+        };
+        // A conditional is listed only when its spec writes back the stored value unchanged, so
+        // an edit of another action of the layer leaves it as it is.
+        for (s, action) in stored.iter().zip(&spec.actions) {
+            if matches!(action, Action::Conditional { .. })
+                && action_val(doc, action, &spec).ok()? != *s
+            {
+                return None;
+            }
+        }
+        out.push(spec);
     }
     Some(out)
 }
 
-/// The spec of one stored action; `None` for one a spec cannot say (a conditional, media or
-/// animation action, or a navigation without its destination), so the reaction is left alone.
+/// The specs of stored actions, in order; `None` when one of them is not a spec.
+fn actions_of(doc: &Document, stored: &[Val]) -> Option<Vec<Action>> {
+    stored.iter().map(|s| action_of(doc, s)).collect()
+}
+
+/// The spec of one stored action; `None` for one a spec cannot say (media or animation action,
+/// or a navigation without its destination), so the reaction is left alone.
 fn action_of(doc: &Document, a: &Val) -> Option<Action> {
     let to = || a.get("transitionNodeID").and_then(Val::as_guid);
     Some(
@@ -639,7 +718,40 @@ fn action_of(doc: &Document, a: &Val) -> Option<Action> {
                     variables::value_of_literal(doc, variable, a.get("targetVariableData")?)?;
                 Action::SetVariable { variable, value }
             }
+            ("CONDITIONAL", _) => conditional_of(doc, a)?,
             _ => return None,
         },
     )
+}
+
+/// The spec of a conditional: its first branch holds an `EQUALS` or `NOT_EQUAL` of a variable
+/// and a literal, and a second branch, if any, has no condition.
+fn conditional_of(doc: &Document, a: &Val) -> Option<Action> {
+    let (then, otherwise) = match a.get("conditionalActions")?.items() {
+        [then] => (then, None),
+        [then, otherwise] if otherwise.get("condition").is_none() => (then, Some(otherwise)),
+        _ => return None,
+    };
+    let expression = then.path(&["condition", "value", "expressionValue"])?;
+    let comparison = match expression.text("expressionFunction")? {
+        "EQUALS" => Comparison::Equals,
+        "NOT_EQUAL" => Comparison::NotEquals,
+        _ => return None,
+    };
+    let [lhs, rhs] = expression.get("expressionArguments")?.items() else {
+        return None;
+    };
+    let variable = lhs
+        .path(&["value", "alias", "guid"])
+        .and_then(Val::as_guid)?;
+    Some(Action::Conditional {
+        variable,
+        comparison,
+        value: variables::value_of_literal(doc, variable, rhs)?,
+        then: actions_of(doc, then.get("actions")?.items())?,
+        otherwise: match otherwise {
+            Some(branch) => actions_of(doc, branch.get("actions")?.items())?,
+            None => Vec::new(),
+        },
+    })
 }

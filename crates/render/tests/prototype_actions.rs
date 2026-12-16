@@ -171,8 +171,20 @@ fn a_conditional_reads_the_variable_as_the_document_stores_it_until_a_set() {
 }
 
 #[test]
+fn a_not_equal_conditional_navigates_only_when_the_variable_differs() {
+    let (player, _) = click_button(&doc(vec![branch(show_is("NOT_EQUAL"))], true));
+    assert_eq!(
+        player.screen(),
+        common::id(NO),
+        "true equals true: else branch"
+    );
+    let (player, _) = click_button(&doc(vec![branch(show_is("NOT_EQUAL"))], false));
+    assert_eq!(player.screen(), common::id(YES), "false differs from true");
+}
+
+#[test]
 fn a_conditional_it_cannot_read_is_listed_and_counted_not_played() {
-    let (player, screen) = click_button(&doc(vec![branch(show_is("NOT_EQUAL"))], false));
+    let (player, screen) = click_button(&doc(vec![branch(show_is("GREATER_THAN"))], false));
     assert_eq!(screen.skipped(), 1, "the unreadable conditional is counted");
     assert_eq!(player.screen(), common::id(START), "and not played");
 }

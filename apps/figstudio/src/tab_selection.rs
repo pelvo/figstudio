@@ -31,13 +31,12 @@ impl Tab {
             .path(&["derivedTextData", "glyphs"])
             .is_some_and(|g| !g.items().is_empty());
         if !stored
-            && let Some(glyphs) = self.pick_cache.with(&self.doc, |r, _| r.text_glyphs(&data))
+            && let Some(layout) = self
+                .pick_cache
+                .with(&self.doc, |r, _| r.text_glyph_layout(&data))
             && let Val::Obj(fields) = &mut data
         {
-            fields.insert(
-                "derivedTextData",
-                Val::Obj(figstudio_fig::Obj::from([("glyphs", glyphs)])),
-            );
+            fields.insert("derivedTextData", layout);
         }
         Some((id, tf, data))
     }

@@ -374,6 +374,11 @@ pub(super) fn compile_single_op(
         | EditOp::RemoveMeasurement { .. } => {
             super::compile_annotations::compile_annotation_op(doc, txn, alloc, op)?
         }
+        EditOp::SetKeyframe { .. }
+        | EditOp::DeleteKeyframe { .. }
+        | EditOp::MoveKeyframe { .. } => {
+            super::compile_motion::compile_motion_op(doc, txn, alloc, op, created_ids)?
+        }
         other => compile_prop_op(doc, txn, alloc, other, created_ids, layout_touched)?,
     }
     Ok(())

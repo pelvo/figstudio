@@ -470,6 +470,216 @@ fn conditional_actions_are_kept_read_only() {
 }
 
 #[test]
+fn conditional_actions_round_trip_as_specs() {
+    use figstudio_fig::edit::{Action, Comparison, ReactionSpec, Trigger, VarValue, reactions_of};
+    let mut f = Fx::new();
+    let (a, b, c) = (f.frame(0.0), f.frame(300.0), f.frame(600.0));
+    let set = f
+        .json(serde_json::json!({ "op": "create_variable_collection", "name": "Flow", "modes": ["Default"] }))
+        .unwrap()[0];
+    let show = f
+        .json(serde_json::json!({ "op": "create_variable", "collection": set.to_string(), "name": "show", "kind": "bool", "value": { "bool": false } }))
+        .unwrap()[0];
+    let conditional = |comparison: Comparison, otherwise: Vec<Action>| ReactionSpec {
+        trigger: Trigger::OnClick,
+        actions: vec![Action::Conditional {
+            variable: show,
+            comparison,
+            value: VarValue::Bool(true),
+            then: vec![Action::Navigate { to: b }],
+            otherwise,
+        }],
+        transition: Some("instant".into()),
+        duration: None,
+        easing: None,
+    };
+    let specs = vec![
+        conditional(Comparison::Equals, vec![Action::Navigate { to: c }]),
+        conditional(Comparison::NotEquals, Vec::new()),
+    ];
+    execute_edit_ops(
+        &mut f.doc,
+        &mut f.h,
+        &[EditOp::SetReactions {
+            target: a,
+            reactions: specs.clone(),
+        }],
+        None,
+        None,
+        false,
+    )
+    .unwrap();
+    assert_eq!(reactions_of(&f.doc, a), Some(specs));
+    let stored = f.data(a).get("prototypeInteractions").unwrap().items();
+    let first = stored[0].get("actions").unwrap().items()[0]
+        .clone()
+        .into_owned();
+    assert_eq!(first.text("connectionType"), Some("CONDITIONAL"));
+    let branches = first.get("conditionalActions").unwrap().items();
+    assert_eq!(branches.len(), 2);
+    assert_eq!(
+        branches[0]
+            .path(&["condition", "value", "expressionValue"])
+            .and_then(|e| e.text("expressionFunction")),
+        Some("EQUALS")
+    );
+    assert!(branches[1].get("condition").is_none());
+}
+
+#[test]
+fn conditional_actions_refuse_a_variable_or_literal_that_does_not_fit() {
+    let mut f = Fx::new();
+    let (a, b) = (f.frame(0.0), f.frame(300.0));
+    let set = f
+        .json(serde_json::json!({ "op": "create_variable_collection", "name": "Flow", "modes": ["Default"] }))
+        .unwrap()[0];
+    let show = f
+        .json(serde_json::json!({ "op": "create_variable", "collection": set.to_string(), "name": "show", "kind": "bool", "value": { "bool": false } }))
+        .unwrap()[0];
+    let before = f.doc.to_bytes().unwrap();
+    let conditional = |variable: &str, value: serde_json::Value| {
+        serde_json::json!({ "op": "set_reactions", "target": a.to_string(), "reactions": [
+            { "trigger": { "type": "on_click" }, "actions": [{
+                "type": "conditional", "variable": variable, "comparison": "equals", "value": value,
+                "then": [{ "type": "navigate", "to": b.to_string() }] }] }] })
+    };
+    let bad = [
+        // no such variable
+        conditional("999:999", serde_json::json!({ "bool": true })),
+        // a frame is not a variable
+        conditional(&b.to_string(), serde_json::json!({ "bool": true })),
+        // a number does not fit a bool variable
+        conditional(&show.to_string(), serde_json::json!({ "number": 1.0 })),
+        // an alias is not a literal
+        conditional(
+            &show.to_string(),
+            serde_json::json!({ "alias": show.to_string() }),
+        ),
+    ];
+    for op in bad {
+        assert!(f.json(op).is_err());
+    }
+    assert_eq!(f.doc.to_bytes().unwrap(), before);
+}
+
+#[test]
+fn a_conditional_is_written_back_unchanged_when_another_action_is_edited() {
+    use figstudio_fig::edit::{Action, Comparison, ReactionSpec, Trigger, VarValue, reactions_of};
+    let mut f = Fx::new();
+    let (a, b, c) = (f.frame(0.0), f.frame(300.0), f.frame(600.0));
+    let set = f
+        .json(serde_json::json!({ "op": "create_variable_collection", "name": "Flow", "modes": ["Default"] }))
+        .unwrap()[0];
+    let show = f
+        .json(serde_json::json!({ "op": "create_variable", "collection": set.to_string(), "name": "show", "kind": "bool", "value": { "bool": false } }))
+        .unwrap()[0];
+    let reaction = |hover: Action| {
+        vec![
+            ReactionSpec {
+                trigger: Trigger::OnClick,
+                actions: vec![Action::Conditional {
+                    variable: show,
+                    comparison: Comparison::Equals,
+                    value: VarValue::Bool(true),
+                    then: vec![Action::Navigate { to: b }],
+                    otherwise: Vec::new(),
+                }],
+                transition: None,
+                duration: None,
+                easing: None,
+            },
+            ReactionSpec {
+                trigger: Trigger::OnHover,
+                actions: vec![hover],
+                transition: None,
+                duration: None,
+                easing: None,
+            },
+        ]
+    };
+    let write = |f: &mut Fx, specs: Vec<ReactionSpec>| {
+        execute_edit_ops(
+            &mut f.doc,
+            &mut f.h,
+            &[EditOp::SetReactions {
+                target: a,
+                reactions: specs,
+            }],
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+    };
+    write(&mut f, reaction(Action::Navigate { to: b }));
+    let before = f.data(a).get("prototypeInteractions").unwrap().items()[0]
+        .clone()
+        .into_owned();
+    write(&mut f, reaction(Action::Navigate { to: c }));
+    assert!(reactions_of(&f.doc, a).is_some());
+    let after = f.data(a).get("prototypeInteractions").unwrap().items()[0]
+        .clone()
+        .into_owned();
+    assert_eq!(after, before);
+}
+
+#[test]
+fn an_imported_conditional_the_writer_would_not_reproduce_stays_read_only() {
+    use figstudio_fig::edit::{
+        Action, Comparison, ReactionSpec, Trigger, Txn, VarValue, reactions_of,
+    };
+    use figstudio_fig::intern;
+    let mut f = Fx::new();
+    let (a, b) = (f.frame(0.0), f.frame(300.0));
+    let set = f
+        .json(serde_json::json!({ "op": "create_variable_collection", "name": "Flow", "modes": ["Default"] }))
+        .unwrap()[0];
+    let show = f
+        .json(serde_json::json!({ "op": "create_variable", "collection": set.to_string(), "name": "show", "kind": "bool", "value": { "bool": false } }))
+        .unwrap()[0];
+    let specs = vec![ReactionSpec {
+        trigger: Trigger::OnClick,
+        actions: vec![Action::Conditional {
+            variable: show,
+            comparison: Comparison::Equals,
+            value: VarValue::Bool(true),
+            then: vec![Action::Navigate { to: b }],
+            otherwise: Vec::new(),
+        }],
+        transition: None,
+        duration: None,
+        easing: None,
+    }];
+    execute_edit_ops(
+        &mut f.doc,
+        &mut f.h,
+        &[EditOp::SetReactions {
+            target: a,
+            reactions: specs,
+        }],
+        None,
+        None,
+        false,
+    )
+    .unwrap();
+    assert!(reactions_of(&f.doc, a).is_some());
+    // A field the writer does not write: the stored conditional is not what a spec would give.
+    let mut reaction = f.data(a).get("prototypeInteractions").unwrap().items()[0]
+        .clone()
+        .into_owned();
+    let mut action = reaction.get("actions").unwrap().items()[0]
+        .clone()
+        .into_owned();
+    action.set("transitionResetScrollPosition", Val::Bool(true));
+    action.set("connectionType", Val::Enum(intern("CONDITIONAL")));
+    reaction.set("actions", Val::Arr(vec![action]));
+    let mut txn = Txn::new("imported conditional");
+    txn.set_field(a, "prototypeInteractions", Val::Arr(vec![reaction]));
+    f.h.execute(&mut f.doc, txn).unwrap();
+    assert!(reactions_of(&f.doc, a).is_none());
+}
+
+#[test]
 fn a_reaction_written_with_the_old_single_action_field_still_reads() {
     // Clients written before reactions took several actions send `action`, not `actions`.
     let old: figstudio_fig::edit::ReactionSpec = serde_json::from_value(serde_json::json!({

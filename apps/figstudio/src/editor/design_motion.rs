@@ -1,0 +1,187 @@
+//! Edit the original numeric keys of a selected layer. Playback values include offsets and
+//! multipliers, so writing the resolved values from the Motion summary would apply them twice.
+
+use egui::Ui;
+use figstudio_fig::edit::{EditOp, keyframes};
+use figstudio_fig::{Guid, Node, Val};
+
+use super::{apply_tab_ops_ui, widgets::num_field};
+use crate::{icons::Icon, inspect::field_label, kit, tab::Tab};
+
+const CURVES: [(&str, [f64; 4]); 4] = [
+    ("Linear", [0., 0., 1., 1.]),
+    ("Ease in", [0.42, 0., 1., 1.]),
+    ("Ease out", [0., 0., 0.58, 1.]),
+    ("Ease in and out", [0.42, 0., 0.58, 1.]),
+];
+
+pub(crate) fn section(ui: &mut Ui, tab: &mut Tab, node: &Node) {
+    if !tab.also.is_empty() || node.data.flag("locked") == Some(true) {
+        return;
+    }
+    let tracks = keyframes::numeric_tracks(&node.data);
+    if tracks.is_empty() {
+        return;
+    }
+    let mut edit = None;
+    kit::card_with(ui, "Keyframes", None, true, false, |ui| {
+        for (field, track) in tracks {
+            let Ok(keys) = keyframes::keyframes_by_time(&tab.doc, track) else {
+                continue;
+            };
+            let name = field_label(field);
+            ui.push_id((node.id, track), |ui| {
+                ui.horizontal(|ui| {
+                    ui.strong(&name);
+                    if let Some(op) = insertion(track, &keys)
+                        && kit::icon_action_small(ui, Icon::Plus, &format!("Add {name} keyframe"))
+                            .on_hover_text("Insert halfway through the longest interval")
+                            .clicked()
+                    {
+                        edit = Some((op, "Add keyframe"));
+                    }
+                });
+                for (index, &(time, key)) in keys.iter().enumerate() {
+                    let Some(value) = numeric_value(key) else {
+                        continue;
+                    };
+                    let label = format!("{name} key {}", index + 1);
+                    ui.push_id(key.id, |ui| {
+                        ui.columns(2, |cols| {
+                            if let Some(ms) = num_field(
+                                &mut cols[0],
+                                "ms",
+                                &format!("{label} time"),
+                                Some(time as f64 / 1000.),
+                                1.,
+                                55.,
+                            ) {
+                                edit = Some((
+                                    EditOp::MoveKeyframe {
+                                        track,
+                                        time_us: time,
+                                        new_time_us: (ms * 1000.).round() as i64,
+                                    },
+                                    "Move keyframe",
+                                ));
+                            }
+                            if let Some(value) = num_field(
+                                &mut cols[1],
+                                "Value",
+                                &format!("{label} value"),
+                                Some(value),
+                                0.1,
+                                55.,
+                            ) {
+                                edit = Some((
+                                    EditOp::SetKeyframe {
+                                        track,
+                                        time_us: time,
+                                        value,
+                                        easing: None,
+                                    },
+                                    "Keyframe value",
+                                ));
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            let width =
+                                ui.available_width() - kit::SMALL_H - ui.spacing().item_spacing.x;
+                            let curve = curve_name(&key.data);
+                            let options = CURVES.map(|(label, points)| (points, label.to_owned()));
+                            if let Some(points) = kit::select(
+                                ui,
+                                &format!("{label} easing"),
+                                curve,
+                                None,
+                                &options,
+                                Some(width),
+                            ) {
+                                edit = Some((
+                                    EditOp::SetKeyframe {
+                                        track,
+                                        time_us: time,
+                                        value,
+                                        easing: Some(points),
+                                    },
+                                    "Keyframe easing",
+                                ));
+                            }
+                            if keys.len() > 1
+                                && kit::icon_action_small(
+                                    ui,
+                                    Icon::Minus,
+                                    &format!("Remove {label}"),
+                                )
+                                .clicked()
+                            {
+                                edit = Some((
+                                    EditOp::DeleteKeyframe {
+                                        track,
+                                        time_us: time,
+                                    },
+                                    "Remove keyframe",
+                                ));
+                            }
+                        });
+                    });
+                }
+            });
+        }
+    });
+    if let Some((op, label)) = edit {
+        let _ = apply_tab_ops_ui(tab, &[op], Some(label), None);
+    }
+}
+
+fn numeric_value(node: &Node) -> Option<f64> {
+    let value = node.data.get("keyframeValue")?;
+    if value.text("valueType") != Some("FLOAT") {
+        return None;
+    }
+    value.get("value")?.num("floatValue").map(f64::from)
+}
+
+fn curve_name(data: &Val) -> &'static str {
+    let Some(curve) = data.path(&["easingData", "easingValue", "bezierEasing"]) else {
+        return if data
+            .path(&["easingData", "easingType"])
+            .and_then(Val::as_str)
+            == Some("SPRING")
+        {
+            "Spring"
+        } else {
+            "Original easing"
+        };
+    };
+    let handles = ["p1x", "p1y", "p2x", "p2y"].map(|key| curve.num(key).unwrap_or_default());
+    CURVES
+        .iter()
+        .find(|(_, points)| points.map(|v| v as f32) == handles)
+        .map_or("Custom curve", |(name, _)| *name)
+}
+
+fn insertion(track: Guid, keys: &[(i64, &Node)]) -> Option<EditOp> {
+    let (time_us, value) = if let [(_, key)] = keys {
+        let time = keys[0].0;
+        (if time > 0 { 0 } else { 100_000 }, numeric_value(key)?)
+    } else {
+        let pair = keys
+            .windows(2)
+            .max_by_key(|pair| pair[1].0.saturating_sub(pair[0].0))?;
+        let [(start, a), (end, b)] = *pair else {
+            return None;
+        };
+        let mid = start.midpoint(end);
+        if mid <= start || mid >= end {
+            return None;
+        }
+        (mid, numeric_value(a)?.midpoint(numeric_value(b)?))
+    };
+    Some(EditOp::SetKeyframe {
+        track,
+        time_us,
+        value,
+        easing: Some(CURVES[0].1),
+    })
+}

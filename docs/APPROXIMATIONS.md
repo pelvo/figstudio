@@ -261,15 +261,15 @@ does not count it. Visual comparison with Figma's diamond interpolation remains 
 Code: `Ctx::draw_with_data` and `Ctx::draw_children` (`crates/render/src/lib.rs`),
 `Stats::approximated_booleans`.
 
-A boolean with no usable stored fill or stroke geometry draws its operand children instead
-of a computed result. Each such drawn boolean counts once. A boolean mask with missing or
-partly decoded `fillGeometry` also counts once: it clips to what decoded, or not at all. With stored geometry, only the
+A boolean with no usable stored fill or stroke geometry computes its result for visible rectangle
+and ellipse operands using the existing path boolean engine. Unsupported operand types, invalid
+operations, and booleans used as masks still draw operands and count once. A mask with missing or
+partly decoded result geometry also counts. Stored strokes are kept as before. Computed results
+are not written back to the source document. With stored geometry, only the
 result is painted with the boolean's own fills, strokes and effects; operands remain
 available for selection inside the boolean's box and for bounds. The CLI, warning chip and MCP screenshots report the
 fallback, and tile summaries preserve it.
 
-**Exact fix:** compute the requested boolean operation from its operands when the file has
-no usable result geometry. The current fallback does not attempt boolean path arithmetic.
 
 ### Image adjustments
 
@@ -295,8 +295,8 @@ and an ellipsis ("…") inside the width. Text drawn from stored glyphs is cut a
 and fallback text whose font has no ellipsis glyph or no room for it. Each draw of such text
 increments the counter.
 
-**Shortcut:** carets ignore truncation, so a click on a cut line can land on hidden
-characters. **Remaining work:** carets that model the ellipsis.
+Caret layout uses the same ellipsis and line limit as drawing for both fixed-height and
+`maxLines` text. Hidden characters stay in the document and have no selection rectangles.
 
 ### Text decorations approximated
 

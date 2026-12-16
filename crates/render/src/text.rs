@@ -1191,11 +1191,9 @@ mod system {
             }
 
             // `textTruncation: ENDING` keeps the first `limit` lines (`maxLines`, or the lines that
-            // fit a fixed height) and ends the last one with an ellipsis. Only drawing truncates:
-            // carets follow the full text.
-            // shortcut: a click on a cut line can hit hidden characters, since carets ignore truncation; upgrade with carets that model the ellipsis.
+            // fit a fixed height). Drawing and caret layout share the same ellipsis.
             let mut truncation_ignored = false;
-            if carets.is_none() && data.text("textTruncation") == Some("ENDING") {
+            if data.text("textTruncation") == Some("ENDING") {
                 let auto_height = matches!(
                     data.text("textAutoResize"),
                     Some("HEIGHT" | "WIDTH_AND_HEIGHT")
@@ -1212,7 +1210,7 @@ mod system {
                         lines.truncate(limit);
                         let line_end =
                             |line: &Vec<Placed>| line.last().map_or(0.0, |p| p.x + p.advance);
-                        let ellipsis = self.glyph_for(&faces, '\u{2026}', &[]);
+                        let ellipsis = self.glyph_for(&faces, '\u{2026}', &node_axes);
                         let ell_advance = ellipsis
                             .as_ref()
                             .map_or(0.0, |(_, _, adv, _)| adv * font_size);

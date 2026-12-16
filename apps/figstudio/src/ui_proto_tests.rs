@@ -144,6 +144,64 @@ fn set_variable_takes_a_variable_and_a_value_from_the_panel() {
 }
 
 #[test]
+fn a_condition_is_added_and_saved_from_the_panel() {
+    use figstudio_fig::edit::{EditOp, VarType, VarValue};
+    let mut h = harness();
+    let (A, _, F) = layout(&mut h);
+    let tab = &mut h.state_mut().tabs[0];
+    let set = crate::editor::apply_tab_ops(
+        tab,
+        &[EditOp::CreateVariableCollection {
+            name: "Flow".into(),
+            modes: vec!["Default".into()],
+        }],
+        None,
+        None,
+    )
+    .unwrap()[0];
+    let show = crate::editor::apply_tab_ops(
+        tab,
+        &[EditOp::CreateVariable {
+            collection: set,
+            name: "show".into(),
+            kind: VarType::Bool,
+            value: VarValue::Bool(false),
+        }],
+        None,
+        None,
+    )
+    .unwrap()[0];
+    select(&mut h, &[A]);
+    click(&mut h, "Add interaction");
+    pick(&mut h, "Interaction 1 action", "Add condition");
+    let read = reactions_of(&h.state().tabs[0].doc, A).unwrap();
+    assert!(
+        matches!(read[0].actions.as_slice(), [Action::Conditional { variable, then, .. }] if *variable == show && *then == vec![Action::Navigate { to: F }])
+    );
+    pick(&mut h, "Interaction 1 Then 1 action", "Back");
+    click(&mut h, "Interaction 1 add Else action");
+    pick(&mut h, "Interaction 1 Else 1 action", "Close overlay");
+    let read = reactions_of(&h.state().tabs[0].doc, A).unwrap();
+    assert!(
+        matches!(&read[0].actions[0], Action::Conditional { then, otherwise, .. }
+        if then == &[Action::Back] && otherwise == &[Action::Close])
+    );
+    click(&mut h, "Remove Interaction 1 Else 1");
+    let read = reactions_of(&h.state().tabs[0].doc, A).unwrap();
+    assert!(
+        matches!(&read[0].actions[0], Action::Conditional { then, otherwise, .. }
+        if then == &[Action::Back] && otherwise.is_empty())
+    );
+    crate::editor::undo_tab(&mut h.state_mut().tabs[0]).unwrap();
+    let saved = h.state().tabs[0].doc.to_bytes().unwrap();
+    let reopened = figstudio_fig::Document::from_bytes(&saved).unwrap();
+    assert!(
+        matches!(&reactions_of(&reopened, A).unwrap()[0].actions[0], Action::Conditional { then, otherwise, .. }
+        if then == &[Action::Back] && otherwise == &[Action::Close])
+    );
+}
+
+#[test]
 fn dragging_a_canvas_connection_creates_one_navigation_and_undoes() {
     use egui::{Event, Key, Modifiers, PointerButton};
 

@@ -599,11 +599,13 @@ pub enum Step {
         variable: Guid,
         value: Value,
     },
-    /// Figma's conditional actions: `then` when `variable` equals `equals`, else `otherwise`.
-    /// The variable is what the session set it to, else `default`, its value in the document.
+    /// Figma's conditional actions: `then` when `variable` equals `equals` (differs from it when
+    /// `negated`), else `otherwise`. The variable is what the session set it to, else `default`,
+    /// its value in the document.
     Branch {
         variable: Guid,
         equals: Value,
+        negated: bool,
         default: Option<Value>,
         then: Vec<Step>,
         otherwise: Vec<Step>,
@@ -1542,16 +1544,14 @@ impl Player {
             Step::Branch {
                 variable,
                 equals,
+                negated,
                 default,
                 then,
                 otherwise,
             } => {
                 let current = self.variables.get(&variable).or(default.as_ref());
-                let branch = if current == Some(&equals) {
-                    then
-                } else {
-                    otherwise
-                };
+                let holds = (current == Some(&equals)) != negated;
+                let branch = if holds { then } else { otherwise };
                 let mut changed = false;
                 for step in branch {
                     changed |= self.go(step);
@@ -1970,7 +1970,7 @@ fn conditional_step(
         _ => return None,
     };
     let tokens = Tokens::new(scope.doc);
-    let (variable, equals) = equality(scope.doc, &tokens, then.get("condition")?)?;
+    let (variable, equals, negated) = comparison(scope.doc, &tokens, then.get("condition")?)?;
     let default = variable_default(&tokens, variable);
     let then = steps_of(scope, layer, bounds, trigger, then.get("actions")?.items())?;
     let otherwise = match otherwise {
@@ -1986,6 +1986,7 @@ fn conditional_step(
     Some(Step::Branch {
         variable,
         equals,
+        negated,
         default,
         then,
         otherwise,
@@ -2010,13 +2011,15 @@ fn steps_of(
         .collect()
 }
 
-/// The variable and the literal a condition compares for equality: an `EQUALS` expression of a
-/// variable alias and a literal.
-fn equality(doc: &Document, tokens: &Tokens, condition: &Val) -> Option<(Guid, Value)> {
+/// The variable, the literal it is compared with, and whether the test is negated: an `EQUALS`
+/// or `NOT_EQUAL` expression of a variable alias and a literal.
+fn comparison(doc: &Document, tokens: &Tokens, condition: &Val) -> Option<(Guid, Value, bool)> {
     let expression = condition.path(&["value", "expressionValue"])?;
-    if expression.text("expressionFunction")? != "EQUALS" {
-        return None;
-    }
+    let negated = match expression.text("expressionFunction")? {
+        "EQUALS" => false,
+        "NOT_EQUAL" => true,
+        _ => return None,
+    };
     let [lhs, rhs] = expression.get("expressionArguments")?.items() else {
         return None;
     };
@@ -2026,7 +2029,7 @@ fn equality(doc: &Document, tokens: &Tokens, condition: &Val) -> Option<(Guid, V
     if doc.node(variable).is_none_or(|n| n.kind != "VARIABLE") {
         return None;
     }
-    Some((variable, tokens.resolve(rhs, None)?))
+    Some((variable, tokens.resolve(rhs, None)?, negated))
 }
 
 /// A variable's value in the document, before the session sets it.

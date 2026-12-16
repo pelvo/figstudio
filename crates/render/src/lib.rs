@@ -697,29 +697,48 @@ impl Renderer {
     /// `advance` per unit of font size), laid out with installed fonts: carets and hit tests
     /// for text whose stored glyphs an edit dropped. `None` without a usable font.
     pub fn text_glyphs(&mut self, data: &Val) -> Option<Val> {
+        self.text_glyph_layout(data)?.get("glyphs").cloned()
+    }
+
+    /// Fallback glyph records and truncation metadata for editing text whose stored glyphs
+    /// were dropped. The ellipsis has no source character.
+    pub fn text_glyph_layout(&mut self, data: &Val) -> Option<Val> {
         if !self.system_fonts {
             return None;
         }
         let carets = self.fonts.carets(data)?;
-        Some(Val::Arr(
-            carets
-                .into_iter()
-                .map(|c| {
-                    Val::Obj(figstudio_fig::Obj::from([
-                        ("firstCharacter", Val::Int(c.ordinal as i64)),
-                        (
-                            "position",
-                            Val::Obj(figstudio_fig::Obj::from([
-                                ("x", Val::Float(c.x)),
-                                ("y", Val::Float(c.baseline)),
-                            ])),
-                        ),
-                        ("fontSize", Val::Float(c.font_size)),
-                        ("advance", Val::Float(c.advance / c.font_size.max(1e-9))),
-                    ]))
-                })
-                .collect(),
-        ))
+        let truncated = data.text("textTruncation") == Some("ENDING")
+            && carets
+                .last()
+                .is_some_and(|c| c.ordinal == text::characters(data).chars().count());
+        let mut layout = figstudio_fig::Obj::new();
+        let count = carets.len();
+        if truncated {
+            layout.insert("truncationStartIndex", Val::Int(count as i64));
+        }
+        let glyphs = carets
+            .into_iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let mut fields = figstudio_fig::Obj::from([
+                    (
+                        "position",
+                        Val::Obj(figstudio_fig::Obj::from([
+                            ("x", Val::Float(c.x)),
+                            ("y", Val::Float(c.baseline)),
+                        ])),
+                    ),
+                    ("fontSize", Val::Float(c.font_size)),
+                    ("advance", Val::Float(c.advance / c.font_size.max(1e-9))),
+                ]);
+                if !truncated || i + 1 < count {
+                    fields.insert("firstCharacter", Val::Int(c.ordinal as i64));
+                }
+                Val::Obj(fields)
+            })
+            .collect();
+        layout.insert("glyphs", Val::Arr(glyphs));
+        Some(Val::Obj(layout))
     }
 
     /// Node-local to page transform and transient resolved data, including constraints and
@@ -1423,6 +1442,23 @@ pub fn clips_hits(kind: &str, data: &Val, blobs: &[Vec<u8>]) -> bool {
         })
 }
 
+fn computed_boolean_paths(doc: &Document, id: Guid, data: &Val) -> Option<BezPath> {
+    use figstudio_fig::edit::{outline::combine, vector_net::BooleanOp};
+
+    let operation = BooleanOp::from_figma_name(data.text("booleanOperation")?)?;
+    let mut operands = Vec::new();
+    for child_id in children_topmost_first(doc.children(id), data).rev() {
+        let child = doc.node(child_id)?;
+        if !visible(&child.data) || !matches!(child.kind.as_str(), "RECTANGLE" | "ELLIPSE") {
+            return None;
+        }
+        let shape = base_shape(&child.kind, &child.data)?;
+        operands.push(affine(child.data.get("transform")) * shape);
+    }
+    (operands.len() >= 2).then_some(())?;
+    combine(operation, &operands).ok()
+}
+
 /// Whether a boolean draws its stored result instead of its operands, given how many of its
 /// stored fill and stroke paths decoded: some geometry is whole, and each kind of paint that
 /// shows has whole geometry. Empty decoded geometry is authoritative; missing or partially
@@ -1831,6 +1867,16 @@ impl Ctx<'_> {
             if paths.len() == stroke_paths.len());
         let boolean_result = kind == "BOOLEAN_OPERATION"
             && draws_stored_result(data, fill_paths.len(), stroke_paths.len());
+        let computed_boolean = (kind == "BOOLEAN_OPERATION"
+            && !boolean_result
+            && data.get("fillGeometry").is_none()
+            && data.get("strokeGeometry").is_none())
+        .then(|| computed_boolean_paths(self.doc, node.id, data));
+        let computed_boolean = computed_boolean.flatten();
+        let boolean_result = boolean_result || computed_boolean.is_some();
+        if let Some(path) = computed_boolean {
+            fill_paths = vec![GeomPath::plain(path)];
+        }
         if kind == "BOOLEAN_OPERATION" && !boolean_result {
             // The operands stand in for the fill; a whole stored stroke is still the
             // result's outline, and nothing else would draw it.

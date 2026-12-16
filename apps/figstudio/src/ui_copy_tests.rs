@@ -264,6 +264,54 @@ fn the_properties_panel_shows_motion_tracks_and_copies_their_css() {
 }
 
 #[test]
+fn the_motion_panel_edits_inserts_moves_and_removes_a_numeric_keyframe() {
+    use super::design::type_into;
+    let mut h = harness_fixture("motion-probe.fig", 1.0 / 60.0);
+    let track = Guid(2, 4);
+    h.state_mut().tabs[0].select(Some(Guid(2, 3)));
+    h.run_steps(4);
+    let mut copied = Vec::new();
+    click_label(&mut h, &mut copied, "Keyframes");
+    click_label(&mut h, &mut copied, "Add Position X keyframe");
+    let key = |h: &Harness<'_, App>| {
+        let doc = &h.state().tabs[0].doc;
+        assert_eq!(doc.children(track).len(), 3);
+        doc.node(doc.children(track)[1]).unwrap().clone()
+    };
+    let inserted = key(&h);
+    assert_eq!(inserted.data.num("timelinePosition"), Some(500_000.0));
+    type_into(&mut h, "Position X key 2 value", "320");
+    type_into(&mut h, "Position X key 2 time", "600");
+    let edited = key(&h);
+    assert_eq!(edited.id, inserted.id);
+    assert_eq!(edited.data.num("timelinePosition"), Some(600_000.0));
+    assert_eq!(
+        edited
+            .data
+            .path(&["keyframeValue", "value"])
+            .unwrap()
+            .num("floatValue"),
+        Some(320.0)
+    );
+    click_label(&mut h, &mut copied, "Position X key 2 easing");
+    click_label(&mut h, &mut copied, "Ease in");
+    let saved = h.state().tabs[0].doc.to_bytes().unwrap();
+    let reopened = figstudio_fig::Document::from_bytes(&saved).unwrap();
+    let data = &reopened.node(inserted.id).unwrap().data;
+    assert_eq!(data.num("timelinePosition"), Some(600_000.0));
+    assert_eq!(
+        data.path(&["easingData", "easingValue", "bezierEasing"])
+            .unwrap()
+            .num("p1x"),
+        Some(0.42)
+    );
+    click_label(&mut h, &mut copied, "Remove Position X key 2");
+    assert_eq!(h.state().tabs[0].doc.children(track).len(), 2);
+    crate::editor::undo_tab(&mut h.state_mut().tabs[0]).unwrap();
+    assert_eq!(key(&h).id, inserted.id);
+}
+
+#[test]
 fn the_properties_panel_shows_a_shader_fill_and_its_values() {
     let mut h = harness_fixture("shaders.fig", 1.0 / 60.0);
     let mut c = Vec::new();
