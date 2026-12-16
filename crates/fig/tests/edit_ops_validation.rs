@@ -966,6 +966,7 @@ fn edit_help_documents_boolean_operation_field_and_text_restrictions() {
         SetAutoLayout => "set_auto_layout",
         SetAutoLayoutChild => "set_auto_layout_child",
         SetAutoLayoutGridChild => "set_auto_layout_grid_child",
+        SetAutoLayoutGridTrack => "set_auto_layout_grid_track",
         SetSolidFill => "set_solid_fill",
         SetImageFill => "set_image_fill",
         SetStroke => "set_stroke",

@@ -223,6 +223,74 @@ fn auto_layout_child_max_width_field_stores_the_bound() {
     );
 }
 
+/// The Fixed button of the first column, then 120 typed into its size field, stores a 120px track.
+/// `stacks_wrap.fig` is opened because `structure.fig`'s schema has no GRID stack mode.
+#[test]
+fn grid_column_set_to_fixed_120_stores_the_track_size() {
+    use egui_kittest::kittest::Queryable;
+    use figstudio_fig::edit::autolayout::{GridTrackSizing, grid_tracks};
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/stacks_wrap.fig");
+    let doc = Arc::new(Document::open(&path).unwrap());
+    let mut tab = Tab::new(1, path, doc, None);
+    let frame = auto_layout_frame(&mut tab, [0.0; 4], Some("FIXED"));
+    apply_tab_ops(
+        &mut tab,
+        &[EditOp::SetAutoLayout {
+            target: frame,
+            mode: "GRID".into(),
+            spacing: Some(0.0),
+            counter_spacing: Some(0.0),
+            padding: Some([0.0; 4]),
+            primary_sizing: Some("FIXED".into()),
+            counter_sizing: Some("FIXED".into()),
+            primary_align: None,
+            counter_align: None,
+            wrap: None,
+        }],
+        None,
+        None,
+    )
+    .unwrap();
+    for x in [0.0, 60.0] {
+        apply_tab_ops(
+            &mut tab,
+            &[EditOp::CreateShape {
+                id: None,
+                kind: "RECTANGLE".into(),
+                parent: frame,
+                name: None,
+                x,
+                y: 0.0,
+                width: 40.0,
+                height: 20.0,
+                corner_radius: 0.0,
+                fill_hex: None,
+                count: None,
+                star_inner_scale: None,
+            }],
+            None,
+            None,
+        )
+        .unwrap();
+    }
+    tab.select(Some(frame));
+    let mut h = panel_harness(panel, tab);
+
+    h.get_all_by_label("Fixed").next().unwrap().click();
+    h.run();
+    h.get_by_label("Column 1 size").click();
+    h.run();
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.get_by_label("Column 1 size").type_text("120");
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+    assert_eq!(
+        grid_tracks(&h.state().doc, frame, true).unwrap()[0].sizing,
+        GridTrackSizing::Fixed(120.0)
+    );
+}
+
 #[test]
 fn autolayout_gap_and_direction_preserve_asymmetric_padding_and_fixed_sizing() {
     use egui_kittest::kittest::Queryable;

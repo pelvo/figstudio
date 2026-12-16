@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::f64::consts::TAU;
 
 use egui::{Rect, Ui, vec2};
+use figstudio_fig::edit::autolayout::{GridTrackSizing, grid_tracks};
 use figstudio_fig::edit::text_runs::{font_axis_value, opentype_feature_state};
 use figstudio_fig::edit::{BindField, EditOp, ExportSpec, TextLength, TypographyExtra};
 use figstudio_fig::{Guid, Val};
@@ -428,6 +429,78 @@ fn child_bound_fields(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
     }
 }
 
+/// The sizing of each column and row of a `GRID` frame: Fixed (px), Fill (a weight) or Hug. A track
+/// is set through its anchor, the first child placed in it. Each change is one undo step.
+fn grid_track_rows(ui: &mut Ui, tab: &mut Tab, parent: Guid) {
+    for (columns, label) in [(true, "Column"), (false, "Row")] {
+        let Ok(tracks) = grid_tracks(&tab.doc, parent, columns) else {
+            return;
+        };
+        for (index, track) in tracks.iter().enumerate() {
+            let Some(anchor) = track.anchor else {
+                continue;
+            };
+            let name = format!("{label} {}", index + 1);
+            let (kind, value) = match track.sizing {
+                GridTrackSizing::Fixed(px) => ("FIXED", px),
+                GridTrackSizing::Flex(weight) => ("FLEX", weight),
+                GridTrackSizing::Hug => ("HUG", 0.0),
+            };
+            ui.horizontal(|ui| {
+                ui.label(name.as_str());
+                for (mode, text, default) in [
+                    ("FIXED", "Fixed", 100.0),
+                    ("FLEX", "Fill", 1.0),
+                    ("HUG", "Hug", 0.0),
+                ] {
+                    if ui.selectable_label(kind == mode, text).clicked() {
+                        let next = if kind == mode { value } else { default };
+                        set_grid_track(tab, columns, anchor, mode, next, None);
+                    }
+                }
+            });
+            if kind != "HUG"
+                && let Some(size) = num_field_or(
+                    ui,
+                    "Size",
+                    &format!("{name} size"),
+                    Some(value),
+                    1.0,
+                    44.0,
+                    "0",
+                )
+            {
+                let key = format!("design:grid-track:{name}");
+                set_grid_track(
+                    tab,
+                    columns,
+                    anchor,
+                    kind,
+                    size.max(0.0),
+                    Some(key.as_str()),
+                );
+            }
+        }
+    }
+}
+
+fn set_grid_track(
+    tab: &mut Tab,
+    columns: bool,
+    anchor: Guid,
+    sizing: &str,
+    value: f64,
+    key: Option<&str>,
+) {
+    let op = EditOp::SetAutoLayoutGridTrack {
+        target: anchor,
+        axis: if columns { "COLUMN" } else { "ROW" }.into(),
+        sizing: sizing.into(),
+        value,
+    };
+    let _ = apply_tab_ops_ui(tab, &[op], Some("Grid track"), key);
+}
+
 fn sizing(d: &Val, field: &str) -> &'static str {
     match d.text(field) {
         Some("RESIZE_TO_FIT" | "RESIZE_TO_FIT_WITH_IMPLICIT_SIZE") => "HUG",
@@ -621,6 +694,9 @@ fn auto_layout(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
                 );
             }
         });
+        if grid && ids.len() == 1 {
+            grid_track_rows(ui, tab, ids[0]);
+        }
         let pads: Vec<[f64; 4]> = ids
             .iter()
             .filter_map(|id| tab.doc.node(*id).map(|n| padding_of(&n.data)))

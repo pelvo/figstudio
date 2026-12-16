@@ -1,6 +1,8 @@
 //! Appearance, Auto-Layout, constraint, and typography [`EditOp`] compilation.
 
-use crate::edit::autolayout::grid_track_counts;
+use crate::edit::autolayout::{
+    GridTrackSizing, check_grid_anchor, grid_sizing_with_track, grid_track_counts,
+};
 use std::collections::BTreeMap;
 
 use crate::edit::schema_check::{intern_node_enum, intern_node_enum_path, require_finite_f32};
@@ -291,6 +293,52 @@ pub(super) fn compile_prop_op(
                 set.insert("gridRowSpan", Val::Int(i64::from(*rs)));
             }
             txn.modify(*target, set, Vec::new());
+            layout_touched.push(parent);
+        }
+        EditOp::SetAutoLayoutGridTrack {
+            target,
+            axis,
+            sizing,
+            value,
+        } => {
+            ensure_exists(doc, *target)?;
+            let columns = match axis.as_str() {
+                "COLUMN" => true,
+                "ROW" => false,
+                other => {
+                    return Err(FigError::malformed(format!(
+                        "set_auto_layout_grid_track axis {other} must be COLUMN or ROW"
+                    )));
+                }
+            };
+            if !value.is_finite() || *value < 0.0 {
+                return Err(FigError::malformed(format!(
+                    "set_auto_layout_grid_track value {value} must be a finite, non-negative number"
+                )));
+            }
+            let track = match sizing.as_str() {
+                "FIXED" => GridTrackSizing::Fixed(*value),
+                "FLEX" => GridTrackSizing::Flex(*value),
+                "HUG" => GridTrackSizing::Hug,
+                other => {
+                    return Err(FigError::malformed(format!(
+                        "set_auto_layout_grid_track sizing {other} must be FIXED, FLEX or HUG"
+                    )));
+                }
+            };
+            let parent = check_grid_anchor(doc, *target, columns)?;
+            let field = if columns {
+                "gridColumnsSizing"
+            } else {
+                "gridRowsSizing"
+            };
+            let parent_node = ensure_exists(doc, parent)?;
+            let mut set = Obj::new();
+            set.insert(
+                field,
+                grid_sizing_with_track(&parent_node.data, field, *target, track),
+            );
+            txn.modify(parent, set, Vec::new());
             layout_touched.push(parent);
         }
         EditOp::SetSolidFill { target, hex } => {

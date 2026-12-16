@@ -282,6 +282,17 @@ pub enum EditOp {
         #[serde(default)]
         row_span: Option<u32>,
     },
+    /// Sets one `GRID` column (`COLUMN`) or row (`ROW`) track's sizing, keyed by its anchor child:
+    /// the first child placed in that track. `sizing` is `FIXED` (`value` in px), `FLEX` (`value` is
+    /// the weight of Figma's "Fill") or `HUG`; `value` is non-negative and ignored for `HUG`.
+    SetAutoLayoutGridTrack {
+        #[serde(with = "guid_wire")]
+        target: Guid,
+        axis: String,
+        sizing: String,
+        #[serde(default)]
+        value: f64,
+    },
     /// Replaces solid fill colour (`#RRGGBB` / `#RRGGBBAA`), or clears fills when `hex` is `None`.
     SetSolidFill {
         #[serde(with = "guid_wire")]
