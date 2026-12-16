@@ -17,7 +17,7 @@ use vello_cpu::kurbo::{
 use vello_cpu::peniko::Fill;
 
 use crate::connector::{self, PartRef};
-use crate::geom::{GeomPath, affine, clips_content, closed_network, geometry, size};
+use crate::geom::{GeomPath, affine, clips_content, geometry, size};
 use crate::{children_topmost_first, clips_hits, network, stroke, visible};
 
 const MAX_HIT_DEPTH: usize = 128;
@@ -675,7 +675,7 @@ impl HitQuery {
                     .filter(|a| *a == "INSIDE" || *a == "OUTSIDE");
                 let aligned = align.and_then(|a| {
                     let f = fills();
-                    (!f.is_empty() && closed_network(data, blobs)).then_some(a == "OUTSIDE")
+                    (!f.is_empty()).then_some(a == "OUTSIDE")
                 });
                 if let Some(outside) = aligned {
                     let fills = fills();

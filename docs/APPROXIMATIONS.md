@@ -180,11 +180,19 @@ stroke outlines and glyphs by the inherited scale when the nested instance suppl
 
 ### C4. stroke alignments approximated (245)
 
-Code: `Ctx::draw_strokes` (`crates/render/src/lib.rs`). All 245 are INSIDE strokes on open
-VECTORs (gap A14).
+Code: `Ctx::draw_strokes` (`crates/render/src/lib.rs`) and `hits_vector` (`crates/render/src/hit.rs`).
+The 245 measured before the fix below were INSIDE strokes on open VECTORs (gap A14).
 
-**Exact fix:** clip the doubled stroke to the fill region the open path implies (the
-vector-network regions or the closed fill path), the same way closed vectors are clipped.
+**Done:** an INSIDE or OUTSIDE stroke on any VECTOR with a fill region (stored fill geometry, or
+the regions of its network, open paths and compound shapes included) is clipped to that region,
+so no ink lands outside the implied fill area. Only a VECTOR with no fill region at all still
+draws its doubled stroke unclipped and counts it here: a purely open path, which Figma stores
+no area for. Figma's drawing of that case is not known from evidence, so it stays as it was.
+The count above is from before this change; re-measure before using it.
+
+**Still open:** regions with different winding rules in one fill are clipped with the first
+path's rule, so a mixed compound shape may clip wrongly. A VECTOR with no stored fill geometry
+and no visible fill has no region here, so its inside stroke stays unclipped and counted.
 
 This counter also takes each stroke whose `strokeCap` is a line-end marker and that has an
 open end: `ARROW_LINES`, `ARROW_EQUILATERAL`, `TRIANGLE_FILLED`, `CIRCLE_FILLED`,
@@ -422,7 +430,7 @@ seen failing first, a review by a different model family, and a re-measurement h
 |---|---|---|---|---|
 | 1 | Shadows from an offscreen layer of the whole node | C1, C2 (~5800) | large, measure speed | partly done: single drop shadow, no spread/blur/opacity; spread, inner, multiple and no-fill cases open (see C1, C2) |
 | 2 | Scale inherited radius, dash, outlines and glyphs | C3 (436) | medium | open |
-| 3 | Clip inside/outside strokes on open vectors (A14) | C4 (245) | medium | open |
+| 3 | Clip inside/outside strokes on open vectors (A14) | C4 (245) | medium | done for vectors with a fill region; no-area open paths stay counted |
 | 4 | Vertex/segment styles in rebuilt network fills | C5 (189) | small | open |
 | 5 | Ellipsis for truncated fallback text (drawn; the non-wrapping and no-glyph cases stay counted) | C6 (42) | small | partly done |
 

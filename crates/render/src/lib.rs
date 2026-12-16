@@ -69,8 +69,7 @@ use vello_cpu::{ImageSource, PaintType, Pixmap, RenderContext, RenderSettings, R
 
 use crate::effects::casts_shadow;
 use crate::geom::{
-    GeomPath, affine, base_shape, clips_content, closed_network, geometry, is_container, size,
-    transformed_bounds,
+    GeomPath, affine, base_shape, clips_content, geometry, is_container, size, transformed_bounds,
 };
 use crate::images::{ImageRequest, Images};
 use crate::record::Canvas;
@@ -2117,14 +2116,15 @@ impl Ctx<'_> {
                             || kind == "TEXT"
                             // Only drawn from its stored result: a closed fill shape.
                             || kind == "BOOLEAN_OPERATION"
-                            || (kind == "VECTOR" && closed_network(data, &self.doc.blobs))) =>
+                            // Any fill region of the network, open paths included (none if no region).
+                            || kind == "VECTOR") =>
                 {
                     Some(a == "OUTSIDE")
                 }
                 _ => None,
             };
-            // shortcut: open vectors and other vector-like kinds draw stored inside/outside
-            // strokes unclipped (counted); clip them too when a case needs it.
+            // shortcut: nodes with no fill region (open paths, lines, other vector-like kinds)
+            // draw stored inside/outside strokes unclipped (counted); clip them when a case needs it.
             if align.is_some() && aligned.is_none() && ring.is_none() {
                 self.stats.approximated_strokes += 1;
             }
