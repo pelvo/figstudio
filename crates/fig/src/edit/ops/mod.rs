@@ -23,7 +23,7 @@ pub use crate::edit::specs::{
     TextLength, TypographyExtra,
 };
 pub use crate::edit::styles::StyleKind;
-pub use crate::edit::variables::{BindField, VarType, VarValue};
+pub use crate::edit::variables::{BindField, CodePlatform, VarScope, VarType, VarValue};
 pub(crate) use batch::merge_step_into_batch;
 pub use batch::{
     describe_edit_ops_markdown, execute_edit_ops, execute_import_image, execute_paste_html,
@@ -748,6 +748,21 @@ pub enum EditOp {
     DeleteVariable {
         #[serde(with = "guid_wire")]
         variable: Guid,
+    },
+    /// Sets which fields a variable may drive (`all_scopes` alone means every field). Layers
+    /// already bound to a field outside the new scopes keep their values.
+    SetVariableScopes {
+        #[serde(with = "guid_wire")]
+        variable: Guid,
+        scopes: Vec<VarScope>,
+    },
+    /// Sets a variable's code syntax for one platform (`value: null` removes that platform's).
+    SetVariableCodeSyntax {
+        #[serde(with = "guid_wire")]
+        variable: Guid,
+        platform: CodePlatform,
+        #[serde(default)]
+        value: Option<String>,
     },
     /// Binds a number, string or bool variable to a layer field (`variable: null` unbinds and
     /// keeps the value). Colour variables bind to paints with `bind_paint_variable`.

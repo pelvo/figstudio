@@ -463,6 +463,14 @@ pub fn bind_paint_color_variable(
     let Some(node) = doc.node(node_id) else {
         return Err(FigError::malformed(format!("missing node {node_id}")));
     };
+    if let Some(var) = var_id.and_then(|vid| doc.node(vid))
+        && !crate::edit::variables::paint_scopes_allow(var, node, paint_list_field)
+    {
+        return Err(FigError::malformed(format!(
+            "{} is scoped to other paints than {paint_list_field}",
+            var.id
+        )));
+    }
     let mut paints: Vec<Val> = node
         .data
         .get(paint_list_field)

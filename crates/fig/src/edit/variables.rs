@@ -59,6 +59,116 @@ pub enum VarValue {
     UseResolved,
 }
 
+/// What a variable may drive: a kind of field, as Figma's variable scopes. `AllScopes` allows
+/// every field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VarScope {
+    AllScopes,
+    TextContent,
+    CornerRadius,
+    WidthHeight,
+    Gap,
+    AllFills,
+    FrameFill,
+    ShapeFill,
+    TextFill,
+    Stroke,
+    StrokeFloat,
+    EffectFloat,
+    EffectColor,
+    Opacity,
+    FontStyle,
+    FontFamily,
+    FontSize,
+    LineHeight,
+    LetterSpacing,
+    ParagraphSpacing,
+    ParagraphIndent,
+    FontVariations,
+    Transform,
+    ColorOpacity,
+}
+
+impl VarScope {
+    /// Every scope, in Figma's order.
+    pub const ALL: [VarScope; 24] = [
+        VarScope::AllScopes,
+        VarScope::TextContent,
+        VarScope::CornerRadius,
+        VarScope::WidthHeight,
+        VarScope::Gap,
+        VarScope::AllFills,
+        VarScope::FrameFill,
+        VarScope::ShapeFill,
+        VarScope::TextFill,
+        VarScope::Stroke,
+        VarScope::StrokeFloat,
+        VarScope::EffectFloat,
+        VarScope::EffectColor,
+        VarScope::Opacity,
+        VarScope::FontStyle,
+        VarScope::FontFamily,
+        VarScope::FontSize,
+        VarScope::LineHeight,
+        VarScope::LetterSpacing,
+        VarScope::ParagraphSpacing,
+        VarScope::ParagraphIndent,
+        VarScope::FontVariations,
+        VarScope::Transform,
+        VarScope::ColorOpacity,
+    ];
+
+    fn stored(self) -> &'static str {
+        use VarScope::*;
+        match self {
+            AllScopes => "ALL_SCOPES",
+            TextContent => "TEXT_CONTENT",
+            CornerRadius => "CORNER_RADIUS",
+            WidthHeight => "WIDTH_HEIGHT",
+            Gap => "GAP",
+            AllFills => "ALL_FILLS",
+            FrameFill => "FRAME_FILL",
+            ShapeFill => "SHAPE_FILL",
+            TextFill => "TEXT_FILL",
+            Stroke => "STROKE",
+            StrokeFloat => "STROKE_FLOAT",
+            EffectFloat => "EFFECT_FLOAT",
+            EffectColor => "EFFECT_COLOR",
+            Opacity => "OPACITY",
+            FontStyle => "FONT_STYLE",
+            FontFamily => "FONT_FAMILY",
+            FontSize => "FONT_SIZE",
+            LineHeight => "LINE_HEIGHT",
+            LetterSpacing => "LETTER_SPACING",
+            ParagraphSpacing => "PARAGRAPH_SPACING",
+            ParagraphIndent => "PARAGRAPH_INDENT",
+            FontVariations => "FONT_VARIATIONS",
+            Transform => "TRANSFORM",
+            ColorOpacity => "COLOR_OPACITY",
+        }
+    }
+}
+
+/// The platform a variable's code syntax is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CodePlatform {
+    Web,
+    Android,
+    Ios,
+}
+
+impl CodePlatform {
+    fn stored(self) -> &'static str {
+        match self {
+            CodePlatform::Web => "WEB",
+            CodePlatform::Android => "ANDROID",
+            CodePlatform::Ios => "iOS",
+        }
+    }
+}
+
 /// A layer field a variable can drive.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -106,6 +216,29 @@ impl BindField {
             ParagraphSpacing => ("PARAGRAPH_SPACING", "paragraphSpacing", VarType::Number),
             Visible => ("VISIBLE", "visible", VarType::Bool),
             Characters => ("TEXT_DATA", "textData", VarType::String),
+        }
+    }
+
+    /// Whether a variable with these stored scopes may drive this field.
+    pub fn accepted_by(self, variable: &Node) -> bool {
+        scopes_allow(variable, self.scopes())
+    }
+
+    /// The scopes that let a variable drive this field; empty when only `all_scopes` does.
+    fn scopes(self) -> &'static [VarScope] {
+        use BindField::*;
+        match self {
+            CornerRadius => &[VarScope::CornerRadius],
+            Opacity => &[VarScope::Opacity],
+            StrokeWeight => &[VarScope::StrokeFloat],
+            ItemSpacing | PaddingLeft | PaddingTop | PaddingRight | PaddingBottom => {
+                &[VarScope::Gap]
+            }
+            Width | Height => &[VarScope::WidthHeight],
+            FontSize => &[VarScope::FontSize],
+            ParagraphSpacing => &[VarScope::ParagraphSpacing],
+            Visible => &[],
+            Characters => &[VarScope::TextContent],
         }
     }
 
@@ -743,6 +876,11 @@ pub fn bind(
                 want.stored()
             )));
         }
+        if !scopes_allow(v, field.scopes()) {
+            return Err(FigError::malformed(format!(
+                "{var} is scoped to other fields than {field:?}"
+            )));
+        }
         list.push(Val::Obj(Obj::from([
             ("variableField", Val::Enum(intern(stored))),
             (
@@ -771,6 +909,123 @@ pub fn bind(
     set.insert("variableConsumptionMap", map);
     txn.modify(target, set, Vec::new());
     Ok(())
+}
+
+/// Sets which fields a variable may drive. `all_scopes` alone allows every field.
+pub fn set_scopes(
+    doc: &Document,
+    txn: &mut Txn,
+    variable: Guid,
+    scopes: &[VarScope],
+) -> Result<(), FigError> {
+    node_of(doc, variable, "VARIABLE")?;
+    if scopes.is_empty() {
+        return Err(FigError::malformed(
+            "a variable needs a scope (use all_scopes for every field)",
+        ));
+    }
+    let mut names: Vec<&'static str> = Vec::new();
+    for s in scopes {
+        if !names.contains(&s.stored()) {
+            names.push(s.stored());
+        }
+    }
+    txn.set_field(
+        variable,
+        "variableScopes",
+        Val::Arr(names.into_iter().map(Val::Enum).collect()),
+    );
+    Ok(())
+}
+
+/// Sets a variable's code syntax for one platform; `value: None` removes that platform's entry
+/// and the other platforms keep theirs.
+pub fn set_code_syntax(
+    doc: &Document,
+    txn: &mut Txn,
+    variable: Guid,
+    platform: CodePlatform,
+    value: Option<&str>,
+) -> Result<(), FigError> {
+    let v = node_of(doc, variable, "VARIABLE")?;
+    let mut entries: Vec<Val> = v
+        .data
+        .path(&["codeSyntax", "entries"])
+        .map(|e| e.items().iter().map(|x| x.clone().into_owned()).collect())
+        .unwrap_or_default();
+    entries.retain(|e| e.text("platform") != Some(platform.stored()));
+    if let Some(value) = value {
+        let value = value.trim();
+        if value.is_empty() || value.chars().any(char::is_control) {
+            return Err(FigError::malformed(
+                "code syntax is one line of text (null removes it)",
+            ));
+        }
+        entries.push(Val::Obj(Obj::from([
+            ("platform", Val::Enum(platform.stored())),
+            ("value", Val::Str(value.to_string())),
+        ])));
+    }
+    txn.set_field(
+        variable,
+        "codeSyntax",
+        Val::Obj(Obj::from([("entries", Val::Arr(entries))])),
+    );
+    Ok(())
+}
+
+/// The scopes a variable may drive; `all_scopes` alone when none are stored.
+pub fn scopes_of(variable: &Node) -> Vec<VarScope> {
+    let stored: Vec<&str> = variable
+        .data
+        .get("variableScopes")
+        .map(|s| s.items().iter().filter_map(Val::as_str).collect())
+        .unwrap_or_default();
+    if stored.is_empty() {
+        return vec![VarScope::AllScopes];
+    }
+    VarScope::ALL
+        .into_iter()
+        .filter(|s| stored.contains(&s.stored()))
+        .collect()
+}
+
+/// A variable's code syntax for `platform`, if it has one.
+pub fn code_syntax_of(variable: &Node, platform: CodePlatform) -> Option<String> {
+    variable
+        .data
+        .path(&["codeSyntax", "entries"])?
+        .items()
+        .iter()
+        .find(|e| e.text("platform") == Some(platform.stored()))
+        .and_then(|e| e.text("value").map(str::to_string))
+}
+
+/// Whether `variable`'s scopes let it drive a field that any of `any_of` covers. Absent or
+/// empty scopes (files from before scopes were set) allow every field.
+fn scopes_allow(variable: &Node, any_of: &[VarScope]) -> bool {
+    let stored: Vec<&str> = variable
+        .data
+        .get("variableScopes")
+        .map(|s| s.items().iter().filter_map(Val::as_str).collect())
+        .unwrap_or_default();
+    stored.is_empty()
+        || stored.contains(&VarScope::AllScopes.stored())
+        || any_of.iter().any(|s| stored.contains(&s.stored()))
+}
+
+/// Whether `variable` may drive `node`'s paint list `field` (`fillPaints` or `strokePaints`).
+/// A fill takes the all-fills scope or the one for the node's kind.
+pub fn paint_scopes_allow(variable: &Node, node: &Node, field: &str) -> bool {
+    if field == "strokePaints" {
+        return scopes_allow(variable, &[VarScope::Stroke]);
+    }
+    let kind_scope = match node.kind.as_str() {
+        "TEXT" => VarScope::TextFill,
+        "FRAME" | "SECTION" | "COMPONENT" | "COMPONENT_SET" | "INSTANCE" => VarScope::FrameFill,
+        _ => VarScope::ShapeFill,
+    };
+    scopes_allow(variable, &[VarScope::AllFills, kind_scope])
 }
 
 /// Rewrites every bound field whose variable resolves differently in `doc` (after a value or

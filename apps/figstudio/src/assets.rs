@@ -5,8 +5,11 @@
 use std::sync::Arc;
 
 use egui::{Color32, Id, Pos2, RichText, Sense, Ui, vec2};
-use figstudio_fig::edit::variables::{VarType, VarValue};
-use figstudio_fig::edit::{EditOp, StyleKind as EditStyleKind};
+use figstudio_fig::Document;
+use figstudio_fig::edit::variables::{
+    CodePlatform, VarScope, VarType, VarValue, code_syntax_of, scopes_of,
+};
+use figstudio_fig::edit::{BindField, EditOp, StyleKind as EditStyleKind};
 use figstudio_fig::tokens::{Style, StyleKind, Tokens};
 use figstudio_fig::{Guid, Val};
 
@@ -52,10 +55,17 @@ struct VariableRow {
 }
 
 impl Index {
-    pub(crate) fn binding_options(&self, kind: VarType) -> Vec<(Option<Guid>, String)> {
+    /// The variables of `kind` whose scopes let them drive `field`, plus unbound.
+    pub(crate) fn binding_options(
+        &self,
+        doc: &Document,
+        kind: VarType,
+        field: BindField,
+    ) -> Vec<(Option<Guid>, String)> {
         let mut options = vec![(None, "Unbound".into())];
         options.extend(
             self.variables_of_kind(kind)
+                .filter(|(id, _)| doc.node(*id).is_some_and(|n| field.accepted_by(n)))
                 .map(|(id, label)| (Some(id), label)),
         );
         options
@@ -641,6 +651,8 @@ fn variable_row(ui: &mut Ui, tab: &mut Tab, index: &Index, c: &CollectionRow, v:
             }
         });
     }
+    scope_menu(ui, tab, v.id);
+    code_syntax_fields(ui, tab, v.id);
     if crate::editor::button(ui, "−", &format!("Delete {}", v.name)).clicked() {
         let _ = apply_tab_ops(
             tab,
@@ -648,6 +660,81 @@ fn variable_row(ui: &mut Ui, tab: &mut Tab, index: &Index, c: &CollectionRow, v:
             Some("Delete variable"),
             None,
         );
+    }
+}
+
+/// The variable's scopes as checkboxes. A field outside them cannot be bound to it; unchecking
+/// the last scope gives every field back.
+fn scope_menu(ui: &mut Ui, tab: &mut Tab, variable: Guid) {
+    let current = tab.doc.node(variable).map(scopes_of).unwrap_or_default();
+    ui.menu_button("Scopes", |ui| {
+        for scope in VarScope::ALL {
+            let mut on = current.contains(&scope);
+            if ui.checkbox(&mut on, format!("{scope:?}")).changed() {
+                let mut next: Vec<VarScope> = current
+                    .iter()
+                    .copied()
+                    .filter(|s| *s != VarScope::AllScopes && *s != scope)
+                    .collect();
+                if on && scope == VarScope::AllScopes {
+                    next = vec![VarScope::AllScopes];
+                } else if on {
+                    next.push(scope);
+                }
+                if next.is_empty() {
+                    next = vec![VarScope::AllScopes];
+                }
+                let result = apply_tab_ops(
+                    tab,
+                    &[EditOp::SetVariableScopes {
+                        variable,
+                        scopes: next,
+                    }],
+                    Some("Variable scopes"),
+                    None,
+                );
+                crate::editor::record_tab_error(tab, result);
+            }
+        }
+    });
+}
+
+/// The variable's code syntax on each platform; an empty field removes that platform's.
+fn code_syntax_fields(ui: &mut Ui, tab: &mut Tab, variable: Guid) {
+    let Some(node) = tab.doc.node(variable) else {
+        return;
+    };
+    let values: Vec<(CodePlatform, &str, String)> = [
+        (CodePlatform::Web, "Web"),
+        (CodePlatform::Android, "Android"),
+        (CodePlatform::Ios, "iOS"),
+    ]
+    .map(|(platform, label)| {
+        (
+            platform,
+            label,
+            code_syntax_of(node, platform).unwrap_or_default(),
+        )
+    })
+    .into_iter()
+    .collect();
+    for (platform, label, current) in values {
+        if let Some(text) =
+            crate::editor::text_field(ui, &format!("{label} code syntax"), &current, 140.0)
+        {
+            let value = (!text.trim().is_empty()).then_some(text);
+            let result = apply_tab_ops(
+                tab,
+                &[EditOp::SetVariableCodeSyntax {
+                    variable,
+                    platform,
+                    value,
+                }],
+                Some("Code syntax"),
+                None,
+            );
+            crate::editor::record_tab_error(tab, result);
+        }
     }
 }
 

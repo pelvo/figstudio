@@ -88,6 +88,14 @@ pub(super) fn compile_design_op(
             variables::rename_variable(doc, txn, *variable, name)?;
         }
         EditOp::DeleteVariable { variable } => variables::delete_variable(doc, txn, *variable)?,
+        EditOp::SetVariableScopes { variable, scopes } => {
+            variables::set_scopes(doc, txn, *variable, scopes)?;
+        }
+        EditOp::SetVariableCodeSyntax {
+            variable,
+            platform,
+            value,
+        } => variables::set_code_syntax(doc, txn, *variable, *platform, value.as_deref())?,
         EditOp::BindVariable {
             target,
             field,

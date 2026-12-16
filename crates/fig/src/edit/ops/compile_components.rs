@@ -397,6 +397,8 @@ pub(super) fn compile_component_or_vector_op(
         | EditOp::SetVariableValue { .. }
         | EditOp::RenameVariable { .. }
         | EditOp::DeleteVariable { .. }
+        | EditOp::SetVariableScopes { .. }
+        | EditOp::SetVariableCodeSyntax { .. }
         | EditOp::BindVariable { .. } => super::compile_design::compile_design_op(
             doc,
             txn,

@@ -109,7 +109,7 @@ fn variable_binding(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
         .min(fields.len() - 1);
     let (label, field, kind) = fields[selected];
     let current = field.bound_variable(&node.data);
-    let options = crate::assets::index(ui.ctx(), tab).binding_options(kind);
+    let options = crate::assets::index(ui.ctx(), tab).binding_options(&tab.doc, kind, field);
     crate::kit::card_with(ui, "Variable binding", None, true, false, |ui| {
         let field_options: Vec<_> = fields
             .iter()

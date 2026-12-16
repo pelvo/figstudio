@@ -1038,6 +1038,8 @@ fn edit_help_documents_boolean_operation_field_and_text_restrictions() {
         SetVariableValue => "set_variable_value",
         RenameVariable => "rename_variable",
         DeleteVariable => "delete_variable",
+        SetVariableScopes => "set_variable_scopes",
+        SetVariableCodeSyntax => "set_variable_code_syntax",
         BindVariable => "bind_variable",
         SetMask => "set_mask",
         SetLayoutGrids => "set_layout_grids",
