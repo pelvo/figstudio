@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::f64::consts::TAU;
 
 use egui::{Rect, Ui, vec2};
-use figstudio_fig::edit::autolayout::{GridTrackSizing, grid_tracks};
+use figstudio_fig::edit::autolayout::{GridTrackSizing, grid_cell_tracks, grid_tracks};
 use figstudio_fig::edit::text_runs::{font_axis_value, opentype_feature_state};
 use figstudio_fig::edit::{BindField, EditOp, ExportSpec, TextLength, TypographyExtra};
 use figstudio_fig::{Guid, Val};
@@ -405,6 +405,37 @@ fn child_bound_fields(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
         .iter()
         .all(|id| parent_stack_mode(tab, *id).as_deref() == Some("GRID"));
     if in_grid {
+        if let [target] = ids
+            && let Some((columns, rows)) = grid_cell_tracks(&tab.doc, *target)
+        {
+            ui.columns(2, |cols| {
+                for (col, (badge, name, field, tracks, horizontal)) in cols.iter_mut().zip([
+                    ("Column", "Grid column", "gridColumnAnchor", columns, true),
+                    ("Row", "Grid row", "gridRowAnchor", rows, false),
+                ]) {
+                    let position = tab
+                        .doc
+                        .node(*target)
+                        .and_then(|n| n.data.get(field))
+                        .and_then(Val::as_guid)
+                        .and_then(|id| tracks.iter().position(|t| *t == id))
+                        .map(|i| (i + 1) as f64);
+                    if let Some(n) = num_field(col, badge, name, position, 1.0, 44.0) {
+                        let index = n.round().clamp(1., tracks.len() as f64) as u32;
+                        let op = EditOp::SetAutoLayoutGridChild {
+                            target: *target,
+                            column: horizontal.then_some(index),
+                            row: (!horizontal).then_some(index),
+                            column_span: None,
+                            row_span: None,
+                            align_horizontal: None,
+                            align_vertical: None,
+                        };
+                        let _ = apply_tab_ops_ui(tab, &[op], Some("Grid position"), None);
+                    }
+                }
+            });
+        }
         ui.columns(2, |cols| {
             for (col, (label, field, start, end, horizontal)) in cols.iter_mut().zip([
                 (
@@ -439,6 +470,8 @@ fn child_bound_fields(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
                     each(tab, ids, "Grid alignment", None, |target| {
                         EditOp::SetAutoLayoutGridChild {
                             target,
+                            column: None,
+                            row: None,
                             column_span: None,
                             row_span: None,
                             align_horizontal: horizontal.then(|| value.to_owned()),
@@ -464,6 +497,8 @@ fn child_bound_fields(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
                     each(tab, ids, "Grid span", None, move |id| {
                         EditOp::SetAutoLayoutGridChild {
                             target: id,
+                            column: None,
+                            row: None,
                             column_span: column.then_some(span),
                             row_span: (!column).then_some(span),
                             align_horizontal: None,

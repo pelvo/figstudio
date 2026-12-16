@@ -1,7 +1,7 @@
 //! Appearance, Auto-Layout, constraint, and typography [`EditOp`] compilation.
 
 use crate::edit::autolayout::{
-    GridTrackSizing, check_grid_anchor, grid_sizing_with_track, grid_track_counts,
+    GridTrackSizing, check_grid_anchor, grid_cell_tracks, grid_sizing_with_track, grid_track_counts,
 };
 use std::collections::BTreeMap;
 
@@ -266,6 +266,8 @@ pub(super) fn compile_prop_op(
         }
         EditOp::SetAutoLayoutGridChild {
             target,
+            column,
+            row,
             column_span,
             row_span,
             align_horizontal,
@@ -277,6 +279,27 @@ pub(super) fn compile_prop_op(
             })?;
             let (cols, children) = grid_track_counts(doc, parent)?;
             let mut set = Obj::new();
+            if column.is_some() || row.is_some() {
+                let (columns, rows) = grid_cell_tracks(doc, *target).ok_or_else(|| {
+                    FigError::malformed(
+                        "grid placement requires a visible child with explicit tracks and anchors",
+                    )
+                })?;
+                for (field, position, tracks) in [
+                    ("gridColumnAnchor", column, columns),
+                    ("gridRowAnchor", row, rows),
+                ] {
+                    if let Some(n) = position {
+                        let id = n
+                            .checked_sub(1)
+                            .and_then(|i| tracks.get(i as usize))
+                            .ok_or_else(|| {
+                                FigError::malformed(format!("{field} position outside grid"))
+                            })?;
+                        set.insert(field, id.to_val());
+                    }
+                }
+            }
             if let Some(cs) = column_span {
                 if *cs < 1 || *cs as usize > cols {
                     return Err(FigError::malformed(format!(

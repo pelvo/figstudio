@@ -164,6 +164,46 @@ fn grid_auto_layout_edits_column_and_row_gaps_separately() {
 }
 
 #[test]
+fn explicit_grid_cell_fields_move_a_child_and_undo_one_axis() {
+    use figstudio_fig::{Obj, Val, edit::Txn};
+    let mut h = harness_fixture("stacks_wrap.fig", 1.0 / 60.0);
+    let (_, _, frame) = layout(&mut h);
+    let tab = &mut h.state_mut().tabs[0];
+    let child = tab.doc.children(frame)[0];
+    let mut seed = Txn::new("Grid cell");
+    seed.set_field(frame, "stackMode", Val::Enum("GRID"));
+    for (field, anchor, session) in [
+        ("gridColumns", "gridColumnAnchor", 990),
+        ("gridRows", "gridRowAnchor", 991),
+    ] {
+        let entries = [(1, "!"), (2, "#")].map(|(i, p)| {
+            Val::Obj(Obj::from([
+                ("id", Guid(session, i).to_val()),
+                ("position", Val::Str(p.into())),
+            ]))
+        });
+        seed.set_field(
+            frame,
+            field,
+            Val::Obj(Obj::from([("entries", Val::Arr(entries.into()))])),
+        );
+        seed.set_field(child, anchor, Guid(session, 1).to_val());
+    }
+    std::sync::Arc::make_mut(&mut tab.doc)
+        .apply_txn(&seed)
+        .unwrap();
+    tab.select(Some(child));
+    h.run_steps(3);
+    type_into(&mut h, "Grid column", "2");
+    type_into(&mut h, "Grid row", "2");
+    let anchor = |h: &Harness<'_, App>, key| data(h, child).get(key).and_then(Val::as_guid);
+    assert_eq!(anchor(&h, "gridRowAnchor"), Some(Guid(991, 2)));
+    crate::editor::undo_tab(&mut h.state_mut().tabs[0]).unwrap();
+    assert_eq!(anchor(&h, "gridColumnAnchor"), Some(Guid(990, 2)));
+    assert_eq!(anchor(&h, "gridRowAnchor"), Some(Guid(991, 1)));
+}
+
+#[test]
 fn grid_child_alignment_changes_each_axis_independently() {
     let mut h = harness_fixture("stacks_wrap.fig", 1.0 / 60.0);
     let (_, _, frame) = layout(&mut h);

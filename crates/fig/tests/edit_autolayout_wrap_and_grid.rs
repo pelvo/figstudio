@@ -392,6 +392,78 @@ fn wrap_counter_hug_with_hidden_absolute_or_deleted_last_child_converges() {
 }
 
 #[test]
+fn grid_cell_moves_use_ordered_track_ids_and_refuse_collisions() {
+    let (mut doc, page, mut history) = open_doc("stacks_wrap.fig");
+    let grid = create_shape(&mut doc, &mut history, "FRAME", page, [0., 0., 300., 300.]);
+    let cell = create_shape(
+        &mut doc,
+        &mut history,
+        "RECTANGLE",
+        grid,
+        [140., 0., 80., 40.],
+    );
+    let other = create_shape(
+        &mut doc,
+        &mut history,
+        "RECTANGLE",
+        grid,
+        [0., 0., 30., 30.],
+    );
+    let (c1, c2, r1, r2) = (Guid(991, 1), Guid(991, 2), Guid(991, 3), Guid(991, 4));
+    seed_fixed_explicit_grid(&mut doc, grid, cell, c1, c2, true);
+    let mut rows = explicit_grid_cols(r1, r2);
+    if let Some(Val::Arr(entries)) = rows.get_mut("entries") {
+        entries.reverse();
+    }
+    apply_field(&mut doc, grid, "gridRows", rows);
+    apply_field(
+        &mut doc,
+        grid,
+        "gridRowsSizing",
+        explicit_grid_sizing(r1, r2),
+    );
+    apply_field(&mut doc, cell, "gridRowAnchor", r1.to_val());
+    apply_field(&mut doc, other, "gridRowAnchor", r1.to_val());
+    apply_field(&mut doc, other, "gridColumnAnchor", c1.to_val());
+    let place = |column: Option<u32>, row: Option<u32>| -> EditOp {
+        serde_json::from_value(serde_json::json!({
+            "op":"set_auto_layout_grid_child","target":cell.to_string(),"column":column,"row":row
+        }))
+        .unwrap()
+    };
+    let before = doc.to_bytes().unwrap();
+    run_ops(&mut doc, &mut history, &[place(None, Some(2))]);
+    assert_pair_near(
+        pos_of(&doc, cell),
+        (140., 120.),
+        "row edit preserves column",
+    );
+    run_ops(&mut doc, &mut history, &[place(Some(1), None)]);
+    let reopened = Document::from_bytes(&doc.to_bytes().unwrap()).unwrap();
+    assert_pair_near(
+        pos_of(&reopened, cell),
+        (0., 120.),
+        "column edit preserves row",
+    );
+    let data = &reopened.node(cell).unwrap().data;
+    assert_eq!(
+        data.get("gridColumnAnchor").and_then(Val::as_guid),
+        Some(c1)
+    );
+    assert_eq!(data.get("gridRowAnchor").and_then(Val::as_guid), Some(r2));
+    for invalid in [
+        place(Some(1), Some(1)),
+        place(Some(0), None),
+        place(None, Some(3)),
+    ] {
+        common::assert_atomic_err(&mut doc, &mut history, &[invalid]);
+    }
+    history.undo(&mut doc).unwrap();
+    history.undo(&mut doc).unwrap();
+    assert_eq!(doc.to_bytes().unwrap(), before);
+}
+
+#[test]
 fn explicit_grid_tracks_layout_and_size_empty_track_by_id() {
     let (mut doc, page, mut history) = open_doc("stacks_wrap.fig");
     let grid = create_shape(

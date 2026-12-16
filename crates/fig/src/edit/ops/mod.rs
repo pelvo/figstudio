@@ -275,10 +275,14 @@ pub enum EditOp {
         #[serde(default)]
         max_size: Option<[Option<f64>; 2]>,
     },
-    /// Sets spans and alignment within a child's grid area. Omitted axes are preserved.
+    /// Sets a grid child's one-based explicit cell, spans and alignment. Omitted axes are preserved.
     SetAutoLayoutGridChild {
         #[serde(with = "guid_wire")]
         target: Guid,
+        #[serde(default)]
+        column: Option<u32>,
+        #[serde(default)]
+        row: Option<u32>,
         #[serde(default)]
         column_span: Option<u32>,
         #[serde(default)]

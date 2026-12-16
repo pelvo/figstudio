@@ -1090,3 +1090,9 @@ Engine first (E0–E3), then the controls (U1–U8). Stacked on PR #90 (`feat/ed
 - Seven public fixture schemas declare Auto, Min, Center and Max. Before the change the operation left the child at the origin, the solver rejected an aligned span, and the inspector lacked the controls. All 42 focused checks passed, including invalid input, undo and reopen. In a reopened synthetic grid the blue rectangle occupied x 70–119 and y 40–59, and the red rectangle occupied x 160–259 and y 80–99.
 - The full Rust 1.99.0 gate passed with exit 0. The release CLI matched all 30,000 pixels of the saved synthetic grid and reproduced the previous ten-fixture comparison sheet at 0.4 scale byte for byte.
 - Figma import, inherited Auto defaults and overflow for children larger than their cells remain unverified.
+
+### 2026-12-16T132533Z explicit-grid-placement
+- [x] A single visible child in an explicit grid can move to a numbered column or row. The operation resolves the number to a stored track ID in position order and preserves the omitted axis. The inspector omits these fields for implicit grids.
+- Before the change a row edit left the layer in the first row and the inspector lacked the fields. All 44 focused checks and workspace Clippy passed. Tests cover reversed row records, save and reopen, independent inspector edits, undo, rejected collisions and out-of-range positions. In a saved synthetic example the moved rectangle fills x 20–99 and y 200–239 while its neighbor stays at the origin.
+- The Rust 1.99.0 gate passed with exit 0. The release CLI matched all 72,000 pixels of the saved grid and reproduced the prior ten-fixture sheet at 0.4 scale byte for byte.
+- Figma import, moving children in implicit grids and swapping occupied cells remain open.

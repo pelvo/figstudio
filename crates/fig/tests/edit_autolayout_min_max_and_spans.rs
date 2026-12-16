@@ -40,6 +40,8 @@ fn bounds_op(
 fn span_op(target: Guid, column_span: Option<u32>, row_span: Option<u32>) -> EditOp {
     EditOp::SetAutoLayoutGridChild {
         target,
+        column: None,
+        row: None,
         column_span,
         row_span,
         align_horizontal: None,

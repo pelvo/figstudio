@@ -1295,6 +1295,27 @@ fn hug_primary_size(doc: &Document, cid: Guid, size: (f64, f64), horiz: bool) ->
     }
 }
 
+/// Ordered track IDs for a visible child of a grid with explicit columns and rows.
+pub fn grid_cell_tracks(doc: &Document, child: Guid) -> Option<(Vec<Guid>, Vec<Guid>)> {
+    let node = doc.node(child)?;
+    let parent = doc.node(node.parent?)?;
+    if stack_mode(&parent.data) != Some(AxisMode::Grid)
+        || matches!(parent.kind.as_str(), "INSTANCE" | "BOOLEAN_OPERATION")
+        || node.data.flag("visible") == Some(false)
+        || node.data.text("stackPositioning") == Some("ABSOLUTE")
+    {
+        return None;
+    }
+    let columns = explicit_grid_tracks(&parent.data, "gridColumns").ok()??;
+    let rows = explicit_grid_tracks(&parent.data, "gridRows").ok()??;
+    if !columns.contains(&node.data.get("gridColumnAnchor")?.as_guid()?)
+        || !rows.contains(&node.data.get("gridRowAnchor")?.as_guid()?)
+    {
+        return None;
+    }
+    Some((columns, rows))
+}
+
 /// Column count and child count of a `GRID` parent, for validating a child's span.
 pub(crate) fn grid_track_counts(doc: &Document, parent: Guid) -> Result<(usize, usize), FigError> {
     let node = doc
