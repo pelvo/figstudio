@@ -434,6 +434,168 @@ fn frame_with_child(effects: Vec<Val>) -> Document {
     document(vec![node(1, 0, "CANVAS"), frame, child])
 }
 
+fn blended_group(opacity: f64, mode: &str) -> Document {
+    let mut background = node(2, 1, "RECTANGLE");
+    background.data.set("size", size(52., 80.));
+    background.data.set("fillPaints", paint(1., 0., 0.));
+    let mut group = node(3, 1, "GROUP");
+    group.data.set("opacity", Val::Float(opacity));
+    let mut drop = shadow("DROP_SHADOW", 30., 0., 0.);
+    drop.set("blendMode", Val::Str(mode.into()));
+    drop.set(
+        "color",
+        obj(&[("b", Val::Float(1.)), ("a", Val::Float(1.))]),
+    );
+    group.data.set("effects", Val::Arr(vec![drop]));
+    let mut child = node(4, 3, "RECTANGLE");
+    child.data.set("size", size(20., 20.));
+    child.data.set(
+        "transform",
+        obj(&[("m02", Val::Float(10.)), ("m12", Val::Float(20.))]),
+    );
+    child.data.set("fillPaints", paint(1., 1., 1.));
+    document(vec![node(1, 0, "CANVAS"), background, group, child])
+}
+
+#[test]
+fn group_shadow_blends_only_the_offset_alpha_once() {
+    let (normal, baseline) = render(&blended_group(1., "NORMAL"));
+    let doc = blended_group(1., "MULTIPLY");
+    let (px, stats) = render(&doc);
+    assert_eq!(pixel(&normal, 45, 30), &[0, 0, 255, 255]);
+    assert_eq!(
+        pixel(&px, 45, 30),
+        &[0, 0, 0, 255],
+        "multiply shadow over red"
+    );
+    assert_eq!(
+        pixel(&px, 55, 30),
+        &[0, 0, 255, 255],
+        "shadow over transparent"
+    );
+    assert_eq!(pixel(&px, 15, 30), &[255; 4], "source stays white");
+    assert_eq!(pixel(&px, 35, 30), &[255, 0, 0, 255], "no frame silhouette");
+    assert_eq!(
+        (stats.nodes, stats.attempted_work),
+        (baseline.nodes, baseline.attempted_work)
+    );
+    assert_eq!((stats.shadows, stats.approximated_effects), (1, 0));
+    let (half, _) = render(&blended_group(0.5, "MULTIPLY"));
+    assert!(pixel(&half, 15, 30)[1].abs_diff(128) <= 1);
+    assert!(pixel(&half, 45, 30)[0].abs_diff(128) <= 1);
+    assert_eq!(pixel(&half, 45, 30)[2], 0);
+    let (_, unsupported) = render(&blended_group(1., "LINEAR_BURN"));
+    assert_eq!(unsupported.approximated_effects, 1);
+}
+
+#[test]
+fn nested_blended_shadows_keep_the_source_and_count_only_the_inner_fallback() {
+    let mut doc = blended_group(1., "MULTIPLY");
+    let mut nodes = doc.nodes.clone();
+    let mut nested = node(5, 3, "GROUP");
+    nested
+        .data
+        .set("effects", nodes[2].data.get("effects").unwrap().clone());
+    nodes[3].parent = Some(id(5));
+    nodes.push(nested);
+    doc.set_nodes(nodes).unwrap();
+    let (px, stats) = render(&doc);
+    assert_eq!(pixel(&px, 15, 30), &[255; 4]);
+    assert_eq!(
+        (stats.nodes, stats.shadows, stats.approximated_effects),
+        (4, 2, 1)
+    );
+}
+
+#[test]
+fn oversized_shadow_keeps_the_first_and_last_child_and_counts_the_fallback() {
+    let mut doc = blended_group(0.5, "MULTIPLY");
+    let mut nodes = doc.nodes.clone();
+    for i in 5..4005 {
+        let mut child = node(i, 3, "RECTANGLE");
+        child.data.set("size", size(1., 1.));
+        child.data.set("fillPaints", paint(1., 1., 1.));
+        nodes.push(child);
+    }
+    let mut last = node(4005, 3, "RECTANGLE");
+    last.data.set(
+        "transform",
+        obj(&[("m02", Val::Float(10.)), ("m12", Val::Float(50.))]),
+    );
+    last.data.set("size", size(10., 10.));
+    last.data.set("fillPaints", paint(1., 1., 1.));
+    nodes.push(last);
+    doc.set_nodes(nodes).unwrap();
+    let (px, stats) = render(&doc);
+    for y in [25, 55] {
+        assert!(pixel(&px, 15, y)[1].abs_diff(128) <= 1);
+        assert!(pixel(&px, 45, y)[2].abs_diff(128) <= 1);
+    }
+    assert_eq!(
+        (
+            stats.shadows,
+            stats.approximated_effects,
+            stats.budget_exhausted
+        ),
+        (1, 1, 0)
+    );
+}
+
+#[cfg(feature = "parallel")]
+#[test]
+fn clipped_group_shadow_reaches_a_tile_without_its_source() {
+    use figstudio_render::kurbo::Rect;
+    let mut doc = blended_group(1., "MULTIPLY");
+    let mut nodes = doc.nodes.clone();
+    let mut frame = node(5, 1, "FRAME");
+    frame.data.set("size", size(48., 80.));
+    frame.data.set("frameMaskDisabled", Val::Bool(false));
+    nodes[2].parent = Some(id(5));
+    nodes.push(frame);
+    doc.set_nodes(nodes).unwrap();
+    let vp = Viewport {
+        width: 40,
+        height: 80,
+        transform: Affine::translate((-40., 0.)),
+        background: None,
+    };
+    let mut renderer = Renderer::new();
+    let direct = renderer.render(&doc, id(1), &vp);
+    let px = direct.pixmap.data_as_u8_slice();
+    assert_eq!(px[(30 * 40 + 5) * 4..(30 * 40 + 6) * 4], [0, 0, 0, 255]);
+    assert_eq!(px[(30 * 40 + 10) * 4..(30 * 40 + 11) * 4], [255, 0, 0, 255]);
+    let (recording, _) = renderer.record(
+        &doc,
+        id(1),
+        Affine::IDENTITY,
+        Rect::new(0., 0., 80., 80.),
+        1 << 20,
+    );
+    let (tile, _) = recording.unwrap().render(&vp).unwrap();
+    assert_eq!(tile.pixmap.data_as_u8_slice(), px);
+    let parallel = rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .build()
+        .unwrap()
+        .install(|| Renderer::new().render_parallel(&doc, id(1), &vp));
+    assert_eq!(parallel.pixmap.data_as_u8_slice(), px);
+}
+
+#[test]
+fn blended_group_shadow_exports_separately_from_its_source() {
+    let doc = blended_group(1., "MULTIPLY");
+    let vp = Viewport {
+        width: 80,
+        height: 80,
+        transform: Affine::IDENTITY,
+        background: None,
+    };
+    let svg = Renderer::new().render_svg_complete(&doc, id(1), &vp, 100_000, |_| None);
+    assert!(svg.markup.contains("mix-blend-mode:multiply"));
+    assert!(!svg.markup.contains("<feMerge"));
+    assert_eq!(svg.approximated, 0);
+}
+
 #[test]
 fn stroke_only_shadow_follows_the_stroke_alpha() {
     let mut doc = with_effects(vec![shadow("DROP_SHADOW", 10.0, 0.0, 0.0)]);

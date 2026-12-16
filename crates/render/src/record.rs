@@ -19,10 +19,6 @@ pub(crate) trait Canvas {
     /// The blend mode of the fills drawn after it (`set_blend_mode(BlendMode::default())` resets).
     fn set_blend_mode(&mut self, mode: BlendMode);
     fn fill_path(&mut self, path: &BezPath);
-    #[cfg_attr(
-        not(feature = "parallel"),
-        expect(dead_code, reason = "only replays call it through the trait")
-    )]
     fn fill_rect(&mut self, rect: &Rect);
     fn push_clip_layer(&mut self, path: &BezPath);
     /// A clip without a layer (cheaper); undone by [`Canvas::pop_clip`], nested like layers.
@@ -95,17 +91,22 @@ impl Canvas for RenderContext {
 #[cfg(feature = "parallel")]
 use crate::paint::linear_scale;
 
-#[cfg(feature = "parallel")]
 enum Layer {
     Clip(BezPath),
     /// `push_clip_path`: popped with `pop_clip`, not `pop_layer`.
     ClipPath(BezPath),
     Opacity(f32),
     Blend(BlendMode),
-    Filter(Filter),
+    Filter(Filter, f64),
 }
 
-#[cfg(feature = "parallel")]
+#[cfg_attr(
+    not(feature = "parallel"),
+    expect(
+        dead_code,
+        reason = "strip culling bounds and skip indices are only read in parallel replay"
+    )
+)]
 enum Cmd {
     Transform(Affine),
     Paint(PaintType),
@@ -120,13 +121,11 @@ enum Cmd {
     PopClip,
 }
 
-#[cfg(feature = "parallel")]
 fn path_bytes(p: &BezPath) -> usize {
     // A clone's vector has exactly the elements' length as capacity.
     size_of_val(p.elements())
 }
 
-#[cfg(feature = "parallel")]
 impl Cmd {
     /// Heap bytes this command owns (conservative). Image pixels are shared with the image
     /// cache and not counted.
@@ -137,7 +136,7 @@ impl Cmd {
                 g.stops.capacity() * size_of::<vello_cpu::peniko::ColorStop>()
             }
             // The graph is shared (`Arc`), but each push makes its own: count its primitives.
-            Cmd::Push(Layer::Filter(f), _, _) => {
+            Cmd::Push(Layer::Filter(f, _), _, _) => {
                 size_of_val(&*f.graph)
                     + f.graph.primitives.capacity()
                         * size_of::<vello_cpu::filter_effects::FilterPrimitive>()
@@ -146,6 +145,32 @@ impl Cmd {
         }
     }
 }
+
+impl Cmd {
+    fn draw(&self, rc: &mut dyn Canvas, shift: Affine) {
+        match self {
+            Self::Transform(t) => rc.set_transform(shift * *t),
+            Self::Paint(p) => rc.set_paint(p.clone()),
+            Self::PaintTransform(t) => rc.set_paint_transform(*t),
+            Self::FillRule(f) => rc.set_fill_rule(*f),
+            Self::Blend(m) => rc.set_blend_mode(*m),
+            Self::Fill(path, _) => rc.fill_path(path),
+            Self::FillRect(rect, _) => rc.fill_rect(rect),
+            Self::Push(layer, _, _) => match layer {
+                Layer::Clip(p) => rc.push_clip_layer(p),
+                Layer::ClipPath(p) => rc.push_clip_path(p),
+                Layer::Opacity(o) => rc.push_opacity_layer(*o),
+                Layer::Blend(m) => rc.push_blend_layer(*m),
+                Layer::Filter(f, reach) => rc.push_filter_layer(f.clone(), *reach),
+            },
+            Self::Pop => rc.pop_layer(),
+            Self::PopClip => rc.pop_clip(),
+        }
+    }
+}
+
+mod shadow;
+pub(crate) use shadow::{Drawing, push_filter};
 
 /// Commands recorded in output pixel coordinates, with the output area each fill and layer
 /// can change, so a replay can skip what lies outside its strip.
@@ -260,41 +285,20 @@ impl Recorder {
         let mut fills = 0;
         let mut i = 0;
         while i < self.cmds.len() {
-            match &self.cmds[i] {
-                Cmd::Transform(t) => rc.set_transform(shift * *t),
-                Cmd::Paint(p) => rc.set_paint(p.clone()),
-                Cmd::PaintTransform(t) => rc.set_paint_transform(*t),
-                Cmd::FillRule(f) => rc.set_fill_rule(*f),
-                Cmd::Blend(m) => rc.set_blend_mode(*m),
-                Cmd::Fill(path, area) => {
+            let cmd = &self.cmds[i];
+            match cmd {
+                Cmd::Push(_, area, end) if !hits(area) => {
+                    // The next visible layer sets its own drawing state.
+                    i = end + 1;
+                    continue;
+                }
+                Cmd::Fill(_, area) | Cmd::FillRect(_, area) => {
                     if hits(area) {
-                        rc.fill_path(path);
+                        cmd.draw(rc, shift);
                         fills += 1;
                     }
                 }
-                Cmd::FillRect(rect, area) => {
-                    if hits(area) {
-                        rc.fill_rect(rect);
-                        fills += 1;
-                    }
-                }
-                Cmd::Push(layer, area, end) => {
-                    if !hits(area) {
-                        // Nothing inside can reach these rows. State set inside is set again
-                        // before it is used, so skipping the whole layer is safe.
-                        i = end + 1;
-                        continue;
-                    }
-                    match layer {
-                        Layer::Clip(p) => rc.push_clip_layer(p),
-                        Layer::ClipPath(p) => rc.push_clip_path(p),
-                        Layer::Opacity(o) => rc.push_opacity_layer(*o),
-                        Layer::Blend(m) => rc.push_blend_layer(*m),
-                        Layer::Filter(f) => rc.push_filter_layer(f.clone(), 0.0),
-                    }
-                }
-                Cmd::Pop => rc.pop_layer(),
-                Cmd::PopClip => rc.pop_clip(),
+                _ => cmd.draw(rc, shift),
             }
             i += 1;
         }
@@ -349,7 +353,7 @@ impl Canvas for Recorder {
     }
     fn push_filter_layer(&mut self, filter: Filter, reach: f64) {
         let r = self.reach() + reach.abs() * linear_scale(self.transform);
-        self.push(Layer::Filter(filter), r);
+        self.push(Layer::Filter(filter, reach), r);
     }
     fn pop_layer(&mut self) {
         self.close(Cmd::Pop);

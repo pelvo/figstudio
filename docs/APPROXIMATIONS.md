@@ -110,7 +110,7 @@ test still to be written:
 - A visible blur on the node: a translucent rectangle with `[DROP_SHADOW, LAYER_BLUR]` gives 1 (the blur still applies, `a_blur_listed_after_a_drop_shadow_still_blurs_the_layer`).
 - Inner shadow on a node with children or another silhouette reason: a frame with a child and `INNER_SHADOW` gives 1. Inner shadows are still drawn from the fill shape, not from the layer's inverted alpha.
 - `TEXT` with run or decoration paint overrides, or emoji: `run_only_fill_paints_render_without_decoration_geometry` (`text_decoration.rs`) gives 1.
-- Unsupported shadow blends, non-normal blends on the whole-layer fallback, anisotropic transforms and compound inner shapes are covered by `unapplied_blend_mode_is_counted`, `fallback_counts_unsupported_properties_and_each_skipped_shadow`, `anisotropic_blur_is_counted_for_fill_and_fallback_shadows` and `overlapping_nonzero_inner_mask_is_reported_as_approximate`.
+- Unsupported shadow blends, captures that exceed their limits, anisotropic transforms and compound inner shapes are covered by `oversized_shadow_keeps_the_first_and_last_child_and_counts_the_fallback`, `unapplied_blend_mode_is_counted`, `fallback_counts_unsupported_properties_and_each_skipped_shadow`, `anisotropic_blur_is_counted_for_fill_and_fallback_shadows` and `overlapping_nonzero_inner_mask_is_reported_as_approximate`.
 
 Now exact and not counted: a single drop shadow of a stroke-only node (the fallback path already
 followed the stroke alpha: `stroke_only_shadow_follows_the_stroke_alpha`); a single drop shadow of
@@ -433,10 +433,16 @@ non-isolating clip path, so its children still blend with what is below the fram
 clip paths do not clip what a filter spreads, so a shadow or blur inside such a frame or
 under a mask is drawn in a clip layer of the innermost clip (`Ctx::push_filter_layer`). Each layer
 or drawn paint with an unknown mode counts once and is drawn as normal.
-For separately drawn drop and inner shadows the blend layer wraps the filtered result,
-including the inner clip. Unsupported shadow modes and non-normal modes on the whole-layer
-fallback still count in C1. A whole-layer filter combines the source and its shadow, so
-applying the blend to that entire group would also change the source.
+For separate drop and inner shadows the blend layer wraps the filtered result, including
+the inner clip. A supported non-normal drop shadow cast from a whole layer records that
+layer's drawing commands once. It blends the filtered shadow with the backdrop, then draws
+the source in an isolated group. This keeps translucent fills, children and strokes in the
+shadow mask without tinting the original content.
+
+Shadow capture allows 2 MiB of estimated commands per shadow and 16 MiB per drawing
+context. Nested captures and captures over the limit use the original merged filter,
+which preserves the source and counts the unapplied blend in C1. Unsupported modes
+and spread on this path also remain counted.
 
 `LINEAR_BURN` (`max(0, backdrop + source - 1)` per channel) is exact when its source is one
 opaque solid colour: a node whose only drawing is one opaque solid fill (no children, effects,

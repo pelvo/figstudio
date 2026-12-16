@@ -1111,3 +1111,9 @@ Engine first (E0–E3), then the controls (U1–U8). Stacked on PR #90 (`feat/ed
 - The inspector initially lacked the controls, and the overlap of a blue Multiply shadow and a red shadow rendered blue. All 50 focused tests and workspace Clippy passed after the fix, including undo and reopen. The overlap rendered black, and rasterizing the synthetic SVG gave the same pixels as the PNG.
 - The full Rust 1.99.0 gate passed with exit 0. Release PNG and rasterized SVG matched at all 102,400 pixels, and the release CLI reproduced the previous ten-fixture sheet at 0.4 scale byte for byte.
 - Figma import, native visual checks and full-layer shadow blending remain open.
+
+### 2026-12-16T151901Z whole-layer-shadow-blends
+- [x] Blend a whole-layer drop shadow independently of its source. Capture drawing commands during one document walk. Nested or oversized captures keep the merged filter and count the unapplied blend.
+- Before the fix the blue Multiply shadow stayed blue over a red backdrop and the SVG lacked a Multiply group. All 42 focused checks and 25 shadow tests without default features passed. Verified clipping, tile replay, parallel strips, nested and oversized fallback paths, and Clippy with and without parallel rendering. PNG and rasterized SVG matched pixel for pixel for opaque and half-opacity groups.
+- The full Rust 1.99.0 gate passed with exit 0. A ThinLTO release comparison matched all 102,400 pixels in each of the two PNG and SVG pairs. The ten-fixture release thumbnail sheet at 0.4 scale matched the prior sheet byte for byte.
+- Figma import and comparison against a Figma-authored shadow reference remain open.

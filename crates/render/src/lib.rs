@@ -396,7 +396,7 @@ impl Default for Renderer {
 
 struct Ctx<'a> {
     doc: &'a Document,
-    rc: &'a mut dyn Canvas,
+    rc: record::Drawing<'a>,
     stats: Stats,
     images: &'a Images,
     wanted: Vec<ImageRequest>,
@@ -935,7 +935,7 @@ impl Renderer {
         let (definitions, variables) = self.document_indexes(doc);
         Ctx {
             doc,
-            rc: canvas,
+            rc: record::Drawing::new(canvas),
             stats: Stats {
                 preparation_skipped,
                 ..Stats::default()
@@ -1932,6 +1932,7 @@ impl Ctx<'_> {
         }
         let opacity = data.num("opacity").unwrap_or(1.0).clamp(0.0, 1.0);
         let mut shadow_layers = 0;
+        let mut split_shadow = None;
         let outer_reach = self.inherited_reach;
         let silhouette = casts
             && (!emojis.is_empty()
@@ -1959,9 +1960,26 @@ impl Ctx<'_> {
                 // a blend or filter before it keeps the fill silhouette.
                 Some("DROP_SHADOW") if layers == 0 && (!casts || layer_cast) => {
                     self.stats.shadows += 1;
+                    let merged = self.fallback_shadow(effect);
+                    if let Some(mode) = paint::blend_mode(effect.text("blendMode"))
+                        .filter(|m| *m != BlendMode::default())
+                        && self.rc.begin_shadow(
+                            mode,
+                            world,
+                            effect_reach(effect),
+                            Filter::from_primitive(merged.clone()),
+                            self.clip.as_ref(),
+                        )
+                    {
+                        split_shadow = Some(effect);
+                        // Reserve the same filter slot and culling reach as a merged shadow.
+                        layers += 1;
+                        self.inherited_reach += effect_reach(effect) * paint::linear_scale(world);
+                        continue;
+                    }
                     self.stats.approximated_effects +=
                         usize::from(effects::is_approximate(effect, &[], world, false, true));
-                    self.fallback_shadow(effect)
+                    merged
                 }
                 Some("DROP_SHADOW" | "INNER_SHADOW") if casts => {
                     self.stats.approximated_effects += usize::from(effects::is_approximate(
@@ -2077,8 +2095,17 @@ impl Ctx<'_> {
                 self.draw_strokes(kind, data, (fill_paths, &stroke_paths), world, (w, h));
             }
         }
-        for _ in 0..layers {
+        for _ in usize::from(split_shadow.is_some())..layers {
             self.rc.pop_layer();
+        }
+        if let Some(effect) = split_shadow {
+            let only = self.shadow_only_filter(effect);
+            let split = self.rc.end_shadow(only);
+            self.stats.approximated_effects += usize::from(
+                !split
+                    || effect.num("spread").unwrap_or(0.0) != 0.0
+                    || effects::is_approximate(effect, &[], world, false, false),
+            );
         }
         self.inherited_reach = outer_reach;
         self.pop_modes(pushed_modes);
@@ -2137,17 +2164,7 @@ impl Ctx<'_> {
     /// clip what a filter spreads, so under a clipping frame or a mask the filter layer goes
     /// into a clip layer of the innermost clip, whose result the outer clip paths do clip.
     pub(crate) fn push_filter_layer(&mut self, filter: Filter, reach: f64, world: Affine) -> usize {
-        let mut layers = 1;
-        if let Some((clip, at)) = &self.clip {
-            // Nonzero covers the region of every fill rule, so this never cuts into the clip.
-            self.rc.set_transform(*at);
-            self.rc.set_fill_rule(vello_cpu::peniko::Fill::NonZero);
-            self.rc.push_clip_layer(clip);
-            layers += 1;
-        }
-        self.rc.set_transform(world);
-        self.rc.push_filter_layer(filter, reach);
-        layers
+        record::push_filter(&mut self.rc, self.clip.as_ref(), world, filter, reach)
     }
 
     /// Strokes: precomputed outline geometry, or stroke the base shape.
@@ -2656,7 +2673,7 @@ impl Ctx<'_> {
         );
         let mut sub = Ctx {
             doc: self.doc,
-            rc,
+            rc: record::Drawing::new(rc),
             stats: std::mem::take(&mut self.stats),
             images: self.images,
             wanted: std::mem::take(&mut self.wanted),

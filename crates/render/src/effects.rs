@@ -14,6 +14,7 @@ use vello_cpu::peniko::{BlendMode, Extend, Fill, ImageAlphaType, ImageQuality, I
 use vello_cpu::{Image, ImageSource, PaintType, PixelMetadata, Pixmap};
 
 use crate::geom::GeomPath;
+use crate::record::Canvas;
 use crate::{Ctx, effect_reach, paint};
 
 /// Whether the node's own fill shape can stand in for the node when casting shadows.
@@ -237,19 +238,23 @@ impl Ctx<'_> {
         }
     }
 
+    pub(crate) fn shadow_only_filter(&self, effect: &Val) -> Filter {
+        Self::shadow_filter(&self.shadow(effect))
+    }
+
+    fn shadow_filter(s: &Shadow) -> Filter {
+        Filter::from_primitive(FilterPrimitive::DropShadowOnly {
+            dx: s.dx,
+            dy: s.dy,
+            std_deviation: s.sigma,
+            color: s.color,
+            edge_mode: EdgeMode::None,
+        })
+    }
+
     /// Returns how many layers to pop.
     fn push_shadow_layer(&mut self, s: &Shadow, effect: &Val, world: Affine) -> usize {
-        let layers = self.push_filter_layer(
-            Filter::from_primitive(FilterPrimitive::DropShadowOnly {
-                dx: s.dx,
-                dy: s.dy,
-                std_deviation: s.sigma,
-                color: s.color,
-                edge_mode: EdgeMode::None,
-            }),
-            effect_reach(effect),
-            world,
-        );
+        let layers = self.push_filter_layer(Self::shadow_filter(s), effect_reach(effect), world);
         self.rc.set_paint(PaintType::Solid(AlphaColor::BLACK));
         layers
     }

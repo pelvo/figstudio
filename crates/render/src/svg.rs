@@ -564,6 +564,10 @@ impl Canvas for SvgCanvas<'_> {
         if mode.compose != Compose::SrcOver {
             self.approximated += 1;
         }
+        if mode == BlendMode::default() {
+            self.open_group(r#" style="isolation:isolate""#);
+            return;
+        }
         match blend_name(mode.mix) {
             Some(name) => self.open_group(&format!(r#" style="mix-blend-mode:{name}""#)),
             None => self.open_group(""),
