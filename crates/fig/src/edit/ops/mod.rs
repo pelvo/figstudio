@@ -275,7 +275,7 @@ pub enum EditOp {
         #[serde(default)]
         max_size: Option<[Option<f64>; 2]>,
     },
-    /// Sets a child's column and row span inside a `GRID` Auto-Layout parent (each at least 1).
+    /// Sets spans and alignment within a child's grid area. Omitted axes are preserved.
     SetAutoLayoutGridChild {
         #[serde(with = "guid_wire")]
         target: Guid,
@@ -283,6 +283,10 @@ pub enum EditOp {
         column_span: Option<u32>,
         #[serde(default)]
         row_span: Option<u32>,
+        #[serde(default)]
+        align_horizontal: Option<String>,
+        #[serde(default)]
+        align_vertical: Option<String>,
     },
     /// Sets one `GRID` column (`COLUMN`) or row (`ROW`) track's sizing, keyed by its anchor child:
     /// the first child placed in that track. `sizing` is `FIXED` (`value` in px), `FLEX` (`value` is

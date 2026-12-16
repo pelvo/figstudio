@@ -164,6 +164,34 @@ fn grid_auto_layout_edits_column_and_row_gaps_separately() {
 }
 
 #[test]
+fn grid_child_alignment_changes_each_axis_independently() {
+    let mut h = harness_fixture("stacks_wrap.fig", 1.0 / 60.0);
+    let (_, _, frame) = layout(&mut h);
+    h.state_mut().tabs[0].select(Some(frame));
+    h.run_steps(3);
+    click_label(&mut h, &mut Vec::new(), "Add auto layout");
+    click_label(&mut h, &mut Vec::new(), "Grid layout");
+    let child = h.state().tabs[0].doc.children(frame)[0];
+    h.state_mut().tabs[0].select(Some(child));
+    h.run_steps(3);
+    click_label(&mut h, &mut Vec::new(), "Horizontal cell alignment");
+    click_label(&mut h, &mut Vec::new(), "Right");
+    click_label(&mut h, &mut Vec::new(), "Vertical cell alignment");
+    click_label(&mut h, &mut Vec::new(), "Bottom");
+    assert_eq!(
+        data(&h, child).text("gridChildHorizontalAlign"),
+        Some("MAX")
+    );
+    assert_eq!(data(&h, child).text("gridChildVerticalAlign"), Some("MAX"));
+    crate::editor::undo_tab(&mut h.state_mut().tabs[0]).unwrap();
+    assert_eq!(
+        data(&h, child).text("gridChildHorizontalAlign"),
+        Some("MAX")
+    );
+    assert_ne!(data(&h, child).text("gridChildVerticalAlign"), Some("MAX"));
+}
+
+#[test]
 fn rename_auto_layout_and_child_options_edit_the_layers() {
     let mut h = harness();
     let (_, _, frame) = layout(&mut h);

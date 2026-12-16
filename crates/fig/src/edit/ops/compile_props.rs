@@ -268,6 +268,8 @@ pub(super) fn compile_prop_op(
             target,
             column_span,
             row_span,
+            align_horizontal,
+            align_vertical,
         } => {
             let node = ensure_exists(doc, *target)?;
             let parent = node.parent.ok_or_else(|| {
@@ -291,6 +293,20 @@ pub(super) fn compile_prop_op(
                     )));
                 }
                 set.insert("gridRowSpan", Val::Int(i64::from(*rs)));
+            }
+            if align_horizontal.is_some() || align_vertical.is_some() {
+                let schema = doc.decoded_schema()?;
+                for (field, value) in [
+                    ("gridChildHorizontalAlign", align_horizontal),
+                    ("gridChildVerticalAlign", align_vertical),
+                ] {
+                    if let Some(value) = value {
+                        set.insert(
+                            field,
+                            intern_node_enum(&schema, field, value, "grid child")?,
+                        );
+                    }
+                }
             }
             txn.modify(*target, set, Vec::new());
             layout_touched.push(parent);

@@ -470,6 +470,27 @@ fn explicit_grid_tracks_layout_and_size_empty_track_by_id() {
         figstudio_fig::edit::autolayout::grid_tracks(&doc, grid, true).unwrap()[0].sizing,
         figstudio_fig::edit::autolayout::GridTrackSizing::Fixed(120.0)
     );
+    // Imported alignment uses the full spanned rectangle, including the column gap.
+    apply_field(&mut doc, cell, "gridColumnAnchor", c1.to_val());
+    apply_field(&mut doc, cell, "gridColumnSpan", Val::Int(2));
+    apply_field(
+        &mut doc,
+        cell,
+        "gridChildHorizontalAlign",
+        Val::Enum(intern("CENTER")),
+    );
+    apply_field(
+        &mut doc,
+        cell,
+        "gridChildVerticalAlign",
+        Val::Enum(intern("MAX")),
+    );
+    apply_auto_layout_to_doc(&mut doc, Some(grid)).unwrap();
+    assert_pair_near(
+        pos_of(&doc, cell),
+        (110., 80.),
+        "aligned across two columns",
+    );
     apply_field(&mut doc, cell, "gridColumnAnchor", Guid(992, 99).to_val());
     assert!(apply_auto_layout_to_doc(&mut doc, Some(grid)).is_err());
     assert!(figstudio_fig::edit::autolayout::grid_tracks(&doc, grid, true).is_err());

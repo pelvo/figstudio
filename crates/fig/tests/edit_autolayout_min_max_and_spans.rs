@@ -42,6 +42,8 @@ fn span_op(target: Guid, column_span: Option<u32>, row_span: Option<u32>) -> Edi
         target,
         column_span,
         row_span,
+        align_horizontal: None,
+        align_vertical: None,
     }
 }
 

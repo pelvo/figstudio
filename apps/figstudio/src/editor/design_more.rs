@@ -84,8 +84,10 @@ fn axis_badge(name: &str) -> Option<&'static str> {
         "Width sizing" => Some("W"),
         "Height sizing" => Some("H"),
         "Main axis alignment" => Some("\u{2195}"),
-        "Cross axis alignment" | "Horizontal constraint" => Some("\u{2194}"),
-        "Vertical constraint" => Some("\u{2195}"),
+        "Cross axis alignment" | "Horizontal constraint" | "Horizontal cell alignment" => {
+            Some("\u{2194}")
+        }
+        "Vertical constraint" | "Vertical cell alignment" => Some("\u{2195}"),
         _ => None,
     }
 }
@@ -403,6 +405,49 @@ fn child_bound_fields(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
         .iter()
         .all(|id| parent_stack_mode(tab, *id).as_deref() == Some("GRID"));
     if in_grid {
+        ui.columns(2, |cols| {
+            for (col, (label, field, start, end, horizontal)) in cols.iter_mut().zip([
+                (
+                    "Horizontal cell alignment",
+                    "gridChildHorizontalAlign",
+                    "Left",
+                    "Right",
+                    true,
+                ),
+                (
+                    "Vertical cell alignment",
+                    "gridChildVerticalAlign",
+                    "Top",
+                    "Bottom",
+                    false,
+                ),
+            ]) {
+                let current = same(tab, ids, |d| d.text(field).unwrap_or("AUTO").to_owned());
+                let choices = [
+                    ("AUTO", "Auto"),
+                    ("MIN", start),
+                    ("CENTER", "Center"),
+                    ("MAX", end),
+                ];
+                if let Some(value) = combo(
+                    col,
+                    label,
+                    current.as_deref(),
+                    &choices,
+                    col.available_width(),
+                ) {
+                    each(tab, ids, "Grid alignment", None, |target| {
+                        EditOp::SetAutoLayoutGridChild {
+                            target,
+                            column_span: None,
+                            row_span: None,
+                            align_horizontal: horizontal.then(|| value.to_owned()),
+                            align_vertical: (!horizontal).then(|| value.to_owned()),
+                        }
+                    });
+                }
+            }
+        });
         // (accessible name, field, is column span)
         let spans = [
             ("Column span", "gridColumnSpan", true),
@@ -421,6 +466,8 @@ fn child_bound_fields(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
                             target: id,
                             column_span: column.then_some(span),
                             row_span: (!column).then_some(span),
+                            align_horizontal: None,
+                            align_vertical: None,
                         }
                     });
                 }

@@ -1084,3 +1084,9 @@ Engine first (E0–E3), then the controls (U1–U8). Stacked on PR #90 (`feat/ed
 ### 2026-12-16T123347Z letter-spacing
 - [x] Estimate auto-sized widths using layer and run letter spacing. Wrapping considers the last glyph without charging a trailing gap. Tests cover a style after an emoji, percentage spacing, undo, reopening and a line that fits exactly two glyphs.
 - Both regressions failed before the fix. All 55 focused tests and workspace Clippy passed. A reopened list with 8 px spacing grew from 269 to 357 px wide and kept its 159 px height. The Rust 1.99.0 gate passed with exit 0. The release CLI reproduced the ten-fixture sheet at 0.4 scale byte for byte and rendered all four lines inside the reopened box. Exact glyph advances and Figma import remain unverified.
+
+### 2026-12-16T125954Z grid-child-alignment
+- [x] Edit horizontal and vertical alignment independently for a grid child. The solver positions the child within its spanned tracks and includes interior gaps. Auto and Min use the leading edge. Unknown alignment values are rejected.
+- Seven public fixture schemas declare Auto, Min, Center and Max. Before the change the operation left the child at the origin, the solver rejected an aligned span, and the inspector lacked the controls. All 42 focused checks passed, including invalid input, undo and reopen. In a reopened synthetic grid the blue rectangle occupied x 70–119 and y 40–59, and the red rectangle occupied x 160–259 and y 80–99.
+- The full Rust 1.99.0 gate passed with exit 0. The release CLI matched all 30,000 pixels of the saved synthetic grid and reproduced the previous ten-fixture comparison sheet at 0.4 scale byte for byte.
+- Figma import, inherited Auto defaults and overflow for children larger than their cells remain unverified.

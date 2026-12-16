@@ -215,7 +215,7 @@ fn compute_auto_layout_inner(
 /// cannot yet be rescaled, encounters an unsupported `BASELINE` alignment (non-horizontal
 /// stack, a `TEXT` flow child without stored `derivedTextData.baselines`, or a baseline-aligned
 /// `TEXT` child whose size would change and clear `derivedTextData`), encounters a `GRID`
-/// container with explicit tracks, anchors, alignment, or reflow fields, or fails
+/// container with invalid tracks or anchors, unsupported alignment or reflow, or fails
 /// to converge a nested `WRAP` fixed-point solve.
 pub fn try_append_auto_layout_patches(
     doc: &Document,
@@ -444,9 +444,8 @@ fn flow_children(doc: &Document, parent: Guid) -> Vec<Guid> {
         .collect()
 }
 
-/// Pre-order of `root`'s subtree with an explicit stack, rejecting explicit `GRID` containers
-/// that are directly touched (or required for a whole-document solve) and treating unrelated
-/// explicit `GRID` descendants as opaque boxes so their imported geometry is preserved unless
+/// Reject unsupported grids on a direct edit or whole-document solve. Treat unrelated
+/// unsupported grids as opaque boxes so their imported geometry is preserved unless
 /// their own size changes during layout.
 fn subtree_preorder_checking_grids(
     doc: &Document,
@@ -624,18 +623,14 @@ fn validate_grid_support(doc: &Document, id: Guid) -> Result<(), FigError> {
         {
             return Err(FigError::malformed("GRID anchors require explicit tracks"));
         }
-        let has_align = cn
-            .data
-            .text("gridChildHorizontalAlign")
-            .is_some_and(|a| a != "AUTO")
-            || cn
-                .data
-                .text("gridChildVerticalAlign")
-                .is_some_and(|a| a != "AUTO");
-        if has_align {
-            return Err(FigError::malformed(format!(
-                "cannot solve GRID Auto-Layout on container {id}: child {cid} uses explicit grid anchors or alignment"
-            )));
+        for field in ["gridChildHorizontalAlign", "gridChildVerticalAlign"] {
+            if let Some(value) = cn.data.get(field)
+                && !matches!(value.as_str(), Some("AUTO" | "MIN" | "CENTER" | "MAX"))
+            {
+                return Err(FigError::malformed(format!(
+                    "invalid {field} on grid child {cid}"
+                )));
+            }
         }
     }
     Ok(())
@@ -986,8 +981,27 @@ fn layout_node(
                 for r in 1..plan.row_h.len() {
                     row_y[r] = row_y[r - 1] + plan.row_h[r - 1] + plan.r_gap;
                 }
-                for (&cid, &(col, row)) in kids.iter().zip(&plan.starts) {
-                    positions.insert(cid, (col_x[col], row_y[row]));
+                for (i, &cid) in kids.iter().enumerate() {
+                    let Some(child) = doc.node(cid) else { continue };
+                    let (col, row) = plan.starts[i];
+                    let (cols, rows) = plan.spans[i];
+                    let (w, h) = sizes[&cid];
+                    let right = col + cols - 1;
+                    let bottom = row + rows - 1;
+                    let offset = |field, space: f64| match child.data.text(field) {
+                        Some("CENTER") => space * 0.5,
+                        Some("MAX") => space,
+                        _ => 0.0,
+                    };
+                    let dx = offset(
+                        "gridChildHorizontalAlign",
+                        col_x[right] + plan.col_w[right] - col_x[col] - w,
+                    );
+                    let dy = offset(
+                        "gridChildVerticalAlign",
+                        row_y[bottom] + plan.row_h[bottom] - row_y[row] - h,
+                    );
+                    positions.insert(cid, (col_x[col] + dx, row_y[row] + dy));
                 }
             }
         }
@@ -1307,6 +1321,7 @@ struct GridPlan {
     r_gap: f64,
     /// Top-left `(column, row)` cell of each child, in `kids` order.
     starts: Vec<(usize, usize)>,
+    spans: Vec<(usize, usize)>,
     col_w: Vec<f64>,
     row_h: Vec<f64>,
 }
@@ -1700,6 +1715,7 @@ fn grid_plan(
         c_gap,
         r_gap,
         starts,
+        spans: placement.spans,
         col_w,
         row_h,
     }

@@ -48,6 +48,46 @@ fn two_column_grid(
     (grid, first, second)
 }
 
+#[test]
+fn grid_alignment_moves_an_item_within_its_cell_and_round_trips() {
+    let (mut doc, page, mut history) = open_doc("stacks_wrap.fig");
+    let (grid, first, second) = two_column_grid(&mut doc, &mut history, page);
+    run_ops(
+        &mut doc,
+        &mut history,
+        &[
+            grid_op(grid, "FIXED"),
+            track_op(first, "COLUMN", "FIXED", 120.),
+            track_op(first, "ROW", "FIXED", 80.),
+        ],
+    );
+    let before = doc.to_bytes().unwrap();
+    let align = |horizontal: &str, vertical: &str| -> EditOp {
+        serde_json::from_value(serde_json::json!({
+            "op": "set_auto_layout_grid_child", "target": first.to_string(),
+            "align_horizontal": horizontal, "align_vertical": vertical,
+        }))
+        .unwrap()
+    };
+    run_ops(&mut doc, &mut history, &[align("MAX", "CENTER")]);
+    let reopened = Document::from_bytes(&doc.to_bytes().unwrap()).unwrap();
+    assert_pair_near(pos_of(&reopened, first), (70., 30.), "right and center");
+    assert_pair_near(pos_of(&reopened, second), (120., 0.), "next column");
+    assert_eq!(size_of(&reopened, first), (50., 20.));
+    let data = &reopened.node(first).unwrap().data;
+    assert_eq!(data.text("gridChildHorizontalAlign"), Some("MAX"));
+    assert_eq!(data.text("gridChildVerticalAlign"), Some("CENTER"));
+    assert_atomic_err(&mut doc, &mut history, &[align("MAX", "INVALID")]);
+    run_ops(&mut doc, &mut history, &[align("CENTER", "MAX")]);
+    assert_pair_near(pos_of(&doc, first), (35., 60.), "center and bottom");
+    run_ops(&mut doc, &mut history, &[align("MIN", "AUTO")]);
+    assert_pair_near(pos_of(&doc, first), (0., 0.), "reset child alignment");
+    for _ in 0..3 {
+        history.undo(&mut doc).unwrap();
+    }
+    assert_eq!(doc.to_bytes().unwrap(), before);
+}
+
 /// The stored track sizing reads back after a save and reload, so the op writes the file.
 #[test]
 fn grid_track_sizing_round_trips_through_bytes() {

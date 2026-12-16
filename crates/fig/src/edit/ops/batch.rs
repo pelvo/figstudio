@@ -568,7 +568,7 @@ pub fn describe_edit_ops_markdown() -> &'static str {
         "- `set_constraints`: `{ target, horizontal?: MIN|CENTER|MAX|STRETCH|SCALE, vertical? }`\n",
         "- `set_auto_layout`: `{ target, mode: NONE|HORIZONTAL|VERTICAL|GRID, spacing?, counter_spacing?, padding?: [top,right,bottom,left], primary_sizing?: FIXED|HUG, counter_sizing?: FIXED|HUG, primary_align?: MIN|CENTER|MAX|SPACE_BETWEEN, counter_align?: MIN|CENTER|MAX|BASELINE, wrap? }`\n",
         "- `set_auto_layout_child`: `{ target, primary_fill?, counter_stretch?, positioning?: AUTO|ABSOLUTE, min_size?: [w|null,h|null], max_size?: [w|null,h|null] }` (`null` clears that axis; min must not exceed max)\n",
-        "- `set_auto_layout_grid_child`: `{ target, column_span?: n (1 to the grid's columns), row_span?: n (1 to its children) }`\n",
+        "- `set_auto_layout_grid_child`: `{ target, column_span?: n (1 to the grid's columns), row_span?: n (1 to the row count or implicit child count), align_horizontal?: AUTO|MIN|CENTER|MAX, align_vertical?: AUTO|MIN|CENTER|MAX }`\n",
         "- `set_auto_layout_grid_track`: `{ target: anchor child (the first child placed in the track), axis: COLUMN|ROW, sizing: FIXED|FLEX|HUG, value? (px for FIXED, weight for FLEX, non-negative, ignored for HUG) }`\n",
         "- `set_solid_fill`: `{ target, hex: \"#RRGGBB\" | null }`\n",
         "- `set_image_fill`: `{ target, sha1_hex, scale_mode?: FILL|FIT|CROP|TILE, opacity? }`\n",
