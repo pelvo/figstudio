@@ -1078,6 +1078,53 @@ fn beside_buttons(ui: &Ui, buttons: usize) -> f32 {
     ui.available_width() - buttons as f32 * (crate::kit::SMALL_H + gap)
 }
 
+/// Return the destination in the visible list. Paints reverse this before storage.
+fn reorder_buttons(ui: &mut Ui, label: &str, row: usize, count: usize) -> Option<usize> {
+    let mut moved = None;
+    for (icon, direction, to) in [
+        (
+            Icon::AlignBottom,
+            "down",
+            (row + 1 < count).then_some(row + 1),
+        ),
+        (Icon::AlignTop, "up", row.checked_sub(1)),
+    ] {
+        ui.add_enabled_ui(to.is_some(), |ui| {
+            if crate::kit::icon_action_small(
+                ui,
+                icon,
+                &format!("Move {} {direction}", label.to_lowercase()),
+            )
+            .clicked()
+            {
+                moved = to;
+            }
+        });
+    }
+    moved
+}
+
+fn item_blend<'a>(ui: &mut Ui, label: &str, item: &'a Val, width: Option<f32>) -> Option<&'a str> {
+    let mode = item.text("blendMode").unwrap_or("NORMAL");
+    let choices = &BLENDS[1..]; // Pass through is only for containers.
+    let shown = choices
+        .iter()
+        .find(|(k, _)| *k == mode)
+        .map_or(mode, |(_, text)| *text);
+    let options: Vec<_> = choices
+        .iter()
+        .map(|(k, text)| (*k, text.to_string()))
+        .collect();
+    crate::kit::select(
+        ui,
+        &format!("{label} blend mode"),
+        shown,
+        Some(&mode),
+        &options,
+        width,
+    )
+}
+
 fn paint_row(
     ui: &mut Ui,
     tab: &mut Tab,
@@ -1212,6 +1259,46 @@ fn paint_row(
                         })
                     },
                 );
+            }
+        });
+        ui.horizontal(|ui| {
+            let width = beside_buttons(ui, if count > 1 { 2 } else { 0 });
+            if let Some(mode) = item_blend(ui, &label, paint, Some(width)) {
+                update(
+                    tab,
+                    PaintPatch {
+                        blend_mode: Some(mode.into()),
+                        ..Default::default()
+                    },
+                    None,
+                );
+            }
+            if count > 1 {
+                let to = ui
+                    .with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        reorder_buttons(ui, &label, count - 1 - index, count)
+                    })
+                    .inner;
+                if let Some(row) = to {
+                    let to = count - 1 - row;
+                    // Canvas handles refer to paint indices, which now identify different paints.
+                    tab.gradient = None;
+                    tab.image_crop = None;
+                    each(
+                        tab,
+                        ids,
+                        &format!("Move {}", slot_name(slot).to_lowercase()),
+                        None,
+                        |target, _| {
+                            Some(EditOp::MovePaint {
+                                target,
+                                slot,
+                                from: index,
+                                to,
+                            })
+                        },
+                    );
+                }
             }
         });
         // The colour (solid) or the stops and handles (gradient).
@@ -1838,31 +1925,13 @@ fn effect_row(ui: &mut Ui, tab: &mut Tab, ids: &[Guid], index: usize, count: usi
                     Some(EditOp::RemoveEffect { target: id, index })
                 });
             }
-            for (icon, direction, to) in [
-                (
-                    Icon::AlignBottom,
-                    "down",
-                    (index + 1 < count).then_some(index + 1),
-                ),
-                (Icon::AlignTop, "up", index.checked_sub(1)),
-            ] {
-                ui.add_enabled_ui(to.is_some(), |ui| {
-                    if crate::kit::icon_action_small(
-                        ui,
-                        icon,
-                        &format!("Move {} {direction}", label.to_lowercase()),
-                    )
-                    .clicked()
-                        && let Some(to) = to
-                    {
-                        each(tab, ids, "Move effect", None, |id, _| {
-                            Some(EditOp::MoveEffect {
-                                target: id,
-                                from: index,
-                                to,
-                            })
-                        });
-                    }
+            if let Some(to) = reorder_buttons(ui, &label, index, count) {
+                each(tab, ids, "Move effect", None, |id, _| {
+                    Some(EditOp::MoveEffect {
+                        target: id,
+                        from: index,
+                        to,
+                    })
                 });
             }
             let eye = if visible { Icon::Eye } else { Icon::EyeOff };
@@ -1950,24 +2019,7 @@ fn effect_row(ui: &mut Ui, tab: &mut Tab, ids: &[Guid], index: usize, count: usi
         });
     }
     if shadow || speckle {
-        let mode = effect.text("blendMode").unwrap_or("NORMAL");
-        let choices = &BLENDS[1..]; // Pass through is only for containers.
-        let shown = choices
-            .iter()
-            .find(|(k, _)| *k == mode)
-            .map_or(mode, |(_, text)| *text);
-        let options: Vec<_> = choices
-            .iter()
-            .map(|(k, text)| (*k, text.to_string()))
-            .collect();
-        if let Some(next) = crate::kit::select(
-            ui,
-            &format!("{label} blend mode"),
-            shown,
-            Some(&mode),
-            &options,
-            None,
-        ) {
+        if let Some(next) = item_blend(ui, &label, effect, None) {
             update(
                 tab,
                 EffectPatch {

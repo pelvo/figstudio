@@ -126,6 +126,81 @@ fn fills_strokes_and_effects_are_added_edited_and_removed() {
 }
 
 #[test]
+fn paint_order_follows_the_inspector_and_undo_restores_both_selections() {
+    use egui_kittest::kittest::NodeT;
+    let mut h = harness();
+    let (a, b, _) = layout(&mut h);
+    h.state_mut().tabs[0].select_all_of(&[a, b]);
+    h.run_steps(3);
+    fold(&mut h, &["Position", "Layout", "Appearance"]);
+    click_label(&mut h, &mut Vec::new(), "Add fill");
+    click_label(&mut h, &mut Vec::new(), "Add fill");
+    type_into(&mut h, "Fill colour hex", "#00FF00");
+    let before = data(&h, a).get("fillPaints").unwrap().clone().into_owned();
+    assert!(
+        h.get_by_label("Move fill up")
+            .accesskit_node()
+            .is_disabled()
+    );
+    assert!(
+        h.get_by_label("Move fill 3 down")
+            .accesskit_node()
+            .is_disabled()
+    );
+    let depth = h.state().tabs[0].history.undo_len();
+    click_label(&mut h, &mut Vec::new(), "Move fill 2 up");
+    let [bottom, middle, top] = before.items() else {
+        panic!("expected three fills")
+    };
+    let expected = [bottom.clone(), top.clone(), middle.clone()];
+    for target in [a, b] {
+        assert_eq!(
+            data(&h, target).get("fillPaints").unwrap().items(),
+            expected
+        );
+    }
+    assert_eq!(h.state().tabs[0].history.undo_len(), depth + 1);
+    crate::editor::undo_tab(&mut h.state_mut().tabs[0]).unwrap();
+    for target in [a, b] {
+        assert_eq!(data(&h, target).get("fillPaints"), Some(&before));
+    }
+}
+
+#[test]
+fn stroke_blend_moves_with_its_paint_and_survives_reopening() {
+    let mut h = harness();
+    let (a, _, _) = layout(&mut h);
+    h.state_mut().tabs[0].select(Some(a));
+    h.run_steps(3);
+    fold(&mut h, &["Position", "Layout", "Appearance", "Fill"]);
+    for _ in 0..2 {
+        click_label(&mut h, &mut Vec::new(), "Add stroke");
+    }
+    click_label(&mut h, &mut Vec::new(), "Stroke blend mode");
+    click_label(&mut h, &mut Vec::new(), "Multiply");
+    let before = data(&h, a)
+        .get("strokePaints")
+        .unwrap()
+        .clone()
+        .into_owned();
+    assert_eq!(before.items()[1].text("blendMode"), Some("MULTIPLY"));
+    click_label(&mut h, &mut Vec::new(), "Move stroke down");
+    let reopened =
+        figstudio_fig::Document::from_bytes(&h.state().tabs[0].doc.to_bytes().unwrap()).unwrap();
+    let stroke = reopened
+        .node(a)
+        .unwrap()
+        .data
+        .get("strokePaints")
+        .unwrap()
+        .items();
+    assert_eq!(stroke[0].text("blendMode"), Some("MULTIPLY"));
+    assert_eq!(stroke[1].text("blendMode"), Some("NORMAL"));
+    crate::editor::undo_tab(&mut h.state_mut().tabs[0]).unwrap();
+    assert_eq!(data(&h, a).get("strokePaints"), Some(&before));
+}
+
+#[test]
 fn grid_auto_layout_edits_column_and_row_gaps_separately() {
     // GRID needs a schema that has it; structure.fig predates it.
     let mut h = harness_fixture("stacks_wrap.fig", 1.0 / 60.0);

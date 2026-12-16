@@ -1117,3 +1117,9 @@ Engine first (E0–E3), then the controls (U1–U8). Stacked on PR #90 (`feat/ed
 - Before the fix the blue Multiply shadow stayed blue over a red backdrop and the SVG lacked a Multiply group. All 42 focused checks and 25 shadow tests without default features passed. Verified clipping, tile replay, parallel strips, nested and oversized fallback paths, and Clippy with and without parallel rendering. PNG and rasterized SVG matched pixel for pixel for opaque and half-opacity groups.
 - The full Rust 1.99.0 gate passed with exit 0. A ThinLTO release comparison matched all 102,400 pixels in each of the two PNG and SVG pairs. The ten-fixture release thumbnail sheet at 0.4 scale matched the prior sheet byte for byte.
 - Figma import and comparison against a Figma-authored shadow reference remain open.
+
+### 2026-12-16T154234Z paint-order-and-blends
+- [x] Reorder fills and stroke paints in the inspector and edit the blend mode on each paint. The inspector translates the visible top-first order to stored indices. Reordering closes index-based canvas controls.
+- The two new tests failed on the missing controls before the change. All 28 Design panel tests and workspace Clippy passed. Tests cover the middle of a three-fill list, disabled endpoints, a single undo across two layers, and a stroke that keeps its blend setting after moving and reopening.
+- The full Rust 1.99.0 gate passed with exit 0, including GPU and Wasm checks.
+- Figma import and a native visual review of the new controls remain open.
