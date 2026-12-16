@@ -175,8 +175,24 @@ reasons.
 | Stored stroke outlines under an outer scale | 158 |
 | Dash pattern under an outer scale (ellipses) | 58 |
 
-**Exact fix:** scale corner radii and dash lengths by the outer factor. Transform stored
-stroke outlines and glyphs by the inherited scale when the nested instance supplied them.
+**Status (2026-12-16, not re-measured on the large file):** corner radii (`cornerRadius` and the
+four independent corners) and dash lengths now scale with an outer uniform instance in
+`resolve::scale_inherited`, so they are no longer counted. The fallback shape and its dashed
+stroke use the scaled values. The rows above for corner radius and dashes are therefore fixed.
+
+Still approximated (counted in "instance ink approximated"). Each line gives a test recipe; the
+test is still to be written:
+- A rectangle with a stored `fillGeometry` (or `strokeGeometry`) inside a 2x instance gives
+  `approximated_instance_ink == 1`: the stored path keeps its unscaled outline.
+- A rectangle with one `DROP_SHADOW` inside a 2x instance gives 1: shadow offset, blur and
+  spread are not scaled.
+- A `TEXT` child inside a 2x instance whose `derivedTextData` has no glyphs (or whose text was
+  overridden, so its glyphs are stale) gives 1: glyphs are scaled when present but not re-shaped.
+- A dash pattern that would emit more than 10,000 dashes draws solid and is counted under C4
+  (`approximated_strokes`), not here.
+
+To clear the stored-outline case, transform the stored paths by the inherited scale when the
+nested instance supplied them; the glyph case needs re-shaping at the scaled size.
 
 ### C4. stroke alignments approximated (245)
 
@@ -429,7 +445,7 @@ seen failing first, a review by a different model family, and a re-measurement h
 | # | Fix | Clears | Size | Status |
 |---|---|---|---|---|
 | 1 | Shadows from an offscreen layer of the whole node | C1, C2 (~5800) | large, measure speed | partly done: single drop shadow, no spread/blur/opacity; spread, inner, multiple and no-fill cases open (see C1, C2) |
-| 2 | Scale inherited radius, dash, outlines and glyphs | C3 (436) | medium | open |
+| 2 | Scale inherited radius, dash, outlines and glyphs | C3 (436) | medium | partly done: radius and dash lengths; stored outlines, effects and stale or missing glyphs open (see C3) |
 | 3 | Clip inside/outside strokes on open vectors (A14) | C4 (245) | medium | done for vectors with a fill region; no-area open paths stay counted |
 | 4 | Vertex/segment styles in rebuilt network fills | C5 (189) | small | open |
 | 5 | Ellipsis for truncated fallback text (drawn; the non-wrapping and no-glyph cases stay counted) | C6 (42) | small | partly done |
@@ -445,3 +461,6 @@ sigma), and anything whose exact form costs too much time on large pages.
 - 2026-12-16 — Single drop shadows cast from the whole drawn layer (`effects::casts_from_layer`)
   and no longer count as approximate. Spread, inner shadows from the inverted alpha, and
   several shadows on one node stay open. Synthetic tests only; not re-measured.
+- 2026-12-16 — Corner radii and dash lengths scale with an outer uniform instance and no longer
+  count as instance ink (`resolve::scale_inherited`, `layout::approximate_ink`). Synthetic test
+  `scaled_instance_scales_corner_radius_and_dashes_like_unscaled_geometry` only; not re-measured.

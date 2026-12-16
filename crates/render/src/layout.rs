@@ -10,20 +10,11 @@ pub(crate) fn approximate_ink(
     stale_glyphs: bool,
     outer_scale: impl Fn(&str) -> f64,
 ) -> bool {
-    let lists = ["fillGeometry", "strokeGeometry", "dashPattern", "effects"];
-    let radii = [
-        "cornerRadius",
-        "rectangleTopLeftCornerRadius",
-        "rectangleTopRightCornerRadius",
-        "rectangleBottomRightCornerRadius",
-        "rectangleBottomLeftCornerRadius",
-    ];
+    // Corner radii and dash lengths are scaled by `resolve::scale_inherited`, so not listed here.
+    let lists = ["fillGeometry", "strokeGeometry", "effects"];
     lists
         .iter()
         .any(|key| outer_scale(key) != 1.0 && data.get(key).is_some_and(|v| !v.items().is_empty()))
-        || radii
-            .iter()
-            .any(|key| outer_scale(key) != 1.0 && data.num(key).is_some_and(|v| v != 0.0))
         || (kind == "TEXT"
             && (outer_scale("fontSize") != 1.0
                 || [

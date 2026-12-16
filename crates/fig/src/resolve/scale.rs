@@ -12,6 +12,15 @@ pub const STROKE_LENGTHS: [&str; 5] = [
     "borderLeftWeight",
 ];
 
+/// Corner radius fields scaled with the instance, each by its own owner.
+const CORNER_RADII: [&str; 5] = [
+    "cornerRadius",
+    "rectangleTopLeftCornerRadius",
+    "rectangleTopRightCornerRadius",
+    "rectangleBottomRightCornerRadius",
+    "rectangleBottomLeftCornerRadius",
+];
+
 /// An instance's `uniformScaleFactor`, 1 when missing or invalid.
 pub fn uniform_scale(data: &Val) -> f64 {
     data.path(&["symbolData", "uniformScaleFactor"])
@@ -20,10 +29,10 @@ pub fn uniform_scale(data: &Val) -> f64 {
         .map_or(1.0, f64::from)
 }
 
-/// Scales the translation (`outer_scale("transform")`), size (`"size"`), each stroke weight
-/// and the stored glyphs (`"derivedTextData"`). `outer_scale(field)` is the product of the
-/// uniform scales outside the level whose override states `field` (see
-/// [`super::Overrides::outer_scale`]).
+/// Scales the translation (`outer_scale("transform")`), size (`"size"`), each stroke weight,
+/// corner radius and dash length (`"dashPattern"`) and the stored glyphs (`"derivedTextData"`).
+/// `outer_scale(field)` is the product of the uniform scales outside the level whose override
+/// states `field` (see [`super::Overrides::outer_scale`]).
 pub fn scale_inherited(data: &mut Val, outer_scale: impl Fn(&str) -> f64) {
     let move_by = outer_scale("transform");
     if move_by != 1.0 {
@@ -51,12 +60,22 @@ pub fn scale_inherited(data: &mut Val, outer_scale: impl Fn(&str) -> f64) {
         grown.set("y", Val::Float(h * grow_by));
         data.set("size", grown);
     }
-    for key in STROKE_LENGTHS {
+    for key in STROKE_LENGTHS.into_iter().chain(CORNER_RADII) {
         let factor = outer_scale(key);
         if factor != 1.0
             && let Some(value) = data.num(key)
         {
             data.set(key, Val::Float(f64::from(value) * factor));
+        }
+    }
+    let dash_scale = outer_scale("dashPattern");
+    if dash_scale != 1.0
+        && let Some(Val::Arr(dashes)) = data.get_mut("dashPattern")
+    {
+        for dash in dashes {
+            if let Some(length) = dash.as_f32() {
+                *dash = Val::Float(f64::from(length) * dash_scale);
+            }
         }
     }
     let glyph_scale = outer_scale("derivedTextData");

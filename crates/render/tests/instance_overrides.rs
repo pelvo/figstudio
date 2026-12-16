@@ -149,6 +149,85 @@ fn at(x: f64, y: f64) -> Val {
     result
 }
 
+/// A rounded rectangle with a green fill and a red stroke, dashed with `dash` on and off.
+fn rounded_dashed(
+    n: u32,
+    parent: u32,
+    x: f64,
+    side: f64,
+    radius: f64,
+    weight: f64,
+    dash: f64,
+) -> figstudio_fig::Node {
+    let mut rect = node(n, parent, "RECTANGLE");
+    rect.data.set("size", size(side, side));
+    rect.data.set("transform", at(x, x));
+    rect.data.set("cornerRadius", Val::Float(radius));
+    rect.data.set("fillPaints", paint(0.0, 1.0, 0.0));
+    rect.data.set("strokePaints", paint(1.0, 0.0, 0.0));
+    rect.data.set("strokeWeight", Val::Float(weight));
+    rect.data.set(
+        "dashPattern",
+        Val::Arr(vec![Val::Float(dash), Val::Float(dash)]),
+    );
+    rect
+}
+
+/// Pixels of `doc` and its `approximated_instance_ink` count.
+fn render_with_ink_count(doc: &figstudio_fig::Document) -> (Vec<u8>, usize) {
+    let mut renderer = figstudio_render::Renderer::new();
+    renderer.system_fonts = false;
+    let rendered = renderer.render(
+        doc,
+        id(1),
+        &figstudio_render::Viewport {
+            width: 80,
+            height: 80,
+            transform: vello_cpu::kurbo::Affine::IDENTITY,
+            background: None,
+        },
+    );
+    (
+        rendered.pixmap.data_as_u8_slice().to_vec(),
+        rendered.stats.approximated_instance_ink,
+    )
+}
+
+#[test]
+fn scaled_instance_scales_corner_radius_and_dashes_like_unscaled_geometry() {
+    // A 20-unit child at (10, 10) in a 2x instance must draw exactly like a 40-unit rectangle at
+    // (20, 20) whose radius, stroke weight and dashes are all doubled.
+    let scaled = document(vec![
+        node(1, 0, "CANVAS"),
+        node(2, 0, "SYMBOL"),
+        rounded_dashed(3, 2, 10.0, 20.0, 4.0, 1.0, 2.0),
+        scaled_instance(5, 1, 2, 2.0),
+    ]);
+    let unscaled = document(vec![
+        node(1, 0, "CANVAS"),
+        rounded_dashed(4, 1, 20.0, 40.0, 8.0, 2.0, 4.0),
+    ]);
+    let (scaled_px, approximated) = render_with_ink_count(&scaled);
+    let (unscaled_px, _) = render_with_ink_count(&unscaled);
+    assert!(
+        unscaled_px.chunks(4).any(|p| p[3] != 0),
+        "the unscaled reference draws nothing"
+    );
+    let differing = scaled_px
+        .chunks(4)
+        .zip(unscaled_px.chunks(4))
+        .filter(|(a, b)| a != b)
+        .count();
+    assert_eq!(
+        differing, 0,
+        "scaled child differs from its unscaled equivalent at {differing} pixels"
+    );
+    assert_eq!(
+        approximated, 0,
+        "a scaled corner radius and dash pattern are no longer approximate ink"
+    );
+}
+
 #[test]
 fn nested_constraints_run_before_outer_scaling_without_overriding_stated_placement() {
     for (constraint, stack, absolute, explicit, outer_size, expected_x) in [
