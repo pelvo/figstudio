@@ -88,6 +88,69 @@ fn grid_alignment_moves_an_item_within_its_cell_and_round_trips() {
     assert_eq!(doc.to_bytes().unwrap(), before);
 }
 
+#[test]
+fn a_single_track_size_cannot_overwrite_independent_grid_bounds() {
+    use figstudio_fig::{Obj, Val};
+    let (mut doc, page, mut history) = open_doc("stacks_wrap.fig");
+    let (grid, first, second) = two_column_grid(&mut doc, &mut history, page);
+    run_ops(&mut doc, &mut history, &[grid_op(grid, "FIXED")]);
+    let bound = |value| {
+        Val::Obj(Obj::from([
+            ("type", Val::Enum("FIXED")),
+            ("value", Val::Float(value)),
+        ]))
+    };
+    let entry = Val::Obj(Obj::from([
+        ("id", first.to_val()),
+        (
+            "trackSize",
+            Val::Obj(Obj::from([
+                ("minSizing", bound(80.)),
+                ("maxSizing", bound(120.)),
+            ])),
+        ),
+    ]));
+    common::apply_field(
+        &mut doc,
+        grid,
+        "gridColumnsSizing",
+        Val::Obj(Obj::from([("entries", Val::Arr(vec![entry]))])),
+    );
+    let mut doc = Document::from_bytes(&doc.to_bytes().unwrap()).unwrap();
+    let old = doc
+        .node(grid)
+        .unwrap()
+        .data
+        .get("gridColumnsSizing")
+        .unwrap()
+        .clone()
+        .into_owned();
+    let position = pos_of(&doc, second);
+    common::assert_atomic_err_contains(
+        &mut doc,
+        &mut history,
+        &[track_op(first, "COLUMN", "FIXED", 90.)],
+        "independent",
+    );
+    assert!(grid_tracks(&doc, grid, true).is_err());
+    run_ops(
+        &mut doc,
+        &mut history,
+        &[EditOp::Move {
+            target: grid,
+            x: 12.,
+            y: 20.,
+            relative: false,
+        }],
+    );
+    assert_eq!(pos_of(&doc, second), position);
+    let reopened = Document::from_bytes(&doc.to_bytes().unwrap()).unwrap();
+    assert_eq!(
+        reopened.node(grid).unwrap().data.get("gridColumnsSizing"),
+        Some(&old)
+    );
+}
+
 /// The stored track sizing reads back after a save and reload, so the op writes the file.
 #[test]
 fn grid_track_sizing_round_trips_through_bytes() {
@@ -235,7 +298,74 @@ fn a_flexible_track_reserves_space_for_its_neighbours_content() {
     }
 }
 
-/// A HUG frame has no free space for a flexible column, so that column is as wide as its child.
+#[test]
+fn equal_flexible_tracks_in_a_hug_grid_fit_the_largest_child() {
+    let (mut doc, page, mut history) = open_doc("stacks_wrap.fig");
+    let (grid, first, second) = two_column_grid(&mut doc, &mut history, page);
+    run_ops(
+        &mut doc,
+        &mut history,
+        &[
+            grid_op(grid, "HUG"),
+            track_op(first, "COLUMN", "FLEX", 1.0),
+            track_op(second, "COLUMN", "FLEX", 1.0),
+        ],
+    );
+    assert_pair_near(size_of(&doc, grid), (200., 100.), "two equal tracks");
+    assert_pair_near(pos_of(&doc, second), (100., 0.), "second cell");
+    run_ops(
+        &mut doc,
+        &mut history,
+        &[track_op(first, "COLUMN", "FLEX", 0.)],
+    );
+    assert_pair_near(
+        size_of(&doc, grid),
+        (150., 100.),
+        "zero weight keeps content width",
+    );
+}
+
+#[test]
+fn grid_positions_the_visible_box_of_a_flipped_child() {
+    use figstudio_fig::edit::space::{Xform, bounds_in_parent};
+    let (mut doc, page, mut history) = open_doc("stacks_wrap.fig");
+    let (grid, first, second) = two_column_grid(&mut doc, &mut history, page);
+    common::apply_field(
+        &mut doc,
+        second,
+        "transform",
+        Xform {
+            m00: -1.,
+            m11: -1.,
+            ..Xform::IDENTITY
+        }
+        .to_val(),
+    );
+    run_ops(
+        &mut doc,
+        &mut history,
+        &[
+            grid_op(grid, "FIXED"),
+            track_op(first, "COLUMN", "FIXED", 120.),
+        ],
+    );
+    let reopened = Document::from_bytes(&doc.to_bytes().unwrap()).unwrap();
+    let data = &reopened.node(second).unwrap().data;
+    let bounds = bounds_in_parent(data).unwrap();
+    assert_pair_near(
+        (bounds.x0, bounds.y0),
+        (120., 0.),
+        "top left of mirrored child",
+    );
+    assert_pair_near(
+        (bounds.x1, bounds.y1),
+        (220., 20.),
+        "bottom right of mirrored child",
+    );
+    assert_eq!(Xform::of(data).m11, -1.);
+}
+
+/// A single flexible column in a Hug frame fits its child.
 #[test]
 fn flexible_column_in_a_hug_frame_is_as_wide_as_its_child() {
     let (mut doc, page, mut history) = open_doc("stacks_wrap.fig");

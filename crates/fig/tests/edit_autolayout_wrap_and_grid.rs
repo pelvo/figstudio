@@ -464,6 +464,82 @@ fn grid_cell_moves_use_ordered_track_ids_and_refuse_collisions() {
 }
 
 #[test]
+fn an_empty_hug_row_between_fill_rows_keeps_its_share_of_a_fixed_grid() {
+    let (mut doc, page, mut history) = open_doc("stacks_wrap.fig");
+    let grid = create_shape(&mut doc, &mut history, "FRAME", page, [0., 0., 120., 140.]);
+    let first = create_shape(
+        &mut doc,
+        &mut history,
+        "RECTANGLE",
+        grid,
+        [0., 0., 40., 20.],
+    );
+    let last = create_shape(
+        &mut doc,
+        &mut history,
+        "RECTANGLE",
+        grid,
+        [0., 100., 40., 20.],
+    );
+    let (c1, c2) = (Guid(992, 1), Guid(992, 2));
+    seed_fixed_explicit_grid(&mut doc, grid, first, c1, c2, false);
+    let rows = [Guid(993, 1), Guid(993, 2), Guid(993, 3)];
+    let mut entries = explicit_grid_cols(rows[0], rows[1])
+        .get("entries")
+        .unwrap()
+        .items()
+        .to_vec();
+    entries.push(Val::Obj(Obj::from([
+        ("id", rows[2].to_val()),
+        ("position", Val::Str("#".into())),
+    ])));
+    apply_field(
+        &mut doc,
+        grid,
+        "gridRows",
+        Val::Obj(Obj::from([("entries", Val::Arr(entries))])),
+    );
+    apply_field(&mut doc, grid, "gridRowGap", Val::Float(10.));
+    apply_field(&mut doc, first, "gridRowAnchor", rows[0].to_val());
+    apply_field(&mut doc, last, "gridColumnAnchor", c2.to_val());
+    apply_field(&mut doc, last, "gridRowAnchor", rows[2].to_val());
+    let ops = rows
+        .into_iter()
+        .zip(["FLEX", "HUG", "FLEX"])
+        .map(|(target, kind)| EditOp::SetAutoLayoutGridTrack {
+            target,
+            axis: "ROW".into(),
+            sizing: kind.into(),
+            value: 1.,
+        })
+        .collect::<Vec<_>>();
+    run_ops(&mut doc, &mut history, &ops);
+    assert_pair_near(
+        pos_of(&doc, last),
+        (0., 100.),
+        "three 40px rows with two 10px gaps",
+    );
+    run_ops(
+        &mut doc,
+        &mut history,
+        &[EditOp::SetAutoLayoutGridChild {
+            target: last,
+            row: Some(2),
+            column: None,
+            column_span: None,
+            row_span: None,
+            align_horizontal: None,
+            align_vertical: None,
+        }],
+    );
+    assert_pair_near(
+        pos_of(&doc, last),
+        (0., 60.),
+        "occupied Hug row uses content height",
+    );
+}
+
+#[test]
 fn explicit_grid_tracks_layout_and_size_empty_track_by_id() {
     let (mut doc, page, mut history) = open_doc("stacks_wrap.fig");
     let grid = create_shape(

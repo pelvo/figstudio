@@ -590,6 +590,22 @@ fn validate_grid_support(doc: &Document, id: Guid) -> Result<(), FigError> {
             "cannot solve GRID Auto-Layout on container {id}: gridReflowEnabled is not supported"
         )));
     }
+    // The single-size editor writes both bounds. Never collapse an imported range.
+    for axis in ["gridColumnsSizing", "gridRowsSizing"] {
+        for entry in node
+            .data
+            .path(&[axis, "entries"])
+            .map_or(&[][..], Val::items)
+        {
+            if let Some(track) = entry.get("trackSize")
+                && track.get("minSizing") != track.get("maxSizing")
+            {
+                return Err(FigError::malformed(format!(
+                    "cannot solve GRID with independent {axis} bounds"
+                )));
+            }
+        }
+    }
     let mut occupied = HashSet::new();
     for cid in flow_children(doc, id) {
         let Some(cn) = doc.node(cid) else { continue };
@@ -1001,7 +1017,19 @@ fn layout_node(
                         "gridChildVerticalAlign",
                         row_y[bottom] + plan.row_h[bottom] - row_y[row] - h,
                     );
-                    positions.insert(cid, (col_x[col] + dx, row_y[row] + dy));
+                    // An axis flip moves the local origin to the opposite edge of the box.
+                    let tf = crate::edit::space::Xform::of(&child.data);
+                    let mut x = col_x[col] + dx;
+                    let mut y = row_y[row] + dy;
+                    if tf.m01 == 0.0 && tf.m10 == 0.0 {
+                        if tf.m00 == -1.0 {
+                            x += w;
+                        }
+                        if tf.m11 == -1.0 {
+                            y += h;
+                        }
+                    }
+                    positions.insert(cid, (x, y));
                 }
             }
         }
@@ -1485,7 +1513,7 @@ fn track_sizing_of(data: &Val, field: &str, anchor: Guid) -> GridTrackSizing {
     let Some(function) = function else {
         return GridTrackSizing::Hug;
     };
-    // shortcut: only `minSizing` is read; the engine writes `maxSizing` equal to it.
+    // validate_grid_support has confirmed that the two bounds match.
     let value = function.num("value").map_or(0.0, f64::from);
     let value = if value.is_finite() && value >= 0.0 {
         value
@@ -1682,12 +1710,12 @@ fn grid_plan(
     let c_gap = f64::from(data.num("gridColumnGap").unwrap_or(0.0));
     let r_gap = f64::from(data.num("gridRowGap").unwrap_or(0.0));
     let starts = placement.starts;
-    let col_sizing: Vec<GridTrackSizing> =
+    let mut col_sizing: Vec<GridTrackSizing> =
         grid_track_list(data, kids, &starts, true, placement.cols)
             .iter()
             .map(|t| t.sizing)
             .collect();
-    let row_sizing: Vec<GridTrackSizing> =
+    let mut row_sizing: Vec<GridTrackSizing> =
         grid_track_list(data, kids, &starts, false, placement.rows)
             .iter()
             .map(|t| t.sizing)
@@ -1729,6 +1757,33 @@ fn grid_plan(
             ch,
         );
     }
+    // In the public explicit grids, an empty Hug track alongside Fill tracks
+    // takes one flexible share until a child occupies it.
+    for (columns, sizing, extent, axis) in [
+        (true, &mut col_sizing, available.0, "gridColumns"),
+        (false, &mut row_sizing, available.1, "gridRows"),
+    ] {
+        if extent.is_some()
+            && data
+                .path(&[axis, "entries"])
+                .is_some_and(|e| !e.items().is_empty())
+            && sizing
+                .iter()
+                .any(|s| matches!(s, GridTrackSizing::Flex(w) if *w > 0.0))
+            && sizing.contains(&GridTrackSizing::Hug)
+        {
+            let mut occupied = vec![false; sizing.len()];
+            for (&start, &span) in starts.iter().zip(&placement.spans) {
+                let first = track_index(start, columns);
+                occupied[first..first + track_index(span, columns)].fill(true);
+            }
+            for (kind, used) in sizing.iter_mut().zip(occupied) {
+                if !used && *kind == GridTrackSizing::Hug {
+                    *kind = GridTrackSizing::Flex(1.0);
+                }
+            }
+        }
+    }
     share_flex_tracks(&mut col_w, &col_sizing, available.0, c_gap);
     share_flex_tracks(&mut row_h, &row_sizing, available.1, r_gap);
     GridPlan {
@@ -1753,18 +1808,15 @@ fn initial_track_sizes(sizing: &[GridTrackSizing]) -> Vec<f64> {
 }
 
 /// Flexible tracks take their weight's share of the space the other tracks and the gaps leave. A
-/// flexible track never shrinks below its children. With no `available` size (a hugging axis)
-/// they keep their content size.
+/// flexible track never shrinks below its children. On a hugging axis, the largest
+/// content requirement per unit of weight sets the size of one flexible unit.
 fn share_flex_tracks(
     tracks: &mut [f64],
     sizing: &[GridTrackSizing],
     available: Option<f64>,
     gap: f64,
 ) {
-    let Some(available) = available else {
-        return;
-    };
-    let mut remaining = available - gap * tracks.len().saturating_sub(1) as f64;
+    let mut remaining = available.unwrap_or_default() - gap * tracks.len().saturating_sub(1) as f64;
     let mut flexible = Vec::new();
     for (size, kind) in tracks.iter_mut().zip(sizing) {
         match *kind {
@@ -1775,6 +1827,15 @@ fn share_flex_tracks(
     // Reserve the most constrained tracks first. Once a share fits its minimum,
     // every smaller minimum per unit of weight also fits.
     flexible.sort_unstable_by(|(a, wa), (b, wb)| (**b / wb).total_cmp(&(**a / wa)));
+    if available.is_none() {
+        if let Some((size, weight)) = flexible.first() {
+            let unit = **size / weight;
+            for (size, w) in flexible {
+                *size = size.max(unit * w);
+            }
+        }
+        return;
+    }
     let mut weight: f64 = flexible.iter().map(|(_, w)| w).sum();
     for (size, w) in flexible {
         if remaining <= 0.0 || weight <= 0.0 {

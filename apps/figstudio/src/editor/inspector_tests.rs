@@ -292,6 +292,56 @@ fn grid_column_set_to_fixed_120_stores_the_track_size() {
 }
 
 #[test]
+fn independent_track_bounds_are_marked_read_only_in_the_inspector() {
+    use egui_kittest::kittest::Queryable;
+    use figstudio_fig::{Obj, edit::Txn};
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/stacks_wrap.fig");
+    let doc = Arc::new(Document::open(&path).unwrap());
+    let mut tab = Tab::new(1, path, doc, None);
+    let frame = auto_layout_frame(&mut tab, [0.0; 4], Some("FIXED"));
+    let mut txn = Txn::new("Grid with independent bounds");
+    txn.set_field(frame, "stackMode", Val::Enum("GRID"));
+    let track = Guid(901, 1);
+    let entries = |v| Val::Obj(Obj::from([("entries", Val::Arr(vec![v]))]));
+    for (axis, id) in [("gridColumns", track), ("gridRows", Guid(901, 2))] {
+        txn.set_field(
+            frame,
+            axis,
+            entries(Val::Obj(Obj::from([
+                ("id", id.to_val()),
+                ("position", Val::Str("!".into())),
+            ]))),
+        );
+    }
+    let bound = |value| {
+        Val::Obj(Obj::from([
+            ("type", Val::Enum("FIXED")),
+            ("value", Val::Float(value)),
+        ]))
+    };
+    txn.set_field(
+        frame,
+        "gridColumnsSizing",
+        entries(Val::Obj(Obj::from([
+            ("id", track.to_val()),
+            (
+                "trackSize",
+                Val::Obj(Obj::from([
+                    ("minSizing", bound(40.)),
+                    ("maxSizing", bound(80.)),
+                ])),
+            ),
+        ]))),
+    );
+    Arc::make_mut(&mut tab.doc).apply_txn(&txn).unwrap();
+    tab.select(Some(frame));
+    let h = panel_harness(panel, tab);
+    assert!(h.query_by_label("Column 1 size").is_none());
+    h.get_by_label("Grid track sizes are read-only for this layout.");
+}
+
+#[test]
 fn autolayout_gap_and_direction_preserve_asymmetric_padding_and_fixed_sizing() {
     use egui_kittest::kittest::Queryable;
     let mut tab = fixture_tab(1);

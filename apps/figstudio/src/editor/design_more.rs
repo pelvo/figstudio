@@ -516,6 +516,7 @@ fn child_bound_fields(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
 fn grid_track_rows(ui: &mut Ui, tab: &mut Tab, parent: Guid) {
     for (columns, label) in [(true, "Column"), (false, "Row")] {
         let Ok(tracks) = grid_tracks(&tab.doc, parent, columns) else {
+            ui.weak("Grid track sizes are read-only for this layout.");
             return;
         };
         for (index, track) in tracks.iter().enumerate() {
