@@ -408,7 +408,6 @@ pub fn create_text_node(
         .and_then(|id| doc.node(*id))
         .map(|n| n.position.as_str());
     let pos = fractional::between(last_pos, None);
-    let (est_w, est_h) = estimate_text_box(characters, font_size, None, None, "WIDTH_AND_HEIGHT");
 
     let mut obj = Obj::new();
     obj.insert("guid", new_id.to_val());
@@ -430,13 +429,6 @@ pub fn create_text_node(
     obj.insert("opacity", Val::Float(1.0));
     obj.insert("autoRename", Val::Bool(true));
     obj.insert("transform", matrix_2x3(x, y, 0.0));
-    obj.insert(
-        "size",
-        Val::Obj(Obj::from([
-            ("x", Val::Float(est_w)),
-            ("y", Val::Float(est_h)),
-        ])),
-    );
     obj.insert(
         "parentIndex",
         Val::Obj(Obj::from([
@@ -482,7 +474,11 @@ pub fn create_text_node(
         Val::Obj(Obj::from([("characters", Val::Str(characters.into()))])),
     );
 
-    txn.create_node(new_id, Val::Obj(obj));
+    let mut data = Val::Obj(obj);
+    if let Some(size) = auto_resize_box(&data, data.get("textData")) {
+        data.set("size", size);
+    }
+    txn.create_node(new_id, data);
     Ok(new_id)
 }
 
@@ -557,6 +553,9 @@ pub fn set_text_plain(
     if let Val::Obj(ref mut tdo) = td {
         replace_characters(tdo, new_text)?;
     }
+    if let Some(size) = auto_resize_box(&node.data, Some(&td)) {
+        set.insert("size", size);
+    }
     set.insert("textData", td);
     if node.data.flag("autoRename") == Some(true) {
         let auto_name: String = new_text
@@ -570,7 +569,6 @@ pub fn set_text_plain(
             set.insert("name", Val::Str(auto_name));
         }
     }
-    update_auto_resize_box(&node.data, new_text, &mut set);
     let mut unset = Vec::new();
     sync_node_derived_caches(
         doc,
@@ -796,10 +794,11 @@ pub fn commit_text_data(
     new_text_data: Val,
 ) -> Result<(), FigError> {
     let node = ensure_text_node(doc, node_id)?;
-    let chars = new_text_data.text("characters").unwrap_or("").to_string();
     let mut set = Obj::new();
+    if let Some(size) = auto_resize_box(&node.data, Some(&new_text_data)) {
+        set.insert("size", size);
+    }
     set.insert("textData", new_text_data);
-    update_auto_resize_box(&node.data, &chars, &mut set);
     let mut unset = Vec::new();
     sync_node_derived_caches(
         doc,
@@ -915,10 +914,10 @@ fn pack_text_data(
     Val::Obj(out)
 }
 
-pub(crate) fn update_auto_resize_box(node_data: &Val, text: &str, set: &mut Obj) {
-    let mode = node_data.text("textAutoResize").unwrap_or("NONE");
+pub(crate) fn auto_resize_box(node_data: &Val, text_data: Option<&Val>) -> Option<Val> {
+    let mode = node_data.text("textAutoResize")?;
     if !matches!(mode, "WIDTH_AND_HEIGHT" | "HEIGHT") {
-        return;
+        return None;
     }
     let font_size = f64::from(node_data.num("fontSize").unwrap_or(12.0)).max(1.0);
     let cur_w = node_data
@@ -937,63 +936,101 @@ pub(crate) fn update_auto_resize_box(node_data: &Val, text: &str, set: &mut Obj)
         (Some("PERCENT"), Some(v)) if v > 0.0 => Some(f64::from(v) / 100.0 * font_size),
         _ => None,
     };
-    let (nw, nh) = estimate_text_box(text, font_size, line_height_px, cur_w, mode);
-    set.insert(
-        "size",
-        Val::Obj(Obj::from([("x", Val::Float(nw)), ("y", Val::Float(nh))])),
-    );
+    let width =
+        (mode == "HEIGHT").then(|| cur_w.filter(|w| w.is_finite()).unwrap_or(200.0).max(0.0));
+    let (nw, nh) = estimate_text_box(font_size, line_height_px, width, node_data, text_data);
+    Some(Val::Obj(Obj::from([
+        ("x", Val::Float(nw)),
+        ("y", Val::Float(nh)),
+    ])))
+}
+
+/// List markers and estimated left margins, shared by auto-sizing and fallback rendering.
+pub fn list_markers(
+    text_data: Option<&Val>,
+    font_size: f64,
+) -> impl Iterator<Item = (String, f64)> {
+    let mut number = 0usize;
+    text_data
+        .and_then(|td| td.get("lines"))
+        .map_or(&[][..], Val::items)
+        .iter()
+        .map(move |line| {
+            let kind = line.text("lineType");
+            let level = line
+                .num("indentationLevel")
+                .unwrap_or_default()
+                .clamp(0., 100.);
+            let marker = if kind == Some("ORDERED_LIST") {
+                number += 1;
+                format!("{number}.")
+            } else {
+                number = 0;
+                if kind == Some("UNORDERED_LIST") {
+                    "•".into()
+                } else {
+                    String::new()
+                }
+            };
+            let width = if marker.is_empty() {
+                0.
+            } else {
+                marker.chars().count() as f64 * 0.65 + 0.5
+            };
+            (marker, font_size * (f64::from(level) * 1.5 + width))
+        })
 }
 
 fn estimate_text_box(
-    text: &str,
     font_size: f64,
     line_height_px: Option<f64>,
     fixed_width: Option<f64>,
-    mode: &str,
+    data: &Val,
+    text_data: Option<&Val>,
 ) -> (f64, f64) {
+    let text = text_data.and_then(|td| td.text("characters")).unwrap_or("");
     let lh = line_height_px.unwrap_or(font_size * 1.25);
-    let char_adv = |ch: char| -> f64 {
-        if ch > '\u{2E7F}' {
-            font_size * 1.0
-        } else if ch.is_whitespace() {
-            font_size * 0.32
-        } else {
-            font_size * 0.65
+    let indent = f64::from(data.num("paragraphIndent").unwrap_or_default()).max(0.);
+    let spacing = f64::from(data.num("paragraphSpacing").unwrap_or_default()).max(0.);
+    let mut list = list_markers(text_data, font_size);
+    let mut max_w = 0.0_f64;
+    let mut height = 0.0;
+    for (index, para) in text.split('\n').enumerate() {
+        let (_, margin) = list.next().unwrap_or_default();
+        let mut x = margin + indent;
+        height += lh;
+        if index > 0 {
+            height += spacing;
         }
-    };
-    if mode == "WIDTH_AND_HEIGHT" {
-        let mut max_w = 0.0_f64;
-        let mut line_count = 0usize;
-        for line in text.split('\n') {
-            line_count += 1;
-            let w: f64 = line.chars().map(char_adv).sum();
-            max_w = max_w.max(w);
-        }
-        let lines = line_count.max(1) as f64;
-        (max_w.ceil().max(1.0), (lines * lh).ceil().max(lh))
-    } else {
-        let persisted_w = fixed_width
-            .filter(|w| w.is_finite())
-            .unwrap_or(200.0)
-            .max(0.0);
-        let wrap_w = persisted_w.max(font_size);
-        let mut total_lines = 0usize;
-        for para in text.split('\n') {
-            let mut x = 0.0;
-            let mut lines_in_para = 1usize;
-            for ch in para.chars() {
-                let adv = char_adv(ch);
-                if x + adv > wrap_w && x > 0.0 {
-                    lines_in_para += 1;
-                    x = adv;
+        let mut empty = true;
+        for ch in para.chars() {
+            let adv = font_size
+                * if ch > '\u{2E7F}' {
+                    1.0
+                } else if ch.is_whitespace() {
+                    0.32
                 } else {
-                    x += adv;
+                    0.65
+                };
+            let soft_break = ch == '\u{2028}';
+            if soft_break || (!empty && fixed_width.is_some_and(|w| x + adv > w.max(font_size))) {
+                max_w = max_w.max(x);
+                height += lh;
+                x = margin;
+                if soft_break {
+                    empty = true;
+                    continue;
                 }
             }
-            total_lines += lines_in_para;
+            x += adv;
+            empty = false;
         }
-        (persisted_w, (total_lines.max(1) as f64 * lh).ceil().max(lh))
+        max_w = max_w.max(x);
     }
+    (
+        fixed_width.unwrap_or_else(|| max_w.ceil().max(1.0)),
+        height.ceil().max(lh),
+    )
 }
 
 #[cfg(test)]

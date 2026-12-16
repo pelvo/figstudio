@@ -1172,6 +1172,121 @@ fn constrained_primary_fill_is_independent_of_sibling_order() {
 }
 
 #[test]
+fn auto_height_wraps_inside_list_margins_and_keeps_its_width() {
+    use figstudio_fig::edit::{TextLength, TypographyExtra, text_runs::TextStyleRunPatch};
+
+    let (mut doc, page, mut history) = open_doc("shaders.fig");
+    let target = create_text(&mut doc, &mut history, page, "ABCD");
+    run_ops(
+        &mut doc,
+        &mut history,
+        &[
+            resize_op(target, 50., 20.),
+            EditOp::SetTypography {
+                target,
+                font_family: None,
+                font_style: None,
+                font_size: None,
+                align_horizontal: None,
+                auto_resize: Some("HEIGHT".into()),
+                extra: TypographyExtra {
+                    line_height: Some(TextLength::Px(20.)),
+                    ..Default::default()
+                },
+            },
+        ],
+    );
+    assert_eq!(size_of(&doc, target), (50., 20.));
+    let list = |kind: &str| EditOp::StyleTextRange {
+        target,
+        utf16_start: 0,
+        utf16_end: 4,
+        style: TextStyleRunPatch {
+            list_type: Some(kind.into()),
+            ..Default::default()
+        },
+    };
+    run_ops(&mut doc, &mut history, &[list("ORDERED_LIST")]);
+    assert_eq!(size_of(&doc, target), (50., 40.));
+    run_ops(&mut doc, &mut history, &[list("PLAIN")]);
+    assert_eq!(size_of(&doc, target), (50., 20.));
+}
+
+#[test]
+fn paragraph_edits_resize_text_and_its_hug_parent_without_spacing_soft_breaks() {
+    use figstudio_fig::edit::{TextLength, TypographyExtra, text_runs::TextStyleRunPatch};
+
+    let (mut doc, page, mut history) = open_doc("shaders.fig");
+    let frame = create_shape(&mut doc, &mut history, "FRAME", page, [0., 0., 100., 40.]);
+    run_ops(
+        &mut doc,
+        &mut history,
+        &[stack_op(
+            frame,
+            "VERTICAL",
+            ("HUG", "HUG"),
+            0.,
+            [0.; 4],
+            None,
+        )],
+    );
+    let target = create_text(&mut doc, &mut history, frame, "A\u{2028}B\nC");
+    let before = doc.to_bytes().unwrap();
+    let initial = size_of(&doc, target);
+    let typography = |extra| EditOp::SetTypography {
+        target,
+        font_family: None,
+        font_style: None,
+        font_size: None,
+        align_horizontal: None,
+        auto_resize: None,
+        extra,
+    };
+    run_ops(
+        &mut doc,
+        &mut history,
+        &[typography(TypographyExtra {
+            paragraph_spacing: Some(9.),
+            paragraph_indent: Some(7.),
+            ..Default::default()
+        })],
+    );
+    let spaced = size_of(&doc, target);
+    assert_eq!(spaced, (initial.0 + 7., initial.1 + 9.));
+    run_ops(
+        &mut doc,
+        &mut history,
+        &[typography(TypographyExtra {
+            line_height: Some(TextLength::Px(24.)),
+            ..Default::default()
+        })],
+    );
+    assert_eq!(size_of(&doc, target).1, 81.);
+    run_ops(
+        &mut doc,
+        &mut history,
+        &[EditOp::StyleTextRange {
+            target,
+            utf16_start: 0,
+            utf16_end: 1,
+            style: TextStyleRunPatch {
+                list_type: Some("ORDERED_LIST".into()),
+                ..Default::default()
+            },
+        }],
+    );
+    let reopened = Document::from_bytes(&doc.to_bytes().unwrap()).unwrap();
+    let final_size = size_of(&reopened, target);
+    assert!(final_size.0 > spaced.0);
+    assert_eq!(final_size.1, 81.);
+    assert_eq!(size_of(&reopened, frame), final_size);
+    for _ in 0..3 {
+        history.undo(&mut doc).unwrap();
+    }
+    assert_eq!(doc.to_bytes().unwrap(), before);
+}
+
+#[test]
 fn set_typography_resizes_auto_sized_text_in_hug_stack_and_keeps_none_fixed() {
     let (mut doc, page, mut history) = open_doc("structure.fig");
     let stack = create_shape(

@@ -1085,42 +1085,9 @@ mod system {
             // Shape characters into lines (greedy wrap at spaces; CJK may break anywhere).
             let mut lines: Vec<Vec<Placed>> = vec![Vec::new()];
             let mut line_offsets = vec![0.0];
-            let paragraphs = data
-                .path(&["textData", "lines"])
-                .map_or(&[][..], Val::items);
-            let mut number = 0;
-            let mut marker_for = |i: usize| {
-                let metadata = paragraphs.get(i);
-                let kind = metadata.and_then(|m| m.text("lineType"));
-                let level = metadata
-                    .and_then(|m| m.num("indentationLevel"))
-                    .unwrap_or_default()
-                    .clamp(0., 100.);
-                let marker = match kind {
-                    Some("ORDERED_LIST") => {
-                        number += 1;
-                        format!("{number}.")
-                    }
-                    Some("UNORDERED_LIST") => {
-                        number = 0;
-                        "•".into()
-                    }
-                    _ => {
-                        number = 0;
-                        String::new()
-                    }
-                };
-                let indent = font_size
-                    * (f64::from(level) * 1.5
-                        + if marker.is_empty() {
-                            0.
-                        } else {
-                            marker.chars().count() as f64 * 0.65 + 0.5
-                        });
-                (marker, indent)
-            };
-            let mut paragraph = 0;
-            let (marker, mut margin) = marker_for(paragraph);
+            let mut list =
+                figstudio_fig::edit::text_runs::list_markers(data.get("textData"), font_size);
+            let (marker, mut margin) = list.next().unwrap_or_default();
             let mut markers = vec![(marker, margin)];
             let mut x = paragraph_indent + margin;
             let mut last_break: Option<usize> = None;
@@ -1142,8 +1109,7 @@ mod system {
                     let mut next_offset = line_offsets.last().copied().unwrap_or(0.0) + line_height;
                     if ch == '\n' {
                         next_offset += paragraph_spacing;
-                        paragraph += 1;
-                        let (marker, indent) = marker_for(paragraph);
+                        let (marker, indent) = list.next().unwrap_or_default();
                         margin = indent;
                         markers.push((marker, margin));
                         x = paragraph_indent + margin;

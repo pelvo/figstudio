@@ -10,8 +10,8 @@ use crate::edit::styles_vars::{
     blur_effect, hex_paint, image_paint_with_scale_mode, shadow_effect,
 };
 use crate::edit::text_runs::{
-    apply_text_range_style_with_schema, clear_font_settings, commit_text_data, ensure_text_node,
-    font_setting_fields, set_text_plain, splice_text_utf16, update_auto_resize_box,
+    apply_text_range_style_with_schema, auto_resize_box, clear_font_settings, commit_text_data,
+    ensure_text_node, font_setting_fields, set_text_plain, splice_text_utf16,
 };
 use crate::edit::{GuidAlloc, Txn};
 use crate::{Document, FigError, Guid, Obj, Val, intern};
@@ -670,6 +670,9 @@ pub(super) fn compile_prop_op(
                 || font_style.is_some()
                 || font_size.is_some()
                 || auto_resize.is_some()
+                || extra.line_height.is_some()
+                || extra.paragraph_spacing.is_some()
+                || extra.paragraph_indent.is_some()
             {
                 let mut preview = node.data.clone().into_owned();
                 if let Val::Obj(ref mut map) = preview {
@@ -677,11 +680,9 @@ pub(super) fn compile_prop_op(
                         map.insert(k, v.clone());
                     }
                 }
-                let chars = preview
-                    .path(&["textData", "characters"])
-                    .and_then(Val::as_str)
-                    .unwrap_or("");
-                update_auto_resize_box(&preview, chars, &mut set);
+                if let Some(size) = auto_resize_box(&preview, preview.get("textData")) {
+                    set.insert("size", size);
+                }
             }
             txn.modify(*target, set, Vec::new());
             layout_touched.push(*target);
