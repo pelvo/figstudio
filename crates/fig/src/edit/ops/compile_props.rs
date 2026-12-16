@@ -531,14 +531,25 @@ pub(super) fn compile_prop_op(
                 .get("textData")
                 .cloned()
                 .unwrap_or_else(|| Val::Obj(Obj::new()));
+            let inherited_link = node.data.get("hyperlink").filter(|_| {
+                utf16_start != utf16_end
+                    && style
+                        .link_url
+                        .as_deref()
+                        .is_some_and(|url| url.trim().is_empty())
+            });
             let next = apply_text_range_style_with_schema(
                 Some(&schema),
                 &base,
                 *utf16_start,
                 *utf16_end,
                 style,
+                inherited_link,
             )?;
             commit_text_data(doc, txn, *target, next)?;
+            if inherited_link.is_some() {
+                txn.unset_field(*target, "hyperlink");
+            }
             layout_touched.push(*target);
         }
         EditOp::SetTypography {

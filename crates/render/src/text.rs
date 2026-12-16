@@ -1077,12 +1077,52 @@ mod system {
                 (_, Some(v)) => f64::from(v),
                 _ => 0.0,
             };
+            let paragraph_indent = f64::from(data.num("paragraphIndent").unwrap_or(0.0)).max(0.0);
+            let paragraph_spacing = f64::from(data.num("paragraphSpacing").unwrap_or(0.0)).max(0.0);
             let (w, h) = crate::geom::size(data);
             let wrap = data.text("textAutoResize") != Some("WIDTH_AND_HEIGHT") && w > 0.0;
 
             // Shape characters into lines (greedy wrap at spaces; CJK may break anywhere).
             let mut lines: Vec<Vec<Placed>> = vec![Vec::new()];
-            let mut x = 0.0;
+            let mut line_offsets = vec![0.0];
+            let paragraphs = data
+                .path(&["textData", "lines"])
+                .map_or(&[][..], Val::items);
+            let mut number = 0;
+            let mut marker_for = |i: usize| {
+                let metadata = paragraphs.get(i);
+                let kind = metadata.and_then(|m| m.text("lineType"));
+                let level = metadata
+                    .and_then(|m| m.num("indentationLevel"))
+                    .unwrap_or_default()
+                    .clamp(0., 100.);
+                let marker = match kind {
+                    Some("ORDERED_LIST") => {
+                        number += 1;
+                        format!("{number}.")
+                    }
+                    Some("UNORDERED_LIST") => {
+                        number = 0;
+                        "•".into()
+                    }
+                    _ => {
+                        number = 0;
+                        String::new()
+                    }
+                };
+                let indent = font_size
+                    * (f64::from(level) * 1.5
+                        + if marker.is_empty() {
+                            0.
+                        } else {
+                            marker.chars().count() as f64 * 0.65 + 0.5
+                        });
+                (marker, indent)
+            };
+            let mut paragraph = 0;
+            let (marker, mut margin) = marker_for(paragraph);
+            let mut markers = vec![(marker, margin)];
+            let mut x = paragraph_indent + margin;
             let mut last_break: Option<usize> = None;
             let mut utf16_idx = 0usize;
             let mut decoration_approximated = false;
@@ -1099,8 +1139,20 @@ mod system {
                 utf16_idx += ch_u16;
 
                 if ch == '\n' || ch == '\u{2028}' {
+                    let mut next_offset = line_offsets.last().copied().unwrap_or(0.0) + line_height;
+                    if ch == '\n' {
+                        next_offset += paragraph_spacing;
+                        paragraph += 1;
+                        let (marker, indent) = marker_for(paragraph);
+                        margin = indent;
+                        markers.push((marker, margin));
+                        x = paragraph_indent + margin;
+                    } else {
+                        markers.push((String::new(), margin));
+                        x = margin;
+                    }
                     lines.push(Vec::new());
-                    x = 0.0;
+                    line_offsets.push(next_offset);
                     last_break = None;
                     continue;
                 }
@@ -1162,13 +1214,15 @@ mod system {
                     let mut next: Vec<Placed> = carried
                         .into_iter()
                         .map(|mut p| {
-                            p.x -= shift;
+                            p.x += margin - shift;
                             p
                         })
                         .collect();
-                    x = next.last().map_or(0.0, |p| p.x + p.advance);
-                    next.retain(|p| !(p.x == 0.0 && p.ch == ' '));
+                    x = next.last().map_or(margin, |p| p.x + p.advance);
+                    next.retain(|p| !(p.x == margin && p.ch == ' '));
                     lines.push(next);
+                    markers.push((String::new(), margin));
+                    line_offsets.push(line_offsets.last().copied().unwrap_or(0.0) + line_height);
                     last_break = None;
                 }
                 let line = lines.last_mut().unwrap();
@@ -1198,8 +1252,11 @@ mod system {
                     data.text("textAutoResize"),
                     Some("HEIGHT" | "WIDTH_AND_HEIGHT")
                 );
-                let fixed_lines = (!auto_height && h > 0.0)
-                    .then(|| (h / line_height + 1e-6).floor().max(1.0) as usize);
+                let fixed_lines = (!auto_height && h > 0.0).then(|| {
+                    line_offsets
+                        .partition_point(|y| *y + line_height <= h + 1e-6)
+                        .max(1)
+                });
                 let max_lines = data.num("maxLines").map(|n| n.max(1.0) as usize);
                 let limit = match (max_lines, fixed_lines) {
                     (Some(m), Some(f)) => Some(m.min(f)),
@@ -1208,6 +1265,7 @@ mod system {
                 if let Some(limit) = limit.filter(|&limit| lines.len() > limit) {
                     if wrap {
                         lines.truncate(limit);
+                        line_offsets.truncate(limit);
                         let line_end =
                             |line: &Vec<Placed>| line.last().map_or(0.0, |p| p.x + p.advance);
                         let ellipsis = self.glyph_for(&faces, '\u{2026}', &node_axes);
@@ -1253,7 +1311,7 @@ mod system {
             }
 
             let align = data.text("textAlignHorizontal").unwrap_or("LEFT");
-            let total = line_height * lines.len() as f64;
+            let total = line_offsets.last().copied().unwrap_or(0.0) + line_height;
             let top = match data.text("textAlignVertical").unwrap_or("TOP") {
                 "CENTER" => (h - total) / 2.0,
                 "BOTTOM" => h - total,
@@ -1277,10 +1335,27 @@ mod system {
                     "RIGHT" => w - width,
                     _ => 0.0,
                 };
-                let baseline = top
-                    + row as f64 * line_height
-                    + (line_height - (ascent + descent)) / 2.0
-                    + ascent;
+                let baseline =
+                    top + line_offsets[row] + (line_height - (ascent + descent)) / 2.0 + ascent;
+                let (marker, indent) = &markers[row];
+                if carets.is_none() && !marker.is_empty() {
+                    let mut right = dx + indent - font_size * 0.4;
+                    for ch in marker.chars().rev() {
+                        if let Some((mut path, upem, advance, _)) =
+                            self.glyph_for(&faces, ch, &node_axes)
+                        {
+                            right -= advance * font_size;
+                            let scale = font_size / upem;
+                            path.apply_affine(
+                                Affine::translate((right, baseline))
+                                    * Affine::scale_non_uniform(scale, -scale),
+                            );
+                            out.glyphs.push(GeomPath::plain(path));
+                        } else {
+                            out.decoration_approximated = true;
+                        }
+                    }
+                }
                 if has_decorations && let Some(end_idx) = last_non_ws {
                     let mut i = 0;
                     while i <= end_idx {
@@ -1471,6 +1546,37 @@ mod tests {
         assert_eq!(bounds.x0, carets[2].x);
         assert_eq!(bounds.width(), carets[2].advance);
         assert!(bounds.y0 > carets[2].baseline);
+    }
+
+    #[test]
+    fn paragraph_indent_and_spacing_move_fallback_glyphs_and_carets_together() {
+        use figstudio_fig::{Obj, Val, tokens::Tokens};
+        use vello_cpu::kurbo::Shape;
+
+        let mut fonts = SystemFonts::with_database(Database::new());
+        fonts.add_font_data(std::sync::Arc::new(HACK_REGULAR.to_vec()), 0);
+        let data = Val::Obj(Obj::from([
+            ("paragraphIndent", Val::Float(7.0)),
+            ("paragraphSpacing", Val::Float(9.0)),
+            (
+                "textData",
+                Val::Obj(Obj::from([("characters", Val::Str("A\nB".into()))])),
+            ),
+        ]));
+        let paths = fonts.layout(&data, &Tokens::default()).unwrap();
+        let carets = fonts.carets(&data).unwrap();
+
+        assert_eq!(carets.len(), 2);
+        assert!((carets[0].x - 7.0).abs() < 1e-6);
+        assert!((carets[1].x - 7.0).abs() < 1e-6);
+        assert!(
+            (carets[1].baseline - carets[0].baseline - (carets[0].font_size * 1.2 + 9.0)).abs()
+                < 1.0
+        );
+        let first = paths.glyphs[0].path.bounding_box();
+        let second = paths.glyphs[1].path.bounding_box();
+        assert!((first.x0 - carets[0].x).abs() < 1.0);
+        assert!((second.x0 - carets[1].x).abs() < 1.0);
     }
 
     #[test]

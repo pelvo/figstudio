@@ -32,6 +32,8 @@ pub struct ChildLayout {
     pub transform: Affine,
     pub data: Val,
     pub bounds: Rect,
+    pub(crate) fill_scale: f64,
+    pub(crate) stroke_scale: f64,
 }
 
 impl Renderer {
@@ -159,6 +161,8 @@ impl Ctx<'_> {
             }
             layouts.push(ChildLayout {
                 node: child.id,
+                fill_scale: self.geometry_scale(Some(path.keys()), "fillGeometry"),
+                stroke_scale: self.geometry_scale(Some(path.keys()), "strokeGeometry"),
                 path,
                 transform,
                 data,

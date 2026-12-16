@@ -1167,6 +1167,67 @@ fn text(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
     ui.push_id(("text-range", range), |ui| text_fields(ui, tab, ids, range));
 }
 
+/// Paragraph lists use the selected paragraphs. Hyperlinks use the exact character range.
+fn text_links_and_lists(
+    ui: &mut Ui,
+    tab: &mut Tab,
+    ids: &[Guid],
+    range: Option<(Guid, usize, usize)>,
+) {
+    let [id] = ids else { return };
+    let Some(layer) = tab.doc.node(*id) else {
+        return;
+    };
+    let data = &layer.data;
+    let text = crate::text_select::characters(data);
+    if text.is_empty() {
+        return;
+    }
+    let (_, start, end) = range.unwrap_or_else(|| (*id, 0, text.encode_utf16().count()));
+    let paragraph = text.encode_utf16().take(start).filter(|u| *u == 10).count();
+    let list = data
+        .path(&["textData", "lines"])
+        .and_then(|v| v.items().get(paragraph))
+        .and_then(|line| line.text("lineType"))
+        .unwrap_or("PLAIN");
+    let link = {
+        let mut links = crate::text_edit::range_styles(data, start, end).map(|run| {
+            run.and_then(|s| s.get("hyperlink"))
+                .or_else(|| data.get("hyperlink"))
+                .and_then(|l| l.text("url"))
+                .unwrap_or_default()
+        });
+        let first = links.next().unwrap_or_default();
+        if links.all(|v| v == first) { first } else { "" }
+    };
+    let kinds = [
+        ("PLAIN", "No list"),
+        ("UNORDERED_LIST", "Bulleted"),
+        ("ORDERED_LIST", "Numbered"),
+    ];
+    let kind = combo(ui, "List style", Some(list), &kinds, ui.available_width());
+    let url = super::widgets::text_field_allow_empty(
+        ui,
+        "Link URL",
+        link,
+        ui.available_width(),
+        "Link URL",
+    );
+    if kind.is_some() || url.is_some() {
+        let op = EditOp::StyleTextRange {
+            target: *id,
+            utf16_start: start,
+            utf16_end: end,
+            style: figstudio_fig::edit::text_runs::TextStyleRunPatch {
+                list_type: kind.map(str::to_owned),
+                link_url: url,
+                ..Default::default()
+            },
+        };
+        let _ = apply_tab_ops_ui(tab, &[op], Some("Text list or link"), None);
+    }
+}
+
 fn text_fields(ui: &mut Ui, tab: &mut Tab, ids: &[Guid], range: Option<(Guid, usize, usize)>) {
     let runs: Vec<_> = if let Some((target, start, end)) = range
         && let Some(node) = tab.doc.node(target)
@@ -1227,6 +1288,36 @@ fn text_fields(ui: &mut Ui, tab: &mut Tab, ids: &[Guid], range: Option<(Guid, us
             })
             .collect::<Vec<_>>(),
     );
+    let paragraph_indent = if range.is_none() {
+        shared(
+            &runs
+                .iter()
+                .map(|run| {
+                    run.layer
+                        .num("paragraphIndent")
+                        .map(f64::from)
+                        .unwrap_or(0.0)
+                })
+                .collect::<Vec<_>>(),
+        )
+    } else {
+        None
+    };
+    let paragraph_spacing = if range.is_none() {
+        shared(
+            &runs
+                .iter()
+                .map(|run| {
+                    run.layer
+                        .num("paragraphSpacing")
+                        .map(f64::from)
+                        .unwrap_or(0.0)
+                })
+                .collect::<Vec<_>>(),
+        )
+    } else {
+        None
+    };
     let deco = shared_run_value(&runs, |run| {
         run.field("textDecoration")
             .and_then(Val::as_str)
@@ -1359,6 +1450,40 @@ fn text_fields(ui: &mut Ui, tab: &mut Tab, ids: &[Guid], range: Option<(Guid, us
                             })
                         },
                     );
+                }
+            });
+            ui.columns(2, |cols| {
+                if let Some(v) = num_field(
+                    &mut cols[0],
+                    "↦",
+                    "Paragraph indent",
+                    paragraph_indent,
+                    0.5,
+                    36.0,
+                ) {
+                    each(tab, ids, "Paragraph indent", None, |id| {
+                        type_with(id, |op| {
+                            if let EditOp::SetTypography { extra, .. } = op {
+                                extra.paragraph_indent = Some(v.max(0.0));
+                            }
+                        })
+                    });
+                }
+                if let Some(v) = num_field(
+                    &mut cols[1],
+                    "↕",
+                    "Paragraph spacing",
+                    paragraph_spacing,
+                    0.5,
+                    36.0,
+                ) {
+                    each(tab, ids, "Paragraph spacing", None, |id| {
+                        type_with(id, |op| {
+                            if let EditOp::SetTypography { extra, .. } = op {
+                                extra.paragraph_spacing = Some(v.max(0.0));
+                            }
+                        })
+                    });
                 }
             });
             let align = same(tab, ids, |d| {
@@ -1500,6 +1625,7 @@ fn text_fields(ui: &mut Ui, tab: &mut Tab, ids: &[Guid], range: Option<(Guid, us
                     });
                 }
             }
+            text_links_and_lists(ui, tab, ids, range);
             type_details(ui, tab, ids, family.as_deref());
         });
     });

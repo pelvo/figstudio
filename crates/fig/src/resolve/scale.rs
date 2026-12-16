@@ -30,7 +30,8 @@ pub fn uniform_scale(data: &Val) -> f64 {
 }
 
 /// Scales the translation (`outer_scale("transform")`), size (`"size"`), each stroke weight,
-/// corner radius and dash length (`"dashPattern"`) and the stored glyphs (`"derivedTextData"`).
+/// corner radius and dash length (`"dashPattern"`), effect offset/radius/spread, and stored glyphs
+/// (`"derivedTextData"`). Stored path coordinates are scaled by the renderer after decoding them.
 /// `outer_scale(field)` is the product of the uniform scales outside the level whose override
 /// states `field` (see [`super::Overrides::outer_scale`]).
 pub fn scale_inherited(data: &mut Val, outer_scale: impl Fn(&str) -> f64) {
@@ -75,6 +76,28 @@ pub fn scale_inherited(data: &mut Val, outer_scale: impl Fn(&str) -> f64) {
         for dash in dashes {
             if let Some(length) = dash.as_f32() {
                 *dash = Val::Float(f64::from(length) * dash_scale);
+            }
+        }
+    }
+    let effect_scale = outer_scale("effects");
+    if effect_scale != 1.0
+        && effect_scale.is_finite()
+        && let Some(Val::Arr(effects)) = data.get_mut("effects")
+    {
+        for effect in effects {
+            for key in ["radius", "spread"] {
+                if let Some(value) = effect.num(key) {
+                    effect.set(key, Val::Float(f64::from(value) * effect_scale));
+                }
+            }
+            for key in ["offset", "noiseSize"] {
+                if let Some(lengths) = effect.get_mut(key) {
+                    for axis in ["x", "y"] {
+                        if let Some(value) = lengths.num(axis) {
+                            lengths.set(axis, Val::Float(f64::from(value) * effect_scale));
+                        }
+                    }
+                }
             }
         }
     }

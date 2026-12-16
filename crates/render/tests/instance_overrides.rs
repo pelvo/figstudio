@@ -132,6 +132,305 @@ fn resized_frames_move_centered_children_without_replacing_rotations_or_fresh_tr
     assert_eq!(pixel(&pixels(&doc), 55, 55), &[0, 255, 0, 255]);
 }
 
+#[test]
+fn scaled_instance_scales_stored_fill_geometry_like_direct_outline() {
+    fn commands(width: f32, height: f32) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for (cmd, x, y) in [
+            (1, 0.0f32, 0.0f32),
+            (2, width, 0.0),
+            (2, width, height),
+            (2, 0.0, height),
+        ] {
+            bytes.push(cmd);
+            bytes.extend(x.to_le_bytes());
+            bytes.extend(y.to_le_bytes());
+        }
+        bytes.push(0);
+        bytes
+    }
+
+    let mut child = node(4, 3, "VECTOR");
+    child.data.set("size", size(10.0, 20.0));
+    child.data.set("fillPaints", paint(0.0, 1.0, 0.0));
+    child.data.set(
+        "transform",
+        obj(&[
+            ("m00", Val::Float(-1.0)),
+            ("m02", Val::Float(15.0)),
+            ("m12", Val::Float(5.0)),
+        ]),
+    );
+    let mut scaled = document(vec![
+        node(1, 0, "CANVAS"),
+        node(2, 0, "SYMBOL"),
+        node(3, 2, "FRAME"),
+        child,
+        scaled_instance(5, 1, 2, 2.0),
+    ]);
+    let blob_idx = scaled.blobs.len() as i64;
+    scaled.blobs.push(commands(10.0, 20.0));
+    let stored_blobs = scaled.blobs.clone();
+    let mut nodes = scaled.nodes.clone();
+    nodes.iter_mut().find(|n| n.id == id(4)).unwrap().data.set(
+        "fillGeometry",
+        Val::Arr(vec![obj(&[("commandsBlob", Val::Int(blob_idx))])]),
+    );
+    let mut instance = scaled.nodes.iter().find(|n| n.id == id(5)).unwrap().clone();
+    instance.data.set(
+        "derivedSymbolData",
+        Val::Arr(vec![patch(&[4], &[("size", size(10.0, 20.0))])]),
+    );
+    *nodes.iter_mut().find(|n| n.id == id(5)).unwrap() = instance;
+    scaled.set_nodes(nodes).unwrap();
+
+    let mut direct_shape = node(3, 1, "VECTOR");
+    direct_shape.data.set("size", size(20.0, 40.0));
+    direct_shape.data.set("fillPaints", paint(0.0, 1.0, 0.0));
+    direct_shape.data.set(
+        "transform",
+        obj(&[
+            ("m00", Val::Float(-1.0)),
+            ("m02", Val::Float(30.0)),
+            ("m12", Val::Float(10.0)),
+        ]),
+    );
+    let mut direct = document(vec![node(1, 0, "CANVAS"), direct_shape]);
+    let direct_blob_idx = direct.blobs.len() as i64;
+    direct.blobs.push(commands(20.0, 40.0));
+    direct
+        .nodes
+        .iter_mut()
+        .find(|n| n.id == id(3))
+        .unwrap()
+        .data
+        .set(
+            "fillGeometry",
+            Val::Arr(vec![obj(&[("commandsBlob", Val::Int(direct_blob_idx))])]),
+        );
+
+    let (scaled_px, scaled_ink) = render_with_ink_count(&scaled);
+    let direct_px = pixels(&direct);
+    let differing = scaled_px
+        .chunks(4)
+        .zip(direct_px.chunks(4))
+        .filter(|(a, b)| a != b)
+        .count();
+    let bounds = |px: &[u8]| {
+        let mut points = px
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p[3] != 0)
+            .map(|(i, _)| (i % 80, i / 80));
+        let first = points.next();
+        points.fold(first.map(|(x, y)| (x, y, x, y)), |bounds, (x, y)| {
+            let (x0, y0, x1, y1) = bounds.unwrap();
+            Some((x0.min(x), y0.min(y), x1.max(x), y1.max(y)))
+        })
+    };
+    assert_eq!(
+        differing,
+        0,
+        "2x instance stored outline differs from direct 20x40 outline at {differing} pixels; scaled={:?}, direct={:?}",
+        bounds(&scaled_px),
+        bounds(&direct_px)
+    );
+    assert_eq!(scaled_ink, 0, "scaled stored geometry should be exact");
+    let mut renderer = figstudio_render::Renderer::new();
+    let path = figstudio_fig::resolve::InstancePath::new(vec![id(5), id(4)]).unwrap();
+    let parent = figstudio_fig::resolve::InstancePath::new(vec![id(5), id(3)]).unwrap();
+    let children = renderer.child_layouts(&scaled, id(5), Some(&parent), 8);
+    let child = children.iter().find(|c| c.path == path).unwrap();
+    // The override controls layout bounds even when the painted outline extends past them.
+    assert_eq!(renderer.path_bounds(&scaled, &path), Some(child.bounds));
+    let direct_shape = direct.nodes.iter().find(|n| n.id == id(3)).unwrap();
+    let direct_world = vello_cpu::kurbo::Affine::new([-1.0, 0.0, 0.0, 1.0, 30.0, 10.0]);
+    for point in [
+        vello_cpu::kurbo::Point::new(15.0, 15.0),
+        vello_cpu::kurbo::Point::new(25.0, 45.0),
+        vello_cpu::kurbo::Point::new(5.0, 15.0),
+    ] {
+        assert_eq!(
+            child.hits(&scaled, point, figstudio_render::HitOptions::default(), &[]),
+            figstudio_render::hits_node(
+                &direct,
+                "VECTOR",
+                &direct_shape.data,
+                direct_world,
+                point,
+                figstudio_render::HitOptions::default(),
+                &[],
+            ),
+            "scaled and direct stored-outline hit results differ at {point:?}"
+        );
+    }
+    assert_eq!(
+        scaled.blobs, stored_blobs,
+        "rendering must not mutate source blobs"
+    );
+}
+
+#[test]
+fn scaled_instance_does_not_rescale_geometry_from_its_own_override() {
+    fn commands(width: f32, height: f32) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for (cmd, x, y) in [
+            (1, 0.0f32, 0.0f32),
+            (2, width, 0.0),
+            (2, width, height),
+            (2, 0.0, height),
+        ] {
+            bytes.push(cmd);
+            bytes.extend(x.to_le_bytes());
+            bytes.extend(y.to_le_bytes());
+        }
+        bytes.push(0);
+        bytes
+    }
+
+    let mut child = node(4, 3, "VECTOR");
+    child.data.set("size", size(10.0, 20.0));
+    child.data.set("fillPaints", paint(0.0, 1.0, 0.0));
+    child.data.set("transform", at(10.0, 10.0));
+    let mut scaled = document(vec![
+        node(1, 0, "CANVAS"),
+        node(2, 0, "SYMBOL"),
+        node(3, 2, "FRAME"),
+        child,
+        scaled_instance(5, 1, 2, 2.0),
+    ]);
+    let blob = scaled.blobs.len() as i64;
+    scaled.blobs.push(commands(20.0, 40.0));
+    let mut nodes = scaled.nodes.clone();
+    nodes.iter_mut().find(|n| n.id == id(5)).unwrap().data.set(
+        "derivedSymbolData",
+        Val::Arr(vec![patch(
+            &[4],
+            &[
+                ("size", size(20.0, 40.0)),
+                (
+                    "fillGeometry",
+                    Val::Arr(vec![obj(&[("commandsBlob", Val::Int(blob))])]),
+                ),
+            ],
+        )]),
+    );
+    scaled.set_nodes(nodes).unwrap();
+
+    let mut direct_shape = node(6, 1, "VECTOR");
+    direct_shape.data.set("size", size(20.0, 40.0));
+    direct_shape.data.set("fillPaints", paint(0.0, 1.0, 0.0));
+    direct_shape.data.set("transform", at(20.0, 20.0));
+    let mut direct = document(vec![node(1, 0, "CANVAS"), direct_shape]);
+    let blob = direct.blobs.len() as i64;
+    direct.blobs.push(commands(20.0, 40.0));
+    direct
+        .nodes
+        .iter_mut()
+        .find(|n| n.id == id(6))
+        .unwrap()
+        .data
+        .set(
+            "fillGeometry",
+            Val::Arr(vec![obj(&[("commandsBlob", Val::Int(blob))])]),
+        );
+    let (scaled_px, scaled_ink) = render_with_ink_count(&scaled);
+    let (direct_px, _) = render_with_ink_count(&direct);
+    assert_eq!(scaled_px, direct_px, "derived geometry was scaled twice");
+    assert_eq!(scaled_ink, 0);
+}
+
+#[test]
+fn malformed_scaled_geometry_stays_counted_as_unsupported() {
+    let mut vector = node(3, 2, "VECTOR");
+    vector.data.set("fillPaints", paint(0.0, 1.0, 0.0));
+    vector.data.set(
+        "fillGeometry",
+        Val::Arr(vec![obj(&[("commandsBlob", Val::Int(i64::MAX))])]),
+    );
+    let doc = document(vec![
+        node(1, 0, "CANVAS"),
+        node(2, 0, "SYMBOL"),
+        vector,
+        scaled_instance(4, 1, 2, 2.0),
+    ]);
+    let mut renderer = figstudio_render::Renderer::new();
+    renderer.system_fonts = false;
+    let frame = renderer.render(
+        &doc,
+        id(1),
+        &figstudio_render::Viewport {
+            width: 80,
+            height: 80,
+            transform: vello_cpu::kurbo::Affine::IDENTITY,
+            background: None,
+        },
+    );
+    assert!(frame.stats.unsupported_paints > 0);
+}
+
+#[test]
+fn scaled_instance_scales_drop_shadow_ink_like_direct_outline() {
+    fn shadow(offset: f64, radius: f64, spread: f64) -> Val {
+        obj(&[
+            ("type", Val::Str("DROP_SHADOW".into())),
+            ("visible", Val::Bool(true)),
+            ("blendMode", Val::Str("NORMAL".into())),
+            (
+                "color",
+                obj(&[
+                    ("r", Val::Float(0.0)),
+                    ("g", Val::Float(0.0)),
+                    ("b", Val::Float(0.0)),
+                    ("a", Val::Float(1.0)),
+                ]),
+            ),
+            (
+                "offset",
+                obj(&[("x", Val::Float(offset)), ("y", Val::Float(offset / 2.0))]),
+            ),
+            ("radius", Val::Float(radius)),
+            ("spread", Val::Float(spread)),
+        ])
+    }
+
+    let mut child = node(3, 2, "RECTANGLE");
+    child.data.set("size", size(10.0, 10.0));
+    child.data.set("fillPaints", paint(1.0, 1.0, 1.0));
+    child.data.set("transform", at(10.0, 10.0));
+    child
+        .data
+        .set("effects", Val::Arr(vec![shadow(4.0, 2.0, 1.0)]));
+    let scaled = document(vec![
+        node(1, 0, "CANVAS"),
+        node(2, 0, "SYMBOL"),
+        child,
+        scaled_instance(4, 1, 2, 2.0),
+    ]);
+    let mut direct = node(3, 1, "RECTANGLE");
+    direct.data.set("size", size(20.0, 20.0));
+    direct.data.set("fillPaints", paint(1.0, 1.0, 1.0));
+    direct.data.set("transform", at(20.0, 20.0));
+    direct
+        .data
+        .set("effects", Val::Arr(vec![shadow(8.0, 4.0, 2.0)]));
+    let direct = document(vec![node(1, 0, "CANVAS"), direct]);
+    let (scaled_px, scaled_ink) = render_with_ink_count(&scaled);
+    let (direct_px, _) = render_with_ink_count(&direct);
+    let differing = scaled_px
+        .chunks(4)
+        .zip(direct_px.chunks(4))
+        .filter(|(a, b)| a != b)
+        .count();
+    assert_eq!(
+        differing, 0,
+        "2x instance shadow differs at {differing} pixels"
+    );
+    assert_eq!(scaled_ink, 0, "scaled shadow ink should be exact");
+}
+
 fn scaled_instance(n: u32, parent: u32, symbol: u32, factor: f64) -> figstudio_fig::Node {
     let mut result = instance(n, parent, symbol, vec![]);
     result
@@ -438,7 +737,7 @@ fn inherited_glyph_em_size_and_position_scale_unless_outer_owner_states_them() {
 }
 
 #[test]
-fn inherited_stored_geometry_approximation_is_visible_in_status() {
+fn inherited_stored_geometry_is_exact_in_status() {
     for (outer_geometry, inherited_only, mask) in [
         (false, false, false),
         (true, false, false),
@@ -510,16 +809,12 @@ fn inherited_stored_geometry_approximation_is_visible_in_status() {
                 background: None,
             },
         );
-        assert_eq!(
-            rendered.stats.approximated_instance_ink,
-            usize::from(!outer_geometry)
-        );
-        assert_eq!(
-            rendered
+        assert_eq!(rendered.stats.approximated_instance_ink, 0,);
+        assert!(
+            !rendered
                 .stats
                 .to_string()
-                .contains("instance ink approximated"),
-            !outer_geometry
+                .contains("instance ink approximated")
         );
     }
 }

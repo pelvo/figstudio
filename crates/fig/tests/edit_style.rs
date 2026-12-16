@@ -777,7 +777,8 @@ fn whole_node_typography_replaces_the_same_setting_on_character_runs() {
     let op: EditOp = serde_json::from_value(serde_json::json!({
         "op": "set_typography", "target": text.to_string(),
         "line_height": "auto", "letter_spacing": { "percent": 2.0 },
-        "paragraph_spacing": 8, "align_vertical": "center", "decoration": "underline",
+        "paragraph_spacing": 8, "paragraph_indent": 7,
+        "align_vertical": "center", "decoration": "underline",
         "case": "upper", "truncate": true, "max_lines": 2
     }))
     .unwrap();
@@ -796,6 +797,7 @@ fn whole_node_typography_replaces_the_same_setting_on_character_runs() {
     assert_eq!(d.text("textCase"), Some("UPPER"));
     assert_eq!(d.text("textTruncation"), Some("ENDING"));
     assert_eq!(d.num("paragraphSpacing"), Some(8.0));
+    assert_eq!(d.num("paragraphIndent"), Some(7.0));
     let runs = d
         .path(&["textData", "styleOverrideTable"])
         .map(Val::items)

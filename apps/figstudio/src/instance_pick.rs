@@ -81,20 +81,20 @@ impl Hit<'_> {
             let Some(node) = self.doc.node(resolved.node) else {
                 continue;
             };
-            let (bounds, tf, data) = (resolved.bounds, resolved.transform, resolved.data);
+            let (bounds, tf, data) = (resolved.bounds, resolved.transform, &resolved.data);
             if !tf.determinant().is_finite() || tf.determinant().abs() < f64::EPSILON {
                 continue;
             }
             let local = tf.inverse() * point;
-            let (w, h) = geom::size(&data);
+            let (w, h) = geom::size(data);
             let in_box = bounds.contains(point)
                 && local.x >= 0.0
                 && local.y >= 0.0
                 && local.x <= w
                 && local.y <= h;
-            if in_box || !figstudio_render::clips_hits(&node.kind, &data, &self.doc.blobs) {
-                let pushed = geom::clips_content(&node.kind, &data)
-                    .then(|| figstudio_render::HitClip::new(tf, &data))
+            if in_box || !figstudio_render::clips_hits(&node.kind, data, &self.doc.blobs) {
+                let pushed = geom::clips_content(&node.kind, data)
+                    .then(|| figstudio_render::HitClip::new(tf, data))
                     .flatten();
                 if let Some(clip) = pushed {
                     self.clips.push(clip);
@@ -110,15 +110,7 @@ impl Hit<'_> {
                     return hit;
                 }
             }
-            if figstudio_render::hits_node(
-                self.doc,
-                &node.kind,
-                &data,
-                tf,
-                point,
-                self.options,
-                &self.clips,
-            ) {
+            if resolved.hits(self.doc, point, self.options, &self.clips) {
                 return vec![resolved.path];
             }
         }

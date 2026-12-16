@@ -163,36 +163,32 @@ not drawn and is counted in "effects skipped". Background blur (`BACKGROUND_BLUR
 same state. **Exact fix:** capture the content below the node into a layer and sample it through
 the glass displacement; both need the same backdrop pass.
 
-### C3. instance ink approximated (436 nodes)
+### C3. instance ink approximated (pre-fix 436 nodes)
 
 Code: `layout::approximate_ink` (`crates/render/src/layout.rs`). A node can have several
 reasons.
 
+The pre-fix sample included these reasons:
+
 | Reason | Count |
 |---|---:|
-| Corner radius not scaled by an outer uniform instance scale (FRAME 855, INSTANCE 764) | 1619 |
+| Corner radius not scaled by an outer uniform instance scale (fixed earlier) | 1619 |
 | Text with stored glyphs under an outer scale | 236 |
-| Stored stroke outlines under an outer scale | 158 |
-| Dash pattern under an outer scale (ellipses) | 58 |
+| Stored stroke outlines under an outer scale (fixed below) | 158 |
+| Dash pattern under an outer scale (ellipses; fixed earlier) | 58 |
 
-**Status (2026-12-16, not re-measured on the large file):** corner radii (`cornerRadius` and the
-four independent corners) and dash lengths now scale with an outer uniform instance in
-`resolve::scale_inherited`, so they are no longer counted. The fallback shape and its dashed
-stroke use the scaled values. The rows above for corner radius and dashes are therefore fixed.
+**Status (2026-12-16)** Inherited fill and stroke outlines are scaled for drawing and picking,
+without modifying source blobs. Inherited effect offsets, blur radii and spreads are scaled by
+`resolve::scale_inherited`. Tests compare 2x stored paths and drop shadows to directly sized
+references, including an override that already provides scaled geometry. Malformed stored paths
+remain counted under unsupported paints. These results are synthetic; the large-file totals have
+not been re-measured.
 
-Still approximated (counted in "instance ink approximated"). Each line gives a test recipe; the
-test is still to be written:
-- A rectangle with a stored `fillGeometry` (or `strokeGeometry`) inside a 2x instance gives
-  `approximated_instance_ink == 1`: the stored path keeps its unscaled outline.
-- A rectangle with one `DROP_SHADOW` inside a 2x instance gives 1: shadow offset, blur and
-  spread are not scaled.
+Still approximated (counted in "instance ink approximated"):
 - A `TEXT` child inside a 2x instance whose `derivedTextData` has no glyphs (or whose text was
   overridden, so its glyphs are stale) gives 1: glyphs are scaled when present but not re-shaped.
 - A dash pattern that would emit more than 10,000 dashes draws solid and is counted under C4
   (`approximated_strokes`), not here.
-
-To clear the stored-outline case, transform the stored paths by the inherited scale when the
-nested instance supplied them; the glyph case needs re-shaping at the scaled size.
 
 ### C4. stroke alignments approximated (245)
 
@@ -323,6 +319,11 @@ face's OpenType `OS/2` and `post` metrics (and is already counted under `text_sy
 - a decorated node or run specifies `textDecorationStyle` other than `SOLID` (such as
   `DOTTED` or `WAVY`), which draws solid rectangles or bars instead; or
 - an unknown non-`NONE` `textDecoration` enum value is encountered.
+
+Fallback layout also estimates list indentation and marker widths from the font size.
+Numbering advances at paragraph breaks and continues across soft breaks. Nested numbering
+and custom starting numbers remain unverified. The system-font counter covers these estimates.
+A missing marker glyph also increments the text decoration counter for the layer.
 
 Additional limits documented without separate counters:
 - Fallback shaping does not compute descender skip-ink cutouts (`textDecorationSkipInk`);

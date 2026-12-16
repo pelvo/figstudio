@@ -28,6 +28,10 @@ pub struct TextStyleRunPatch {
     pub font_variations: Option<BTreeMap<String, f64>>,
     /// OpenType feature switches by 4-letter tag for this range: `true` on, `false` off.
     pub opentype_features: Option<BTreeMap<String, bool>>,
+    /// An HTTP(S) URL for the run. Empty clears the link.
+    pub link_url: Option<String>,
+    /// List style of paragraphs intersected by this range.
+    pub list_type: Option<String>,
 }
 
 impl TextStyleRunPatch {
@@ -87,6 +91,21 @@ impl TextStyleRunPatch {
             }),
             None => None,
         };
+        if let Some(url) = self.link_url.as_deref().map(str::trim) {
+            if url.is_empty() {
+                obj.remove("hyperlink");
+            } else {
+                if !url::Url::parse(url)
+                    .is_ok_and(|v| matches!(v.scheme(), "http" | "https") && v.host().is_some())
+                {
+                    return Err(FigError::malformed("Expected an HTTP or HTTPS link"));
+                }
+                obj.insert(
+                    "hyperlink",
+                    Val::Obj(Obj::from([("url", Val::Str(url.into()))])),
+                );
+            }
+        }
         if self.font_family.is_some() || self.font_style.is_some() {
             let fam = self
                 .font_family
@@ -475,8 +494,7 @@ pub(crate) fn replace_characters(td: &mut Obj, new_text: &str) -> Result<(), Fig
     let old = td.get("characters").and_then(Val::as_str).unwrap_or("");
     let (start, delete_len, insert) = changed_span(old, new_text);
     let spliced = splice_text_utf16(&Val::Obj(td.clone()), start, delete_len, insert)?;
-    if let Val::Obj(mut next) = spliced {
-        next.remove("lines");
+    if let Val::Obj(next) = spliced {
         *td = next;
     }
     Ok(())
@@ -624,7 +642,20 @@ pub fn splice_text_utf16(
         .map(|v| v.items().to_vec())
         .unwrap_or_default();
 
-    Ok(pack_text_data(text_data, &new_str, style_ids, table))
+    let mut packed = pack_text_data(text_data, &new_str, style_ids, table);
+    if let Some(Val::Arr(lines)) = packed.get_mut("lines") {
+        let breaks = |units: &[u16]| units.iter().filter(|&&u| u == 10).count();
+        let old: Vec<_> = chars_str.encode_utf16().collect();
+        let index = breaks(&old[..utf16_start]);
+        let removed = breaks(&old[utf16_start..end]);
+        let added = breaks(&ins_units);
+        if removed != added && index < lines.len() {
+            let inherited = lines[index].clone();
+            let until = (index + 1 + removed).min(lines.len());
+            lines.splice(index + 1..until, std::iter::repeat_n(inherited, added));
+        }
+    }
+    Ok(packed)
 }
 
 /// Applies `patch` onto UTF-16 range `[utf16_start .. utf16_end]` of `text_data` and compacts
@@ -635,7 +666,7 @@ pub fn apply_text_range_style(
     utf16_end: usize,
     patch: &TextStyleRunPatch,
 ) -> Result<Val, FigError> {
-    apply_text_range_style_with_schema(None, text_data, utf16_start, utf16_end, patch)
+    apply_text_range_style_with_schema(None, text_data, utf16_start, utf16_end, patch, None)
 }
 
 pub(crate) fn apply_text_range_style_with_schema(
@@ -644,6 +675,7 @@ pub(crate) fn apply_text_range_style_with_schema(
     utf16_start: usize,
     utf16_end: usize,
     patch: &TextStyleRunPatch,
+    inherited_link: Option<&Val>,
 ) -> Result<Val, FigError> {
     let mut probe = Obj::new();
     patch.apply_to_override_obj_with_schema(schema, &mut probe)?;
@@ -661,6 +693,36 @@ pub(crate) fn apply_text_range_style_with_schema(
         return Ok(text_data.clone().into_owned());
     }
 
+    let mut updated = text_data.clone().into_owned();
+    if let Some(kind) = patch.list_type.as_deref() {
+        if !matches!(kind, "PLAIN" | "ORDERED_LIST" | "UNORDERED_LIST") {
+            return Err(FigError::malformed("unsupported list style"));
+        }
+        let mut lines = updated
+            .get("lines")
+            .map_or_else(Vec::new, |v| v.items().to_vec());
+        let count = code_units.iter().filter(|&&u| u == 10).count() + 1;
+        lines.resize_with(lines.len().max(count), || {
+            Val::Obj(Obj::from([("lineType", Val::Enum(intern("PLAIN")))]))
+        });
+        let start_line = code_units[..utf16_start]
+            .iter()
+            .filter(|&&u| u == 10)
+            .count();
+        let end_line = start_line
+            + code_units[utf16_start..utf16_end - 1]
+                .iter()
+                .filter(|&&u| u == 10)
+                .count();
+        for line in &mut lines[start_line..=end_line] {
+            line.set("lineType", Val::Enum(intern(kind)));
+        }
+        updated.set("lines", Val::Arr(lines));
+        if probe.is_empty() && patch.link_url.is_none() {
+            return Ok(updated);
+        }
+    }
+    let text_data = &updated;
     let mut style_ids = expanded_style_ids(text_data, code_units.len());
     let mut table: Vec<Val> = text_data
         .get("styleOverrideTable")
@@ -673,6 +735,27 @@ pub(crate) fn apply_text_range_style_with_schema(
         .max()
         .unwrap_or(0);
     let overflow = || FigError::malformed("text style IDs exhausted (styleID at u32::MAX)");
+
+    // Removing a run link would expose the node link. Move that default to the other runs.
+    if let Some(link) = inherited_link {
+        for entry in &mut table {
+            if entry.get("hyperlink").is_none() {
+                entry.set("hyperlink", link.clone());
+            }
+        }
+        let (before, tail) = style_ids.split_at_mut(utf16_start);
+        let after = &mut tail[utf16_end - utf16_start..];
+        if before.contains(&0) || after.contains(&0) {
+            next_id = next_id.checked_add(1).ok_or_else(overflow)?;
+            table.push(Val::Obj(Obj::from([
+                ("styleID", Val::Int(i64::from(next_id))),
+                ("hyperlink", link.clone()),
+            ])));
+            for slot in before.iter_mut().chain(after).filter(|slot| **slot == 0) {
+                *slot = next_id;
+            }
+        }
+    }
 
     // Cache derived style ID per base style ID within the range so contiguous runs share one entry.
     let mut derived_for_base: HashMap<u32, u32> = HashMap::new();

@@ -10,6 +10,102 @@ use figstudio_fig::edit::text_runs::TextStyleRunPatch;
 use figstudio_fig::edit::{EditOp, TypographyExtra};
 use figstudio_fig::{Document, Val};
 
+#[test]
+fn clearing_part_of_an_inherited_link_preserves_its_neighbors() {
+    let (mut doc, page, mut history) = open_doc("shaders.fig");
+    let id = create_text(&mut doc, &mut history, page, "A😀B");
+    let link = Val::Obj(figstudio_fig::Obj::from([(
+        "url",
+        Val::Str("https://example.org/".into()),
+    )]));
+    common::apply_field(&mut doc, id, "hyperlink", link.clone());
+    let before = doc.to_bytes().unwrap();
+    let clear = |end| EditOp::StyleTextRange {
+        target: id,
+        utf16_start: 1,
+        utf16_end: end,
+        style: TextStyleRunPatch {
+            link_url: Some(String::new()),
+            ..Default::default()
+        },
+    };
+    assert_atomic_err(&mut doc, &mut history, &[clear(2)]);
+    run_ops(&mut doc, &mut history, &[clear(3)]);
+    let reopened = Document::from_bytes(&doc.to_bytes().unwrap()).unwrap();
+    let node = &reopened.node(id).unwrap().data;
+    assert!(node.get("hyperlink").is_none());
+    let data = node.get("textData").unwrap();
+    let ids = data.get("characterStyleIDs").unwrap().items();
+    let table = data.get("styleOverrideTable").unwrap().items();
+    for (i, expected) in [Some(&link), None, None, Some(&link)]
+        .into_iter()
+        .enumerate()
+    {
+        let entry = table
+            .iter()
+            .find(|e| e.get("styleID").and_then(Val::as_u32) == ids[i].as_u32());
+        assert_eq!(entry.and_then(|e| e.get("hyperlink")), expected);
+    }
+    history.undo(&mut doc).unwrap();
+    assert_eq!(doc.to_bytes().unwrap(), before);
+}
+
+#[test]
+fn list_and_link_apply_only_to_the_selected_paragraph_and_run() {
+    let (mut doc, page, mut history) = open_doc("shaders.fig");
+    let id = create_text(&mut doc, &mut history, page, "One\nTwo\nThree");
+    let op = |start, end, url: &str, kind: &str| -> EditOp {
+        serde_json::from_value(
+            serde_json::json!({"op":"style_text_range","target":id.to_string(),
+            "utf16_start":start,"utf16_end":end,"style":{"list_type":kind,"link_url":url}}),
+        )
+        .unwrap()
+    };
+    let before = doc.to_bytes().unwrap();
+    run_ops(
+        &mut doc,
+        &mut history,
+        &[op(4, 7, "https://example.org/", "ORDERED_LIST")],
+    );
+    let saved = doc.to_bytes().unwrap();
+    let reopened = Document::from_bytes(&saved).unwrap();
+    let data = reopened.node(id).unwrap().data.get("textData").unwrap();
+    let lines = data.get("lines").expect("list metadata").items();
+    assert_eq!(
+        lines.iter().map(|l| l.text("lineType")).collect::<Vec<_>>(),
+        vec![Some("PLAIN"), Some("ORDERED_LIST"), Some("PLAIN")]
+    );
+    let ids = data.get("characterStyleIDs").unwrap().items();
+    assert_eq!(ids[0].as_u32(), Some(0));
+    assert_ne!(ids[4].as_u32(), Some(0));
+    assert_eq!(
+        data.get("styleOverrideTable").unwrap().items()[0]
+            .get("hyperlink")
+            .unwrap()
+            .text("url"),
+        Some("https://example.org/")
+    );
+    assert_atomic_err(
+        &mut doc,
+        &mut history,
+        &[op(4, 7, "file:///invalid", "PLAIN")],
+    );
+    assert_eq!(doc.to_bytes().unwrap(), saved);
+    run_ops(&mut doc, &mut history, &[op(4, 7, "", "PLAIN")]);
+    let td = doc.node(id).unwrap().data.get("textData").unwrap();
+    assert_eq!(
+        td.get("lines").unwrap().items()[1].text("lineType"),
+        Some("PLAIN")
+    );
+    assert!(
+        td.get("styleOverrideTable")
+            .is_none_or(|t| t.items().iter().all(|e| e.get("hyperlink").is_none()))
+    );
+    history.undo(&mut doc).unwrap();
+    history.undo(&mut doc).unwrap();
+    assert_eq!(doc.to_bytes().unwrap(), before);
+}
+
 fn settings(axes: &[(&str, f64)], features: &[(&str, bool)]) -> TypographyExtra {
     TypographyExtra {
         font_variations: Some(axes.iter().map(|(t, v)| ((*t).to_owned(), *v)).collect()),

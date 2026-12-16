@@ -69,7 +69,8 @@ use vello_cpu::{ImageSource, PaintType, Pixmap, RenderContext, RenderSettings, R
 
 use crate::effects::casts_shadow;
 use crate::geom::{
-    GeomPath, affine, base_shape, clips_content, geometry, is_container, size, transformed_bounds,
+    GeomPath, affine, base_shape, clips_content, geometry, geometry_scaled, is_container, size,
+    transformed_bounds,
 };
 use crate::images::{ImageRequest, Images};
 use crate::record::Canvas;
@@ -132,7 +133,7 @@ pub struct Stats {
     pub approximated_strokes: usize,
     /// Boolean operations drawn from operands because no usable computed geometry is stored.
     pub approximated_booleans: usize,
-    /// Inherited stored geometry or other ink lengths not recomputed for a uniform instance scale.
+    /// Text or other ink that cannot be recomputed for a uniform instance scale.
     pub approximated_instance_ink: usize,
     /// Layers skipped because they are outside the viewport or smaller than a pixel.
     pub culled: usize,
@@ -1695,6 +1696,14 @@ impl Ctx<'_> {
         (Cow::Owned(data), stale_glyphs, approximate_ink)
     }
 
+    fn geometry_scale(&self, path: Option<&[Guid]>, field: &str) -> f64 {
+        path.map(|path| {
+            let matches = self.overrides.matches(path);
+            self.overrides.outer_scale(&matches, field)
+        })
+        .unwrap_or(1.0)
+    }
+
     fn draw(&mut self, node: &Node, parent: Affine, path: Option<&[Guid]>) {
         self.draw_with_data(node, parent, path, None);
     }
@@ -1822,11 +1831,13 @@ impl Ctx<'_> {
         self.stats.approximated_instance_ink += usize::from(approximate_ink);
         let blend = paint::blend_mode(data.text("blendMode"));
         // The shape the node's fills and its shadows follow.
-        let mut fill_paths = geometry(
+        let fill_scale = self.geometry_scale(path, "fillGeometry");
+        let mut fill_paths = geometry_scaled(
             data,
             "fillGeometry",
             &self.doc.blobs,
             &mut self.stats.unsupported_paints,
+            fill_scale,
         );
         if kind == "VECTOR" && fill_paths.is_empty() {
             // No stored geometry: rebuild the fill from the editable vector network. `fills`
@@ -1851,6 +1862,7 @@ impl Ctx<'_> {
         let stroked = data
             .get("strokePaints")
             .is_some_and(|p| !p.items().is_empty());
+        let stroke_scale = self.geometry_scale(path, "strokeGeometry");
         let mut stroke_paths = if stroked || kind == "BOOLEAN_OPERATION" {
             let mut unpainted = 0;
             let skipped = if stroked {
@@ -1858,7 +1870,13 @@ impl Ctx<'_> {
             } else {
                 &mut unpainted
             };
-            geometry(data, "strokeGeometry", &self.doc.blobs, skipped)
+            geometry_scaled(
+                data,
+                "strokeGeometry",
+                &self.doc.blobs,
+                skipped,
+                stroke_scale,
+            )
         } else {
             Vec::new()
         };
@@ -2716,11 +2734,13 @@ impl Ctx<'_> {
                     break;
                 }
                 let tf = world * affine(child_data.get("transform"));
-                let mut shapes = geometry(
+                let fill_scale = self.geometry_scale(child_path.as_deref(), "fillGeometry");
+                let mut shapes = geometry_scaled(
                     &child_data,
                     "fillGeometry",
                     &self.doc.blobs,
                     &mut self.stats.unsupported_paints,
+                    fill_scale,
                 );
                 let boolean = child.kind == "BOOLEAN_OPERATION";
                 let stored_boolean = boolean

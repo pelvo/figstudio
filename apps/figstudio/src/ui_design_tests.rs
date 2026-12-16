@@ -227,6 +227,26 @@ fn text_settings_and_export_edit_the_layer() {
     h.run_steps(3);
     type_into(&mut h, "Font size", "24");
     assert_eq!(num(&h, text, &["fontSize"]), 24.0);
+    type_into(&mut h, "Paragraph indent", "8");
+    type_into(&mut h, "Paragraph spacing", "12");
+    assert_eq!(num(&h, text, &["paragraphIndent"]), 8.);
+    assert_eq!(num(&h, text, &["paragraphSpacing"]), 12.);
+    click_label(&mut h, &mut Vec::new(), "List style");
+    click_label(&mut h, &mut Vec::new(), "Numbered");
+    type_into(&mut h, "Link URL", "https://example.org/");
+    let node = data(&h, text);
+    let td = node.get("textData").unwrap();
+    assert_eq!(
+        td.get("lines").unwrap().items()[0].text("lineType"),
+        Some("ORDERED_LIST")
+    );
+    assert_eq!(
+        td.get("styleOverrideTable").unwrap().items()[0]
+            .get("hyperlink")
+            .unwrap()
+            .text("url"),
+        Some("https://example.org/")
+    );
     type_into(&mut h, "Line height", "30");
     assert_eq!(num(&h, text, &["lineHeight", "value"]), 30.0);
     click_label(&mut h, &mut Vec::new(), "Align text center");

@@ -10,25 +10,20 @@ pub(crate) fn approximate_ink(
     stale_glyphs: bool,
     outer_scale: impl Fn(&str) -> f64,
 ) -> bool {
-    // Corner radii and dash lengths are scaled by `resolve::scale_inherited`, so not listed here.
-    let lists = ["fillGeometry", "strokeGeometry", "effects"];
-    lists
-        .iter()
-        .any(|key| outer_scale(key) != 1.0 && data.get(key).is_some_and(|v| !v.items().is_empty()))
-        || (kind == "TEXT"
-            && (outer_scale("fontSize") != 1.0
-                || [
-                    "lineHeight",
-                    "letterSpacing",
-                    "textDecorationThickness",
-                    "textUnderlineOffset",
-                ]
-                .iter()
-                .any(|key| outer_scale(key) != 1.0 && data.get(key).is_some()))
-            && (stale_glyphs
-                || data
-                    .path(&["derivedTextData", "glyphs"])
-                    .is_none_or(|v| v.items().is_empty())))
+    kind == "TEXT"
+        && (outer_scale("fontSize") != 1.0
+            || [
+                "lineHeight",
+                "letterSpacing",
+                "textDecorationThickness",
+                "textUnderlineOffset",
+            ]
+            .iter()
+            .any(|key| outer_scale(key) != 1.0 && data.get(key).is_some()))
+        && (stale_glyphs
+            || data
+                .path(&["derivedTextData", "glyphs"])
+                .is_none_or(|v| v.items().is_empty()))
 }
 
 pub(crate) fn constrain(

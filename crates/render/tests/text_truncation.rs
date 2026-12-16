@@ -117,6 +117,48 @@ fn ink_bands(px: &[u8]) -> usize {
 }
 
 #[test]
+fn soft_break_continues_the_list_item_until_a_new_paragraph() {
+    let mut renderer = Renderer::new();
+    renderer.add_font_data(Arc::new(epaint_default_fonts::HACK_REGULAR.to_vec()), 0);
+    let doc = long_text_doc("DISABLED", None);
+    let mut text = doc.node(id(2)).unwrap().data.clone().into_owned();
+    text.set("paragraphSpacing", Val::Float(12.));
+    let td = text.get_mut("textData").unwrap();
+    td.set("characters", Val::Str("A\u{2028}B\nC".into()));
+    td.set(
+        "lines",
+        Val::Arr(vec![
+            obj(&[("lineType", Val::Enum("ORDERED_LIST"))]),
+            obj(&[("lineType", Val::Enum("PLAIN"))]),
+        ]),
+    );
+    let glyphs = renderer.text_glyphs(&text).unwrap();
+    let pos = |i: usize, key| glyphs.items()[i].get("position").unwrap().num(key).unwrap();
+    assert_eq!(pos(1, "x"), pos(0, "x"));
+    assert!(pos(2, "x") < pos(1, "x"));
+    assert!((pos(1, "y") - pos(0, "y") - 40.).abs() < 0.01);
+    assert!((pos(2, "y") - pos(1, "y") - 52.).abs() < 0.01);
+}
+
+#[test]
+fn numbered_paragraphs_reserve_room_for_markers_without_adding_source_characters() {
+    let mut renderer = Renderer::new();
+    renderer.add_font_data(Arc::new(epaint_default_fonts::HACK_REGULAR.to_vec()), 0);
+    let doc = long_text_doc("DISABLED", None);
+    let mut text = doc.node(id(2)).unwrap().data.clone().into_owned();
+    let td = text.get_mut("textData").unwrap();
+    td.set("characters", Val::Str("A\nB".into()));
+    td.set(
+        "lines",
+        Val::Arr(vec![obj(&[("lineType", Val::Enum("ORDERED_LIST"))]); 2]),
+    );
+    let glyphs = renderer.text_glyphs(&text).unwrap();
+    assert_eq!(glyphs.items().len(), 2);
+    assert!(glyphs.items()[0].get("position").unwrap().num("x").unwrap() > 10.);
+    assert_eq!(glyphs.items()[1].num("firstCharacter"), Some(2.));
+}
+
+#[test]
 fn caret_layout_reserves_the_drawn_ellipsis_for_both_limits() {
     let mut renderer = Renderer::new();
     renderer.add_font_data(Arc::new(epaint_default_fonts::HACK_REGULAR.to_vec()), 0);
