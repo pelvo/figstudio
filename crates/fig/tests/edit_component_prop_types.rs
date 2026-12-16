@@ -3,6 +3,8 @@
 //!   refuses anything else whole, and keeps the fields of `preferredValues` it does not own.
 //! - `add_prop` with `PropKind::Slot` writes an empty slot definition only when the file's
 //!   schema has the `SLOT` property type.
+//! - NUMBER properties store a finite 32-bit `floatValue`, round-trip through bytes and bind to
+//!   no layer field.
 
 mod common;
 
@@ -10,7 +12,7 @@ use common::{
     apply_field, assert_atomic_err_contains, create_component, create_named_shape, open_doc,
     run_ops,
 };
-use figstudio_fig::edit::component_props::component_props;
+use figstudio_fig::edit::component_props::{PropViewValue, component_props, instance_props};
 use figstudio_fig::edit::instances::ComponentPropVal;
 use figstudio_fig::edit::{ComponentPropKind, EditOp, History};
 use figstudio_fig::{Document, Guid, Obj, Val};
@@ -320,4 +322,198 @@ fn slot_property_is_refused_when_the_schema_has_no_slot_type() {
         }],
         "SLOT",
     );
+}
+
+/// A NUMBER property: added with a default, assigned on an instance, and read back after a
+/// byte round trip. It binds to no layer field.
+#[test]
+fn number_property_is_added_assigned_and_round_trips_through_bytes() {
+    let (mut doc, page, mut history) = open_doc("shaders.fig");
+    let component = create_component(
+        &mut doc,
+        &mut history,
+        page,
+        Some("Card"),
+        [0.0, 0.0, 40.0, 30.0],
+    );
+    let prop = run_ops(
+        &mut doc,
+        &mut history,
+        &[EditOp::AddComponentProp {
+            component,
+            name: "Gap".into(),
+            kind: ComponentPropKind::Number,
+            default: Some(ComponentPropVal::Number(4.5)),
+        }],
+    )[0];
+    let def = prop_def(&doc, component, prop);
+    assert_eq!(def.text("type"), Some("NUMBER"));
+    assert_eq!(
+        def.path(&["initialValue", "floatValue"])
+            .and_then(Val::as_f32),
+        Some(4.5)
+    );
+
+    let inst = run_ops(
+        &mut doc,
+        &mut history,
+        &[EditOp::InstantiateComponent {
+            symbol: component,
+            parent: page,
+            x: 0.0,
+            y: 100.0,
+        }],
+    )[0];
+    run_ops(
+        &mut doc,
+        &mut history,
+        &[EditOp::SetComponentProp {
+            instance: inst,
+            prop: prop.to_string(),
+            val: ComponentPropVal::Number(12.0),
+        }],
+    );
+
+    let bytes = doc.to_bytes().unwrap();
+    let back = Document::from_bytes(&bytes).unwrap();
+    let assigned = instance_props(&back, inst)
+        .into_iter()
+        .find(|p| p.id == Some(prop))
+        .unwrap();
+    assert_eq!(assigned.value, PropViewValue::Number(12.0));
+    let default = component_props(&back, component)
+        .into_iter()
+        .find(|p| p.id == Some(prop))
+        .unwrap();
+    assert_eq!(default.value, PropViewValue::Number(4.5));
+}
+
+/// A NUMBER value must be finite and fit the file's 32-bit float; a type mismatch, an unknown
+/// property and a layer bind are refused whole, leaving the instance's value unchanged.
+#[test]
+fn number_property_refuses_bad_values_and_leaves_the_document_unchanged() {
+    let (mut doc, page, mut history) = open_doc("shaders.fig");
+    let component = create_component(
+        &mut doc,
+        &mut history,
+        page,
+        Some("Card"),
+        [0.0, 0.0, 40.0, 30.0],
+    );
+    let number = run_ops(
+        &mut doc,
+        &mut history,
+        &[EditOp::AddComponentProp {
+            component,
+            name: "Gap".into(),
+            kind: ComponentPropKind::Number,
+            default: Some(ComponentPropVal::Number(1.0)),
+        }],
+    )[0];
+    let flag = run_ops(
+        &mut doc,
+        &mut history,
+        &[EditOp::AddComponentProp {
+            component,
+            name: "Visible".into(),
+            kind: ComponentPropKind::Bool,
+            default: Some(ComponentPropVal::Bool(true)),
+        }],
+    )[0];
+    let dot = create_named_shape(
+        &mut doc,
+        &mut history,
+        "ELLIPSE",
+        component,
+        Some("Dot"),
+        [0.0, 0.0, 8.0, 8.0],
+    );
+    let inst = run_ops(
+        &mut doc,
+        &mut history,
+        &[EditOp::InstantiateComponent {
+            symbol: component,
+            parent: page,
+            x: 0.0,
+            y: 100.0,
+        }],
+    )[0];
+    run_ops(
+        &mut doc,
+        &mut history,
+        &[EditOp::SetComponentProp {
+            instance: inst,
+            prop: number.to_string(),
+            val: ComponentPropVal::Number(12.0),
+        }],
+    );
+
+    for bad in [f64::NAN, f64::INFINITY, 1e300] {
+        assert_atomic_err_contains(
+            &mut doc,
+            &mut history,
+            &[EditOp::SetComponentProp {
+                instance: inst,
+                prop: number.to_string(),
+                val: ComponentPropVal::Number(bad),
+            }],
+            "finite 32-bit",
+        );
+    }
+    assert_atomic_err_contains(
+        &mut doc,
+        &mut history,
+        &[EditOp::SetComponentProp {
+            instance: inst,
+            prop: flag.to_string(),
+            val: ComponentPropVal::Number(2.0),
+        }],
+        "has type BOOL, expected NUMBER",
+    );
+    assert_atomic_err_contains(
+        &mut doc,
+        &mut history,
+        &[EditOp::SetComponentProp {
+            instance: inst,
+            prop: number.to_string(),
+            val: ComponentPropVal::Bool(true),
+        }],
+        "has type NUMBER, expected BOOL",
+    );
+    assert_atomic_err_contains(
+        &mut doc,
+        &mut history,
+        &[EditOp::SetComponentProp {
+            instance: inst,
+            prop: "9:9999".into(),
+            val: ComponentPropVal::Number(1.0),
+        }],
+        "not found",
+    );
+    assert_atomic_err_contains(
+        &mut doc,
+        &mut history,
+        &[EditOp::AddComponentProp {
+            component,
+            name: "Other".into(),
+            kind: ComponentPropKind::Number,
+            default: Some(ComponentPropVal::Bool(true)),
+        }],
+        "needs a NUMBER default",
+    );
+    assert_atomic_err_contains(
+        &mut doc,
+        &mut history,
+        &[EditOp::BindComponentProp {
+            node: dot,
+            prop: number.to_string(),
+        }],
+        "bind to layers",
+    );
+
+    let value = instance_props(&doc, inst)
+        .into_iter()
+        .find(|p| p.id == Some(number))
+        .unwrap();
+    assert_eq!(value.value, PropViewValue::Number(12.0));
 }

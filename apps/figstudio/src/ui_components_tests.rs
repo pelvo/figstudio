@@ -634,3 +634,44 @@ fn a_component_defines_a_property_and_a_layer_inside_binds_to_it() {
         .map(|v| v.items().len());
     assert_eq!(refs, Some(1));
 }
+
+#[test]
+fn a_number_property_is_added_and_overridden_on_an_instance_in_one_undo_step() {
+    use figstudio_fig::edit::component_props::{PropViewValue, instance_props};
+
+    let mut h = harness_fixture("shaders.fig", 0.25);
+    let (small, _, inst) = button_set(&mut h);
+    h.state_mut().tabs[0].select(Some(small));
+    h.run_steps(3);
+    click(&mut h, "Add Number property");
+    let number_value = |h: &Harness<'_, App>, component: Guid| {
+        component_props(&h.state().tabs[0].doc, component)
+            .into_iter()
+            .find(|p| p.name == "Number 3")
+            .unwrap()
+            .value
+    };
+    assert_eq!(number_value(&h, small), PropViewValue::Number(0.0));
+
+    h.state_mut().tabs[0].select(Some(inst));
+    h.run_steps(3);
+    let depth = h.state().tabs[0].history.undo_len();
+    type_into(&mut h, "Number 3 value", "12");
+    assert_eq!(h.state().tabs[0].history.undo_len(), depth + 1);
+    let overridden = instance_props(&h.state().tabs[0].doc, inst)
+        .into_iter()
+        .find(|p| p.name == "Number 3")
+        .unwrap()
+        .value;
+    assert_eq!(overridden, PropViewValue::Number(12.0));
+    // The component's default is untouched.
+    assert_eq!(number_value(&h, small), PropViewValue::Number(0.0));
+
+    crate::editor::undo_tab(&mut h.state_mut().tabs[0]).unwrap();
+    let undone = instance_props(&h.state().tabs[0].doc, inst)
+        .into_iter()
+        .find(|p| p.name == "Number 3")
+        .unwrap()
+        .value;
+    assert_eq!(undone, PropViewValue::Number(0.0));
+}

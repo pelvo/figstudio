@@ -11,7 +11,7 @@ use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
 
-use crate::edit::instances::{ComponentPropVal, parse_variant_name};
+use crate::edit::instances::{ComponentPropVal, number_value, parse_variant_name};
 use crate::edit::{GuidAlloc, Txn, fractional};
 use crate::{Document, FigError, Guid, Node, Obj, Val, intern};
 
@@ -21,6 +21,7 @@ use crate::{Document, FigError, Guid, Node, Obj, Val, intern};
 pub enum PropKind {
     Bool,
     Text,
+    Number,
     InstanceSwap,
     /// A slot: content that instances fill. Only definitions are written; it is not assigned.
     Slot,
@@ -31,18 +32,20 @@ impl PropKind {
         match self {
             PropKind::Bool => "BOOL",
             PropKind::Text => "TEXT",
+            PropKind::Number => "NUMBER",
             PropKind::InstanceSwap => "INSTANCE_SWAP",
             PropKind::Slot => "SLOT",
         }
     }
 
-    /// The layer field a property of this kind binds to.
-    fn node_field(self) -> &'static str {
+    /// The layer field a property of this kind binds to; the schema has none for NUMBER.
+    fn node_field(self) -> Option<&'static str> {
         match self {
-            PropKind::Bool => "VISIBLE",
-            PropKind::Text => "TEXT_DATA",
-            PropKind::InstanceSwap => "OVERRIDDEN_SYMBOL_ID",
-            PropKind::Slot => "SLOT_CONTENT_ID",
+            PropKind::Bool => Some("VISIBLE"),
+            PropKind::Text => Some("TEXT_DATA"),
+            PropKind::InstanceSwap => Some("OVERRIDDEN_SYMBOL_ID"),
+            PropKind::Slot => Some("SLOT_CONTENT_ID"),
+            PropKind::Number => None,
         }
     }
 
@@ -50,6 +53,7 @@ impl PropKind {
         match def.text("type")? {
             "BOOL" => Some(PropKind::Bool),
             "TEXT" => Some(PropKind::Text),
+            "NUMBER" => Some(PropKind::Number),
             "INSTANCE_SWAP" => Some(PropKind::InstanceSwap),
             "SLOT" => Some(PropKind::Slot),
             _ => None,
@@ -68,6 +72,7 @@ fn prop_value(kind: PropKind, value: &ComponentPropVal) -> Result<Val, FigError>
         (PropKind::InstanceSwap, ComponentPropVal::InstanceSwap(g)) => {
             Obj::from([("guidValue", g.to_val())])
         }
+        (PropKind::Number, ComponentPropVal::Number(n)) => number_value(*n)?,
         (PropKind::Slot, _) => {
             return Err(FigError::malformed("a SLOT property has no default value"));
         }
@@ -150,11 +155,12 @@ fn empty_slot_var_value() -> Val {
     ]))
 }
 
-/// Whether the file's schema stores slot properties (the `SLOT` property type).
-pub fn stores_slot_props(doc: &Document) -> bool {
+/// Whether the file's schema has the `ComponentPropType` `ty` (`SLOT`, `NUMBER`). Older files
+/// may lack a type.
+pub fn stores_prop_type(doc: &Document, ty: &str) -> bool {
     doc.decoded_schema().is_ok_and(|s| {
         s.def("ComponentPropType")
-            .is_some_and(|d| d.field("SLOT").is_some())
+            .is_some_and(|d| d.field(ty).is_some())
     })
 }
 
@@ -173,10 +179,11 @@ pub fn add_prop(
     if name.is_empty() {
         return Err(FigError::malformed("a property needs a name"));
     }
-    if kind == PropKind::Slot && !stores_slot_props(doc) {
-        return Err(FigError::malformed(
-            "this file's schema has no SLOT property type",
-        ));
+    if matches!(kind, PropKind::Slot | PropKind::Number) && !stores_prop_type(doc, kind.stored()) {
+        return Err(FigError::malformed(format!(
+            "this file's schema has no {} property type",
+            kind.stored()
+        )));
     }
     let owner = owner(doc, component)?;
     let mut list = defs(owner);
@@ -239,7 +246,7 @@ pub fn edit_prop(
     }
     if let Some(default) = default {
         let kind = PropKind::of(&list[i]).ok_or_else(|| {
-            FigError::malformed("only BOOL, TEXT and INSTANCE_SWAP defaults can be edited")
+            FigError::malformed("only BOOL, TEXT, NUMBER and INSTANCE_SWAP defaults can be edited")
         })?;
         list[i].set("initialValue", prop_value(kind, default)?);
     }
@@ -380,6 +387,8 @@ pub fn set_preferred_values(
     Ok(())
 }
 
+const BINDABLE: &str = "only BOOL, TEXT and INSTANCE_SWAP properties bind to layers";
+
 /// Binds `node`'s field for `prop`'s kind to `prop` (or, with `prop: None`, unbinds `field`).
 pub fn bind_prop(
     doc: &Document,
@@ -406,11 +415,10 @@ pub fn bind_prop(
             let i = find_def(&list, prop).ok_or_else(|| missing(owner.id, prop))?;
             let kind = PropKind::of(&list[i])
                 .filter(|k| *k != PropKind::Slot)
-                .ok_or_else(|| {
-                    FigError::malformed(
-                        "only BOOL, TEXT and INSTANCE_SWAP properties bind to layers",
-                    )
-                })?;
+                .ok_or_else(|| FigError::malformed(BINDABLE))?;
+            let field = kind
+                .node_field()
+                .ok_or_else(|| FigError::malformed(BINDABLE))?;
             match kind {
                 PropKind::Text if node.kind != "TEXT" => {
                     return Err(FigError::malformed(format!(
@@ -425,19 +433,18 @@ pub fn bind_prop(
             let id = list[i].get("id").cloned().map(Val::into_owned);
             let r = Val::Obj(Obj::from([
                 ("defID", id.unwrap_or_else(|| Guid(0, 0).to_val())),
-                (
-                    "componentPropNodeField",
-                    Val::Enum(intern(kind.node_field())),
-                ),
+                ("componentPropNodeField", Val::Enum(intern(field))),
             ]));
-            (kind.node_field(), Some(r))
+            (field, Some(r))
         }
-        None => (
-            unbind_kind
-                .ok_or_else(|| FigError::malformed("unbinding needs the field's kind"))?
-                .node_field(),
-            None,
-        ),
+        None => {
+            let kind = unbind_kind
+                .ok_or_else(|| FigError::malformed("unbinding needs the field's kind"))?;
+            let field = kind
+                .node_field()
+                .ok_or_else(|| FigError::malformed(BINDABLE))?;
+            (field, None)
+        }
     };
     refs.retain(|r| r.text("componentPropNodeField") != Some(field));
     refs.extend(new_ref);
@@ -677,6 +684,7 @@ pub struct PropView {
 pub enum PropViewValue {
     Bool(bool),
     Text(String),
+    Number(f64),
     InstanceSwap(Option<Guid>),
     Variant {
         value: String,
@@ -698,6 +706,9 @@ fn stored_value(def_type: &str, v: Option<&Val>) -> Option<PropViewValue> {
         "INSTANCE_SWAP" => {
             PropViewValue::InstanceSwap(v.and_then(|v| v.get("guidValue")).and_then(Val::as_guid))
         }
+        "NUMBER" => PropViewValue::Number(f64::from(
+            v.and_then(|v| v.num("floatValue")).unwrap_or(0.0),
+        )),
         "SLOT" => PropViewValue::Slot,
         _ => return None,
     })

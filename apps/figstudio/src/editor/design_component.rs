@@ -4,7 +4,7 @@
 
 use egui::Ui;
 use figstudio_fig::edit::component_props::{
-    PropView, PropViewValue, component_props, instance_props, stores_slot_props,
+    PropView, PropViewValue, component_props, instance_props, stores_prop_type,
 };
 use figstudio_fig::edit::instances::ComponentPropVal;
 use figstudio_fig::edit::{ComponentPropKind, EditOp};
@@ -13,7 +13,7 @@ use figstudio_fig::{Document, Guid, Val};
 use crate::panels::design_section;
 use crate::tab::Tab;
 
-use super::widgets::{button, text_field};
+use super::widgets::{button, num_field, text_field};
 use super::{apply_tab_ops_ui, record_tab_error};
 
 /// Every local component with a label: `Set / Variant` for a variant, else its name; sorted.
@@ -208,6 +208,10 @@ fn value_row(
                     pick(ui, &label, g.as_ref(), &options)
                         .map(|g| Change::Value(ComponentPropVal::InstanceSwap(g)))
                 }
+                PropViewValue::Number(n) => {
+                    num_field(ui, "#", &label, Some(*n), 1.0, ui.available_width())
+                        .map(|n| Change::Value(ComponentPropVal::Number(n)))
+                }
                 PropViewValue::Slot => {
                     ui.label("Set in Figma");
                     None
@@ -350,6 +354,11 @@ pub(super) fn component(ui: &mut Ui, tab: &mut Tab, id: Guid) {
                 preferred_row(ui, tab, id, &p, &components);
             }
         }
+        let number = stores_prop_type(&tab.doc, "NUMBER").then_some((
+            "+ Number",
+            ComponentPropKind::Number,
+            Some(ComponentPropVal::Number(0.0)),
+        ));
         ui.horizontal(|ui| {
             for (text, kind, default) in [
                 (
@@ -362,7 +371,10 @@ pub(super) fn component(ui: &mut Ui, tab: &mut Tab, id: Guid) {
                     ComponentPropKind::Text,
                     Some(ComponentPropVal::Text("Text".into())),
                 ),
-            ] {
+            ]
+            .into_iter()
+            .chain(number)
+            {
                 if button(ui, text, &format!("Add {} property", &text[2..])).clicked() {
                     let name =
                         format!("{} {}", &text[2..], component_props(&tab.doc, id).len() + 1);
@@ -392,7 +404,9 @@ pub(super) fn component(ui: &mut Ui, tab: &mut Tab, id: Guid) {
                     "Add property",
                 );
             }
-            if stores_slot_props(&tab.doc) && button(ui, "+ Slot", "Add Slot property").clicked() {
+            if stores_prop_type(&tab.doc, "SLOT")
+                && button(ui, "+ Slot", "Add Slot property").clicked()
+            {
                 run(
                     tab,
                     EditOp::AddComponentProp {
@@ -484,7 +498,7 @@ pub(super) fn bindings(ui: &mut Ui, tab: &mut Tab, id: Guid) {
         ComponentPropKind::Text => kind == "TEXT",
         ComponentPropKind::InstanceSwap => kind == "INSTANCE",
         ComponentPropKind::Bool => true,
-        ComponentPropKind::Slot => false,
+        ComponentPropKind::Slot | ComponentPropKind::Number => false,
     })
     .filter(|(_, _, k)| props.iter().any(|p| matches_kind(&p.value, *k)))
     .collect();
