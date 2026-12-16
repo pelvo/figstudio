@@ -1752,6 +1752,7 @@ impl App {
         };
         let star = tool_tip(Tool::Star, "Star");
         let polygon = tool_tip(Tool::Polygon, "Polygon");
+        let slice = tool_tip(Tool::Slice, "Slice");
         let full_tools: &[(Tool, Icon, &str, &str)] = &[
             (Tool::Select, Icon::Select, "Select tool", "Select (V)"),
             (Tool::Frame, Icon::Frame, "Frame tool", "Frame (F)"),
@@ -1765,6 +1766,7 @@ impl App {
             (Tool::Line, Icon::Line, "Line tool", "Line (L)"),
             (Tool::Star, Icon::Star, "Star tool", &star),
             (Tool::Polygon, Icon::Polygon, "Polygon tool", &polygon),
+            (Tool::Slice, Icon::Slice, "Slice tool", &slice),
             (Tool::Text, Icon::Text, "Text tool", "Text (T)"),
             (Tool::Pen, Icon::Vector, "Pen tool", "Pen (P)"),
             (Tool::Hand, Icon::Hand, "Hand tool", "Hand (H)"),

@@ -1494,6 +1494,7 @@ impl App {
                     | B::LineTool
                     | B::StarTool
                     | B::PolygonTool
+                    | B::SliceTool
                     | B::TextTool
                     | B::PenTool
             );

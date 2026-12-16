@@ -48,6 +48,8 @@ pub enum Tool {
     Star,
     /// A regular polygon, three sides by default.
     Polygon,
+    /// Drag a box to make a slice: an export area that draws no paint on the canvas.
+    Slice,
     Text,
     /// Click points (drag for curves) to draw a path.
     Pen,
@@ -66,6 +68,7 @@ impl Tool {
                 | Self::Line
                 | Self::Star
                 | Self::Polygon
+                | Self::Slice
                 | Self::Text
         )
     }
@@ -79,6 +82,7 @@ impl Tool {
             Self::Line => Some("LINE"),
             Self::Star => Some("STAR"),
             Self::Polygon => Some("REGULAR_POLYGON"),
+            Self::Slice => Some("SLICE"),
             _ => None,
         }
     }
@@ -340,6 +344,7 @@ pub fn show(
                 | Tool::Line
                 | Tool::Star
                 | Tool::Polygon
+                | Tool::Slice
                 | Tool::Text
                 | Tool::Pen => {}
             }
@@ -470,6 +475,7 @@ pub fn show(
             );
         }
     }
+    slice_overlay(&painter, tab, origin);
     crate::canvas_text::overlay(&painter, tab, origin);
     crate::editor::canvas_gizmos_paint(&painter, rect, tab, active_tool, &gizmo);
     marquee::paint(&painter, tab, origin);
@@ -497,6 +503,7 @@ pub fn show(
             | Tool::Line
             | Tool::Star
             | Tool::Polygon
+            | Tool::Slice
             | Tool::Text
             | Tool::Pen => egui::CursorIcon::Crosshair,
             Tool::Select
@@ -607,6 +614,18 @@ fn find_highlights(
             c
         };
         painter.add(egui::Shape::convex_polygon(c.to_vec(), fill, stroke));
+    }
+}
+
+/// Editor only: a light dashed box for each slice on the page. A slice draws no paint, so the
+/// render shows nothing where it is.
+fn slice_overlay(painter: &egui::Painter, tab: &Tab, origin: Pos2) {
+    let stroke = Stroke::new(1.0, theme::ACCENT.gamma_multiply(0.6));
+    for node in tab.doc.nodes.iter().filter(|n| n.kind == "SLICE") {
+        let Some([a, b, c, d]) = corners(tab, origin, node.id) else {
+            continue;
+        };
+        painter.extend(egui::Shape::dashed_line(&[a, b, c, d, a], stroke, 4.0, 3.0));
     }
 }
 

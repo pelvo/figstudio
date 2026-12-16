@@ -1035,6 +1035,17 @@ impl Renderer {
         background: Option<AlphaColor<Srgb>>,
         read: impl FnMut(&ImageRequest) -> Option<Vec<u8>>,
     ) -> Option<Frame> {
+        if let Some((content, viewport)) = slice_export(doc, root, scale, None) {
+            let mut frame = self.render_complete(doc, content, &viewport, read);
+            let full = Rect::new(
+                0.0,
+                0.0,
+                f64::from(viewport.width),
+                f64::from(viewport.height),
+            );
+            frame.pixmap = crop_pixmap(&frame.pixmap, full, background);
+            return Some(frame);
+        }
         let (mut viewport, _, _) = fit_viewport(doc, root, scale, 0.0, None)?;
         let crop = self.export_crop(doc, root, &viewport)?;
         // The crop starts between pixels: move the drawing so its corner falls on one, and
@@ -1060,6 +1071,24 @@ impl Renderer {
         limit: usize,
         read: impl FnMut(&ImageRequest) -> Option<Vec<u8>>,
     ) -> Option<svg::Svg> {
+        if let Some((content, viewport)) = slice_export(doc, root, scale, background) {
+            let full = Rect::new(
+                0.0,
+                0.0,
+                f64::from(viewport.width),
+                f64::from(viewport.height),
+            );
+            return Some(self.complete_svg(doc, read, |this, originals| {
+                this.render_svg_view(
+                    doc,
+                    Target::Node(content),
+                    &viewport,
+                    limit,
+                    Some(full),
+                    originals,
+                )
+            }));
+        }
         let (viewport, _, _) = fit_viewport(doc, root, scale, 0.0, background)?;
         let crop = self.export_crop(doc, root, &viewport)?;
         Some(self.complete_svg(doc, read, |this, originals| {
@@ -1226,6 +1255,35 @@ fn fit_viewport(
             prep_work,
         ))
     }
+}
+
+/// The export of `root` when it is a slice: its parent, drawn through a viewport that maps the
+/// slice's box to the output at `scale`, so the content under the slice shows. `None` for any
+/// other node.
+fn slice_export(
+    doc: &Document,
+    root: Guid,
+    scale: f64,
+    background: Option<AlphaColor<Srgb>>,
+) -> Option<(Guid, Viewport)> {
+    let node = doc.node(root)?;
+    if node.kind != "SLICE" {
+        return None;
+    }
+    let (w, h) = size(&node.data);
+    let origin = absolute_transform(doc, root).translation();
+    let mut scale = scale.max(0.01);
+    let longest = w.max(h) * scale;
+    if longest > f64::from(MAX_SIDE) {
+        scale *= f64::from(MAX_SIDE) / longest;
+    }
+    let viewport = Viewport {
+        width: (w * scale).ceil().max(1.0) as u16,
+        height: (h * scale).ceil().max(1.0) as u16,
+        transform: Affine::scale(scale) * Affine::translate(-origin),
+        background,
+    };
+    Some((node.parent?, viewport))
 }
 
 /// Whether a node is an open path, the only kind that takes line-end caps: a `LINE`, or a

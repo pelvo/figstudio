@@ -17,6 +17,27 @@ use super::EditOp;
 use super::batch::merge_step_into_batch;
 use super::compile_props::compile_prop_op;
 
+/// The node a fill, stroke or effect op styles. Slices hold none, so these ops refuse them.
+fn paint_or_effect_target(op: &EditOp) -> Option<Guid> {
+    match op {
+        EditOp::SetSolidFill { target, .. }
+        | EditOp::SetImageFill { target, .. }
+        | EditOp::SetStroke { target, .. }
+        | EditOp::SetStrokeStyle { target, .. }
+        | EditOp::SetEffects { target, .. }
+        | EditOp::AddEffect { target, .. }
+        | EditOp::UpdateEffect { target, .. }
+        | EditOp::RemoveEffect { target, .. }
+        | EditOp::MoveEffect { target, .. }
+        | EditOp::SetPaints { target, .. }
+        | EditOp::AddPaint { target, .. }
+        | EditOp::UpdatePaint { target, .. }
+        | EditOp::RemovePaint { target, .. }
+        | EditOp::MovePaint { target, .. } => Some(*target),
+        _ => None,
+    }
+}
+
 pub(super) fn compile_single_op(
     doc: &Document,
     txn: &mut Txn,
@@ -25,6 +46,13 @@ pub(super) fn compile_single_op(
     created_ids: &mut Vec<Guid>,
     layout_touched: &mut Vec<Guid>,
 ) -> Result<(), FigError> {
+    if let Some(target) = paint_or_effect_target(op)
+        && doc.node(target).is_some_and(|n| n.kind == "SLICE")
+    {
+        return Err(FigError::malformed(format!(
+            "{target} is a slice; slices hold no fills, strokes or effects"
+        )));
+    }
     match op {
         EditOp::CreateShape {
             id,

@@ -47,6 +47,7 @@ pub enum Binding {
     LineTool,
     StarTool,
     PolygonTool,
+    SliceTool,
     TextTool,
     PenTool,
     HandTool,
@@ -166,7 +167,7 @@ const SPACE_LABELS: [&str; 9] = [
 ];
 
 impl Binding {
-    pub const ALL: [Binding; 69] = [
+    pub const ALL: [Binding; 70] = [
         Binding::CommandBar,
         Binding::Undo,
         Binding::Redo,
@@ -202,6 +203,7 @@ impl Binding {
         Binding::LineTool,
         Binding::StarTool,
         Binding::PolygonTool,
+        Binding::SliceTool,
         Binding::TextTool,
         Binding::PenTool,
         Binding::HandTool,
@@ -283,6 +285,7 @@ impl Binding {
             Binding::LineTool => "Line tool",
             Binding::StarTool => "Star tool",
             Binding::PolygonTool => "Polygon tool",
+            Binding::SliceTool => "Slice tool",
             Binding::TextTool => "Text tool",
             Binding::PenTool => "Pen tool",
             Binding::HandTool => "Hand tool",
@@ -335,6 +338,7 @@ impl Binding {
             | Binding::LineTool
             | Binding::StarTool
             | Binding::PolygonTool
+            | Binding::SliceTool
             | Binding::TextTool
             | Binding::PenTool
             | Binding::HandTool
@@ -384,6 +388,7 @@ impl Binding {
             Binding::LineTool => k(Modifiers::NONE, Key::L),
             Binding::StarTool => k(Modifiers::NONE, Key::S),
             Binding::PolygonTool => k(Modifiers::NONE, Key::Y),
+            Binding::SliceTool => k(Modifiers::NONE, Key::X),
             Binding::TextTool => k(Modifiers::NONE, Key::T),
             Binding::PenTool => k(Modifiers::NONE, Key::P),
             Binding::HandTool => k(Modifiers::NONE, Key::H),
@@ -439,6 +444,7 @@ impl Binding {
             Binding::LineTool => Action::SelectTool(Tool::Line),
             Binding::StarTool => Action::SelectTool(Tool::Star),
             Binding::PolygonTool => Action::SelectTool(Tool::Polygon),
+            Binding::SliceTool => Action::SelectTool(Tool::Slice),
             Binding::TextTool => Action::SelectTool(Tool::Text),
             Binding::PenTool => Action::SelectTool(Tool::Pen),
             Binding::HandTool => Action::SelectTool(Tool::Hand),

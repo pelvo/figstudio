@@ -316,6 +316,11 @@ pub fn design_sections(ui: &mut Ui, tab: &mut Tab) {
     crate::kit::panel_style(ui);
     let which = design_tab(ui.ctx(), tab);
     ui.push_id(("design", tab.id, &ids), |ui| match which {
+        0 if slices_only(tab, &ids) => {
+            // A slice holds no paint, effects or grids: its position and size only.
+            position(ui, tab, &ids);
+            layout(ui, tab, &ids);
+        }
         0 => {
             // Figma's order, with the layer-type sections after the geometry.
             position(ui, tab, &ids);
@@ -335,6 +340,12 @@ pub fn design_sections(ui: &mut Ui, tab: &mut Tab) {
         1 => super::design_proto::prototype(ui, tab, &ids),
         _ => super::design_more::export(ui, tab, &ids),
     });
+}
+
+/// Whether every layer in `ids` is a slice, which shows only its position and size.
+fn slices_only(tab: &Tab, ids: &[Guid]) -> bool {
+    ids.iter()
+        .all(|id| tab.doc.node(*id).is_some_and(|n| n.kind == "SLICE"))
 }
 
 fn position(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {

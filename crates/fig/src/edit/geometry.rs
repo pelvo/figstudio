@@ -573,10 +573,15 @@ pub fn create_shape_node(
         obj.insert("starInnerScale", Val::Float(f64::from(clamped_ir)));
     }
 
+    if normalized_kind == "SLICE" && params.fill_hex.is_some() {
+        return Err(FigError::malformed(
+            "a slice holds no fill; create it without fill_hex",
+        ));
+    }
     let default_hex = match normalized_kind {
         "FRAME" => Some("#FFFFFF"),
         "SECTION" => Some("#F5F5F5"),
-        "GROUP" => None,
+        "GROUP" | "SLICE" => None,
         // Figma's default line: a 1px black centred stroke.
         "LINE" => Some("#000000"),
         _ => Some("#D9D9D9"),

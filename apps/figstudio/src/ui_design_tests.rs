@@ -707,6 +707,33 @@ fn the_star_and_polygon_tools_draw_their_shapes_on_the_canvas() {
 }
 
 #[test]
+fn the_slice_tool_draws_a_slice_with_no_fill_and_selects_it() {
+    let mut h = harness();
+    h.key_press(Key::X);
+    h.run_steps(3);
+    let corner = h.state().tabs[0].canvas_rect.unwrap().right_bottom();
+    drag(
+        &mut h,
+        &mut Vec::new(),
+        corner - egui::vec2(160.0, 160.0),
+        corner - egui::vec2(80.0, 80.0),
+    );
+    h.run_steps(4);
+    let tab = &h.state().tabs[0];
+    let slice = tab
+        .doc
+        .nodes
+        .iter()
+        .find(|n| n.kind == "SLICE")
+        .expect("the slice tool draws a SLICE");
+    assert!(
+        slice.data.get("fillPaints").is_none(),
+        "a slice has no fill"
+    );
+    assert_eq!(tab.selection, Some(slice.id), "the new slice is selected");
+}
+
+#[test]
 fn star_and_polygon_shortcuts_and_panel_set_the_points_and_inner_radius() {
     // The visible caption and its number field share the same text.
     let enter = |h: &mut Harness<'_, App>, name: &str, value: &str| {
