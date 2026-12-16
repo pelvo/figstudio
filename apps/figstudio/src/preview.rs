@@ -5,6 +5,7 @@ use figstudio_render::kurbo::Point;
 use figstudio_render::prototype::Pointer;
 
 use crate::canvas::to_color32;
+use crate::smart_animate_preview::{Smart, scale_for};
 use crate::tab::{Tab, View};
 use crate::theme;
 use crate::tiles_view::Tiles;
@@ -303,6 +304,26 @@ pub fn show(
             }
         });
     }
+    // A Smart Animate draws both screens as one composite in place of their tiles, once its
+    // first frame is back (until then the tiles play it). The tiles are still requested.
+    let composite = smart_animate(
+        tab,
+        workers,
+        ui.ctx(),
+        transition.as_ref().map(|(t, _, new)| (t, *new)),
+        view.zoom * ui.pixels_per_point(),
+    )
+    .filter(|_| frame.is_some());
+    if let (Some((texture, _)), Some(frame)) = (composite, frame) {
+        tiles_painter = painter.with_clip_rect(egui::Rect::NOTHING);
+        painter.image(
+            texture,
+            frame,
+            egui::Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            egui::Color32::WHITE,
+        );
+    }
+    let transition = transition.filter(|_| composite.is_none());
     let mut old_keys = Vec::new();
     if let (Some((t, pl, new)), Some(frame)) = (&transition, frame) {
         tiles_painter.set_opacity(pl.new.alpha as f32);
@@ -334,6 +355,8 @@ pub fn show(
         workers,
         ui.pixels_per_point(),
     );
+    // The status bar lists the composite's estimated layers while it is drawn.
+    tab.stats.smart_animate_approximated = composite.map_or(0, |(_, approximated)| approximated);
     if let Some((_, pl, _)) = &transition {
         darken(&tiles_painter, pl.new.dim);
     }
@@ -403,6 +426,39 @@ pub fn show(
         });
     }
     cursor
+}
+
+/// Keeps the Smart Animate of a running SMART_ANIMATE transition: its worker is asked for the
+/// frame at the transition's progress, and the newest composite is returned. Any other
+/// transition drops it. `per_unit` is the canvas zoom times the pixels per point.
+fn smart_animate(
+    tab: &mut Tab,
+    workers: &Workers,
+    ctx: &egui::Context,
+    transition: Option<(
+        &figstudio_render::prototype::Transition,
+        figstudio_render::kurbo::Rect,
+    )>,
+    per_unit: f32,
+) -> Option<(egui::TextureId, usize)> {
+    let preview = tab.preview.as_mut()?;
+    let Some((t, new)) = transition.filter(|(t, _)| t.kind == "SMART_ANIMATE") else {
+        preview.smart = None;
+        return None;
+    };
+    let to = preview.player.screen();
+    if !preview.smart.as_ref().is_some_and(|s| s.is_for(t.from, to)) {
+        preview.smart = Some(Smart::new(
+            tab.doc.clone(),
+            t.from,
+            to,
+            tab.source.clone(),
+            workers.images(),
+        ));
+    }
+    let smart = preview.smart.as_mut()?;
+    smart.update(ctx, t.progress, scale_for(new, f64::from(per_unit)));
+    smart.drawn()
 }
 
 /// Draws the screen a transition leaves from the tiles already cached for it, placed as the

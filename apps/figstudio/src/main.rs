@@ -104,6 +104,7 @@ mod session;
 mod session_store;
 mod settings;
 mod shader_code;
+mod smart_animate_preview;
 mod source;
 mod space_editor;
 mod spaces;

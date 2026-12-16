@@ -258,6 +258,8 @@ pub struct Preview {
     pub stale_since: Option<f64>,
     /// The entering screen's place while a transition runs; set each frame by `preview::show`.
     pub slide: Option<Slide>,
+    /// The Smart Animate of a running SMART_ANIMATE transition (`smart_animate_preview.rs`).
+    pub smart: Option<crate::smart_animate_preview::Smart>,
     /// The time (`egui` input time) of the frame being drawn, for animated overlays.
     pub now: f64,
 }
@@ -583,6 +585,7 @@ impl Tab {
             complete: std::collections::HashMap::new(),
             stale_since: None,
             slide: None,
+            smart: None,
             now: 0.0,
         });
         true

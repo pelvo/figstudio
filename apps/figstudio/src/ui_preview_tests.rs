@@ -799,3 +799,239 @@ fn a_link_fits_the_new_screen_in_the_frame_that_takes_it() {
         "the view already shows the new screen on the frame that starts the transition"
     );
 }
+
+/// The Smart Animate scene, in ids of its own: screen `SMART_OLD` links to `SMART_NEW`. A red
+/// box moves from x 0 to x 100 and turns blue; a group with a layer only on the old screen is
+/// an estimate. The link plays `kind` for eight seconds, linearly: the harness steps a quarter
+/// second at a time, so it is long enough to reach mid-way between steps.
+const SMART_OLD: figstudio_fig::Guid = figstudio_fig::Guid(99, 2);
+const SMART_NEW: figstudio_fig::Guid = figstudio_fig::Guid(99, 3);
+const SMART_LINK: figstudio_fig::Guid = figstudio_fig::Guid(99, 40);
+const SMART_PAGE: figstudio_fig::Guid = figstudio_fig::Guid(99, 1);
+
+/// Layer `n` in `parent`, named `label`, at `at`, `square` wide and high, with a solid `fill`.
+fn smart_layer(
+    n: u32,
+    parent: u32,
+    kind: &str,
+    label: &str,
+    at: (f64, f64),
+    square: Option<f64>,
+    fill: Option<[f64; 3]>,
+) -> figstudio_fig::Node {
+    use figstudio_fig::{Guid, Node, Val};
+    let mut fields = vec![
+        ("guid", Guid(99, n).to_val()),
+        ("type", Val::Str(kind.into())),
+        ("name", Val::Str(label.into())),
+        (
+            "parentIndex",
+            proto::fields(&[
+                ("guid", Guid(99, parent).to_val()),
+                ("position", Val::Str(format!("{n:03}"))),
+            ]),
+        ),
+        (
+            "transform",
+            proto::fields(&[("m02", Val::Float(at.0)), ("m12", Val::Float(at.1))]),
+        ),
+        ("frameMaskDisabled", Val::Bool(true)),
+    ];
+    if let Some(s) = square {
+        fields.push((
+            "size",
+            proto::fields(&[("x", Val::Float(s)), ("y", Val::Float(s))]),
+        ));
+    }
+    if let Some([r, g, b]) = fill {
+        let color = proto::fields(&[
+            ("r", Val::Float(r)),
+            ("g", Val::Float(g)),
+            ("b", Val::Float(b)),
+            ("a", Val::Float(1.0)),
+        ]);
+        let paint = proto::fields(&[("type", Val::Str("SOLID".into())), ("color", color)]);
+        fields.push(("fillPaints", Val::Arr(vec![paint])));
+    }
+    let mut node = Node::from_data(proto::fields(&fields)).unwrap();
+    node.name = label.into();
+    node
+}
+
+fn smart_doc(kind: &str) -> figstudio_fig::Document {
+    use figstudio_fig::{Document, Val};
+    let mut link = smart_layer(
+        40,
+        2,
+        "RECTANGLE",
+        "Link",
+        (150.0, 150.0),
+        Some(20.0),
+        Some([0.5, 0.5, 0.5]),
+    );
+    link.data.set(
+        "prototypeInteractions",
+        proto::interaction(
+            "ON_CLICK",
+            &[
+                ("transitionNodeID", SMART_NEW.to_val()),
+                ("connectionType", proto::name("INTERNAL_NODE")),
+                ("navigationType", proto::name("NAVIGATE")),
+                ("transitionType", proto::name(kind)),
+                ("transitionDuration", Val::Float(8.0)),
+                ("easingType", proto::name("LINEAR")),
+            ],
+        ),
+    );
+    let mut old = smart_layer(2, 1, "FRAME", "Old", (0.0, 0.0), Some(200.0), None);
+    old.data.set(
+        "prototypeStartingPoint",
+        proto::fields(&[
+            ("name", Val::Str("Start".into())),
+            ("description", Val::Str(String::new())),
+            ("position", Val::Str("a".into())),
+        ]),
+    );
+    let nodes = vec![
+        smart_layer(1, 0, "CANVAS", "Page", (0.0, 0.0), None, None),
+        old,
+        smart_layer(3, 1, "FRAME", "New", (0.0, 0.0), Some(200.0), None),
+        smart_layer(
+            10,
+            2,
+            "RECTANGLE",
+            "Box",
+            (0.0, 0.0),
+            Some(20.0),
+            Some([1.0, 0.0, 0.0]),
+        ),
+        smart_layer(11, 2, "GROUP", "Panel", (0.0, 100.0), None, None),
+        smart_layer(
+            12,
+            11,
+            "RECTANGLE",
+            "Dot",
+            (0.0, 0.0),
+            Some(20.0),
+            Some([0.0, 1.0, 0.0]),
+        ),
+        smart_layer(
+            20,
+            3,
+            "RECTANGLE",
+            "Box",
+            (100.0, 0.0),
+            Some(20.0),
+            Some([0.0, 0.0, 1.0]),
+        ),
+        smart_layer(21, 3, "GROUP", "Panel", (0.0, 100.0), None, None),
+        link,
+    ];
+    let mut doc = Document::open(proto::fixture("structure.fig")).unwrap();
+    doc.set_nodes(nodes).unwrap();
+    doc
+}
+
+/// The app with the Smart Animate scene open and Preview started on its flow.
+fn smart_harness(kind: &str) -> Harness<'static, App> {
+    let mut h = harness();
+    h.state_mut().tabs[0].doc = Arc::new(smart_doc(kind));
+    h.state_mut().tabs[0].page = SMART_PAGE;
+    h.run_steps(4);
+    h.key_press_modifiers(Modifiers::SHIFT, Key::Space);
+    h.run_steps(4);
+    h
+}
+
+/// The progress of the composite the preview shows, if one is.
+fn smart_shown(h: &Harness<'_, App>) -> Option<f64> {
+    h.state().tabs[0]
+        .preview
+        .as_ref()?
+        .smart
+        .as_ref()?
+        .shown()
+        .map(|(progress, _)| progress)
+}
+
+#[test]
+fn a_smart_animate_link_draws_the_composite_of_both_screens_mid_transition() {
+    let mut h = smart_harness("SMART_ANIMATE");
+    let link = super::centre_of(&h, SMART_LINK);
+    click(&mut h, link, Modifiers::NONE);
+    h.run_steps(2);
+    assert_eq!(screen(&h), Some(SMART_NEW));
+    // A worker draws the composite: step until it is shown at mid-way, pausing between steps
+    // so the worker keeps up with the clock.
+    for _ in 0..600 {
+        if smart_shown(&h).is_some_and(|p| p >= 0.5) {
+            break;
+        }
+        h.run_steps(1);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let progress = smart_shown(&h).expect("the composite is drawn");
+    assert!(
+        (0.5..0.8).contains(&progress),
+        "shown at mid-transition, not {progress}"
+    );
+    let tab = &h.state().tabs[0];
+    assert_eq!(
+        tab.stats.smart_animate_approximated, 1,
+        "the layer only on the old screen is counted as an estimate"
+    );
+    assert!(
+        crate::region_png::gaps(&tab.stats).contains("smart animate layers approximated"),
+        "and the warning chip lists it"
+    );
+}
+
+#[test]
+fn a_link_that_is_not_smart_animate_keeps_the_tile_transition() {
+    let mut h = smart_harness("DISSOLVE");
+    let link = super::centre_of(&h, SMART_LINK);
+    click(&mut h, link, Modifiers::NONE);
+    h.run_steps(2);
+    assert_eq!(screen(&h), Some(SMART_NEW));
+    let tab = &h.state().tabs[0];
+    let preview = tab.preview.as_ref().unwrap();
+    assert!(preview.smart.is_none(), "no composite for a dissolve");
+    assert!(
+        preview
+            .player
+            .transition(preview.now)
+            .is_some_and(|t| t.kind == "DISSOLVE"),
+        "the dissolve plays with the tiles"
+    );
+    assert_eq!(tab.stats.smart_animate_approximated, 0);
+}
+
+#[test]
+fn the_composite_draws_the_moving_box_between_its_two_poses() {
+    use figstudio_render::smart_animate;
+    let doc = smart_doc("SMART_ANIMATE");
+    let plan = smart_animate::plan(&doc, SMART_OLD, SMART_NEW);
+    let images = figstudio_render::images::Images::default();
+    let mut renderer = crate::renderer(images.clone());
+    let composite = crate::smart_animate_preview::composite(
+        &mut renderer,
+        &doc,
+        &plan,
+        0.5,
+        1.0,
+        None,
+        &images,
+    )
+    .expect("both screens have bounds");
+    let image = composite.image;
+    let width = image.size[0];
+    let pixel = |x: usize, y: usize| image.pixels[y * width + x];
+    let mid = pixel(60, 10);
+    assert!(
+        mid.r() > 0 && mid.b() > 0 && mid.g() == 0 && mid.a() == 255,
+        "the box halfway between red and blue: {mid:?}"
+    );
+    assert_eq!(pixel(5, 10).a(), 0, "nothing at its old place");
+    assert_eq!(pixel(105, 10).a(), 0, "nothing yet at its new place");
+    assert_eq!(composite.approximated, 1);
+}

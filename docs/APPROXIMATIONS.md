@@ -55,8 +55,12 @@ Code: `smart_animate` (`crates/render/src/smart_animate.rs`). Counter: `Stats::s
   its parent, instead of fading.
 - Not drawn: a moved layer's own paint beyond one solid fill (strokes and effects keep the
   stored values at the pose).
-- The app does not yet play Smart Animate: `Transition::placement` still cross-fades the two
-  screens, as it did before. `smart_animate::render` draws the composite frame for a caller.
+- Preview plays a `SMART_ANIMATE` link with the composite frame (`smart_animate_preview.rs`), drawn
+  on a worker at the transition's progress, and counts its estimated layers in the status bar
+  while it runs. Until the first composite is back the screens' tiles play the transition. Other
+  transition types are unchanged (`Transition::placement`). The worker reads a lazily opened
+  document's images only for a few rounds, so a composite may lack an image that a slower read
+  would show.
 
 ## Measurement (2026-10-11, branch `fix/known-gaps` at `4e36127`)
 
