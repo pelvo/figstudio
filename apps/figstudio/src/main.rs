@@ -24,6 +24,7 @@ mod editor;
 mod emoji_canvas;
 #[cfg(any(target_arch = "wasm32", test))]
 mod emoji_canvas_bounds;
+mod export_settings;
 mod find;
 #[cfg(windows)]
 mod foreground_win;
@@ -273,6 +274,7 @@ const MAX_SVG_EXPORT_BYTES: usize = 256 * 1024 * 1024;
 /// The SVG markup of `root` in design units, and what in it is not drawn exactly. SVG and PDF
 /// export share it.
 fn export_svg(
+    scale: f64,
     images: figstudio_render::images::Images,
     doc: &figstudio_fig::Document,
     source: Option<&source::Source>,
@@ -280,7 +282,7 @@ fn export_svg(
 ) -> anyhow::Result<(String, String)> {
     use anyhow::Context;
     let svg = renderer(images)
-        .render_export_svg_complete(doc, root, 1.0, None, MAX_SVG_EXPORT_BYTES, |want| {
+        .render_export_svg_complete(doc, root, scale, None, MAX_SVG_EXPORT_BYTES, |want| {
             source.and_then(|s| s.read(&want.entry).ok())
         })
         .context("nothing to export")?;
@@ -310,6 +312,7 @@ fn export_bytes(
 ) -> anyhow::Result<(Vec<u8>, String)> {
     use anyhow::Context;
     match format {
+        worker::ExportFormat::Batch(jobs) => export_settings::archive(images, doc, source, jobs),
         worker::ExportFormat::Png(scale) => {
             let frame =
                 export_frame(images, doc, source, root, scale).context("nothing to export")?;
@@ -327,15 +330,15 @@ fn export_bytes(
             let bytes = jpeg_export::encode_over_white(frame.pixmap.data_as_u8_slice(), w, h)?;
             Ok((bytes, gaps))
         }
-        worker::ExportFormat::Svg => {
-            let (markup, gaps) = export_svg(images, doc, source, root)?;
+        worker::ExportFormat::Svg(scale) => {
+            let (markup, gaps) = export_svg(scale, images, doc, source, root)?;
             Ok((markup.into_bytes(), gaps))
         }
         #[cfg(target_arch = "wasm32")]
-        worker::ExportFormat::Pdf => anyhow::bail!("PDF export is only in the desktop app"),
+        worker::ExportFormat::Pdf(_) => anyhow::bail!("PDF export is only in the desktop app"),
         #[cfg(not(target_arch = "wasm32"))]
-        worker::ExportFormat::Pdf => {
-            let (markup, gaps) = export_svg(images, doc, source, root)?;
+        worker::ExportFormat::Pdf(scale) => {
+            let (markup, gaps) = export_svg(scale, images, doc, source, root)?;
             let tree = svg2pdf::usvg::Tree::from_str(&markup, &svg2pdf::usvg::Options::default())
                 .context("read the SVG back for the PDF")?;
             let pdf = svg2pdf::to_pdf(
@@ -989,6 +992,39 @@ impl App {
             .filter(|n| !n.is_empty())
             .unwrap_or("export")
             .replace(['/', '\\'], "_");
+        self.export_named(ctx, root, format, name);
+    }
+
+    fn export_settings(&mut self, ctx: &egui::Context) {
+        let Some(tab) = self.tabs.get(self.active) else {
+            return;
+        };
+        match export_settings::jobs(&tab.doc, &tab.selected()) {
+            Ok(mut jobs) if jobs.len() == 1 => {
+                if let Some(job) = jobs.pop() {
+                    self.export_named(ctx, job.root, job.format, job.name);
+                }
+            }
+            Ok(jobs) => self.export_named(
+                ctx,
+                tab.page,
+                worker::ExportFormat::Batch(jobs),
+                "exports".into(),
+            ),
+            Err(e) => self.toast(ctx, e.to_string(), true),
+        }
+    }
+
+    fn export_named(
+        &mut self,
+        ctx: &egui::Context,
+        root: figstudio_fig::Guid,
+        format: worker::ExportFormat,
+        name: String,
+    ) {
+        let Some(tab) = self.tabs.get(self.active) else {
+            return;
+        };
         let (doc, source) = (tab.doc.clone(), tab.source.clone());
         #[cfg(target_arch = "wasm32")]
         {

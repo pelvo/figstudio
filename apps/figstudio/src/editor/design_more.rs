@@ -18,7 +18,7 @@ use super::apply_tab_ops_ui;
 use super::design::bind_beside;
 use super::design_styles::{self, Slot, StyleCard};
 use super::widgets::{
-    Badge, button, num_field, num_field_badge, num_field_or, shared, text_field_with, toggle,
+    Badge, num_field, num_field_badge, num_field_or, shared, text_field_with, toggle,
 };
 use crate::icons::Icon;
 
@@ -1508,123 +1508,154 @@ fn text_fields(ui: &mut Ui, tab: &mut Tab, ids: &[Guid], range: Option<(Guid, us
     }
 }
 
-/// Export settings and the export button (the app runs the export).
+/// Export settings are edited by row so unknown options and adjacent rows survive.
 pub(super) fn export(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
-    let lists: Vec<Vec<Val>> = ids
-        .iter()
-        .filter_map(|id| tab.doc.node(*id))
-        .map(|n| {
-            n.data
-                .get("exportSettings")
-                .map(|v| v.items().iter().map(|e| e.clone().into_owned()).collect())
-                .unwrap_or_default()
-        })
-        .collect();
-    let list = lists
-        .first()
-        .filter(|f| lists.iter().all(|l| l == *f))
-        .cloned();
-    let specs: Vec<ExportSpec> = list
-        .iter()
-        .flatten()
-        .map(|e| ExportSpec {
-            format: match e.text("imageType") {
-                Some("JPEG") => "jpg",
-                Some("SVG") => "svg",
-                Some("PDF") => "pdf",
-                _ => "png",
-            }
-            .into(),
-            scale: (e.path(&["constraint", "type"]).and_then(Val::as_str) == Some("CONTENT_SCALE"))
-                .then(|| {
-                    e.path(&["constraint", "value"])
-                        .and_then(Val::as_f32)
-                        .map_or(1.0, f64::from)
-                }),
-            width: None,
-            height: None,
-            suffix: e
-                .text("suffix")
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned),
-        })
-        .collect();
-    let write = |tab: &mut Tab, settings: Vec<ExportSpec>| {
-        each(tab, ids, "Export settings", None, |id| {
-            EditOp::SetExportSettings {
-                target: id,
-                settings: settings.clone(),
-            }
-        });
+    let rows = |id: &Guid| {
+        tab.doc
+            .node(*id)
+            .and_then(|n| n.data.get("exportSettings"))
+            .map_or(&[][..], Val::items)
     };
-    let clicked = crate::kit::card(
+    let Some(id) = ids.first() else { return };
+    let list = rows(id);
+    if ids.iter().skip(1).any(|other| rows(other) != list) {
+        ui.weak("Different export settings. Select one layer to edit.");
+        return;
+    }
+    let mut edit = None;
+    let mut export = false;
+    let add = crate::kit::card(
         ui,
         "Export",
         Some("Add export setting"),
-        !specs.is_empty(),
+        !list.is_empty(),
         |ui| {
-            for (i, spec) in specs.iter().enumerate() {
+            let mut available = true;
+            for (i, row) in list.iter().enumerate() {
+                let label = format!("Export {}", i + 1);
+                let Some(mut spec) = crate::export_settings::spec(row) else {
+                    ui.weak(format!("{label} uses unsupported settings"));
+                    available = false;
+                    continue;
+                };
+                let original = spec.clone();
+                let mut remove = false;
                 ui.horizontal(|ui| {
-                    let scales: [(&str, &str); 5] = [
-                        ("0.5", "0.5x"),
-                        ("1", "1x"),
-                        ("2", "2x"),
-                        ("3", "3x"),
-                        ("4", "4x"),
-                    ];
-                    let cur = spec.scale.map(super::widgets::fmt);
-                    let n = format!("Export {} scale", i + 1);
-                    if let Some(v) = combo(ui, &n, cur.as_deref(), &scales, 52.0) {
-                        let mut next = specs.clone();
-                        next[i].scale = v.parse().ok();
-                        write(tab, next);
-                    }
-                    let formats: [(&str, &str); 4] = [
+                    let formats = [
                         ("png", "PNG"),
                         ("jpg", "JPG"),
                         ("svg", "SVG"),
                         ("pdf", "PDF"),
                     ];
-                    let n = format!("Export {} format", i + 1);
-                    if let Some(v) = combo(ui, &n, Some(spec.format.as_str()), &formats, 56.0) {
-                        let mut next = specs.clone();
-                        next[i].format = v.into();
-                        write(tab, next);
+                    if let Some(format) = combo(
+                        ui,
+                        &format!("{label} format"),
+                        Some(&spec.format),
+                        &formats,
+                        72.,
+                    ) {
+                        spec.format = format.into();
                     }
-                    if button(ui, "−", &format!("Remove export {}", i + 1)).clicked() {
-                        let mut next = specs.clone();
-                        next.remove(i);
-                        write(tab, next);
+                    let width =
+                        ui.available_width() - crate::kit::SMALL_H - ui.spacing().item_spacing.x;
+                    if let Some(suffix) = super::widgets::text_field_allow_empty(
+                        ui,
+                        &format!("{label} suffix"),
+                        spec.suffix.as_deref().unwrap_or_default(),
+                        width.max(40.),
+                        "Suffix",
+                    ) {
+                        spec.suffix = Some(suffix);
+                    }
+                    remove = crate::kit::icon_action_small(
+                        ui,
+                        Icon::Minus,
+                        &format!("Remove export {}", i + 1),
+                    )
+                    .clicked();
+                });
+                let (mut kind, mut size) = if let Some(w) = spec.width {
+                    ("width", w)
+                } else if let Some(h) = spec.height {
+                    ("height", h)
+                } else {
+                    ("scale", spec.scale.unwrap_or(1.))
+                };
+                ui.columns(2, |cols| {
+                    let options = [("scale", "Scale"), ("width", "Width"), ("height", "Height")];
+                    let width = cols[0].available_width();
+                    if let Some(next) = combo(
+                        &mut cols[0],
+                        &format!("{label} sizing"),
+                        Some(kind),
+                        &options,
+                        width,
+                    ) {
+                        kind = next;
+                        let (w, h) = tab
+                            .doc
+                            .node(*id)
+                            .map(|n| figstudio_render::geom::size(&n.data))
+                            .unwrap_or_default();
+                        size = match kind {
+                            "width" => w.max(1.),
+                            "height" => h.max(1.),
+                            _ => 1.,
+                        };
+                    }
+                    let unit = if kind == "scale" { "×" } else { "px" };
+                    if let Some(v) = num_field(
+                        &mut cols[1],
+                        unit,
+                        &format!("{label} size"),
+                        Some(size),
+                        if kind == "scale" { 0.1 } else { 1. },
+                        64.,
+                    ) {
+                        size = v;
                     }
                 });
+                spec.scale = (kind == "scale").then_some(size);
+                spec.width = (kind == "width").then_some(size);
+                spec.height = (kind == "height").then_some(size);
+                if cfg!(target_arch = "wasm32") && spec.format == "pdf" {
+                    available = false;
+                    ui.weak("PDF export requires the desktop app.");
+                }
+                if remove || spec != original {
+                    edit = Some((i, (!remove).then_some(spec)));
+                }
             }
-            // The app exports PNG and SVG of the selection; the first matching setting decides.
-            let action = specs.iter().find_map(|s| match s.format.as_str() {
-                "png" => Some(crate::menu::Action::ExportSelection(s.scale.unwrap_or(1.0))),
-                "svg" => Some(crate::menu::Action::ExportSelectionSvg),
-                _ => None,
-            });
-            let label = if ids.len() == 1 {
-                "Export layer".to_string()
-            } else {
-                format!("Export {} layers", ids.len())
+            let label = match (ids.len(), list.len()) {
+                (1, 1) => "Export layer".to_owned(),
+                (n, m) => format!("Export {} files as ZIP", n * m),
             };
-            let r = ui.add_enabled(action.is_some(), egui::Button::new(label.as_str()));
+            let r = ui.add_enabled(available, egui::Button::new(label));
             crate::a11y::author(&r, "design.export");
-            if r.clicked() {
-                tab.pending_action = action;
-            }
+            export = r.clicked();
         },
     );
-    if clicked {
-        let mut next = specs.clone();
-        next.push(ExportSpec {
-            format: "png".into(),
-            scale: Some(if specs.is_empty() { 1.0 } else { 2.0 }),
-            width: None,
-            height: None,
-            suffix: None,
+    if add {
+        edit = Some((
+            list.len(),
+            Some(ExportSpec {
+                format: "png".into(),
+                scale: Some(if list.is_empty() { 1. } else { 2. }),
+                width: None,
+                height: None,
+                suffix: None,
+            }),
+        ));
+    }
+    if let Some((index, setting)) = edit {
+        each(tab, ids, "Export settings", None, |target| {
+            EditOp::EditExportSetting {
+                target,
+                index,
+                setting: setting.clone(),
+            }
         });
-        write(tab, next);
+    } else if export {
+        tab.pending_action = Some(crate::menu::Action::ExportSettings);
     }
 }

@@ -270,6 +270,88 @@ fn text_settings_and_export_edit_the_layer() {
 }
 
 #[test]
+fn a_second_export_can_set_a_suffix_and_width_and_write_a_jpeg() {
+    let mut h = harness();
+    let (a, _, _) = layout(&mut h);
+    h.state_mut().tabs[0].select(Some(a));
+    h.run_steps(3);
+    let mut copied = Vec::new();
+    click_label(&mut h, &mut copied, "Add export setting");
+    click_label(&mut h, &mut copied, "Add export setting");
+    type_into(&mut h, "Export 2 suffix", "-wide");
+    click_label(&mut h, &mut copied, "Export 2 sizing");
+    click_label(&mut h, &mut copied, "Width");
+    type_into(&mut h, "Export 2 size", "160");
+    click_label(&mut h, &mut copied, "Export 2 format");
+    click_label(&mut h, &mut copied, "JPG");
+    click_label(&mut h, &mut copied, "Remove export 1");
+    let node = data(&h, a);
+    let row = &node.get("exportSettings").unwrap().items()[0];
+    assert_eq!(row.text("suffix"), Some("-wide"));
+    assert_eq!(
+        row.get("constraint").unwrap().text("type"),
+        Some("CONTENT_WIDTH")
+    );
+    let name = &h.state().tabs[0].doc.node(a).unwrap().name;
+    let file = std::env::temp_dir().join(format!(
+        "figstudio-ui-export-{}-{name}-wide.jpg",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&file);
+    click_label(&mut h, &mut copied, "Export layer");
+    for _ in 0..200 {
+        h.step();
+        if image::image_dimensions(&file).is_ok() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let (width, _) = image::image_dimensions(&file).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    assert_eq!(width, 160);
+}
+
+#[test]
+fn batch_export_keeps_duplicate_names_distinct_and_confines_the_suffix() {
+    let mut h = harness();
+    let (a, _, _) = layout(&mut h);
+    h.state_mut().tabs[0].select(Some(a));
+    h.run_steps(3);
+    let mut copied = Vec::new();
+    for i in 1..=2 {
+        click_label(&mut h, &mut copied, "Add export setting");
+        type_into(&mut h, &format!("Export {i} suffix"), "/same");
+    }
+    let file = std::env::temp_dir().join(format!(
+        "figstudio-ui-export-{}-exports.zip",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&file);
+    click_label(&mut h, &mut copied, "Export 2 files as ZIP");
+    for _ in 0..200 {
+        h.step();
+        if file.exists()
+            && std::fs::read(&file)
+                .is_ok_and(|b| zip::ZipArchive::new(std::io::Cursor::new(b)).is_ok())
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let bytes = std::fs::read(&file).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    let archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+    let names: Vec<_> = archive.file_names().collect::<Result<_, _>>().unwrap();
+    assert_eq!(names.len(), 2);
+    assert_ne!(names[0], names[1]);
+    assert!(
+        names
+            .iter()
+            .all(|s| !s.contains('/') && s.ends_with(".png"))
+    );
+}
+
+#[test]
 fn focusing_a_text_field_does_not_widen_the_panel() {
     // Every field of the panel, one at a time: a focused field repaints every frame, so a
     // field that asks for even a point more than it is given makes the panel grow to its
@@ -631,6 +713,64 @@ fn a_stroke_takes_dashes_caps_joins_and_its_own_weight_per_side() {
     h.key_press(Key::Enter);
     h.run_steps(3);
     assert!(dashes(&h).is_empty(), "an empty pattern is a solid line");
+}
+
+#[test]
+fn a_brush_picker_starts_unbound_and_keeps_the_brush_when_reopened() {
+    use figstudio_fig::edit::EditOp;
+    let mut h = harness_fixture("shaders.fig", 1.0 / 60.0);
+    let tab = &mut h.state_mut().tabs[0];
+    let brush = tab.doc.nodes.iter().find(|n| n.kind == "BRUSH").unwrap().id;
+    let page = tab.page;
+    let line = crate::editor::apply_tab_ops(
+        tab,
+        &[EditOp::CreateShape {
+            id: None,
+            kind: "LINE".into(),
+            parent: page,
+            name: None,
+            x: 0.,
+            y: 0.,
+            width: 60.,
+            height: 0.,
+            corner_radius: 0.,
+            fill_hex: None,
+            count: None,
+            star_inner_scale: None,
+        }],
+        None,
+        None,
+    )
+    .unwrap()[0];
+    crate::editor::apply_tab_ops(
+        tab,
+        &[EditOp::Rename {
+            target: brush,
+            name: "Test brush".into(),
+        }],
+        None,
+        None,
+    )
+    .unwrap();
+    tab.select(Some(line));
+    h.run_steps(3);
+    fold(
+        &mut h,
+        &["Position", "Layout", "Appearance", "Fill", "Effects"],
+    );
+    click_label(&mut h, &mut Vec::new(), "Add stroke");
+    click_label(&mut h, &mut Vec::new(), "Stroke brush");
+    click_label(&mut h, &mut Vec::new(), "Test brush");
+    let doc =
+        figstudio_fig::Document::from_bytes(&h.state().tabs[0].doc.to_bytes().unwrap()).unwrap();
+    assert_eq!(
+        doc.node(line)
+            .unwrap()
+            .data
+            .get("strokeBrushGuid")
+            .and_then(figstudio_fig::Val::as_guid),
+        Some(brush)
+    );
 }
 
 #[test]

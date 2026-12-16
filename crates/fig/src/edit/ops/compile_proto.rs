@@ -246,6 +246,45 @@ pub(super) fn compile_proto_op(
             set.insert("layoutGrids", Val::Arr(list));
             txn.modify(*target, set, unset);
         }
+        EditOp::EditExportSetting {
+            target,
+            index,
+            setting,
+        } => {
+            let mut rows = ensure_exists(doc, *target)?
+                .data
+                .get("exportSettings")
+                .map_or_else(Vec::new, |list| list.items().to_vec());
+            match setting {
+                Some(spec) if *index == rows.len() => rows.push(export_val(spec)?),
+                _ if *index >= rows.len() => {
+                    return Err(FigError::malformed("export setting index out of range"));
+                }
+                None => {
+                    rows.remove(*index);
+                }
+                Some(spec) => {
+                    let row = &mut rows[*index];
+                    let next = export_val(spec)?;
+                    for key in ["imageType", "suffix"] {
+                        if let Some(v) = next.get(key) {
+                            row.set(key, v.clone());
+                        }
+                    }
+                    let mut constraint = row
+                        .get("constraint")
+                        .cloned()
+                        .unwrap_or_else(|| Val::Obj(Obj::new()));
+                    for key in ["type", "value"] {
+                        if let Some(v) = next.path(&["constraint", key]) {
+                            constraint.set(key, v.clone());
+                        }
+                    }
+                    row.set("constraint", constraint);
+                }
+            }
+            txn.set_field(*target, "exportSettings", Val::Arr(rows));
+        }
         EditOp::SetExportSettings { target, settings } => {
             ensure_exists(doc, *target)?;
             let list = settings
@@ -442,7 +481,7 @@ fn export_val(e: &ExportSpec) -> Result<Val, FigError> {
             ));
         }
     };
-    if !(value.is_finite() && value > 0.0) {
+    if !((value as f32).is_finite() && value as f32 > 0.0) {
         return Err(FigError::malformed("an export size must be positive"));
     }
     Ok(Val::Obj(Obj::from([

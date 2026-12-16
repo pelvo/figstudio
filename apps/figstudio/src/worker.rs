@@ -671,35 +671,38 @@ fn export_png(
 
 /// What File → Export writes: a PNG at a scale, an SVG in design units, or a layer's
 /// animation (Properties → Motion → Export).
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum ExportFormat {
+    Batch(Vec<crate::export_settings::Job>),
     Png(f64),
-    Svg,
+    Svg(f64),
     /// A JPEG at a scale (white behind transparent areas).
     Jpeg(f64),
     /// A vector PDF of the SVG: one point per design unit.
-    Pdf,
+    Pdf(f64),
     Motion(figstudio_video::Format),
 }
 
 impl ExportFormat {
-    pub fn extension(self) -> &'static str {
+    pub fn extension(&self) -> &'static str {
         match self {
+            Self::Batch(_) => "zip",
             Self::Png(_) => "png",
-            Self::Svg => "svg",
+            Self::Svg(_) => "svg",
             Self::Jpeg(_) => "jpg",
-            Self::Pdf => "pdf",
+            Self::Pdf(_) => "pdf",
             Self::Motion(f) => f.extension(),
         }
     }
 
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub fn label(self) -> &'static str {
+    pub fn label(&self) -> &'static str {
         match self {
+            Self::Batch(_) => "ZIP archive",
             Self::Png(_) => "PNG image",
-            Self::Svg => "SVG image",
+            Self::Svg(_) => "SVG image",
             Self::Jpeg(_) => "JPEG image",
-            Self::Pdf => "PDF document",
+            Self::Pdf(_) => "PDF document",
             Self::Motion(f) => f.label(),
         }
     }
@@ -717,9 +720,10 @@ pub fn export_with(
     path: &std::path::Path,
 ) -> anyhow::Result<String> {
     use anyhow::Context;
+    let extension = format.extension();
     let (bytes, gaps) = crate::export_bytes(images, doc, source, root, format)?;
     std::fs::write(path, bytes)
-        .with_context(|| format!("write the {}", format.extension().to_uppercase()))?;
+        .with_context(|| format!("write the {}", extension.to_uppercase()))?;
     Ok(gaps)
 }
 
@@ -824,7 +828,7 @@ mod export_tests {
             &doc,
             None,
             doc.pages[0],
-            ExportFormat::Pdf,
+            ExportFormat::Pdf(1.0),
             &out,
         )
         .unwrap();
@@ -854,7 +858,7 @@ mod export_tests {
             &doc,
             None,
             Guid(9, 9),
-            ExportFormat::Pdf,
+            ExportFormat::Pdf(1.0),
             &dir.path().join("missing.pdf"),
         )
         .expect_err("no such node");
@@ -871,9 +875,9 @@ mod export_tests {
         let dir = std::env::temp_dir().join(format!("figstudio-gaps-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         for (format, file) in [
-            (ExportFormat::Svg, "page.svg"),
+            (ExportFormat::Svg(1.0), "page.svg"),
             (ExportFormat::Png(1.0), "page.png"),
-            (ExportFormat::Pdf, "page.pdf"),
+            (ExportFormat::Pdf(1.0), "page.pdf"),
         ] {
             let gaps = export_with(
                 Images::default(),
@@ -897,7 +901,7 @@ mod export_tests {
             &corners,
             None,
             corners.pages[0],
-            ExportFormat::Svg,
+            ExportFormat::Svg(1.0),
             &dir.join("clean.svg"),
         )
         .unwrap();
@@ -917,7 +921,7 @@ mod export_tests {
             &doc,
             None,
             layer,
-            ExportFormat::Svg,
+            ExportFormat::Svg(1.0),
             &out,
         )
         .unwrap();

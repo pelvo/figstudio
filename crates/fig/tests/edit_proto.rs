@@ -47,6 +47,55 @@ impl Fx {
 }
 
 #[test]
+fn editing_one_export_preserves_its_flags_and_removing_another_keeps_the_right_row() {
+    use serde_json::json;
+    let mut f = Fx::new();
+    let frame = f.frame(0.);
+    let id = frame.to_string();
+    f.json(
+        json!({"op":"patch_raw", "target": id, "set":{"exportSettings":[
+            {"imageType":"PNG","suffix":"-small","contentsOnly":true},
+            {"imageType":"JPEG","suffix":"-large","contentsOnly":false,"useAbsoluteBounds":true,
+            "constraint":{"type":"CONTENT_HEIGHT","value":200}}
+        ]}}),
+    )
+    .unwrap();
+    let before = f.doc.to_bytes().unwrap();
+    let edit = |index, setting: serde_json::Value| json!({"op":"edit_export_setting","target":id,"index":index,"setting":setting});
+    f.json(edit(
+        1,
+        json!({"format":"jpg","width":640,"suffix":"-wide"}),
+    ))
+    .unwrap();
+    let saved = f.doc.to_bytes().unwrap();
+    for invalid in [
+        edit(5, json!(null)),
+        edit(0, json!({"format":"png","height":0})),
+    ] {
+        assert!(f.json(invalid).is_err());
+        assert_eq!(f.doc.to_bytes().unwrap(), saved);
+    }
+    f.json(edit(0, json!(null))).unwrap();
+    let reopened = Document::from_bytes(&f.doc.to_bytes().unwrap()).unwrap();
+    let rows = reopened
+        .node(frame)
+        .unwrap()
+        .data
+        .get("exportSettings")
+        .unwrap()
+        .items();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].text("suffix"), Some("-wide"));
+    assert_eq!(rows[0].flag("contentsOnly"), Some(false));
+    assert_eq!(rows[0].flag("useAbsoluteBounds"), Some(true));
+    assert_eq!(rows[0].get("constraint").unwrap().num("value"), Some(640.));
+    f.h.undo(&mut f.doc).unwrap();
+    assert_eq!(f.doc.to_bytes().unwrap(), saved);
+    f.h.undo(&mut f.doc).unwrap();
+    assert_eq!(f.doc.to_bytes().unwrap(), before);
+}
+
+#[test]
 fn masks_grids_and_exports_are_written_and_checked() {
     let mut f = Fx::new();
     let fr = f.frame(0.0);
@@ -76,13 +125,21 @@ fn masks_grids_and_exports_are_written_and_checked() {
     assert_eq!(grids[2].text("pattern"), Some("GRID"));
 
     f.json(serde_json::json!({ "op": "set_export_settings", "target": id, "settings": [
-        { "format": "png", "scale": 2, "suffix": "@2x" }, { "format": "svg" }, { "format": "jpg", "width": 640 }
+        { "format": "png", "scale": 2, "suffix": "@2x" }, { "format": "svg", "height": 320 }, { "format": "jpg", "width": 640 }
     ]}))
     .unwrap();
     let ex = f.data(fr).get("exportSettings").unwrap().items();
     assert_eq!(
         ex[0].path(&["constraint", "value"]).and_then(Val::as_f32),
         Some(2.0)
+    );
+    assert_eq!(
+        ex[1].path(&["constraint", "type"]).and_then(Val::as_str),
+        Some("CONTENT_HEIGHT")
+    );
+    assert_eq!(
+        ex[1].path(&["constraint", "value"]).and_then(Val::as_f32),
+        Some(320.0)
     );
     assert_eq!(
         ex[2].path(&["constraint", "type"]).and_then(Val::as_str),

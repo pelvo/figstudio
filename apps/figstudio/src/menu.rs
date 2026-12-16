@@ -19,6 +19,7 @@ pub(crate) enum Action {
     SelectAllText,
     SelectChild,
     SelectParent,
+    ExportSettings,
     ExportPage(f64),
     ExportSelection(f64),
     ExportPageSvg,
@@ -551,22 +552,27 @@ impl App {
                     }
                 }
             }
+            Action::ExportSettings => self.export_settings(ctx),
             Action::ExportPage(scale) => {
                 self.export(ctx, false, crate::worker::ExportFormat::Png(scale))
             }
             Action::ExportSelection(scale) => {
                 self.export(ctx, true, crate::worker::ExportFormat::Png(scale))
             }
-            Action::ExportPageSvg => self.export(ctx, false, crate::worker::ExportFormat::Svg),
+            Action::ExportPageSvg => self.export(ctx, false, crate::worker::ExportFormat::Svg(1.0)),
             Action::ExportPageJpg(scale) => {
                 self.export(ctx, false, crate::worker::ExportFormat::Jpeg(scale))
             }
-            Action::ExportSelectionSvg => self.export(ctx, true, crate::worker::ExportFormat::Svg),
+            Action::ExportSelectionSvg => {
+                self.export(ctx, true, crate::worker::ExportFormat::Svg(1.0))
+            }
             Action::ExportSelectionJpg(scale) => {
                 self.export(ctx, true, crate::worker::ExportFormat::Jpeg(scale))
             }
-            Action::ExportPagePdf => self.export(ctx, false, crate::worker::ExportFormat::Pdf),
-            Action::ExportSelectionPdf => self.export(ctx, true, crate::worker::ExportFormat::Pdf),
+            Action::ExportPagePdf => self.export(ctx, false, crate::worker::ExportFormat::Pdf(1.0)),
+            Action::ExportSelectionPdf => {
+                self.export(ctx, true, crate::worker::ExportFormat::Pdf(1.0))
+            }
             Action::CloseTab => self.close(self.active),
             Action::Quit => self.quit(ctx),
             Action::ToggleLayers => self.show_left = !self.show_left,

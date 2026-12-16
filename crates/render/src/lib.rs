@@ -2145,6 +2145,16 @@ impl Ctx<'_> {
             .get("strokePaints")
             .is_some_and(|p| !p.items().is_empty())
         {
+            if data.get("strokeBrushGuid").is_some() {
+                self.stats.approximated_strokes += 1;
+                if kind == "LINE"
+                    && outlines.is_empty()
+                    && let Some(paths) = stroke::line_brush(self.doc, data)
+                {
+                    self.paint_paths(data, "strokePaints", &paths, world, w, h);
+                    return;
+                }
+            }
             // Per-side borders are built already aligned, so they skip the clip below.
             let ring = (outlines.is_empty() && is_box_shape(kind))
                 .then(|| stroke::sides(kind, data))

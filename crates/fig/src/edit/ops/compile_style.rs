@@ -63,6 +63,110 @@ pub(super) fn compile_style_op(
             from,
             to,
         } => edit_paints(doc, txn, *target, *slot, |l| move_item(l, *from, *to))?,
+        EditOp::SetStrokeBrush { target, brush_guid } => {
+            let node = ensure_exists(doc, *target)?;
+            if !matches!(node.kind.as_str(), "LINE" | "VECTOR") {
+                return Err(FigError::malformed(format!(
+                    "stroke brush target {target} must be an open LINE or VECTOR"
+                )));
+            }
+            if node.kind == "VECTOR" {
+                let network = node
+                    .data
+                    .path(&["vectorData", "vectorNetworkBlob"])
+                    .and_then(Val::as_u32)
+                    .and_then(|index| doc.blobs.get(index as usize))
+                    .and_then(|blob| crate::edit::vector_net::decode_vector_network(blob))
+                    .ok_or_else(|| {
+                        FigError::malformed(format!("VECTOR {target} has no valid vector network"))
+                    })?;
+                let mut degree = vec![0_u8; network.vertices.len()];
+                for segment in &network.segments {
+                    degree[segment.start as usize] =
+                        degree[segment.start as usize].saturating_add(1);
+                    degree[segment.end as usize] = degree[segment.end as usize].saturating_add(1);
+                }
+                if !degree.contains(&1) {
+                    return Err(FigError::malformed(format!(
+                        "stroke brush target VECTOR {target} must have an open endpoint"
+                    )));
+                }
+            }
+            let mut set = Obj::new();
+            let mut unset = Vec::new();
+            if let Some(brush_guid) = brush_guid {
+                let Some(brush) = doc.node(*brush_guid) else {
+                    return Err(FigError::malformed(format!(
+                        "missing BRUSH node {brush_guid}"
+                    )));
+                };
+                if brush.kind != "BRUSH" {
+                    return Err(FigError::malformed(format!(
+                        "stroke brush {brush_guid} must reference a BRUSH"
+                    )));
+                }
+                set.insert("strokeBrushGuid", Val::Guid(*brush_guid));
+            } else {
+                unset.push("strokeBrushGuid".to_string());
+            }
+            if node.data.get("strokeGeometry").is_some() {
+                unset.push("strokeGeometry".into());
+            }
+            txn.modify(*target, set, unset);
+        }
+        EditOp::SetBrushType { target, brush_type } => {
+            let node = ensure_exists(doc, *target)?;
+            if node.kind != "BRUSH" {
+                return Err(FigError::malformed(format!(
+                    "brush type target {target} must be a BRUSH"
+                )));
+            }
+            let value = brush_type.to_ascii_uppercase();
+            if !matches!(value.as_str(), "STRETCH" | "SCATTER") {
+                return Err(FigError::malformed("brush type must be STRETCH or SCATTER"));
+            }
+            let mut set = Obj::new();
+            set.insert("brushType", Val::Enum(intern(&value)));
+            txn.modify(*target, set, Vec::new());
+        }
+        EditOp::SetScatterStrokeSettings {
+            target,
+            gap,
+            wiggle,
+            angular_jitter,
+            rotation,
+            size_jitter,
+        } => {
+            let node = ensure_exists(doc, *target)?;
+            if node.kind != "BRUSH" {
+                return Err(FigError::malformed(format!(
+                    "scatter settings target {target} must be a BRUSH"
+                )));
+            }
+            let values = [*gap, *wiggle, *angular_jitter, *rotation, *size_jitter];
+            if values.iter().any(|value| !(*value as f32).is_finite()) {
+                return Err(FigError::malformed(
+                    "scatter settings must be finite numbers",
+                ));
+            }
+            let mut settings = node
+                .data
+                .get("scatterStrokeSettings")
+                .cloned()
+                .unwrap_or_else(|| Val::Obj(Obj::new()));
+            for (key, value) in [
+                ("gap", *gap),
+                ("wiggle", *wiggle),
+                ("angularJitter", *angular_jitter),
+                ("rotation", *rotation),
+                ("sizeJitter", *size_jitter),
+            ] {
+                settings.set(key, Val::Float(value));
+            }
+            let mut set = Obj::new();
+            set.insert("scatterStrokeSettings", settings);
+            txn.modify(*target, set, Vec::new());
+        }
         EditOp::SetStrokeStyle {
             target,
             weight,

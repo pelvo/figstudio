@@ -451,6 +451,9 @@ pub(super) fn compile_prop_op(
         | EditOp::RemovePaint { .. }
         | EditOp::MovePaint { .. }
         | EditOp::SetStrokeStyle { .. }
+        | EditOp::SetStrokeBrush { .. }
+        | EditOp::SetBrushType { .. }
+        | EditOp::SetScatterStrokeSettings { .. }
         | EditOp::AddEffect { .. }
         | EditOp::UpdateEffect { .. }
         | EditOp::RemoveEffect { .. }

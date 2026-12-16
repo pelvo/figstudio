@@ -24,6 +24,9 @@ fn paint_or_effect_target(op: &EditOp) -> Option<Guid> {
         | EditOp::SetImageFill { target, .. }
         | EditOp::SetStroke { target, .. }
         | EditOp::SetStrokeStyle { target, .. }
+        | EditOp::SetStrokeBrush { target, .. }
+        | EditOp::SetBrushType { target, .. }
+        | EditOp::SetScatterStrokeSettings { target, .. }
         | EditOp::SetEffects { target, .. }
         | EditOp::AddEffect { target, .. }
         | EditOp::UpdateEffect { target, .. }

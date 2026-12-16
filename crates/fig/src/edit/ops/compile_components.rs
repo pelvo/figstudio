@@ -410,6 +410,7 @@ pub(super) fn compile_component_or_vector_op(
         EditOp::SetMask { .. }
         | EditOp::SetLayoutGrids { .. }
         | EditOp::SetExportSettings { .. }
+        | EditOp::EditExportSetting { .. }
         | EditOp::SetReactions { .. }
         | EditOp::SetFlowStart { .. }
         | EditOp::SetScrollBehavior { .. }

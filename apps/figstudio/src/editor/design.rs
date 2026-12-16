@@ -457,6 +457,14 @@ pub fn design_sections(ui: &mut Ui, tab: &mut Tab) {
             // Figma's order, with the layer-type sections after the geometry.
             position(ui, tab, &ids);
             layout(ui, tab, &ids);
+            if ids.len() == 1
+                && tab
+                    .doc
+                    .node(ids[0])
+                    .is_some_and(|node| node.kind == "BRUSH")
+            {
+                brush_settings(ui, tab, &ids);
+            }
             super::design_grids::section(ui, tab, &ids);
             super::design_annotations::section(ui, tab, &ids);
             appearance(ui, tab, &ids);
@@ -472,6 +480,85 @@ pub fn design_sections(ui: &mut Ui, tab: &mut Tab) {
         1 => super::design_proto::prototype(ui, tab, &ids),
         _ => super::design_more::export(ui, tab, &ids),
     });
+}
+
+fn brush_settings(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
+    let Some(data) = ids
+        .first()
+        .and_then(|id| tab.doc.node(*id))
+        .map(|node| node.data.clone())
+    else {
+        return;
+    };
+    let brush_type = data.text("brushType").unwrap_or("STRETCH").to_string();
+    let brush_types = vec![
+        ("STRETCH".to_string(), "Stretch".to_string()),
+        ("SCATTER".to_string(), "Scatter".to_string()),
+    ];
+    if let Some(value) = crate::kit::select(
+        ui,
+        "Brush type",
+        &brush_type,
+        Some(&brush_type),
+        &brush_types,
+        None,
+    ) {
+        each(tab, ids, "Brush type", None, |target, _| {
+            Some(EditOp::SetBrushType {
+                target,
+                brush_type: value.clone(),
+            })
+        });
+    }
+    if brush_type == "SCATTER" {
+        let settings = data.get("scatterStrokeSettings");
+        let value = |key: &str| {
+            settings
+                .and_then(|object| object.get(key))
+                .and_then(|entry| entry.as_f32())
+                .map(f64::from)
+                .unwrap_or(0.0)
+        };
+        let mut values = [
+            value("gap"),
+            value("wiggle"),
+            value("angularJitter"),
+            value("rotation"),
+            value("sizeJitter"),
+        ];
+        let fields = [
+            ("Gap", "gap"),
+            ("Wiggle", "wiggle"),
+            ("Angular jitter", "angular jitter"),
+            ("Rotation", "rotation"),
+            ("Size jitter", "size jitter"),
+        ];
+        let mut edited = false;
+        for (index, (label, name)) in fields.iter().enumerate() {
+            if let Some(next) = num_field(ui, label, name, Some(values[index]), 0.1, 100.0) {
+                values[index] = next;
+                edited = true;
+            }
+        }
+        if edited {
+            each(
+                tab,
+                ids,
+                "Scatter brush settings",
+                Some("design:scatter-brush"),
+                |target, _| {
+                    Some(EditOp::SetScatterStrokeSettings {
+                        target,
+                        gap: values[0],
+                        wiggle: values[1],
+                        angular_jitter: values[2],
+                        rotation: values[3],
+                        size_jitter: values[4],
+                    })
+                },
+            );
+        }
+    }
 }
 
 /// Whether every layer in `ids` is a slice, which shows only its position and size.
@@ -1510,6 +1597,44 @@ fn stroke_style(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
                     ))
                 },
             );
+        }
+    }
+    let open_paths = ids.iter().all(|id| {
+        tab.doc.node(*id).is_some_and(|node| {
+            figstudio_render::is_open_path(&node.kind, &node.data, &tab.doc.blobs)
+        })
+    });
+    if open_paths {
+        let mut options = vec![(None, "None".to_owned())];
+        options.extend(
+            tab.doc
+                .nodes
+                .iter()
+                .filter(|n| n.kind == "BRUSH")
+                .map(|n| (Some(n.id), n.name.clone())),
+        );
+        if options.len() == 1 {
+            return;
+        }
+        let binding = |id: &Guid| {
+            tab.doc
+                .node(*id)
+                .and_then(|n| n.data.get("strokeBrushGuid"))
+                .and_then(Val::as_guid)
+        };
+        let current = ids
+            .first()
+            .map(binding)
+            .filter(|v| ids.iter().all(|id| binding(id) == *v));
+        let shown = current
+            .and_then(|value| options.iter().find(|(id, _)| *id == value))
+            .map_or("Mixed", |(_, label)| label.as_str());
+        if let Some(brush_guid) =
+            crate::kit::select(ui, "Stroke brush", shown, current.as_ref(), &options, None)
+        {
+            each(tab, ids, "Stroke brush", None, |target, _| {
+                Some(EditOp::SetStrokeBrush { target, brush_guid })
+            });
         }
     }
 }

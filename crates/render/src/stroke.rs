@@ -10,6 +10,88 @@ use vello_cpu::peniko::Fill;
 
 use crate::geom::{GeomPath, corner_radii, size};
 
+/// Stretch the brush outline along a straight line or stamp it at the brush's spacing.
+/// The caller counts these placements because the file does not specify the stroke fit.
+pub(crate) fn line_brush(doc: &figstudio_fig::Document, data: &Val) -> Option<Vec<GeomPath>> {
+    use vello_cpu::kurbo::Affine;
+    let brush = doc.node(data.get("strokeBrushGuid")?.as_guid()?)?;
+    if brush.kind != "BRUSH" {
+        return None;
+    }
+    let (bw, bh) = size(&brush.data);
+    let length = size(data).0;
+    let weight = f64::from(data.num("strokeWeight")?);
+    if [bw, bh, length, weight]
+        .iter()
+        .any(|v| !v.is_finite() || *v <= 0.)
+    {
+        return None;
+    }
+    let mut skipped = 0;
+    let mut paths = crate::geom::geometry(&brush.data, "fillGeometry", &doc.blobs, &mut skipped);
+    if skipped != 0 || paths.is_empty() {
+        return None;
+    }
+    for g in &mut paths {
+        g.style = 0;
+    }
+    let scale = weight / bh;
+    match brush.data.text("brushType")? {
+        "STRETCH" => {
+            let reverse = data
+                .path(&["stretchStrokeSettings", "orientation"])
+                .and_then(Val::as_str)
+                == Some("REVERSE");
+            let (x, sx) = if reverse {
+                (length, -length / bw)
+            } else {
+                (0., length / bw)
+            };
+            let fit = Affine::translate((x, -weight / 2.)) * Affine::scale_non_uniform(sx, scale);
+            for g in &mut paths {
+                g.path.apply_affine(fit);
+            }
+            Some(paths)
+        }
+        "SCATTER" => {
+            let settings = data
+                .get("scatterStrokeSettings")
+                .or_else(|| brush.data.get("scatterStrokeSettings"));
+            let number = |key: &str| settings.and_then(|s| s.num(key)).map_or(0., f64::from);
+            let width = bw * scale;
+            let step = width * (1. + number("gap"));
+            let angle = number("rotation").to_radians();
+            if !step.is_finite() || step <= 0. || !angle.is_finite() {
+                return None;
+            }
+            let count = (length / step).ceil() as usize;
+            // Limit path expansion even if a malformed file requests microscopic spacing.
+            let commands = paths.iter().map(|g| g.path.elements().len()).sum::<usize>();
+            if count > 4096 || count.saturating_mul(commands) > 100_000 {
+                return None;
+            }
+            let stamp = Affine::rotate(angle)
+                * Affine::scale(scale)
+                * Affine::translate((-bw / 2., -bh / 2.));
+            let mut out = Vec::new();
+            for i in 0..count {
+                let x = width.min(length) / 2. + i as f64 * step;
+                if x > length && i > 0 {
+                    break;
+                }
+                let fit = Affine::translate((x, 0.)) * stamp;
+                for g in &paths {
+                    let mut copy = g.clone();
+                    copy.path.apply_affine(fit);
+                    out.push(copy);
+                }
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
 /// Figma's miter limit (joins sharper than about 29 degrees are bevelled), as in SVG.
 const MITER_LIMIT: f64 = 4.0;
 

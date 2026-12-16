@@ -210,6 +210,12 @@ The count above is from before this change; re-measure before using it.
 path's rule, so a mixed compound shape may clip wrongly. A VECTOR with no stored fill geometry
 and no visible fill has no region here, so its inside stroke stays unclipped and counted.
 
+Strokes with a `strokeBrushGuid` are counted as approximations. Straight lines use the
+brush definition's fill paths stretched to the line or repeated at the scatter spacing.
+The stroke paint supplies the colour. Curved strokes, missing definitions and stamp runs
+over the work budget use the regular outline. Stored stroke outlines take precedence.
+Spacing, rotation and the brush's scale relative to stroke width need comparison with Figma.
+
 This counter also takes each stroke whose `strokeCap` is a line-end marker and that has an
 open end: `ARROW_LINES`, `ARROW_EQUILATERAL`, `TRIANGLE_FILLED`, `CIRCLE_FILLED`,
 `DIAMOND_FILLED`. Figma's proportions are not published, so the markers are guesses: each is

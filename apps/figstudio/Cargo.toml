@@ -36,6 +36,8 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 # A typed space icon keeps its first grapheme (one emoji, flags and skin tones included).
 unicode-segmentation = "1.13"
+# Package multiple layer exports in a single download.
+zip = { workspace = true }
 
 [dev-dependencies]
 # Only the export test decodes PNGs.
@@ -53,8 +55,6 @@ getrandom = "0.3.4"
 egui_kittest = { version = "0.36", default-features = false, features = ["eframe"] }
 # theme tests: egui's bundled fonts, whose symbol coverage is known.
 epaint_default_fonts = "0.36"
-# ui_shader_tests: a shader's code zipped in the test.
-zip = { workspace = true, features = ["deflate-flate2"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 # File → Export → PDF (export_bytes in main.rs): the page's SVG markup as a vector PDF.

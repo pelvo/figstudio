@@ -50,6 +50,69 @@ fn top_edge_red(px: &[u8]) -> usize {
 }
 
 #[test]
+fn a_stretched_brush_uses_its_taper_and_scatter_leaves_gaps() {
+    use figstudio_fig::edit::geometry::{PathCmd::*, encode_path_commands, make_path_entry};
+    let mut line = node(2, 1, "LINE");
+    line.data.set(
+        "transform",
+        obj(&[("m02", Val::Float(10.)), ("m12", Val::Float(30.))]),
+    );
+    line.data.set("size", size(60., 0.));
+    line.data.set("strokePaints", paint(1., 0., 0.));
+    line.data.set("strokeWeight", Val::Float(12.));
+    line.data.set("strokeBrushGuid", id(3).to_val());
+    let mut brush = node(3, 0, "BRUSH");
+    brush.data.set("brushType", text("STRETCH"));
+    brush.data.set("size", size(12., 12.));
+    let mut doc = document(vec![node(1, 0, "CANVAS"), line, brush]);
+    let index = doc.blobs.len();
+    doc.blobs.push(encode_path_commands(&[
+        MoveTo(0., 0.),
+        LineTo(12., 6.),
+        LineTo(0., 12.),
+        Close,
+    ]));
+    doc.nodes[2].data.set(
+        "fillGeometry",
+        Val::Arr(vec![make_path_entry(index, false)]),
+    );
+    let px = pixels(&doc);
+    assert!(red(&px, 14, 26));
+    assert_eq!(pixel(&px, 64, 26)[3], 0, "the tip narrows");
+    doc.nodes[2].data.set("brushType", text("SCATTER"));
+    doc.nodes[2]
+        .data
+        .set("scatterStrokeSettings", obj(&[("gap", Val::Float(1.))]));
+    let px = pixels(&doc);
+    assert!(red(&px, 12, 30));
+    assert_eq!(pixel(&px, 28, 30)[3], 0, "gap between stamps");
+    assert!(red(&px, 36, 30));
+}
+
+#[test]
+fn bound_brush_is_counted_as_an_approximation() {
+    let mut line = node(2, 1, "LINE");
+    line.data.set("size", size(40.0, 0.0));
+    line.data.set("strokePaints", paint(1.0, 0.0, 0.0));
+    line.data.set("strokeWeight", Val::Float(4.0));
+    line.data.set("strokeBrushGuid", id(3).to_val());
+    let doc = document(vec![node(1, 0, "CANVAS"), line]);
+    let mut renderer = figstudio_render::Renderer::new();
+    renderer.system_fonts = false;
+    let frame = renderer.render(
+        &doc,
+        id(1),
+        &figstudio_render::Viewport {
+            width: 80,
+            height: 80,
+            transform: vello_cpu::kurbo::Affine::IDENTITY,
+            background: None,
+        },
+    );
+    assert_eq!(frame.stats.approximated_strokes, 1);
+}
+
+#[test]
 fn miter_joins_keep_the_outer_corner_square() {
     let px = render(frame(8.0, "CENTER", &[("strokeJoin", text("MITER"))]));
 

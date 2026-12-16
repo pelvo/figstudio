@@ -403,6 +403,29 @@ pub enum EditOp {
         from: usize,
         to: usize,
     },
+    /// Sets or clears the brush applied to an open vector or line stroke.
+    SetStrokeBrush {
+        #[serde(with = "guid_wire")]
+        target: Guid,
+        #[serde(default, with = "guid_wire::opt")]
+        brush_guid: Option<Guid>,
+    },
+    /// Sets the type of an existing brush definition.
+    SetBrushType {
+        #[serde(with = "guid_wire")]
+        target: Guid,
+        brush_type: String,
+    },
+    /// Updates scatter settings on an existing brush definition.
+    SetScatterStrokeSettings {
+        #[serde(with = "guid_wire")]
+        target: Guid,
+        gap: f64,
+        wiggle: f64,
+        angular_jitter: f64,
+        rotation: f64,
+        size_jitter: f64,
+    },
     /// Sets stroke weight, position, caps, joins, miter limit, dashes (empty list = solid) and
     /// per-side weights `[top, right, bottom, left]`.
     SetStrokeStyle {
@@ -804,6 +827,13 @@ pub enum EditOp {
         #[serde(with = "guid_wire")]
         target: Guid,
         settings: Vec<ExportSpec>,
+    },
+    /// Changes one export row, appends at the list length, or removes a row with null.
+    EditExportSetting {
+        #[serde(with = "guid_wire")]
+        target: Guid,
+        index: usize,
+        setting: Option<ExportSpec>,
     },
     /// Replaces a layer's prototype reactions.
     SetReactions {
