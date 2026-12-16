@@ -22,6 +22,7 @@ mod history_view;
 pub(crate) mod image_pick;
 mod inspector;
 mod mcp_dispatch;
+mod shape_builder;
 mod vector_edit;
 mod widgets;
 
@@ -53,6 +54,9 @@ pub use inspector::properties_edit_controls;
 pub use mcp_dispatch::handle_live_mutation;
 #[cfg(any(test, target_arch = "wasm32"))]
 pub use mcp_dispatch::handle_wasm_mutation;
+pub(crate) use shape_builder::{
+    ShapeBuilder, begin as shape_builder_begin, keys as shape_builder_keys,
+};
 #[cfg(test)]
 pub(crate) use vector_edit::finish_pen as vector_edit_finish_pen;
 pub(crate) use vector_edit::keys as vector_keys;

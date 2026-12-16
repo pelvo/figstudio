@@ -26,6 +26,10 @@ pub(super) fn stripe_spans(
     align: &str,
     extent: f64,
 ) -> Vec<(f64, f64)> {
+    if count == 0 || ![size, gutter, offset, extent].iter().all(|v| v.is_finite()) || extent <= 0. {
+        return Vec::new();
+    }
+    let count = count.min(1000);
     let n = count as f64;
     let total = n * size + (n - 1.0) * gutter;
     let (cell, start) = match align.to_ascii_uppercase().as_str() {
@@ -38,15 +42,15 @@ pub(super) fn stripe_spans(
         _ => (size, offset),
     };
     (0..count)
-        .map(|i| {
+        .filter_map(|i| {
             let s = start + i as f64 * (cell + gutter);
-            (s, s + cell)
+            let clipped = (s.max(0.), (s + cell).min(extent));
+            (clipped.1 > clipped.0).then_some(clipped)
         })
         .collect()
 }
 
-/// Draws the layout grids of the selected frame. Nothing is drawn for a frame without them,
-/// a hidden grid, or a frame that is locked or has no size.
+/// Draw the selected frame's visible guides within its local bounds.
 pub(super) fn paint(painter: &Painter, rect: Rect, tab: &Tab) {
     let Some(id) = tab.selection else {
         return;
@@ -129,6 +133,19 @@ mod tests {
                 "{a:?} != {b:?}"
             );
         }
+    }
+
+    #[test]
+    fn guide_bands_are_clipped_to_the_frame_and_bounded() {
+        approx(
+            &stripe_spans(3, 50., 10., 20., "MIN", 100.),
+            &[(20., 70.), (80., 100.)],
+        );
+        approx(
+            &stripe_spans(3, 50., 10., 20., "MAX", 100.),
+            &[(0., 20.), (30., 80.)],
+        );
+        assert!(stripe_spans(1001, 1., 0., 0., "STRETCH", 4000.).len() <= 1000);
     }
 
     #[test]

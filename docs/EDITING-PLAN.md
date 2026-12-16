@@ -93,6 +93,7 @@ the way the bindings say.
 |---|---|---|
 | Vertex editing | `EditVectorNetwork { target, edits: [MoveVertex, AddVertex, RemoveVertex, SetHandles, AddSegment, RemoveSegment, SetRegionFill] }` | Rebuilds geometry from the network; keeps vertex/segment ids stable where possible. |
 | Shape → vector, Flatten, Outline stroke | `ConvertToVector`, `Flatten { targets }`, `OutlineStroke { target }` | Flatten merges into one vector; outline stroke uses the stroker the renderer already has. |
+| Shape Builder | `ShapeBuilder { targets, regions }` | Up to eight siblings; click regions, Alt-click to remove, Enter commits, Escape cancels; inherits bottom layer appearance and is one undoable vector conversion. |
 | Booleans | `BooleanCombine { operation, targets }` (N operands) | Keeps a live `BOOLEAN_OPERATION` with the operands as children, as Figma does, and stores the computed result. Exact curves: pick a maintained crate (candidates `i_overlay`, `flo_curves`; decision recorded here) instead of today's 16-segment flattening. |
 | Masks | `SetMask { target, mask: Option<Alpha\|Vector\|Luminance> }` | Mask a group's following siblings, as Figma does. |
 | Layout grids | `SetLayoutGrids { target, grids }` | Columns, rows, grid; stretch/center/min/max. |
@@ -115,7 +116,7 @@ UI work starts after E1 lands (it needs the ops), and each U step only uses ops 
 | U5 Layers panel | Hover eye and lock, double-click rename, drag to reorder and reparent, Shift/Cmd multi-select, expand/collapse. | Drag uses `Reparent`/`Reorder` batches. |
 | U6 Text on canvas | Double-click a text layer to edit in place (caret, selection, typing, IME), range styling from the panel. | Uses `SpliceText` and `StyleTextRange`; reuses `text_select` hit testing. |
 | U7 Components and assets | Assets panel: local components (drag to canvas), styles, variables table with modes. Instance section: props, variant dropdowns, swap, reset, detach. Component section: define props. | Uses E2 ops. |
-| U8 Vectors, prototype, export | Vector edit mode (vertices, handles, pen tool), boolean and mask buttons, prototype connections, export section. | Uses E3 ops. |
+| U8 Vectors, prototype, export | Vector edit mode (vertices, handles, pen tool), Boolean and mask buttons, Shape Builder region selection, prototype connections, export section. | Uses E3 ops. |
 
 **Done when (each U step):** kittest UI tests drive every new control through its op;
 a screenshot of the panel/canvas is reviewed; keyboard-only use works (accessibility names

@@ -1064,3 +1064,8 @@ Engine first (E0–E3), then the controls (U1–U8). Stacked on PR #90 (`feat/ed
 - [x] Bind and clear existing stroke brushes, edit scatter settings and brush type, and draw stretched or scattered outlines along a straight line. Placement remains approximate. Unsupported paths use counted fallback strokes.
 - The pre-change tests failed on a missing suffix field, unknown edit operation, missing brush picker and untapered tip. Verified JPEG dimensions, archive entries, row flags after undo and reopen, and brush selection after reopen. Inspected the stretched tip and separated stamps in a synthetic render. Full gate passed with exit 0. In the native dark app, adding a motion key between 0 and 1000 ms showed 500 ms and removing it restored the original two rows.
 - Remaining checks include Figma import, export bounds with effects, browser downloads and curved brush paths. PDF stays desktop-only.
+
+### 2026-12-16T114113Z shape-builder-and-layout
+- [x] Shape Builder merges selected regions of up to eight sibling outlines into one editable vector. Tests cover picking, cancellation, transforms, undo, invalid selections and reopening.
+- [x] Guide controls edit margins and offsets. The overlay clips bands at the frame edges. Explicit grid tracks use stored identifiers and position order, including empty tracks. Incomplete axes, invalid anchors, overlap and out-of-bounds spans are rejected.
+- Rust 1.99.0 passed the full check script, including GPU and Wasm checks, with exit 0. Figma import and comparison with Figma-authored explicit grids remain open. Disconnected areas with identical outline membership share a selection.

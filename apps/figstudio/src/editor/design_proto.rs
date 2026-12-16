@@ -43,6 +43,16 @@ pub(super) fn boolean_mask(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
     }
     design_section(ui, "Boolean & mask", |ui| {
         if ids.len() >= 2 {
+            if tab.shape_builder.is_some() {
+                ui.label("Click regions to keep. Alt-click to deselect. Enter replaces the selected layers. Escape cancels.");
+            } else if ui
+                .button("Shape Builder")
+                .on_hover_text("Choose editable regions from overlapping layers")
+                .clicked()
+            {
+                let result = super::shape_builder_begin(tab, ids);
+                record_tab_error(tab, result);
+            }
             ui.horizontal_wrapped(|ui| {
                 for (text, op) in [
                     ("Union", BooleanOp::Union),

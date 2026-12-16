@@ -191,6 +191,7 @@ pub fn canvas_gizmos_input(
         end_edit_drag(tab);
         return GizmoFrame::default();
     }
+    super::shape_builder::cancel_stale(tab);
     // Another tool picked mid-path: the path so far is kept.
     if *tool != Tool::Pen && tab.pen.is_some() {
         super::vector_edit::finish_pen(tab, false);
@@ -229,6 +230,21 @@ pub fn canvas_gizmos_input(
         released: primary_released,
         modifiers: ui.input(|i| i.modifiers),
     };
+    if tab.shape_builder.is_some() {
+        if primary_pressed
+            && pointer.pressed
+            && let Some(pos) = pointer.pos
+        {
+            super::shape_builder::click(tab, rect.min, pos, pointer.modifiers.alt);
+        }
+        return GizmoFrame {
+            consumed_click: true,
+            blocks_marquee: true,
+            blocks_text: true,
+            pointer: pointer.pos,
+            ..Default::default()
+        };
+    }
     if *tool == Tool::Pen || (*tool == Tool::Select && tab.vector_edit.is_some()) {
         end_edit_drag(tab);
         let cursor = if *tool == Tool::Pen {
@@ -363,6 +379,10 @@ pub fn canvas_gizmos_paint(
     frame: &GizmoFrame,
 ) {
     if tab.preview.is_some() {
+        return;
+    }
+    if tab.shape_builder.is_some() {
+        super::shape_builder::paint(painter, rect.min, tab);
         return;
     }
     if let Some(CanvasDrag::Create {

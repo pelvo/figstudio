@@ -130,6 +130,8 @@ pub struct Tab {
     pub image_pick: Option<crate::editor::image_pick::ImagePick>,
     /// Editing a vector's points (double-click a vector, or Enter).
     pub vector_edit: Option<crate::editor::VectorEditing>,
+    /// Interactive Shape Builder region selection for sibling layers on the page.
+    pub shape_builder: Option<crate::editor::ShapeBuilder>,
     /// The Pen tool's path so far.
     pub pen: Option<crate::editor::PenPath>,
     /// A press finished a gesture (closing a pen path): the click its release makes is not a
@@ -352,6 +354,7 @@ impl Tab {
             image_crop: None,
             image_pick: None,
             vector_edit: None,
+            shape_builder: None,
             pen: None,
             ignore_click: false,
             reset_tool_to_select: false,

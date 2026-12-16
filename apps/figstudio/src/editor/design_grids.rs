@@ -354,6 +354,24 @@ fn field_values(ui: &mut Ui, grid: &GridSpec, n: usize) -> Option<GridSpec> {
                     edited = true;
                 }
             });
+            if next.align.as_deref() != Some("center") {
+                let (badge, field) = if stretched {
+                    ("Margin", "margin")
+                } else {
+                    ("Offset", "offset")
+                };
+                if let Some(v) = num_field(
+                    ui,
+                    badge,
+                    &format!("Grid {n} {field}"),
+                    Some(s.offset.unwrap_or(0.0)),
+                    1.0,
+                    60.0,
+                ) {
+                    next.offset = Some(v.max(0.0));
+                    edited = true;
+                }
+            }
             if !stretched {
                 let width = num_field(
                     ui,

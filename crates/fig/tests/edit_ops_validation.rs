@@ -1032,6 +1032,7 @@ fn edit_help_documents_boolean_operation_field_and_text_restrictions() {
         AddVariant => "add_variant",
         ConvertToVector => "convert_to_vector",
         Flatten => "flatten",
+        ShapeBuilder => "shape_builder",
         OutlineStroke => "outline_stroke",
         EditVectorNetwork => "edit_vector_network",
         CreateStyle => "create_style",

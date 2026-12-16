@@ -688,6 +688,16 @@ pub enum EditOp {
         #[serde(default)]
         name: Option<String>,
     },
+    /// Merges selected arrangement regions induced by one to eight sibling outlines into one
+    /// editable vector; each region index comes from the deterministic `shape_builder_regions`
+    /// ordering. Invalid indices, empty selections and non-sibling or duplicate targets fail
+    /// atomically. The new vector inherits the bottom sibling's appearance and replaces all
+    /// target subtrees at the topmost sibling's z position.
+    ShapeBuilder {
+        #[serde(with = "guid_wire::vec")]
+        targets: Vec<Guid>,
+        regions: Vec<usize>,
+    },
     /// Turns a layer's stroke into a filled vector just above it; the layer loses its stroke
     /// (and is removed when nothing visible is left).
     OutlineStroke {

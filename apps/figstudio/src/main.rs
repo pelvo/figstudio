@@ -1508,7 +1508,9 @@ impl App {
             && let Some(tab) = self.tabs.get_mut(self.active)
         {
             text_edit::keys(ctx, tab);
-            editor::vector_keys(ctx, tab, self.tool == canvas::Tool::Pen);
+            if !editor::shape_builder_keys(ctx, tab) {
+                editor::vector_keys(ctx, tab, self.tool == canvas::Tool::Pen);
+            }
         }
         let mut captured_paste: Option<String> = None;
         let mut run = Vec::new();

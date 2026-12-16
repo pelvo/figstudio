@@ -391,9 +391,91 @@ fn wrap_counter_hug_with_hidden_absolute_or_deleted_last_child_converges() {
     assert_pair_near(size_of(&doc, wrap), (200.0, 70.0), "undo restores child");
 }
 
-/// Moving, rotating, or renaming inside an explicit `GRID` (with explicit tracks, sizing, and
-/// cell anchors) succeeds while preserving interior cell positions, whereas layout edits inside
-/// the grid or direct `apply_auto_layout_to_doc` reject atomically.
+#[test]
+fn explicit_grid_tracks_layout_and_size_empty_track_by_id() {
+    let (mut doc, page, mut history) = open_doc("stacks_wrap.fig");
+    let grid = create_shape(
+        &mut doc,
+        &mut history,
+        "FRAME",
+        page,
+        [10.0, 20.0, 300.0, 120.0],
+    );
+    let cell = create_shape(
+        &mut doc,
+        &mut history,
+        "RECTANGLE",
+        grid,
+        [140.0, 0.0, 80.0, 40.0],
+    );
+    let c1 = Guid(992, 1);
+    let c2 = Guid(992, 2);
+    seed_fixed_explicit_grid(&mut doc, grid, cell, c1, c2, true);
+    let (r1, r2) = (Guid(993, 1), Guid(993, 2));
+    let mut rows = explicit_grid_cols(r1, r2);
+    if let Some(Val::Arr(entries)) = rows.get_mut("entries") {
+        entries.reverse();
+    }
+    apply_field(&mut doc, grid, "gridRows", rows);
+    apply_field(
+        &mut doc,
+        grid,
+        "gridRowsSizing",
+        explicit_grid_sizing(r1, r2),
+    );
+    apply_field(&mut doc, cell, "gridRowAnchor", r1.to_val());
+
+    apply_auto_layout_to_doc(&mut doc, Some(grid)).unwrap();
+    assert_pair_near(pos_of(&doc, cell), (140.0, 0.0), "explicit second column");
+    assert_eq!(
+        figstudio_fig::edit::autolayout::grid_tracks(&doc, grid, true).unwrap(),
+        vec![
+            figstudio_fig::edit::autolayout::GridTrack {
+                anchor: Some(c1),
+                sizing: figstudio_fig::edit::autolayout::GridTrackSizing::Fixed(120.0)
+            },
+            figstudio_fig::edit::autolayout::GridTrack {
+                anchor: Some(c2),
+                sizing: figstudio_fig::edit::autolayout::GridTrackSizing::Flex(1.0)
+            },
+        ]
+    );
+
+    run_ops(
+        &mut doc,
+        &mut history,
+        &[EditOp::SetAutoLayoutGridTrack {
+            target: c1,
+            axis: "COLUMN".into(),
+            sizing: "FLEX".into(),
+            value: 2.0,
+        }],
+    );
+    assert_eq!(
+        figstudio_fig::edit::autolayout::grid_tracks(&doc, grid, true).unwrap()[0].sizing,
+        figstudio_fig::edit::autolayout::GridTrackSizing::Flex(2.0)
+    );
+    let reopened = Document::from_bytes(&doc.to_bytes().unwrap()).unwrap();
+    assert_eq!(
+        figstudio_fig::edit::autolayout::grid_tracks(&reopened, grid, false).unwrap()[0].anchor,
+        Some(r1)
+    );
+    assert_pair_near(
+        pos_of(&reopened, cell),
+        (20. + 280. * 2. / 3., 0.),
+        "flex share survives reopening",
+    );
+    history.undo(&mut doc).unwrap();
+    assert_eq!(
+        figstudio_fig::edit::autolayout::grid_tracks(&doc, grid, true).unwrap()[0].sizing,
+        figstudio_fig::edit::autolayout::GridTrackSizing::Fixed(120.0)
+    );
+    apply_field(&mut doc, cell, "gridColumnAnchor", Guid(992, 99).to_val());
+    assert!(apply_auto_layout_to_doc(&mut doc, Some(grid)).is_err());
+    assert!(figstudio_fig::edit::autolayout::grid_tracks(&doc, grid, true).is_err());
+}
+
+/// An incomplete explicit grid (columns but no row list) must keep its interior unchanged.
 #[test]
 fn explicit_grid_frame_allows_move_rotate_and_cell_rename_while_rejecting_interior_layout_edits() {
     let (mut doc, page, mut history) = open_doc("stacks_wrap.fig");

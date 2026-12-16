@@ -12,6 +12,7 @@ pub mod keyframes;
 pub mod ops;
 pub mod outline;
 pub mod schema_check;
+pub mod shape_builder;
 pub mod space;
 pub mod specs;
 pub mod styles;

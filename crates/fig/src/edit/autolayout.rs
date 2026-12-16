@@ -526,9 +526,34 @@ fn child_baseline_offset(doc: &Document, id: Guid, height: f64) -> f64 {
         .unwrap_or(height)
 }
 
-fn has_non_empty_entries(data: &Val, field: &str) -> bool {
-    data.path(&[field, "entries"])
-        .is_some_and(|e| !e.items().is_empty())
+fn explicit_grid_tracks(data: &Val, field: &str) -> Result<Option<Vec<Guid>>, ()> {
+    let Some(entries) = data.path(&[field, "entries"]) else {
+        return Ok(None);
+    };
+    if entries.items().is_empty() {
+        return Ok(None);
+    }
+    let mut tracks = entries
+        .items()
+        .iter()
+        .map(|entry| {
+            let id = entry.get("id").and_then(Val::as_guid).ok_or(())?;
+            let position = entry.text("position").filter(|p| !p.is_empty()).ok_or(())?;
+            Ok((position.to_owned(), id))
+        })
+        .collect::<Result<Vec<_>, ()>>()?;
+    tracks.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+    if tracks.windows(2).any(|pair| pair[0].0 == pair[1].0)
+        || tracks
+            .iter()
+            .map(|(_, id)| *id)
+            .collect::<std::collections::HashSet<_>>()
+            .len()
+            != tracks.len()
+    {
+        return Err(());
+    }
+    Ok(Some(tracks.into_iter().map(|(_, id)| id).collect()))
 }
 
 fn validate_grid_support(doc: &Document, id: Guid) -> Result<(), FigError> {
@@ -541,13 +566,16 @@ fn validate_grid_support(doc: &Document, id: Guid) -> Result<(), FigError> {
     if stack_mode(&node.data) != Some(AxisMode::Grid) {
         return Ok(());
     }
-    // Track sizing is solved (`grid_track_list`); explicit track lists are not.
-    for field in ["gridColumns", "gridRows"] {
-        if has_non_empty_entries(&node.data, field) {
-            return Err(FigError::malformed(format!(
-                "cannot solve GRID Auto-Layout on container {id}: explicit {field} tracks are not supported"
-            )));
-        }
+    let axis = |name| {
+        explicit_grid_tracks(&node.data, name)
+            .map_err(|_| FigError::malformed(format!("invalid GRID {name} tracks on {id}")))
+    };
+    let columns = axis("gridColumns")?;
+    let rows = axis("gridRows")?;
+    if columns.is_some() != rows.is_some() {
+        return Err(FigError::malformed(
+            "explicit GRID requires both column and row lists",
+        ));
     }
     if node
         .data
@@ -563,10 +591,39 @@ fn validate_grid_support(doc: &Document, id: Guid) -> Result<(), FigError> {
             "cannot solve GRID Auto-Layout on container {id}: gridReflowEnabled is not supported"
         )));
     }
+    let mut occupied = HashSet::new();
     for cid in flow_children(doc, id) {
         let Some(cn) = doc.node(cid) else { continue };
-        let has_anchor =
-            cn.data.get("gridColumnAnchor").is_some() || cn.data.get("gridRowAnchor").is_some();
+        if let (Some(cols), Some(rows)) = (&columns, &rows) {
+            let cell = |field: &str, tracks: &[Guid]| {
+                cn.data
+                    .get(field)
+                    .and_then(Val::as_guid)
+                    .and_then(|key| tracks.iter().position(|t| *t == key))
+                    .ok_or_else(|| FigError::malformed(format!("invalid GRID {field} on {cid}")))
+            };
+            let col = cell("gridColumnAnchor", cols)?;
+            let row = cell("gridRowAnchor", rows)?;
+            let span =
+                |key: &str| cn.data.get(key).map_or(Some(1), Val::as_u32).unwrap_or(0) as usize;
+            let (cs, rs) = (span("gridColumnSpan"), span("gridRowSpan"));
+            if cs == 0 || rs == 0 || cs > cols.len() - col || rs > rows.len() - row {
+                return Err(FigError::malformed("GRID span exceeds explicit tracks"));
+            }
+            for x in col..col + cs {
+                for y in row..row + rs {
+                    if occupied.len() >= 1_000_000 || !occupied.insert((x, y)) {
+                        return Err(FigError::malformed(
+                            "overlapping or oversized explicit GRID",
+                        ));
+                    }
+                }
+            }
+        } else if cn.data.get("gridColumnAnchor").is_some()
+            || cn.data.get("gridRowAnchor").is_some()
+        {
+            return Err(FigError::malformed("GRID anchors require explicit tracks"));
+        }
         let has_align = cn
             .data
             .text("gridChildHorizontalAlign")
@@ -575,7 +632,7 @@ fn validate_grid_support(doc: &Document, id: Guid) -> Result<(), FigError> {
                 .data
                 .text("gridChildVerticalAlign")
                 .is_some_and(|a| a != "AUTO");
-        if has_anchor || has_align {
+        if has_align {
             return Err(FigError::malformed(format!(
                 "cannot solve GRID Auto-Layout on container {id}: child {cid} uses explicit grid anchors or alignment"
             )));
@@ -1200,10 +1257,8 @@ fn distribute_primary_fill(
 }
 
 fn grid_col_count(data: &Val, n_items: usize) -> usize {
-    if let Some(entries) = data.path(&["gridColumns", "entries"])
-        && !entries.items().is_empty()
-    {
-        return entries.items().len().max(1);
+    if let Ok(Some(entries)) = explicit_grid_tracks(data, "gridColumns") {
+        return entries.len().max(1);
     }
     (n_items as f64).sqrt().ceil().max(1.0) as usize
 }
@@ -1237,7 +1292,12 @@ pub(crate) fn grid_track_counts(doc: &Document, parent: Guid) -> Result<(usize, 
         )));
     }
     let children = flow_children(doc, parent).len();
-    Ok((grid_col_count(&node.data, children), children))
+    let rows = explicit_grid_tracks(&node.data, "gridRows")
+        .map_err(|_| FigError::malformed("invalid GRID rows"))?;
+    Ok((
+        grid_col_count(&node.data, children),
+        rows.map_or(children, |tracks| tracks.len()),
+    ))
 }
 
 /// Where a `GRID` container puts its children and how wide and tall each track is.
@@ -1266,6 +1326,30 @@ fn place_grid_children(doc: &Document, data: &Val, kids: &[Guid]) -> GridPlaceme
     let mut occupied: Vec<Vec<bool>> = Vec::new();
     let mut starts = Vec::with_capacity(kids.len());
     let mut spans = Vec::with_capacity(kids.len());
+    let explicit_cols = explicit_grid_tracks(data, "gridColumns").ok().flatten();
+    let explicit_rows = explicit_grid_tracks(data, "gridRows").ok().flatten();
+    if let (Some(cols), Some(rows)) = (explicit_cols, explicit_rows) {
+        for &cid in kids {
+            let position = |field: &str, axis: &[Guid]| {
+                doc.node(cid)
+                    .and_then(|child| child.data.get(field))
+                    .and_then(Val::as_guid)
+                    .and_then(|key| axis.iter().position(|t| *t == key))
+                    .unwrap_or(0)
+            };
+            starts.push((
+                position("gridColumnAnchor", &cols),
+                position("gridRowAnchor", &rows),
+            ));
+            spans.push(grid_span(doc, cid, cols.len(), rows.len()));
+        }
+        return GridPlacement {
+            cols: cols.len(),
+            rows: rows.len(),
+            starts,
+            spans,
+        };
+    }
     let (mut row, mut col) = (0_usize, 0_usize);
     for &cid in kids {
         let (cs, rs) = grid_span(doc, cid, cols, kids.len());
@@ -1333,13 +1417,18 @@ fn grid_track_list(
     } else {
         "gridRowsSizing"
     };
+    let explicit = explicit_grid_tracks(data, if columns { "gridColumns" } else { "gridRows" })
+        .ok()
+        .flatten();
     (0..count)
         .map(|track| {
-            let anchor = kids
-                .iter()
-                .zip(starts.iter())
-                .find(|&(_, &cell)| track_index(cell, columns) == track)
-                .map(|(&kid, _)| kid);
+            let track_id = explicit.as_ref().and_then(|ids| ids.get(track)).copied();
+            let anchor = track_id.or_else(|| {
+                kids.iter()
+                    .zip(starts.iter())
+                    .find(|&(_, &cell)| track_index(cell, columns) == track)
+                    .map(|(&kid, _)| kid)
+            });
             GridTrack {
                 anchor,
                 sizing: anchor.map_or(GridTrackSizing::Hug, |a| track_sizing_of(data, field, a)),
@@ -1388,6 +1477,7 @@ pub fn grid_tracks(
             "node {parent} is not a GRID Auto-Layout container"
         )));
     }
+    validate_grid_support(doc, parent)?;
     let kids = flow_children(doc, parent);
     let placement = place_grid_children(doc, &node.data, &kids);
     let count = if columns {
@@ -1411,6 +1501,26 @@ pub(crate) fn check_grid_anchor(
     anchor: Guid,
     columns: bool,
 ) -> Result<Guid, FigError> {
+    let axis = if columns { "gridColumns" } else { "gridRows" };
+    if doc.node(anchor).is_none() {
+        let mut parents = doc.nodes.iter().filter(|node| {
+            stack_mode(&node.data) == Some(AxisMode::Grid)
+                && node.data.path(&[axis, "entries"]).is_some_and(|entries| {
+                    entries
+                        .items()
+                        .iter()
+                        .any(|entry| entry.get("id").and_then(Val::as_guid) == Some(anchor))
+                })
+        });
+        let parent = parents
+            .next()
+            .ok_or_else(|| FigError::malformed("unknown GRID track"))?;
+        if parents.next().is_some() {
+            return Err(FigError::malformed("ambiguous GRID track id"));
+        }
+        validate_grid_support(doc, parent.id)?;
+        return Ok(parent.id);
+    }
     let parent = doc.node(anchor).and_then(|n| n.parent).ok_or_else(|| {
         FigError::malformed(format!("node {anchor} has no GRID Auto-Layout parent"))
     })?;
@@ -1421,6 +1531,14 @@ pub(crate) fn check_grid_anchor(
         return Err(FigError::malformed(format!(
             "node {parent} is not a GRID Auto-Layout container"
         )));
+    }
+    validate_grid_support(doc, parent)?;
+    if node
+        .data
+        .path(&[axis, "entries"])
+        .is_some_and(|e| !e.items().is_empty())
+    {
+        return Err(FigError::malformed("explicit GRID tracks need a track id"));
     }
     let kids = flow_children(doc, parent);
     let index = kids.iter().position(|&kid| kid == anchor).ok_or_else(|| {

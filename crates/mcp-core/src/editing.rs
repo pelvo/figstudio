@@ -21,7 +21,7 @@ pub fn describe_ops() -> Output {
             "set_solid_fill", "set_image_fill", "set_stroke", "set_effects",
             "set_keyframe", "move_keyframe", "delete_keyframe", "set_reactions",
             "set_stroke_brush", "set_brush_type", "set_scatter_stroke_settings",
-            "set_export_settings", "edit_export_setting",
+            "set_export_settings", "edit_export_setting", "shape_builder",
             "set_text", "splice_text", "style_text_range", "set_typography",
             "set_instance_override", "reset_instance_override", "set_component_prop",
             "switch_variant", "swap_instance", "detach_instance", "create_component",

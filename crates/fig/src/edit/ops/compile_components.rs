@@ -289,6 +289,11 @@ pub(super) fn compile_component_or_vector_op(
             created_ids.push(id);
             layout_touched.push(id);
         }
+        EditOp::ShapeBuilder { targets, regions } => {
+            let id = vector_ops::shape_builder(doc, txn, alloc, targets, regions)?;
+            created_ids.push(id);
+            layout_touched.push(id);
+        }
         EditOp::OutlineStroke { target } => {
             let id = vector_ops::outline_stroke(doc, txn, alloc, *target)?;
             created_ids.push(id);

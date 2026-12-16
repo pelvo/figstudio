@@ -901,13 +901,72 @@ pub fn flatten(
     targets: &[Guid],
     name: Option<&str>,
 ) -> Result<Guid, FigError> {
-    let (parent, ordered) = siblings(doc, targets)?;
+    let (_, ordered) = siblings(doc, targets)?;
     let mut outlines = Vec::new();
     for &t in &ordered {
         let n = node(doc, t)?;
         outlines.push(affine(Xform::of(&n.data)) * fill_outline(doc, t)?);
     }
     let path = combine(BooleanOp::Union, &outlines)?;
+    create_merged_vector(
+        doc,
+        txn,
+        alloc,
+        &ordered,
+        &path,
+        name.unwrap_or(&node(doc, ordered[0])?.name),
+    )
+}
+
+/// Computes the selectable arrangement regions for sibling outlines in their parent coordinates.
+pub fn shape_builder_regions(
+    doc: &Document,
+    targets: &[Guid],
+) -> Result<Vec<crate::edit::shape_builder::Region>, FigError> {
+    if targets.is_empty() || targets.len() > 8 {
+        return Err(FigError::malformed(
+            "shape builder needs between one and eight sibling layers",
+        ));
+    }
+    let (_, ordered) = siblings(doc, targets)?;
+    let mut outlines = Vec::with_capacity(ordered.len());
+    for &target in &ordered {
+        let n = node(doc, target)?;
+        outlines.push(affine(Xform::of(&n.data)) * fill_outline(doc, target)?);
+    }
+    crate::edit::shape_builder::induced_regions(&outlines)
+}
+
+/// Creates an editable vector from selected arrangement regions and removes the source siblings.
+pub fn shape_builder(
+    doc: &Document,
+    txn: &mut Txn,
+    alloc: &mut GuidAlloc,
+    targets: &[Guid],
+    selected: &[usize],
+) -> Result<Guid, FigError> {
+    let regions = shape_builder_regions(doc, targets)?;
+    let (_, ordered) = siblings(doc, targets)?;
+    let path = crate::edit::shape_builder::merge_regions(&regions, selected)?;
+    create_merged_vector(
+        doc,
+        txn,
+        alloc,
+        &ordered,
+        &path,
+        &node(doc, ordered[0])?.name,
+    )
+}
+
+fn create_merged_vector(
+    doc: &Document,
+    txn: &mut Txn,
+    alloc: &mut GuidAlloc,
+    ordered: &[Guid],
+    path: &kurbo::BezPath,
+    name: &str,
+) -> Result<Guid, FigError> {
+    let (parent, _) = siblings(doc, ordered)?;
     let bottom = node(doc, ordered[0])?;
     let top = *ordered
         .last()
@@ -917,18 +976,18 @@ pub fn flatten(
         doc,
         txn,
         id,
-        name.unwrap_or(&bottom.name),
+        name,
         Placement {
             parent,
             position: node(doc, top)?.position.clone(),
             to_parent: Xform::IDENTITY,
         },
-        &path,
+        path,
     )?;
     look_of(bottom, &mut o);
     txn.create_node(id, Val::Obj(o));
-    for &t in &ordered {
-        delete_subtree(doc, txn, t);
+    for &target in ordered {
+        delete_subtree(doc, txn, target);
     }
     Ok(id)
 }

@@ -301,7 +301,6 @@ pub(super) fn compile_prop_op(
             sizing,
             value,
         } => {
-            ensure_exists(doc, *target)?;
             let columns = match axis.as_str() {
                 "COLUMN" => true,
                 "ROW" => false,

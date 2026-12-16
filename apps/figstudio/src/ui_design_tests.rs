@@ -642,6 +642,8 @@ fn a_frame_gets_a_layout_grid_that_can_change_kind_and_count() {
             .into_owned()
     };
     assert_eq!(grid(&h).num("numSections"), Some(6.0));
+    type_into(&mut h, "Grid 1 margin", "12");
+    assert_eq!(grid(&h).num("offset"), Some(12.0));
     click_label(&mut h, &mut Vec::new(), "Grid 1 align");
     click_label(&mut h, &mut Vec::new(), "Center");
     assert_eq!(
