@@ -642,6 +642,61 @@ fn an_image_fill_changes_its_scale_mode_and_rotation() {
 }
 
 #[test]
+fn effects_can_be_reordered_and_undone() {
+    use egui_kittest::kittest::NodeT;
+    let mut h = harness();
+    let (a, b, _) = layout(&mut h);
+    h.state_mut().tabs[0].select_all_of(&[a, b]);
+    h.run_steps(3);
+    fold(
+        &mut h,
+        &["Position", "Layout", "Appearance", "Fill", "Stroke"],
+    );
+    for kind in ["Inner shadow", "Layer blur"] {
+        click_label(&mut h, &mut Vec::new(), "Add effect");
+        click_label(&mut h, &mut Vec::new(), kind);
+    }
+    let before = data(&h, a).get("effects").unwrap().clone().into_owned();
+    let original =
+        figstudio_fig::Document::from_bytes(&h.state().tabs[0].doc.to_bytes().unwrap()).unwrap();
+    let original_effects = original.node(a).unwrap().data.get("effects").unwrap();
+    assert!(
+        h.get_by_label("Move inner shadow 1 up")
+            .accesskit_node()
+            .is_disabled()
+    );
+    assert!(
+        h.get_by_label("Move layer blur 2 down")
+            .accesskit_node()
+            .is_disabled()
+    );
+    let depth = h.state().tabs[0].history.undo_len();
+    click_label(&mut h, &mut Vec::new(), "Move layer blur 2 up");
+    let after = data(&h, a).get("effects").unwrap().clone().into_owned();
+    assert_eq!(after.items()[0], before.items()[1]);
+    assert_eq!(after.items()[1], before.items()[0]);
+    assert_eq!(data(&h, b).get("effects"), Some(&after));
+    assert_eq!(h.state().tabs[0].history.undo_len(), depth + 1);
+    let reopened =
+        figstudio_fig::Document::from_bytes(&h.state().tabs[0].doc.to_bytes().unwrap()).unwrap();
+    for id in [a, b] {
+        let effects = reopened
+            .node(id)
+            .unwrap()
+            .data
+            .get("effects")
+            .unwrap()
+            .items();
+        assert_eq!(effects[0], original_effects.items()[1]);
+        assert_eq!(effects[1], original_effects.items()[0]);
+    }
+    crate::editor::undo_tab(&mut h.state_mut().tabs[0]).unwrap();
+    for id in [a, b] {
+        assert_eq!(data(&h, id).get("effects"), Some(&before));
+    }
+}
+
+#[test]
 fn the_effects_menu_adds_each_effect_kind_and_inner_shadows_keep_their_offset() {
     let mut h = harness();
     let (a, _, _) = layout(&mut h);

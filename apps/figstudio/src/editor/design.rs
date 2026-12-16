@@ -1727,7 +1727,7 @@ fn effects(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
                     return;
                 }
                 for (index, effect) in lists[0].iter().enumerate() {
-                    effect_row(ui, tab, ids, index, effect);
+                    effect_row(ui, tab, ids, index, lists[0].len(), effect);
                 }
             });
         },
@@ -1801,7 +1801,7 @@ fn speckle_fields(
     }
 }
 
-fn effect_row(ui: &mut Ui, tab: &mut Tab, ids: &[Guid], index: usize, effect: &Val) {
+fn effect_row(ui: &mut Ui, tab: &mut Tab, ids: &[Guid], index: usize, count: usize, effect: &Val) {
     let kind = effect.text("type").unwrap_or("DROP_SHADOW");
     let visible = effect.flag("visible") != Some(false);
     let name = match kind {
@@ -1836,6 +1836,33 @@ fn effect_row(ui: &mut Ui, tab: &mut Tab, ids: &[Guid], index: usize, effect: &V
             {
                 each(tab, ids, "Remove effect", None, |id, _| {
                     Some(EditOp::RemoveEffect { target: id, index })
+                });
+            }
+            for (icon, direction, to) in [
+                (
+                    Icon::AlignBottom,
+                    "down",
+                    (index + 1 < count).then_some(index + 1),
+                ),
+                (Icon::AlignTop, "up", index.checked_sub(1)),
+            ] {
+                ui.add_enabled_ui(to.is_some(), |ui| {
+                    if crate::kit::icon_action_small(
+                        ui,
+                        icon,
+                        &format!("Move {} {direction}", label.to_lowercase()),
+                    )
+                    .clicked()
+                        && let Some(to) = to
+                    {
+                        each(tab, ids, "Move effect", None, |id, _| {
+                            Some(EditOp::MoveEffect {
+                                target: id,
+                                from: index,
+                                to,
+                            })
+                        });
+                    }
                 });
             }
             let eye = if visible { Icon::Eye } else { Icon::EyeOff };
