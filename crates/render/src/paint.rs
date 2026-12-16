@@ -344,7 +344,7 @@ fn image_layout(p: &Val, w: f64, h: f64, natural: (f64, f64)) -> (Affine, Extend
 }
 
 /// Vello's blend mode for a Figma layer or paint `blendMode` (missing is normal);
-/// `None` when Vello has none (`LINEAR_BURN`, unknown names).
+/// `None` when Vello has none (`LINEAR_BURN`, which `is_linear_burn` tells apart, and unknown names).
 pub(crate) fn blend_mode(mode: Option<&str>) -> Option<BlendMode> {
     let mix = match mode.unwrap_or("NORMAL") {
         "NORMAL" | "PASS_THROUGH" => Mix::Normal,
@@ -367,6 +367,12 @@ pub(crate) fn blend_mode(mode: Option<&str>) -> Option<BlendMode> {
         _ => return None,
     };
     Some(BlendMode::new(mix, Compose::SrcOver))
+}
+
+/// `LINEAR_BURN`, which Vello has no mix for: drawn by `Ctx::burn_paths` when the source is an
+/// opaque solid, otherwise counted and drawn as normal.
+pub(crate) fn is_linear_burn(mode: Option<&str>) -> bool {
+    mode == Some("LINEAR_BURN")
 }
 
 /// The largest length scale of a transform's linear part.

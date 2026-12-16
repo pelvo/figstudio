@@ -397,11 +397,18 @@ included). A paint blend mode blends that paint with what is already drawn. `NOR
 non-isolating clip path, so its children still blend with what is below the frame. Vello's
 clip paths do not clip what a filter spreads, so a shadow or blur inside such a frame or
 under a mask is drawn in a clip layer of the innermost clip (`Ctx::push_filter_layer`). Each layer
-or drawn paint with `LINEAR_BURN` or an unknown mode counts once and is drawn as normal.
+or drawn paint with an unknown mode counts once and is drawn as normal.
 Shadow `blendMode` is counted in C1.
 
-**Exact fix:** `LINEAR_BURN` is `max(0, backdrop + source - 1)`; vello_cpu 0.3 has no such
-mix, so it needs a custom compositing step.
+`LINEAR_BURN` (`max(0, backdrop + source - 1)` per channel) is exact when its source is one
+opaque solid colour: a node whose only drawing is one opaque solid fill (no children, effects,
+strokes or node opacity; `Ctx::lone_solid`), or a fill paint with an opaque solid colour. Both
+are drawn by `Ctx::burn_paths` as four fills, since vello_cpu 0.3 has no such mix. Any other
+`LINEAR_BURN` (translucent, gradient or image paint, a node with children or effects) counts
+once and is drawn as normal. The exact cases need no layer, so they are not counted.
+
+**Exact fix for the rest:** a source that is not one opaque colour needs the backdrop read
+back at composite time, which the single-context render pipeline does not expose.
 
 Background blur (`BACKGROUND_BLUR`) stays in C2 ("effects skipped"): it blurs what is drawn
 below the node, and vello_cpu 0.3 has no backdrop filter.

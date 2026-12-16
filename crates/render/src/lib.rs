@@ -1786,7 +1786,6 @@ impl Ctx<'_> {
         self.stats.nodes += 1;
         self.stats.approximated_instance_ink += usize::from(approximate_ink);
         let blend = paint::blend_mode(data.text("blendMode"));
-        self.stats.approximated_blends += usize::from(blend.is_none());
         // The shape the node's fills and its shadows follow.
         let mut fill_paths = geometry(
             data,
@@ -1855,6 +1854,10 @@ impl Ctx<'_> {
         let shadow_paths = fill_paths;
         let fill_paths = &shadow_paths[..fill_count];
         let casts = casts_shadow(data, &shadow_paths);
+        let burn = paint::is_linear_burn(data.text("blendMode"))
+            .then(|| self.lone_solid(node, data, fill_paths, stroked, kind))
+            .flatten();
+        self.stats.approximated_blends += usize::from(blend.is_none() && burn.is_none());
         let mut shadows = Vec::new();
         let mut noise = Vec::new();
         let mut layers = 0;
@@ -1953,7 +1956,9 @@ impl Ctx<'_> {
         for effect in behind {
             self.draw_drop_shadow(effect, &shadow_paths, world);
         }
-        if !text_decorations.is_empty()
+        if let Some(colour) = burn {
+            self.burn_paths(fill_paths, colour, world);
+        } else if !text_decorations.is_empty()
             || (kind == "TEXT" && fill_paths.iter().any(|g| g.style != 0))
         {
             self.paint_text_paths(data, fill_paths, &text_decorations, world, w, h);
@@ -2222,6 +2227,82 @@ impl Ctx<'_> {
         }
     }
 
+    /// The colour of a node that draws nothing but one opaque solid fill: no children, effects,
+    /// strokes or opacity, and one visible paint. Only such a `LINEAR_BURN` node is drawn by
+    /// [`Ctx::burn_paths`]; any other one stays counted.
+    fn lone_solid(
+        &self,
+        node: &Node,
+        data: &Val,
+        fills: &[GeomPath],
+        stroked: bool,
+        kind: &str,
+    ) -> Option<AlphaColor<Srgb>> {
+        let mut visible = data
+            .get("fillPaints")
+            .map(Val::items)
+            .unwrap_or_default()
+            .iter()
+            .filter(|p| p.flag("visible") != Some(false));
+        let (Some(fill), None) = (visible.next(), visible.next()) else {
+            return None;
+        };
+        let plain = kind != "TEXT"
+            && !fills.is_empty()
+            && fills.iter().all(|g| g.style == 0)
+            && !stroked
+            && data.num("opacity").unwrap_or(1.0) >= 1.0
+            && data
+                .get("effects")
+                .map(Val::items)
+                .unwrap_or_default()
+                .iter()
+                .all(|e| e.flag("visible") == Some(false))
+            && self.doc.children(node.id).is_empty()
+            && fill.text("type").unwrap_or("SOLID") == "SOLID"
+            && matches!(
+                fill.text("blendMode"),
+                None | Some("NORMAL" | "PASS_THROUGH")
+            );
+        let colour = paint::color(fill.get("color"), fill.num("opacity").unwrap_or(1.0))?;
+        (plain && colour.components[3] >= 1.0).then_some(colour)
+    }
+
+    /// Draws `LINEAR_BURN` of an opaque `colour` over what is drawn inside `paths`: per channel
+    /// `max(0, backdrop + colour - 1)`. Vello has no such mix, so it takes four fills: white
+    /// under the backdrop (a transparent backdrop then gives the colour itself), white
+    /// Difference inverts the backdrop, Plus adds the inverted colour, and white Difference
+    /// inverts back.
+    fn burn_paths<P: std::borrow::Borrow<GeomPath>>(
+        &mut self,
+        paths: &[P],
+        colour: AlphaColor<Srgb>,
+        world: Affine,
+    ) {
+        let [red, green, blue, _] = colour.components;
+        let white = || PaintType::Solid(AlphaColor::new([1.0, 1.0, 1.0, 1.0]));
+        let steps = [
+            (BlendMode::new(Mix::Normal, Compose::DestOver), white()),
+            (BlendMode::new(Mix::Difference, Compose::SrcOver), white()),
+            (
+                BlendMode::new(Mix::Normal, Compose::Plus),
+                PaintType::Solid(AlphaColor::new([1.0 - red, 1.0 - green, 1.0 - blue, 1.0])),
+            ),
+            (BlendMode::new(Mix::Difference, Compose::SrcOver), white()),
+        ];
+        self.rc.set_transform(world);
+        for (mode, source) in steps {
+            self.rc.set_blend_mode(mode);
+            self.rc.set_paint(source);
+            for path in paths {
+                let path = path.borrow();
+                self.rc.set_fill_rule(path.rule);
+                self.rc.fill_path(&path.path);
+            }
+        }
+        self.rc.set_blend_mode(BlendMode::default());
+    }
+
     fn paint_paths(
         &mut self,
         data: &Val,
@@ -2361,6 +2442,13 @@ impl Ctx<'_> {
             if let PaintType::Solid(c) = resolved.paint
                 && c.components[3] <= 0.0
             {
+                continue;
+            }
+            if let PaintType::Solid(c) = resolved.paint
+                && c.components[3] >= 1.0
+                && paint::is_linear_burn(p.text("blendMode"))
+            {
+                self.burn_paths(paths, c, world);
                 continue;
             }
             let mode = paint::blend_mode(p.text("blendMode"));
