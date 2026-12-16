@@ -110,23 +110,11 @@ fn build(tab: &Tab, doc_id: u64, revision: u64) -> Index {
                 StyleKind::Grid => "grid",
                 StyleKind::Other(_) => return None,
             };
-            let swatch = s
-                .paints
-                .as_ref()
-                .and_then(|p| p.items().first().map(|p| p.clone().into_owned()))
-                .filter(|p| p.text("type") == Some("SOLID"))
-                .map(|p| {
-                    let [r, g, b, a] = crate::editor::rgba_of(
-                        p.get("color"),
-                        p.num("opacity").map_or(1.0, f64::from),
-                    );
-                    Color32::from_rgba_unmultiplied(r, g, b, a)
-                });
             Some(StyleRow {
                 id: s.id,
                 name: s.name.clone(),
                 slot,
-                swatch,
+                swatch: style_swatch(s),
                 preview: style_preview(s),
             })
         })
@@ -178,6 +166,20 @@ fn build(tab: &Tab, doc_id: u64, revision: u64) -> Index {
         styles,
         collections,
     }
+}
+
+/// The colour of a style's first paint, when it is a solid: the swatch a style row shows.
+pub(crate) fn style_swatch(style: &Style) -> Option<Color32> {
+    style
+        .paints
+        .as_ref()
+        .and_then(|p| p.items().first().map(|p| p.clone().into_owned()))
+        .filter(|p| p.text("type") == Some("SOLID"))
+        .map(|p| {
+            let [r, g, b, a] =
+                crate::editor::rgba_of(p.get("color"), p.num("opacity").map_or(1.0, f64::from));
+            Color32::from_rgba_unmultiplied(r, g, b, a)
+        })
 }
 
 fn style_preview(style: &Style) -> Option<String> {

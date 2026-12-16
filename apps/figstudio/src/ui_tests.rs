@@ -50,6 +50,8 @@ mod copy_shortcuts;
 mod cousins;
 #[path = "ui_design_tests.rs"]
 mod design;
+#[path = "ui_design_style_tests.rs"]
+mod design_style;
 #[path = "ui_document_lifecycle_tests.rs"]
 mod document_lifecycle;
 #[path = "ui_editor_tests.rs"]

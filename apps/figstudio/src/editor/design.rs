@@ -2,7 +2,7 @@
 //! Fill, Stroke and Effects. Every control builds `EditOp`s for each selected layer as one
 //! undo step; a value the layers do not share shows `Mixed`.
 
-use egui::{Ui, vec2};
+use egui::{Rect, Ui, vec2};
 use figstudio_fig::edit::text_runs::TextStyleRunPatch;
 use figstudio_fig::edit::variables::VarType;
 use figstudio_fig::edit::{
@@ -17,6 +17,7 @@ use crate::tab::Tab;
 
 use super::commands::{self, EditCmd};
 use super::design_gradient;
+use super::design_styles::{self, Slot, StyleCard};
 use super::widgets::{
     Badge, ColourChange, colour_hex, colour_row, num_field, num_field_badge, rgba_of, shared,
 };
@@ -686,6 +687,13 @@ fn corners(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
     }
 }
 
+fn paint_style_slot(slot: PaintSlot) -> Slot {
+    match slot {
+        PaintSlot::Fill => Slot::Fill,
+        PaintSlot::Stroke => Slot::Stroke,
+    }
+}
+
 fn slot_name(slot: PaintSlot) -> &'static str {
     match slot {
         PaintSlot::Fill => "Fill",
@@ -774,21 +782,36 @@ fn paints(ui: &mut Ui, tab: &mut Tab, ids: &[Guid], slot: PaintSlot) {
     let name = slot_name(slot);
     // An empty list shows only its title and +, as in Figma.
     let empty = lists.iter().all(Vec::is_empty);
+    let style = StyleCard::new(tab, ids, paint_style_slot(slot));
     let add = format!("Add {}", name.to_lowercase());
-    let clicked = crate::kit::card(ui, name, Some(&add), !empty, |ui| {
-        if !same_lists(&lists) {
-            ui.label(egui::RichText::new("Mixed").color(crate::theme::of(ui).text_faint));
-            return;
-        }
-        // Figma lists the top paint first; the file stores it last.
-        let list = &lists[0];
-        for index in (0..list.len()).rev() {
-            paint_row(ui, tab, ids, slot, index, &list[index], list.len());
-        }
-        if slot == PaintSlot::Stroke {
-            stroke_style(ui, tab, ids);
-        }
-    });
+    let add_button = (!style.locked()).then_some(add.as_str());
+    let mut control = |ui: &mut Ui, at: Rect| style.control(ui, at);
+    let clicked = crate::kit::card_with_control(
+        ui,
+        name,
+        add_button,
+        !empty || style.locked(),
+        &mut control,
+        |ui| {
+            style.body(ui, |ui| {
+                if !same_lists(&lists) {
+                    ui.label(egui::RichText::new("Mixed").color(crate::theme::of(ui).text_faint));
+                    return;
+                }
+                // Figma lists the top paint first; the file stores it last.
+                let list = &lists[0];
+                for index in (0..list.len()).rev() {
+                    paint_row(ui, tab, ids, slot, index, &list[index], list.len());
+                }
+                if slot == PaintSlot::Stroke {
+                    stroke_style(ui, tab, ids);
+                }
+            });
+        },
+    );
+    if let Some(action) = style.take() {
+        design_styles::apply(tab, paint_style_slot(slot), ids, action);
+    }
     if clicked {
         let hex = if slot == PaintSlot::Fill {
             "#D9D9D9"
@@ -1402,22 +1425,31 @@ fn effects(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
         })
         .collect();
     let empty = lists.iter().all(Vec::is_empty);
+    let style = StyleCard::new(tab, ids, Slot::Effect);
+    let add_button = (!style.locked()).then_some("Add effect");
+    let mut control = |ui: &mut Ui, at: Rect| style.control(ui, at);
     let picked = crate::kit::card_menu(
         ui,
         "Effects",
-        "Add effect",
-        !empty,
+        add_button,
+        !empty || style.locked(),
         &EFFECT_TYPES.map(|(_, l)| l),
+        &mut control,
         |ui| {
-            if !same_lists(&lists) {
-                ui.label(egui::RichText::new("Mixed").color(crate::theme::of(ui).text_faint));
-                return;
-            }
-            for (index, effect) in lists[0].iter().enumerate() {
-                effect_row(ui, tab, ids, index, effect);
-            }
+            style.body(ui, |ui| {
+                if !same_lists(&lists) {
+                    ui.label(egui::RichText::new("Mixed").color(crate::theme::of(ui).text_faint));
+                    return;
+                }
+                for (index, effect) in lists[0].iter().enumerate() {
+                    effect_row(ui, tab, ids, index, effect);
+                }
+            });
         },
     );
+    if let Some(action) = style.take() {
+        design_styles::apply(tab, Slot::Effect, ids, action);
+    }
     if let Some(i) = picked {
         let effect = new_effect(EFFECT_TYPES[i].0);
         each(tab, ids, "Add effect", None, |id, _| {

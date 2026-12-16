@@ -15,6 +15,7 @@ mod design_gradient;
 mod design_grids;
 mod design_more;
 mod design_proto;
+mod design_styles;
 mod font_list;
 mod history_view;
 pub(crate) mod image_pick;

@@ -126,32 +126,54 @@ pub(crate) fn card_with(
     default_open: bool,
     body: impl FnOnce(&mut Ui),
 ) -> bool {
-    card_inner(ui, title, add, has_body, default_open, body, None)
+    card_inner(ui, title, add, has_body, default_open, body, None, None)
 }
 
-/// A card whose "+" opens a menu of `items` (labels) instead of adding at once. Returns the
-/// index of the item picked this frame.
+/// [`card`] with `control` drawn in its header, left of the `+` (or at the right when there is
+/// no `+`): a small button such as a style picker. Returns the `+` click.
+pub(crate) fn card_with_control(
+    ui: &mut Ui,
+    title: &str,
+    add: Option<&str>,
+    has_body: bool,
+    control: &mut dyn FnMut(&mut Ui, Rect),
+    body: impl FnOnce(&mut Ui),
+) -> bool {
+    card_inner(ui, title, add, has_body, true, body, None, Some(control))
+}
+
+/// A card whose "+" opens a menu of `items` (labels) instead of adding at once; `add` None
+/// hides the "+". Returns the index of the item picked this frame.
 pub(crate) fn card_menu(
     ui: &mut Ui,
     title: &str,
-    add: &str,
+    add: Option<&str>,
     has_body: bool,
     items: &[&str],
+    control: &mut dyn FnMut(&mut Ui, Rect),
     body: impl FnOnce(&mut Ui),
 ) -> Option<usize> {
     let mut picked = None;
     card_inner(
         ui,
         title,
-        Some(add),
+        add,
         has_body,
         true,
         body,
         Some((items, &mut picked)),
+        Some(control),
     );
     picked
 }
 
+/// A card header's control, drawn left of the `+`.
+type HeaderControl<'a> = &'a mut dyn FnMut(&mut Ui, Rect);
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the menu and the control are the header's optional extras"
+)]
 fn card_inner(
     ui: &mut Ui,
     title: &str,
@@ -160,6 +182,7 @@ fn card_inner(
     default_open: bool,
     body: impl FnOnce(&mut Ui),
     menu: Option<(&[&str], &mut Option<usize>)>,
+    control: Option<HeaderControl<'_>>,
 ) -> bool {
     let p = theme::of(ui);
     let open_id = Id::new(("design-card-open", title));
@@ -235,6 +258,14 @@ fn card_inner(
                             }
                         });
                 }
+            }
+            if let Some(control) = control {
+                // Left of the "+" when there is one, so the two never overlap.
+                let right = rect.right() - if add.is_some() { 22.0 } else { 0.0 };
+                control(
+                    ui,
+                    Rect::from_center_size(pos2(right - 11.0, rect.center().y), vec2(22.0, 22.0)),
+                );
             }
             if open && has_body {
                 ui.add_space(8.0);

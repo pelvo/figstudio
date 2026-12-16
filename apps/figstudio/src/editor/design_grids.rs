@@ -2,7 +2,7 @@
 //! stores them as `layoutGrids`; this module reads them into `GridSpec` values, edits the list
 //! and writes the whole list back with `SetLayoutGrids`.
 
-use egui::Ui;
+use egui::{Rect, Ui};
 use figstudio_fig::edit::{EditOp, GridSpec, StripeSpec};
 use figstudio_fig::{Guid, Val};
 
@@ -12,6 +12,7 @@ use crate::tab::Tab;
 
 use super::apply_tab_ops_ui;
 use super::design_gradient::hex8;
+use super::design_styles::{self, Slot, StyleCard};
 use super::widgets::{ColourChange, colour_row, num_field, rgba_of};
 
 /// The grid kinds the panel offers, as `(key, label)`.
@@ -124,76 +125,85 @@ pub(super) fn section(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
     let mut list = first.clone();
     let mut changed: Option<&str> = None;
     let revision = tab.doc.revision;
-    let add = kit::card(
+    let style = StyleCard::new(tab, ids, Slot::Grid);
+    let add_button = (!style.locked()).then_some("Add layout grid");
+    let mut control = |ui: &mut Ui, at: Rect| style.control(ui, at);
+    let add = kit::card_with_control(
         ui,
         "Layout grid",
-        Some("Add layout grid"),
-        !first.is_empty(),
+        add_button,
+        !first.is_empty() || style.locked(),
+        &mut control,
         |ui| {
-            let mut remove = None;
-            for (i, grid) in first.iter().enumerate() {
-                let n = i + 1;
-                ui.horizontal(|ui| {
-                    let gap = ui.spacing().item_spacing.x;
-                    let shown = KINDS
-                        .iter()
-                        .find(|(k, _)| *k == kind_key(grid))
-                        .map_or("Grid", |(_, l)| *l);
-                    let options: Vec<(String, String)> = KINDS
-                        .iter()
-                        .map(|(k, l)| (k.to_string(), l.to_string()))
-                        .collect();
-                    let current = kind_key(grid).to_string();
-                    let width = ui.available_width() - 2.0 * (kit::SMALL_H + gap);
-                    if let Some(to) = kit::select(
-                        ui,
-                        &format!("Grid {n} type"),
-                        shown,
-                        Some(&current),
-                        &options,
-                        Some(width.max(80.0)),
-                    ) {
-                        list[i] = retype(grid, &to);
-                        changed = Some("Layout grid type");
+            style.body(ui, |ui| {
+                let mut remove = None;
+                for (i, grid) in first.iter().enumerate() {
+                    let n = i + 1;
+                    ui.horizontal(|ui| {
+                        let gap = ui.spacing().item_spacing.x;
+                        let shown = KINDS
+                            .iter()
+                            .find(|(k, _)| *k == kind_key(grid))
+                            .map_or("Grid", |(_, l)| *l);
+                        let options: Vec<(String, String)> = KINDS
+                            .iter()
+                            .map(|(k, l)| (k.to_string(), l.to_string()))
+                            .collect();
+                        let current = kind_key(grid).to_string();
+                        let width = ui.available_width() - 2.0 * (kit::SMALL_H + gap);
+                        if let Some(to) = kit::select(
+                            ui,
+                            &format!("Grid {n} type"),
+                            shown,
+                            Some(&current),
+                            &options,
+                            Some(width.max(80.0)),
+                        ) {
+                            list[i] = retype(grid, &to);
+                            changed = Some("Layout grid type");
+                        }
+                        let visible = match grid {
+                            GridSpec::Grid { visible, .. } => *visible,
+                            GridSpec::Columns(s) | GridSpec::Rows(s) => s.visible,
+                        }
+                        .unwrap_or(true);
+                        let eye = if visible { Icon::Eye } else { Icon::EyeOff };
+                        if kit::icon_toggle_small(ui, eye, &format!("Grid {n} visible"), visible)
+                            .clicked()
+                        {
+                            set_visible(&mut list[i], !visible);
+                            changed = Some("Layout grid visibility");
+                        }
+                        if kit::icon_action_small(ui, Icon::Minus, &format!("Remove grid {n}"))
+                            .clicked()
+                        {
+                            remove = Some(i);
+                        }
+                    });
+                    if let Some(v) = field_values(ui, grid, n) {
+                        list[i] = v;
+                        changed = Some("Layout grid size");
                     }
-                    let visible = match grid {
-                        GridSpec::Grid { visible, .. } => *visible,
-                        GridSpec::Columns(s) | GridSpec::Rows(s) => s.visible,
+                    let colour = ui
+                        .horizontal(|ui| {
+                            colour_row(ui, &format!("Grid {n}"), grid_rgba(grid), revision)
+                        })
+                        .inner;
+                    if let Some(change) = colour {
+                        list[i] = recolour(grid, change);
+                        changed = Some("Layout grid colour");
                     }
-                    .unwrap_or(true);
-                    let eye = if visible { Icon::Eye } else { Icon::EyeOff };
-                    if kit::icon_toggle_small(ui, eye, &format!("Grid {n} visible"), visible)
-                        .clicked()
-                    {
-                        set_visible(&mut list[i], !visible);
-                        changed = Some("Layout grid visibility");
-                    }
-                    if kit::icon_action_small(ui, Icon::Minus, &format!("Remove grid {n}"))
-                        .clicked()
-                    {
-                        remove = Some(i);
-                    }
-                });
-                if let Some(v) = field_values(ui, grid, n) {
-                    list[i] = v;
-                    changed = Some("Layout grid size");
                 }
-                let colour = ui
-                    .horizontal(|ui| {
-                        colour_row(ui, &format!("Grid {n}"), grid_rgba(grid), revision)
-                    })
-                    .inner;
-                if let Some(change) = colour {
-                    list[i] = recolour(grid, change);
-                    changed = Some("Layout grid colour");
+                if let Some(i) = remove {
+                    list.remove(i);
+                    changed = Some("Remove layout grid");
                 }
-            }
-            if let Some(i) = remove {
-                list.remove(i);
-                changed = Some("Remove layout grid");
-            }
+            });
         },
     );
+    if let Some(action) = style.take() {
+        design_styles::apply(tab, Slot::Grid, ids, action);
+    }
     if add {
         list.push(GridSpec::Grid {
             size: 10.0,

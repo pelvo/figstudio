@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 use std::f64::consts::TAU;
 
-use egui::{Ui, vec2};
+use egui::{Rect, Ui, vec2};
 use figstudio_fig::edit::text_runs::{font_axis_value, opentype_feature_state};
 use figstudio_fig::edit::{EditOp, ExportSpec, TextLength, TypographyExtra};
 use figstudio_fig::{Guid, Val};
@@ -14,6 +14,7 @@ use crate::panels::design_section;
 use crate::tab::Tab;
 
 use super::apply_tab_ops_ui;
+use super::design_styles::{self, Slot, StyleCard};
 use super::widgets::{
     Badge, button, num_field, num_field_badge, num_field_or, shared, text_field_with, toggle,
 };
@@ -1157,262 +1158,273 @@ fn text_fields(ui: &mut Ui, tab: &mut Tab, ids: &[Guid], range: Option<(Guid, us
             .unwrap_or("ORIGINAL")
             .to_owned()
     });
-    design_section(ui, "Text", |ui| {
-        // Family: a searchable list of what is installed (and the layer's own font).
-        let mut family_names = super::font_list::families();
-        if let Some(f) = &family
-            && !family_names.iter().any(|n| n == f)
-        {
-            family_names.insert(0, f.clone());
-        }
-        let family_options: Vec<(String, String)> = family_names
-            .iter()
-            .map(|n| (n.clone(), n.clone()))
-            .collect();
-        let family_label = family.clone().unwrap_or_else(|| "Mixed".into());
-        let picked_family = crate::kit::select_badged(
-            ui,
-            "Font",
-            None,
-            &family_label,
-            family.as_ref(),
-            &family_options,
-            None,
-        );
-        if let Some(v) = picked_family {
-            // A style the new family lacks falls back to its first one.
-            let keep = style
-                .clone()
-                .filter(|s| super::font_list::styles(&v).iter().any(|n| n == s));
-            let fallback = keep
-                .is_none()
-                .then(|| super::font_list::styles(&v).first().cloned());
-            each_text(tab, ids, "Font", None, |id| {
-                type_with(id, |op| {
-                    if let EditOp::SetTypography {
-                        font_family,
-                        font_style,
-                        ..
-                    } = op
-                    {
-                        *font_family = Some(v.clone());
-                        if let Some(Some(first)) = &fallback {
-                            *font_style = Some(first.clone());
-                        }
-                    }
-                })
-            });
-        }
-        let style_options: Vec<(String, String)> =
-            super::font_list::style_options(family.as_deref(), style.as_deref())
-                .into_iter()
-                .map(|n| (n.clone(), n))
-                .collect();
-        let style_label = style.clone().unwrap_or_else(|| "Mixed".into());
-        let size_field = |ui: &mut Ui| num_field(ui, "Aa", "Font size", size, 0.5, 36.0);
-        let (mut new_style, mut new_size) = (None, None);
-        ui.columns(2, |cols| {
-            let width = cols[0].available_width();
-            new_style = crate::kit::select_badged(
-                &mut cols[0],
-                "Font style",
-                None,
-                &style_label,
-                style.as_ref(),
-                &style_options,
-                Some(width),
-            );
-            new_size = size_field(&mut cols[1]);
-        });
-        if let Some(v) = new_style {
-            each_text(tab, ids, "Font style", None, |id| {
-                type_with(id, |op| {
-                    if let EditOp::SetTypography { font_style, .. } = op {
-                        *font_style = Some(v.clone());
-                    }
-                })
-            });
-        }
-        if let Some(v) = new_size {
-            each_text(tab, ids, "Font size", Some("design:font-size"), |id| {
-                type_with(id, |op| {
-                    if let EditOp::SetTypography { font_size, .. } = op {
-                        *font_size = Some(v.clamp(1.0, 1000.0));
-                    }
-                })
-            });
-        }
-        ui.columns(2, |cols| {
-            let cols = &mut cols[..];
-            let shown = line.filter(|v| *v >= 0.0);
-            let hint = if line.is_some() { "Auto" } else { "Mixed" };
-            if let Some(v) = num_field_or(&mut cols[0], "↕", "Line height", shown, 0.5, 36.0, hint)
+    // A range edit styles its runs, not whole layers, so it has no style controls.
+    let text_card = StyleCard::new(tab, if range.is_none() { ids } else { &[] }, Slot::Text);
+    let mut control = |ui: &mut Ui, at: Rect| text_card.control(ui, at);
+    crate::kit::card_with_control(ui, "Text", None, true, &mut control, |ui| {
+        text_card.body(ui, |ui| {
+            // Family: a searchable list of what is installed (and the layer's own font).
+            let mut family_names = super::font_list::families();
+            if let Some(f) = &family
+                && !family_names.iter().any(|n| n == f)
             {
-                each_text(tab, ids, "Line height", Some("design:line-height"), |id| {
-                    type_with(id, |op| {
-                        if let EditOp::SetTypography { extra, .. } = op {
-                            extra.line_height = Some(TextLength::Px(v.max(0.0)));
-                        }
-                    })
-                });
+                family_names.insert(0, f.clone());
             }
-            if let Some(v) = num_field(&mut cols[1], "|A|", "Letter spacing", spacing, 0.1, 36.0) {
-                each_text(
-                    tab,
-                    ids,
-                    "Letter spacing",
-                    Some("design:letter-spacing"),
-                    |id| {
-                        type_with(id, |op| {
-                            if let EditOp::SetTypography { extra, .. } = op {
-                                extra.letter_spacing = Some(TextLength::Percent(v));
-                            }
-                        })
-                    },
-                );
-            }
-        });
-        let align = same(tab, ids, |d| {
-            d.text("textAlignHorizontal").unwrap_or("LEFT").to_string()
-        });
-        let valign = same(tab, ids, |d| {
-            d.text("textAlignVertical").unwrap_or("TOP").to_string()
-        });
-        let h_items = [
-            (Icon::TextLeft, "LEFT", "Align text left"),
-            (Icon::TextCenter, "CENTER", "Align text center"),
-            (Icon::TextRight, "RIGHT", "Align text right"),
-            (Icon::TextJustify, "JUSTIFIED", "Justify text"),
-        ];
-        let v_items = [
-            (Icon::AlignTop, "TOP", "Align text top"),
-            (Icon::AlignVCenter, "CENTER", "Align text middle"),
-            (Icon::AlignBottom, "BOTTOM", "Align text bottom"),
-        ];
-        ui.columns(2, |cols| {
-            let list: Vec<(Icon, &str, bool)> =
-                h_items.iter().map(|(i, _, n)| (*i, *n, true)).collect();
-            let sel = h_items
+            let family_options: Vec<(String, String)> = family_names
                 .iter()
-                .position(|(_, a, _)| align.as_deref() == Some(*a));
-            if let Some(k) = crate::kit::icon_group(&mut cols[0], &list, sel) {
-                let a = h_items[k].1;
-                each_text(tab, ids, "Text alignment", None, |id| {
+                .map(|n| (n.clone(), n.clone()))
+                .collect();
+            let family_label = family.clone().unwrap_or_else(|| "Mixed".into());
+            let picked_family = crate::kit::select_badged(
+                ui,
+                "Font",
+                None,
+                &family_label,
+                family.as_ref(),
+                &family_options,
+                None,
+            );
+            if let Some(v) = picked_family {
+                // A style the new family lacks falls back to its first one.
+                let keep = style
+                    .clone()
+                    .filter(|s| super::font_list::styles(&v).iter().any(|n| n == s));
+                let fallback = keep
+                    .is_none()
+                    .then(|| super::font_list::styles(&v).first().cloned());
+                each_text(tab, ids, "Font", None, |id| {
                     type_with(id, |op| {
                         if let EditOp::SetTypography {
-                            align_horizontal, ..
+                            font_family,
+                            font_style,
+                            ..
                         } = op
                         {
-                            *align_horizontal = Some(a.into());
+                            *font_family = Some(v.clone());
+                            if let Some(Some(first)) = &fallback {
+                                *font_style = Some(first.clone());
+                            }
                         }
                     })
                 });
             }
-            let list: Vec<(Icon, &str, bool)> =
-                v_items.iter().map(|(i, _, n)| (*i, *n, true)).collect();
-            let sel = v_items
-                .iter()
-                .position(|(_, a, _)| valign.as_deref() == Some(*a));
-            if let Some(k) = crate::kit::icon_group(&mut cols[1], &list, sel) {
-                let a = v_items[k].1;
-                each_text(tab, ids, "Text alignment", None, |id| {
-                    type_with(id, |op| {
-                        if let EditOp::SetTypography { extra, .. } = op {
-                            extra.align_vertical = Some(a.into());
-                        }
-                    })
-                });
-            }
-        });
-        let resize = same(tab, ids, |d| {
-            d.text("textAutoResize").unwrap_or("NONE").to_string()
-        });
-        let modes = [
-            ("WIDTH_AND_HEIGHT", "Auto width"),
-            ("HEIGHT", "Auto height"),
-            ("NONE", "Fixed size"),
-        ];
-        let decos = [
-            ("NONE", "No line"),
-            ("UNDERLINE", "Underline"),
-            ("STRIKETHROUGH", "Strikethrough"),
-        ];
-        ui.columns(2, |cols| {
-            let width = cols[0].available_width();
-            if let Some(v) = combo(
-                &mut cols[0],
-                "Text resizing",
-                resize.as_deref(),
-                &modes,
-                width,
-            ) {
-                each_text(tab, ids, "Text resizing", None, |id| {
-                    type_with(id, |op| {
-                        if let EditOp::SetTypography { auto_resize, .. } = op {
-                            *auto_resize = Some(v.into());
-                        }
-                    })
-                });
-            }
-            let width = cols[1].available_width();
-            if let Some(v) = combo(
-                &mut cols[1],
-                "Text decoration",
-                deco.as_deref(),
-                &decos,
-                width,
-            ) {
-                each_text(tab, ids, "Text decoration", None, |id| {
-                    type_with(id, |op| {
-                        if let EditOp::SetTypography { extra, .. } = op {
-                            extra.decoration = Some(v.into());
-                        }
-                    })
-                });
-            }
-        });
-        let cases = [
-            ("ORIGINAL", "As typed"),
-            ("UPPER", "Uppercase"),
-            ("LOWER", "Lowercase"),
-            ("TITLE", "Title case"),
-        ];
-        let width = ui.available_width();
-        if let Some(v) = combo(ui, "Letter case", case.as_deref(), &cases, width) {
-            each_text(tab, ids, "Letter case", None, |id| {
-                type_with(id, |op| {
-                    if let EditOp::SetTypography { extra, .. } = op {
-                        extra.case = Some(v.into());
-                    }
-                })
+            let style_options: Vec<(String, String)> =
+                super::font_list::style_options(family.as_deref(), style.as_deref())
+                    .into_iter()
+                    .map(|n| (n.clone(), n))
+                    .collect();
+            let style_label = style.clone().unwrap_or_else(|| "Mixed".into());
+            let size_field = |ui: &mut Ui| num_field(ui, "Aa", "Font size", size, 0.5, 36.0);
+            let (mut new_style, mut new_size) = (None, None);
+            ui.columns(2, |cols| {
+                let width = cols[0].available_width();
+                new_style = crate::kit::select_badged(
+                    &mut cols[0],
+                    "Font style",
+                    None,
+                    &style_label,
+                    style.as_ref(),
+                    &style_options,
+                    Some(width),
+                );
+                new_size = size_field(&mut cols[1]);
             });
-        }
-        // Truncation is a whole-layer setting: a text range cannot hold it.
-        let truncated = same(tab, ids, |d| d.text("textTruncation") == Some("ENDING"));
-        let mut on = truncated == Some(true);
-        if crate::kit::switch(ui, "Truncate text", &mut on).changed() {
-            each(tab, ids, "Truncate text", None, |id| {
-                type_with(id, |op| {
-                    if let EditOp::SetTypography { extra, .. } = op {
-                        extra.truncate = Some(on);
-                    }
-                })
-            });
-        }
-        if on {
-            let lines = same(tab, ids, |d| d.num("maxLines").map(f64::from)).flatten();
-            if let Some(v) = num_field_or(ui, "Ln", "Max lines", lines, 0.1, 36.0, "None") {
-                each(tab, ids, "Max lines", Some("design:max-lines"), |id| {
+            if let Some(v) = new_style {
+                each_text(tab, ids, "Font style", None, |id| {
                     type_with(id, |op| {
-                        if let EditOp::SetTypography { extra, .. } = op {
-                            extra.max_lines = Some(v.round().max(1.0) as u32);
+                        if let EditOp::SetTypography { font_style, .. } = op {
+                            *font_style = Some(v.clone());
                         }
                     })
                 });
             }
-        }
-        type_details(ui, tab, ids, family.as_deref());
+            if let Some(v) = new_size {
+                each_text(tab, ids, "Font size", Some("design:font-size"), |id| {
+                    type_with(id, |op| {
+                        if let EditOp::SetTypography { font_size, .. } = op {
+                            *font_size = Some(v.clamp(1.0, 1000.0));
+                        }
+                    })
+                });
+            }
+            ui.columns(2, |cols| {
+                let cols = &mut cols[..];
+                let shown = line.filter(|v| *v >= 0.0);
+                let hint = if line.is_some() { "Auto" } else { "Mixed" };
+                if let Some(v) =
+                    num_field_or(&mut cols[0], "↕", "Line height", shown, 0.5, 36.0, hint)
+                {
+                    each_text(tab, ids, "Line height", Some("design:line-height"), |id| {
+                        type_with(id, |op| {
+                            if let EditOp::SetTypography { extra, .. } = op {
+                                extra.line_height = Some(TextLength::Px(v.max(0.0)));
+                            }
+                        })
+                    });
+                }
+                if let Some(v) =
+                    num_field(&mut cols[1], "|A|", "Letter spacing", spacing, 0.1, 36.0)
+                {
+                    each_text(
+                        tab,
+                        ids,
+                        "Letter spacing",
+                        Some("design:letter-spacing"),
+                        |id| {
+                            type_with(id, |op| {
+                                if let EditOp::SetTypography { extra, .. } = op {
+                                    extra.letter_spacing = Some(TextLength::Percent(v));
+                                }
+                            })
+                        },
+                    );
+                }
+            });
+            let align = same(tab, ids, |d| {
+                d.text("textAlignHorizontal").unwrap_or("LEFT").to_string()
+            });
+            let valign = same(tab, ids, |d| {
+                d.text("textAlignVertical").unwrap_or("TOP").to_string()
+            });
+            let h_items = [
+                (Icon::TextLeft, "LEFT", "Align text left"),
+                (Icon::TextCenter, "CENTER", "Align text center"),
+                (Icon::TextRight, "RIGHT", "Align text right"),
+                (Icon::TextJustify, "JUSTIFIED", "Justify text"),
+            ];
+            let v_items = [
+                (Icon::AlignTop, "TOP", "Align text top"),
+                (Icon::AlignVCenter, "CENTER", "Align text middle"),
+                (Icon::AlignBottom, "BOTTOM", "Align text bottom"),
+            ];
+            ui.columns(2, |cols| {
+                let list: Vec<(Icon, &str, bool)> =
+                    h_items.iter().map(|(i, _, n)| (*i, *n, true)).collect();
+                let sel = h_items
+                    .iter()
+                    .position(|(_, a, _)| align.as_deref() == Some(*a));
+                if let Some(k) = crate::kit::icon_group(&mut cols[0], &list, sel) {
+                    let a = h_items[k].1;
+                    each_text(tab, ids, "Text alignment", None, |id| {
+                        type_with(id, |op| {
+                            if let EditOp::SetTypography {
+                                align_horizontal, ..
+                            } = op
+                            {
+                                *align_horizontal = Some(a.into());
+                            }
+                        })
+                    });
+                }
+                let list: Vec<(Icon, &str, bool)> =
+                    v_items.iter().map(|(i, _, n)| (*i, *n, true)).collect();
+                let sel = v_items
+                    .iter()
+                    .position(|(_, a, _)| valign.as_deref() == Some(*a));
+                if let Some(k) = crate::kit::icon_group(&mut cols[1], &list, sel) {
+                    let a = v_items[k].1;
+                    each_text(tab, ids, "Text alignment", None, |id| {
+                        type_with(id, |op| {
+                            if let EditOp::SetTypography { extra, .. } = op {
+                                extra.align_vertical = Some(a.into());
+                            }
+                        })
+                    });
+                }
+            });
+            let resize = same(tab, ids, |d| {
+                d.text("textAutoResize").unwrap_or("NONE").to_string()
+            });
+            let modes = [
+                ("WIDTH_AND_HEIGHT", "Auto width"),
+                ("HEIGHT", "Auto height"),
+                ("NONE", "Fixed size"),
+            ];
+            let decos = [
+                ("NONE", "No line"),
+                ("UNDERLINE", "Underline"),
+                ("STRIKETHROUGH", "Strikethrough"),
+            ];
+            ui.columns(2, |cols| {
+                let width = cols[0].available_width();
+                if let Some(v) = combo(
+                    &mut cols[0],
+                    "Text resizing",
+                    resize.as_deref(),
+                    &modes,
+                    width,
+                ) {
+                    each_text(tab, ids, "Text resizing", None, |id| {
+                        type_with(id, |op| {
+                            if let EditOp::SetTypography { auto_resize, .. } = op {
+                                *auto_resize = Some(v.into());
+                            }
+                        })
+                    });
+                }
+                let width = cols[1].available_width();
+                if let Some(v) = combo(
+                    &mut cols[1],
+                    "Text decoration",
+                    deco.as_deref(),
+                    &decos,
+                    width,
+                ) {
+                    each_text(tab, ids, "Text decoration", None, |id| {
+                        type_with(id, |op| {
+                            if let EditOp::SetTypography { extra, .. } = op {
+                                extra.decoration = Some(v.into());
+                            }
+                        })
+                    });
+                }
+            });
+            let cases = [
+                ("ORIGINAL", "As typed"),
+                ("UPPER", "Uppercase"),
+                ("LOWER", "Lowercase"),
+                ("TITLE", "Title case"),
+            ];
+            let width = ui.available_width();
+            if let Some(v) = combo(ui, "Letter case", case.as_deref(), &cases, width) {
+                each_text(tab, ids, "Letter case", None, |id| {
+                    type_with(id, |op| {
+                        if let EditOp::SetTypography { extra, .. } = op {
+                            extra.case = Some(v.into());
+                        }
+                    })
+                });
+            }
+            // Truncation is a whole-layer setting: a text range cannot hold it.
+            let truncated = same(tab, ids, |d| d.text("textTruncation") == Some("ENDING"));
+            let mut on = truncated == Some(true);
+            if crate::kit::switch(ui, "Truncate text", &mut on).changed() {
+                each(tab, ids, "Truncate text", None, |id| {
+                    type_with(id, |op| {
+                        if let EditOp::SetTypography { extra, .. } = op {
+                            extra.truncate = Some(on);
+                        }
+                    })
+                });
+            }
+            if on {
+                let lines = same(tab, ids, |d| d.num("maxLines").map(f64::from)).flatten();
+                if let Some(v) = num_field_or(ui, "Ln", "Max lines", lines, 0.1, 36.0, "None") {
+                    each(tab, ids, "Max lines", Some("design:max-lines"), |id| {
+                        type_with(id, |op| {
+                            if let EditOp::SetTypography { extra, .. } = op {
+                                extra.max_lines = Some(v.round().max(1.0) as u32);
+                            }
+                        })
+                    });
+                }
+            }
+            type_details(ui, tab, ids, family.as_deref());
+        });
     });
+    if let Some(action) = text_card.take() {
+        design_styles::apply(tab, Slot::Text, ids, action);
+    }
 }
 
 /// Export settings and the export button (the app runs the export).
