@@ -98,17 +98,7 @@ fn style_override_table(data: &Val) -> &[Val] {
         .unwrap_or_default()
 }
 
-fn style_override_map(table: &[Val]) -> HashMap<u32, &Val> {
-    let mut map = HashMap::with_capacity(table.len());
-    for entry in table {
-        if let Some(sid) = entry.get("styleID").and_then(Val::as_u32)
-            && sid != 0
-        {
-            map.entry(sid).or_insert(entry);
-        }
-    }
-    map
-}
+use figstudio_fig::edit::text_runs::style_override_map;
 
 fn lookup_style_override<'a>(
     overrides: Option<&HashMap<u32, &'a Val>>,
@@ -1069,14 +1059,8 @@ mod system {
                 (Some("RAW"), Some(v)) if v > 0.0 => f64::from(v) * font_size,
                 _ => natural,
             };
-            let spacing = match (
-                data.path(&["letterSpacing", "units"]).and_then(Val::as_str),
-                data.path(&["letterSpacing", "value"]).and_then(Val::as_f32),
-            ) {
-                (Some("PERCENT"), Some(v)) => f64::from(v) / 100.0 * font_size,
-                (_, Some(v)) => f64::from(v),
-                _ => 0.0,
-            };
+            let spacing =
+                figstudio_fig::edit::text_runs::letter_spacing(data, font_size).unwrap_or_default();
             let paragraph_indent = f64::from(data.num("paragraphIndent").unwrap_or(0.0)).max(0.0);
             let paragraph_spacing = f64::from(data.num("paragraphSpacing").unwrap_or(0.0)).max(0.0);
             let (w, h) = crate::geom::size(data);
@@ -1135,14 +1119,9 @@ mod system {
                 let ch_font_size = ov
                     .and_then(|o| o.num("fontSize"))
                     .map_or(font_size, |s| f64::from(s).max(1.0));
-                let ch_spacing = match ov.and_then(|o| o.get("letterSpacing")) {
-                    Some(ls) => match (ls.text("units"), ls.num("value")) {
-                        (Some("PERCENT"), Some(v)) => f64::from(v) / 100.0 * ch_font_size,
-                        (_, Some(v)) => f64::from(v),
-                        _ => spacing,
-                    },
-                    None => spacing,
-                };
+                let ch_spacing = ov
+                    .and_then(|o| figstudio_fig::edit::text_runs::letter_spacing(o, ch_font_size))
+                    .unwrap_or(spacing);
                 let custom_faces = ov.and_then(|o| o.get("fontName")).map(|fn_val| {
                     let fam = fn_val.text("family").unwrap_or(family);
                     let sty_name = fn_val.text("style").unwrap_or(style_name);
@@ -1166,9 +1145,10 @@ mod system {
                     continue;
                 };
                 axes_unsupported |= missing > 0;
-                let advance = adv * ch_font_size + ch_spacing;
+                let glyph_width = adv * ch_font_size;
+                let advance = glyph_width + ch_spacing;
                 let line = lines.last_mut().unwrap();
-                if wrap && x + advance > w + 0.5 && !line.is_empty() && !ch.is_whitespace() {
+                if wrap && x + glyph_width > w + 0.5 && !line.is_empty() && !ch.is_whitespace() {
                     let cjk = ch > '\u{2e7f}';
                     let split = if cjk {
                         line.len()

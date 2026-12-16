@@ -671,6 +671,7 @@ pub(super) fn compile_prop_op(
                 || font_size.is_some()
                 || auto_resize.is_some()
                 || extra.line_height.is_some()
+                || extra.letter_spacing.is_some()
                 || extra.paragraph_spacing.is_some()
                 || extra.paragraph_indent.is_some()
             {

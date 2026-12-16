@@ -945,6 +945,30 @@ pub(crate) fn auto_resize_box(node_data: &Val, text_data: Option<&Val>) -> Optio
     ])))
 }
 
+/// Index nonzero character styles, using the first record for duplicate IDs.
+pub fn style_override_map(table: &[Val]) -> HashMap<u32, &Val> {
+    let mut map = HashMap::with_capacity(table.len());
+    for entry in table {
+        if let Some(sid) = entry.get("styleID").and_then(Val::as_u32)
+            && sid != 0
+        {
+            map.entry(sid).or_insert(entry);
+        }
+    }
+    map
+}
+
+/// Resolve pixel or percentage tracking in the given text style.
+pub fn letter_spacing(style: &Val, font_size: f64) -> Option<f64> {
+    let spacing = style.get("letterSpacing")?;
+    let value = f64::from(spacing.num("value")?);
+    Some(if spacing.text("units") == Some("PERCENT") {
+        value / 100.0 * font_size
+    } else {
+        value
+    })
+}
+
 /// List markers and estimated left margins, shared by auto-sizing and fallback rendering.
 pub fn list_markers(
     text_data: Option<&Val>,
@@ -992,6 +1016,16 @@ fn estimate_text_box(
     let lh = line_height_px.unwrap_or(font_size * 1.25);
     let indent = f64::from(data.num("paragraphIndent").unwrap_or_default()).max(0.);
     let spacing = f64::from(data.num("paragraphSpacing").unwrap_or_default()).max(0.);
+    let tracking = letter_spacing(data, font_size).unwrap_or_default();
+    let ids = text_data
+        .and_then(|td| td.get("characterStyleIDs"))
+        .map_or(&[][..], Val::items);
+    let styles = style_override_map(
+        text_data
+            .and_then(|td| td.get("styleOverrideTable"))
+            .map_or(&[][..], Val::items),
+    );
+    let mut utf16 = 0;
     let mut list = list_markers(text_data, font_size);
     let mut max_w = 0.0_f64;
     let mut height = 0.0;
@@ -1002,9 +1036,24 @@ fn estimate_text_box(
         if index > 0 {
             height += spacing;
         }
-        let mut empty = true;
+        let mut gap = None;
         for ch in para.chars() {
-            let adv = font_size
+            let style = ids
+                .get(utf16)
+                .and_then(Val::as_u32)
+                .and_then(|id| styles.get(&id));
+            utf16 += ch.len_utf16();
+            if ch == '\u{2028}' {
+                max_w = max_w.max(x);
+                height += lh;
+                x = margin;
+                gap = None;
+                continue;
+            }
+            let size = style
+                .and_then(|s| s.num("fontSize"))
+                .map_or(font_size, |v| f64::from(v).max(1.));
+            let adv = size
                 * if ch > '\u{2E7F}' {
                     1.0
                 } else if ch.is_whitespace() {
@@ -1012,19 +1061,22 @@ fn estimate_text_box(
                 } else {
                     0.65
                 };
-            let soft_break = ch == '\u{2028}';
-            if soft_break || (!empty && fixed_width.is_some_and(|w| x + adv > w.max(font_size))) {
-                max_w = max_w.max(x);
-                height += lh;
-                x = margin;
-                if soft_break {
-                    empty = true;
-                    continue;
+            if let Some(previous) = gap {
+                if fixed_width.is_some_and(|w| x + previous + adv > w.max(font_size)) {
+                    height += lh;
+                    x = margin;
+                } else {
+                    x += previous;
                 }
             }
             x += adv;
-            empty = false;
+            gap = Some(
+                style
+                    .and_then(|s| letter_spacing(s, size))
+                    .unwrap_or(tracking),
+            );
         }
+        utf16 += 1; // Paragraph separator.
         max_w = max_w.max(x);
     }
     (

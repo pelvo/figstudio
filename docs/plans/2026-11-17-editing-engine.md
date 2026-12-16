@@ -1080,3 +1080,7 @@ Engine first (E0–E3), then the controls (U1–U8). Stacked on PR #90 (`feat/ed
 ### 2026-12-16T121000Z paragraph-sizing
 - [x] Auto-sized text and Hug parents resize on paragraph spacing, indentation, line height and list edits. Soft breaks start a line within the current paragraph. Fixed-width text keeps its width as list margins change.
 - Both new tests failed before the fix. All 46 focused tests and workspace Clippy passed. Undo restored the original document bytes. The full Rust 1.99.0 gate passed with exit 0. The release CLI reproduced the ten-fixture thumbnail sheet byte for byte. The reopened list retained its 269 × 159 box, and all four lines fit within the marked edges in the CLI render. The editor still estimates character widths and wrapping.
+
+### 2026-12-16T123347Z letter-spacing
+- [x] Estimate auto-sized widths using layer and run letter spacing. Wrapping considers the last glyph without charging a trailing gap. Tests cover a style after an emoji, percentage spacing, undo, reopening and a line that fits exactly two glyphs.
+- Both regressions failed before the fix. All 55 focused tests and workspace Clippy passed. A reopened list with 8 px spacing grew from 269 to 357 px wide and kept its 159 px height. The Rust 1.99.0 gate passed with exit 0. The release CLI reproduced the ten-fixture sheet at 0.4 scale byte for byte and rendered all four lines inside the reopened box. Exact glyph advances and Figma import remain unverified.

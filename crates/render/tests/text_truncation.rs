@@ -117,6 +117,27 @@ fn ink_bands(px: &[u8]) -> usize {
 }
 
 #[test]
+fn wrapping_charges_letter_spacing_only_between_glyphs() {
+    let mut renderer = Renderer::new();
+    renderer.add_font_data(Arc::new(epaint_default_fonts::HACK_REGULAR.to_vec()), 0);
+    let doc = long_text_doc("DISABLED", None);
+    let mut text = doc.node(id(2)).unwrap().data.clone().into_owned();
+    text.get_mut("textData")
+        .unwrap()
+        .set("characters", Val::Str("ABC".into()));
+    text.set(
+        "letterSpacing",
+        obj(&[("units", Val::Enum("PIXELS")), ("value", Val::Float(10.))]),
+    );
+    // Two 12 px advances and one 10 px gap fit in 35 px.
+    text.set("size", size(35., 120.));
+    let glyphs = renderer.text_glyphs(&text).unwrap();
+    let y = |i: usize| glyphs.items()[i].get("position").unwrap().num("y").unwrap();
+    assert_eq!(y(0), y(1));
+    assert!(y(2) > y(1));
+}
+
+#[test]
 fn soft_break_continues_the_list_item_until_a_new_paragraph() {
     let mut renderer = Renderer::new();
     renderer.add_font_data(Arc::new(epaint_default_fonts::HACK_REGULAR.to_vec()), 0);

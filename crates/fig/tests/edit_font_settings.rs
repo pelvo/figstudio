@@ -131,6 +131,50 @@ fn set_typography(target: figstudio_fig::Guid, extra: TypographyExtra) -> EditOp
     }
 }
 
+#[test]
+fn auto_width_counts_letter_spacing_between_characters_and_respects_utf16_runs() {
+    use figstudio_fig::edit::TextLength;
+    let (mut doc, page, mut history) = open_doc("shaders.fig");
+    let target = create_text(&mut doc, &mut history, page, "😀AB\nC");
+    let original = common::size_of(&doc, target);
+    let spacing = |length| {
+        set_typography(
+            target,
+            TypographyExtra {
+                letter_spacing: Some(length),
+                ..Default::default()
+            },
+        )
+    };
+    run_ops(&mut doc, &mut history, &[spacing(TextLength::Px(4.))]);
+    assert_eq!(common::size_of(&doc, target), (original.0 + 8., original.1));
+    let range = EditOp::StyleTextRange {
+        target,
+        utf16_start: 2,
+        utf16_end: 3,
+        style: TextStyleRunPatch {
+            letter_spacing_px: Some(9.),
+            ..Default::default()
+        },
+    };
+    run_ops(&mut doc, &mut history, &[range]);
+    let reopened = Document::from_bytes(&doc.to_bytes().unwrap()).unwrap();
+    assert_eq!(
+        common::size_of(&reopened, target),
+        (original.0 + 13., original.1)
+    );
+    run_ops(&mut doc, &mut history, &[spacing(TextLength::Percent(50.))]);
+    assert_eq!(
+        common::size_of(&doc, target),
+        (original.0 + 14., original.1)
+    );
+    history.undo(&mut doc).unwrap();
+    assert_eq!(
+        common::size_of(&doc, target),
+        common::size_of(&reopened, target)
+    );
+}
+
 fn enum_names(v: Option<&Val>) -> Vec<&str> {
     v.map_or_else(Vec::new, |v| {
         v.items().iter().filter_map(Val::as_str).collect()
