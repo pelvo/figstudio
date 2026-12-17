@@ -137,8 +137,16 @@ pub fn move_time(
         return Err(FigError::malformed("a keyframe time must not be negative"));
     }
     let frames = keyframes_by_time(doc, track)?;
-    check_track_type(track, &frames, "FLOAT")?;
-    check_bound_type(doc, track, "FLOAT")?;
+    let value_type = frames
+        .first()
+        .and_then(|(_, key)| key.data.path(&["keyframeValue", "valueType"]))
+        .and_then(Val::as_str)
+        .filter(|kind| matches!(*kind, "FLOAT" | "VECTOR"))
+        .ok_or_else(|| {
+            FigError::malformed(format!("{track} has no supported keyframe value type"))
+        })?;
+    check_track_type(track, &frames, value_type)?;
+    check_bound_type(doc, track, value_type)?;
     let (_, keyframe) = frames
         .iter()
         .find(|(t, _)| *t == time_us)

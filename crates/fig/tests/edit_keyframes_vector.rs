@@ -105,3 +105,151 @@ fn set_vector_refuses_what_it_cannot_edit_and_leaves_the_document_alone() {
         );
     }
 }
+
+fn move_key(track: Guid, time_us: i64, new_time_us: i64) -> EditOp {
+    EditOp::MoveKeyframe {
+        track,
+        time_us,
+        new_time_us,
+    }
+}
+
+fn delete_key(track: Guid, time_us: i64) -> EditOp {
+    EditOp::DeleteKeyframe { track, time_us }
+}
+
+#[test]
+fn vector_keys_move_and_delete_preserving_data_through_reopen_and_undo() {
+    let (mut doc, mut h) = open();
+    let track = track_of(&doc, "VECTOR");
+    let keys = keyframes::keyframes_by_time(&doc, track).unwrap();
+    let (time, key) = keys[0];
+    let key_id = key.id;
+    let key_data = key.data.clone().into_owned();
+    let destination = keys.last().unwrap().0 + 100_000;
+    let original = doc.to_bytes().unwrap();
+
+    run(&mut doc, &mut h, move_key(track, time, destination)).unwrap();
+    let moved = keyframes::keyframes_by_time(&doc, track).unwrap();
+    let moved_key = doc.node(key_id).unwrap();
+    assert_eq!(
+        moved
+            .iter()
+            .find(|(_, frame)| frame.id == key_id)
+            .unwrap()
+            .0,
+        destination
+    );
+    assert_eq!(
+        moved_key.data.get("keyframeValue"),
+        key_data.get("keyframeValue")
+    );
+    assert_eq!(moved_key.data.get("easingData"), key_data.get("easingData"));
+    assert_eq!(moved.last().unwrap().1.id, key_id);
+    let moved_data = moved_key.data.clone().into_owned();
+    let reopened = Document::from_bytes(&doc.to_bytes().unwrap()).unwrap();
+    assert_eq!(
+        keyframes::keyframes_by_time(&reopened, track)
+            .unwrap()
+            .last()
+            .unwrap()
+            .1
+            .id,
+        key_id
+    );
+
+    run(&mut doc, &mut h, delete_key(track, destination)).unwrap();
+    assert!(doc.node(key_id).is_none());
+    h.undo(&mut doc).unwrap();
+    assert_eq!(doc.node(key_id).unwrap().data, moved_data);
+    h.undo(&mut doc).unwrap();
+    assert_eq!(doc.to_bytes().unwrap(), original);
+}
+
+#[test]
+fn vector_move_rejects_wrong_tracks_mixed_values_and_collisions() {
+    let (doc, _) = open();
+    let vector = track_of(&doc, "VECTOR");
+    let float = track_of(&doc, "FLOAT");
+    let keys = keyframes::keyframes_by_time(&doc, vector).unwrap();
+    let time = keys[0].0;
+    let collision = keys[1].0;
+    let cases = [("collision", vector, time, collision)];
+    for (name, track, at, new_at) in cases {
+        let (mut doc, mut h) = open();
+        let before = doc.to_bytes().unwrap();
+        assert!(
+            run(&mut doc, &mut h, move_key(track, at, new_at)).is_err(),
+            "{name} accepted"
+        );
+        assert_eq!(doc.to_bytes().unwrap(), before);
+    }
+
+    let (mut float_doc, mut float_history) = open();
+    let float_time = keyframes::keyframes_by_time(&float_doc, float).unwrap()[0].0;
+    run(
+        &mut float_doc,
+        &mut float_history,
+        move_key(float, float_time, float_time + 250_000),
+    )
+    .unwrap();
+    assert_eq!(
+        keyframes::keyframes_by_time(&float_doc, float).unwrap()[0].0,
+        float_time + 250_000
+    );
+
+    let (mut wrong_binding, mut wrong_history) = open();
+    let float_key_id = keyframes::keyframes_by_time(&wrong_binding, float).unwrap()[0]
+        .1
+        .id;
+    let vector_type = keyframes::keyframes_by_time(&wrong_binding, vector).unwrap()[0]
+        .1
+        .data
+        .path(&["keyframeValue", "valueType"])
+        .unwrap()
+        .clone()
+        .into_owned();
+    wrong_binding
+        .nodes
+        .iter_mut()
+        .find(|n| n.id == float_key_id)
+        .unwrap()
+        .data
+        .get_mut("keyframeValue")
+        .unwrap()
+        .get_mut("valueType")
+        .unwrap()
+        .clone_from(&vector_type);
+    assert!(
+        run(
+            &mut wrong_binding,
+            &mut wrong_history,
+            move_key(float, float_time, float_time + 50_000)
+        )
+        .is_err()
+    );
+
+    let (mut mixed, mut h) = open();
+    let key_id = keyframes::keyframes_by_time(&mixed, vector).unwrap()[0]
+        .1
+        .id;
+    let float_key = keyframes::keyframes_by_time(&mixed, float).unwrap()[0].1;
+    let float_type = float_key
+        .data
+        .path(&["keyframeValue", "valueType"])
+        .unwrap()
+        .clone()
+        .into_owned();
+    mixed
+        .nodes
+        .iter_mut()
+        .find(|n| n.id == key_id)
+        .unwrap()
+        .data
+        .get_mut("keyframeValue")
+        .unwrap()
+        .get_mut("valueType")
+        .unwrap()
+        .clone_from(&float_type);
+    assert!(run(&mut mixed, &mut h, move_key(vector, time, time + 50_000)).is_err());
+}

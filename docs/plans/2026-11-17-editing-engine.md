@@ -1176,3 +1176,9 @@ Engine first (E0–E3), then the controls (U1–U8). Stacked on PR #90 (`feat/ed
 - Grid follow-up to the previous entry on reflow. Reordering a child changed its sibling position, transforms and some anchor metadata. The solver matched all seven positions before and after. The Move operation uses the nearest child origin as an approximation of the drop target.
 - Remaining checks include Figma reimport, motion quality options, exact fallback font metrics and browser playback. No draft data or exported images are included.
 
+### 2026-12-17T085400Z shader-boolean-gpu
+- [x] Verify a literal shader boolean default edit after save and reopen with a required GPU. The public fixture resolves one editable default; flipping it changed the shader pixels. A run with the edit omitted failed, then the restored edit passed. Figma import remains unverified.
+
+
+### 2026-12-17T090500Z vector-keyframe-time
+- [x] Move and remove vector keyframes in the motion panel. Moving checks the track's bound type and every key's type, keeps ids, values and easing, and refuses time collisions. A fixture test covers move, delete, reopen and undo; it failed against the FLOAT-only check and passes now. A panel test moves and removes a key. Figma reimport and playback remain unverified.

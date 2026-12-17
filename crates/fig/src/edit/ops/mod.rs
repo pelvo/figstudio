@@ -1032,8 +1032,8 @@ pub enum EditOp {
         track: Guid,
         time_us: i64,
     },
-    /// Moves an existing keyframe without replacing its node, value, easing, or other fields.
-    /// Refuses to move it onto another keyframe's time.
+    /// Moves an existing FLOAT or VECTOR keyframe without replacing its node, value, easing, or
+    /// other fields. Refuses mixed or unbound tracks and time collisions.
     MoveKeyframe {
         #[serde(with = "guid_wire")]
         track: Guid,

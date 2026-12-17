@@ -1,5 +1,5 @@
-//! Edit the original numeric keys of a selected layer. Playback values include offsets and
-//! multipliers, so writing the resolved values from the Motion summary would apply them twice.
+//! Edit the original keyframes of a selected layer. Playback values include offsets and
+//! multipliers, so writing resolved values from the Motion summary would apply them twice.
 
 use egui::Ui;
 use figstudio_fig::edit::{EditOp, keyframes};
@@ -129,7 +129,7 @@ pub(crate) fn section(ui: &mut Ui, tab: &mut Tab, node: &Node) {
                 }
             });
         }
-        // Point keys: only the stored x and y are editable (moving or adding them is FLOAT-only).
+        // Point keys can be moved or removed, but adding still needs an explicit vector value.
         for (field, track) in points {
             let Ok(keys) = keyframes::keyframes_by_time(&tab.doc, track) else {
                 continue;
@@ -143,8 +143,25 @@ pub(crate) fn section(ui: &mut Ui, tab: &mut Tab, node: &Node) {
                     };
                     let label = format!("{name} key {}", index + 1);
                     ui.push_id(key.id, |ui| {
-                        ui.columns(2, |cols| {
-                            for (col, axis, v, other) in [(0, "x", x, y), (1, "y", y, x)] {
+                        ui.columns(3, |cols| {
+                            if let Some(ms) = num_field(
+                                &mut cols[0],
+                                "ms",
+                                &format!("{label} time"),
+                                Some(time as f64 / 1000.),
+                                1.,
+                                55.,
+                            ) {
+                                edit = Some((
+                                    EditOp::MoveKeyframe {
+                                        track,
+                                        time_us: time,
+                                        new_time_us: (ms * 1000.).round() as i64,
+                                    },
+                                    "Move keyframe",
+                                ));
+                            }
+                            for (col, axis, v, other) in [(1, "x", x, y), (2, "y", y, x)] {
                                 if let Some(new) = num_field(
                                     &mut cols[col],
                                     &axis.to_uppercase(),
@@ -153,7 +170,7 @@ pub(crate) fn section(ui: &mut Ui, tab: &mut Tab, node: &Node) {
                                     0.01,
                                     55.,
                                 ) {
-                                    let (x, y) = if col == 0 { (new, other) } else { (other, new) };
+                                    let (x, y) = if col == 1 { (new, other) } else { (other, new) };
                                     edit = Some((
                                         EditOp::SetKeyframeVector {
                                             track,
@@ -166,6 +183,18 @@ pub(crate) fn section(ui: &mut Ui, tab: &mut Tab, node: &Node) {
                                 }
                             }
                         });
+                        if keys.len() > 1
+                            && kit::icon_action_small(ui, Icon::Minus, &format!("Remove {label}"))
+                                .clicked()
+                        {
+                            edit = Some((
+                                EditOp::DeleteKeyframe {
+                                    track,
+                                    time_us: time,
+                                },
+                                "Remove keyframe",
+                            ));
+                        }
                     });
                 }
             });

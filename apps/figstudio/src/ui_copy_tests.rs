@@ -355,6 +355,57 @@ fn the_motion_panel_edits_the_point_of_a_vector_keyframe() {
             .unwrap()
             .len()
     );
+    let time_label = format!("{} key 1 time", crate::inspect::field_label(&field));
+    let original_time = keyframes::keyframes_by_time(&h.state().tabs[0].doc, track).unwrap()[0].0;
+    let destination = keyframes::keyframes_by_time(&h.state().tabs[0].doc, track)
+        .unwrap()
+        .last()
+        .unwrap()
+        .0
+        + 1_000_000;
+    type_into(&mut h, &time_label, &(destination / 1_000).to_string());
+    assert_eq!(
+        keyframes::keyframes_by_time(&h.state().tabs[0].doc, track)
+            .unwrap()
+            .iter()
+            .find(|(_, k)| k.id == key)
+            .unwrap()
+            .0,
+        destination
+    );
+    let moved =
+        figstudio_fig::Document::from_bytes(&h.state().tabs[0].doc.to_bytes().unwrap()).unwrap();
+    assert_eq!(
+        keyframes::keyframes_by_time(&moved, track)
+            .unwrap()
+            .iter()
+            .find(|(_, k)| k.id == key)
+            .unwrap()
+            .0,
+        destination
+    );
+    let moved_index = keyframes::keyframes_by_time(&h.state().tabs[0].doc, track)
+        .unwrap()
+        .iter()
+        .position(|(_, frame)| frame.id == key)
+        .unwrap()
+        + 1;
+    click_label(
+        &mut h,
+        &mut copied,
+        &format!(
+            "Remove {} key {moved_index}",
+            crate::inspect::field_label(&field)
+        ),
+    );
+    assert!(h.state().tabs[0].doc.node(key).is_none());
+    crate::editor::undo_tab(&mut h.state_mut().tabs[0]).unwrap();
+    assert!(h.state().tabs[0].doc.node(key).is_some());
+    crate::editor::undo_tab(&mut h.state_mut().tabs[0]).unwrap();
+    assert_eq!(
+        keyframes::keyframes_by_time(&h.state().tabs[0].doc, track).unwrap()[0].0,
+        original_time
+    );
     crate::editor::undo_tab(&mut h.state_mut().tabs[0]).unwrap();
     assert_eq!(point(&h.state().tabs[0].doc), before);
 }
