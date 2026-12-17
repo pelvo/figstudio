@@ -1308,3 +1308,86 @@ fn explicit_grid_sibling_does_not_block_unrelated_layout_edits() {
     );
     assert_eq!(size_of(&doc, grid), (300.0, 120.0));
 }
+
+/// A Figma-authored 2 x 7 explicit grid with `gridReflowEnabled` and automatic positioning keeps
+/// stored column and row anchors on only some children, and after a child is moved in the
+/// sibling order (7th to 4th) every child sits in the cell its sibling index gives, row by row,
+/// whatever its stored anchors say. Rebuilt here from those measurements, not from the file.
+#[test]
+fn a_reflowing_explicit_grid_places_children_by_sibling_order() {
+    let (mut doc, page, mut history) = open_doc("stacks_wrap.fig");
+    let grid = create_shape(&mut doc, &mut history, "FRAME", page, [0., 0., 100., 80.]);
+    let kids: Vec<Guid> = (0..4)
+        .map(|_| {
+            create_shape(
+                &mut doc,
+                &mut history,
+                "RECTANGLE",
+                grid,
+                [0., 0., 20., 10.],
+            )
+        })
+        .collect();
+    let (c1, c2, r1, r2) = (Guid(991, 1), Guid(991, 2), Guid(991, 3), Guid(991, 4));
+    seed_fixed_explicit_grid(&mut doc, grid, kids[0], c1, c2, true);
+    apply_field(&mut doc, grid, "gridColumnGap", Val::Float(0.));
+    apply_field(&mut doc, grid, "gridColumnsSizing", {
+        let mut v = explicit_grid_sizing(c1, c2);
+        if let Some(Val::Arr(e)) = v.get_mut("entries") {
+            for entry in e {
+                let fixed = Val::Obj(Obj::from([
+                    ("type", Val::Enum(intern("FIXED"))),
+                    ("value", Val::Float(50.)),
+                ]));
+                let size = entry.get_mut("trackSize").unwrap();
+                size.set("minSizing", fixed.clone());
+                size.set("maxSizing", fixed);
+            }
+        }
+        v
+    });
+    apply_field(&mut doc, grid, "gridRows", explicit_grid_cols(r1, r2));
+    apply_field(&mut doc, grid, "gridRowsSizing", {
+        let mut v = explicit_grid_sizing(r1, r2);
+        if let Some(Val::Arr(e)) = v.get_mut("entries") {
+            for entry in e {
+                let fixed = Val::Obj(Obj::from([
+                    ("type", Val::Enum(intern("FIXED"))),
+                    ("value", Val::Float(40.)),
+                ]));
+                let size = entry.get_mut("trackSize").unwrap();
+                size.set("minSizing", fixed.clone());
+                size.set("maxSizing", fixed);
+            }
+        }
+        v
+    });
+    apply_field(&mut doc, grid, "gridReflowEnabled", Val::Bool(true));
+    // Stale anchors: the first child still names the last cell.
+    apply_field(&mut doc, kids[0], "gridColumnAnchor", c2.to_val());
+    apply_field(&mut doc, kids[0], "gridRowAnchor", r2.to_val());
+    apply_auto_layout_to_doc(&mut doc, Some(grid)).unwrap();
+    for (i, want) in [(0., 0.), (50., 0.), (0., 40.), (50., 40.)]
+        .into_iter()
+        .enumerate()
+    {
+        assert_pair_near(pos_of(&doc, kids[i]), want, "sibling order, row by row");
+    }
+    // A fifth child would need a third row, and the grid stores two: refused, nothing changes.
+    let before = doc.to_bytes().unwrap();
+    let err = common::assert_atomic_err(
+        &mut doc,
+        &mut history,
+        &[common::shape_op(
+            "RECTANGLE",
+            grid,
+            None,
+            [0., 0., 20., 10.],
+            None,
+        )],
+    );
+    assert!(err.to_string().contains("more rows"), "{err}");
+    assert_eq!(doc.to_bytes().unwrap(), before);
+    // A cell edit has no anchor to write while the grid reflows.
+    assert!(figstudio_fig::edit::autolayout::grid_cell_tracks(&doc, kids[0]).is_none());
+}

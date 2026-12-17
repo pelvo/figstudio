@@ -585,9 +585,10 @@ fn validate_grid_support(doc: &Document, id: Guid) -> Result<(), FigError> {
             "cannot solve GRID Auto-Layout on container {id}: explicit gridAutoTracks is not supported"
         )));
     }
-    if node.data.flag("gridReflowEnabled") == Some(true) {
+    let reflow = grid_reflows(&node.data);
+    if reflow && (columns.is_none() || rows.is_none()) {
         return Err(FigError::malformed(format!(
-            "cannot solve GRID Auto-Layout on container {id}: gridReflowEnabled is not supported"
+            "cannot solve GRID Auto-Layout on container {id}: gridReflowEnabled needs explicit tracks"
         )));
     }
     // The single-size editor writes both bounds. Never collapse an imported range.
@@ -609,7 +610,9 @@ fn validate_grid_support(doc: &Document, id: Guid) -> Result<(), FigError> {
     let mut occupied = HashSet::new();
     for cid in flow_children(doc, id) {
         let Some(cn) = doc.node(cid) else { continue };
-        if let (Some(cols), Some(rows)) = (&columns, &rows) {
+        if reflow {
+            // Reflow places children by sibling order; stored anchors are not authoritative.
+        } else if let (Some(cols), Some(rows)) = (&columns, &rows) {
             let cell = |field: &str, tracks: &[Guid]| {
                 cn.data
                     .get(field)
@@ -647,6 +650,16 @@ fn validate_grid_support(doc: &Document, id: Guid) -> Result<(), FigError> {
                     "invalid {field} on grid child {cid}"
                 )));
             }
+        }
+    }
+    if reflow {
+        let kids = flow_children(doc, id);
+        let placement = place_grid_children(doc, &node.data, &kids);
+        let stored_rows = rows.as_ref().map_or(0, Vec::len);
+        if placement.rows > stored_rows.max(1) {
+            return Err(FigError::malformed(format!(
+                "cannot solve GRID Auto-Layout on container {id}: reflow needs more rows than the {stored_rows} stored"
+            )));
         }
     }
     Ok(())
@@ -1298,6 +1311,12 @@ fn distribute_primary_fill(
     }
 }
 
+/// A grid with `gridReflowEnabled` places children by sibling order, row by row; the anchors
+/// stored on its children are then only hints, as Figma-authored files show after a move.
+fn grid_reflows(data: &Val) -> bool {
+    data.flag("gridReflowEnabled") == Some(true)
+}
+
 fn grid_col_count(data: &Val, n_items: usize) -> usize {
     if let Ok(Some(entries)) = explicit_grid_tracks(data, "gridColumns") {
         return entries.len().max(1);
@@ -1328,6 +1347,7 @@ pub fn grid_cell_tracks(doc: &Document, child: Guid) -> Option<(Vec<Guid>, Vec<G
     let node = doc.node(child)?;
     let parent = doc.node(node.parent?)?;
     if stack_mode(&parent.data) != Some(AxisMode::Grid)
+        || grid_reflows(&parent.data)
         || matches!(parent.kind.as_str(), "INSTANCE" | "BOOLEAN_OPERATION")
         || node.data.flag("visible") == Some(false)
         || node.data.text("stackPositioning") == Some("ABSOLUTE")
@@ -1392,7 +1412,10 @@ fn place_grid_children(doc: &Document, data: &Val, kids: &[Guid]) -> GridPlaceme
     let mut spans = Vec::with_capacity(kids.len());
     let explicit_cols = explicit_grid_tracks(data, "gridColumns").ok().flatten();
     let explicit_rows = explicit_grid_tracks(data, "gridRows").ok().flatten();
-    if let (Some(cols), Some(rows)) = (explicit_cols, explicit_rows) {
+    let stored_rows = explicit_rows.as_ref().map(Vec::len);
+    let reflow = grid_reflows(data) && explicit_cols.is_some() && stored_rows.is_some();
+    if let (Some(cols), Some(rows), false) = (&explicit_cols, &explicit_rows, reflow) {
+        let (cols, rows) = (cols.clone(), rows.clone());
         for &cid in kids {
             let position = |field: &str, axis: &[Guid]| {
                 doc.node(cid)
@@ -1440,7 +1463,10 @@ fn place_grid_children(doc: &Document, data: &Val, kids: &[Guid]) -> GridPlaceme
     }
     GridPlacement {
         cols,
-        rows: occupied.len().max(1),
+        rows: occupied
+            .len()
+            .max(stored_rows.filter(|_| reflow).unwrap_or(0))
+            .max(1),
         starts,
         spans,
     }

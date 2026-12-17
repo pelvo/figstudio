@@ -1153,3 +1153,8 @@ Engine first (E0–E3), then the controls (U1–U8). Stacked on PR #90 (`feat/ed
 - Probed and not implemented, with evidence in the parity inventory: nested list numbering and list start offsets, shader circle-point, colour-point and transform parameters, and child moves in implicit grids.
 - Not verified: moving, adding or removing vector keys, colour, string and boolean keys (absent from public fixtures), and import into Figma.
 
+### 2026-12-17T040017Z grid-reflow
+- [x] Solve explicit `GRID` frames with `gridReflowEnabled` by sibling order, row by row, ignoring stale child anchors. Evidence: a frame built in Figma (2 columns, 7 explicit rows, automatic positioning) saved before and after moving one child from the 7th to the 4th sibling; only sibling order changed, `gridReflowEnabled` stayed true, and the children's stored positions follow sibling order. figstudio's solver reproduced all 7 stored positions in both states. A reflow grid whose children need more rows than it stores is refused, and `grid_cell_tracks` returns none for it so no anchor is written.
+- The new test `a_reflowing_explicit_grid_places_children_by_sibling_order` failed on "gridReflowEnabled is not supported" before the change and passes after; the public-fixture grid recheck is unchanged (674 children within 0.5 px, 13 grids with automatic tracks still skipped). The Figma files are not committed: they carry the whole draft and the saving account, so the test rebuilds the grid from the measurements.
+- Not verified: moving a child on the canvas (still fails closed, Figma reorders siblings), reflow without explicit tracks, rows added by Figma when a grid overflows, and how Figma sizes empty rows.
+
