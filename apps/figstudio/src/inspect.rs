@@ -20,6 +20,11 @@ pub struct Details {
     pub shader_numbers: Vec<(usize, figstudio_fig::edit::component_props::ShaderNumber)>,
     /// Existing literal numeric selects on custom fills, by fill index.
     pub shader_selects: Vec<(usize, figstudio_fig::edit::component_props::ShaderSelect)>,
+    /// Existing literal boolean defaults on the shaders used by custom fills.
+    pub shader_booleans: Vec<(
+        usize,
+        figstudio_fig::edit::component_props::ShaderBooleanDefault,
+    )>,
 }
 
 /// Layers whose details are kept, so going back and forth between a few does not scan again.
@@ -79,6 +84,16 @@ fn compute(doc: &Document, node: &Node) -> Details {
             .enumerate()
             .filter(|(_, p)| p.text("type") == Some("CUSTOM"))
     };
+    let mut shader_booleans = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for (index, paint) in custom_fills() {
+        for value in figstudio_fig::edit::component_props::shader_fill_boolean_defaults(doc, paint)
+        {
+            if seen.insert((value.component, value.prop)) {
+                shader_booleans.push((index, value));
+            }
+        }
+    }
     Details {
         motion: motion::has_motion(&node.data)
             .then(|| motion::node_motion(doc, &node.id.to_string()))
@@ -105,6 +120,7 @@ fn compute(doc: &Document, node: &Node) -> Details {
                     .map(move |select| (index, select))
             })
             .collect(),
+        shader_booleans,
     }
 }
 

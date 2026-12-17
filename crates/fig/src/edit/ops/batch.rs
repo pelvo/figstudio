@@ -573,6 +573,7 @@ pub fn describe_edit_ops_markdown() -> &'static str {
         "- `set_shader_fill_color`: `{ target, index, prop, hex?: #RRGGBB, opacity?: 0..1 }` changes an existing literal custom fill color by paint index and definition ID. Omitted channels are preserved.\n",
         "- `set_shader_fill_select`: `{ target, index, prop, value }` picks an option of an existing numeric select on a custom fill by paint index and definition ID. The value must equal one option's number exactly; options need distinct labels and numbers, and the current value must be one of them. Nothing else is changed.\n",
         "- `set_shader_fill_number`: `{ target, index, prop, value }` changes an existing literal custom fill slider number by paint index and definition ID. The value must be within the definition's literal min and max.\n",
+        "- `set_shader_bool_default`: `{ component, prop, value }` changes an existing literal boolean default on a custom fill code component.\n",
         "- `set_solid_fill`: `{ target, hex: \"#RRGGBB\" | null }`\n",
         "- `set_image_fill`: `{ target, sha1_hex, scale_mode?: FILL|FIT|CROP|TILE, opacity? }`\n",
         "- `set_stroke`: `{ target, hex: \"#RRGGBB\" | null, weight?, align?: INSIDE|CENTER|OUTSIDE }`\n",

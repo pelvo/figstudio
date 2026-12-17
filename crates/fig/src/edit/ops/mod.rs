@@ -396,6 +396,14 @@ pub enum EditOp {
         index: usize,
         patch: PaintPatch,
     },
+    /// Edits a literal boolean default on a custom fill's code component.
+    SetShaderBoolDefault {
+        #[serde(with = "guid_wire")]
+        component: Guid,
+        #[serde(with = "guid_wire")]
+        prop: Guid,
+        value: bool,
+    },
     /// Edits a literal color assignment already stored on a custom fill.
     SetShaderFillColor {
         #[serde(with = "guid_wire")]

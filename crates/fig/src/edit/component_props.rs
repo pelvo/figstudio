@@ -15,6 +15,83 @@ use crate::edit::instances::{ComponentPropVal, number_value, parse_variant_name}
 use crate::edit::{GuidAlloc, Txn, fractional};
 use crate::{Document, FigError, Guid, Node, Obj, Val, intern};
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShaderBooleanDefault {
+    pub component: Guid,
+    pub prop: Guid,
+    pub label: String,
+    pub(crate) definition: usize,
+    pub value: bool,
+}
+
+/// Literal boolean defaults on one custom-fill code component, refusing duplicate definition IDs.
+pub(crate) fn shader_code_boolean_defaults(owner: &Node) -> Vec<ShaderBooleanDefault> {
+    if owner.kind != "CODE_COMPONENT" || owner.data.text("codeObjectType") != Some("CUSTOM_FILL") {
+        return Vec::new();
+    }
+    let defs = owner
+        .data
+        .get("componentPropDefs")
+        .map_or(&[][..], Val::items);
+    let mut seen = HashSet::new();
+    let mut duplicates = HashSet::new();
+    for id in defs
+        .iter()
+        .filter_map(|d| d.get("id").and_then(Val::as_guid))
+    {
+        if !seen.insert(id) {
+            duplicates.insert(id);
+        }
+    }
+    defs.iter()
+        .enumerate()
+        .filter_map(|(definition, def)| {
+            let prop = def.get("id")?.as_guid()?;
+            if def.text("type") != Some("BOOL") || duplicates.contains(&prop) {
+                return None;
+            }
+            let value = literal(def.get("varValue")?, "BOOLEAN", "boolValue")?.as_bool()?;
+            Some(ShaderBooleanDefault {
+                component: owner.id,
+                prop,
+                label: parameter_label(def, "Boolean"),
+                definition,
+                value,
+            })
+        })
+        .collect()
+}
+
+/// Resolve literal `BOOLEAN` defaults on the unique custom-fill code component referenced by a paint.
+pub fn shader_fill_boolean_defaults(doc: &Document, paint: &Val) -> Vec<ShaderBooleanDefault> {
+    if paint.text("type") != Some("CUSTOM") {
+        return Vec::new();
+    }
+    let Some(reference) = paint.get("customEffectId") else {
+        return Vec::new();
+    };
+    let key = reference
+        .path(&["assetRef", "key"])
+        .and_then(Val::as_str)
+        .filter(|k| !k.is_empty());
+    let guid = reference.get("guid").and_then(Val::as_guid);
+    let mut owners = doc.nodes.iter().filter(|n| {
+        n.kind == "CODE_COMPONENT"
+            && (guid == Some(n.id) || key.is_some_and(|k| n.data.text("key") == Some(k)))
+    });
+    let Some(owner) = owners.next() else {
+        return Vec::new();
+    };
+    if owners.next().is_some()
+        || owner.data.text("codeObjectType") != Some("CUSTOM_FILL")
+        || guid.is_some_and(|g| g != owner.id)
+        || key.is_some_and(|k| owner.data.text("key") != Some(k))
+    {
+        return Vec::new();
+    }
+    shader_code_boolean_defaults(owner)
+}
+
 /// An existing literal parameter on a custom fill. The assignment index is local to the paint.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ShaderColor {

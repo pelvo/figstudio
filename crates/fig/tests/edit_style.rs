@@ -978,6 +978,60 @@ fn shader_select_edit_is_for_selects_only_and_a_failed_batch_changes_nothing() {
 }
 
 #[test]
+fn shader_fill_boolean_default_edits_without_creating_an_assignment() {
+    let mut doc = open("shaders");
+    let mut history = History::new(8);
+    let (component, prop, before) = doc
+        .nodes
+        .iter()
+        .find_map(|n| {
+            if n.kind != "CODE_COMPONENT" {
+                return None;
+            }
+            n.data
+                .get("componentPropDefs")?
+                .items()
+                .iter()
+                .find_map(|d| {
+                    if d.text("type") != Some("BOOL") {
+                        return None;
+                    }
+                    let prop = d.get("id")?.as_guid()?;
+                    let var = d.get("varValue")?;
+                    let value = var.path(&["value", "boolValue"])?.as_bool()?;
+                    Some((n.id, prop, value))
+                })
+        })
+        .expect("public shader boolean default");
+    let op = |value| {
+        serde_json::from_value::<EditOp>(serde_json::json!({
+        "op":"set_shader_bool_default","component":component.to_string(),"prop":prop.to_string(),"value":value
+    })).unwrap()
+    };
+    let bytes = doc.to_bytes().unwrap();
+    run(&mut doc, &mut history, vec![op(!before)]).unwrap();
+    let reopened = Document::from_bytes(&doc.to_bytes().unwrap()).unwrap();
+    let def = reopened
+        .node(component)
+        .unwrap()
+        .data
+        .get("componentPropDefs")
+        .unwrap()
+        .items()
+        .iter()
+        .find(|d| d.get("id").and_then(Val::as_guid) == Some(prop))
+        .unwrap();
+    assert_eq!(
+        def.path(&["varValue", "value", "boolValue"])
+            .and_then(Val::as_bool),
+        Some(!before)
+    );
+    assert!(def.get("componentPropAssignments").is_none());
+    history.undo(&mut doc).unwrap();
+    assert_eq!(doc.to_bytes().unwrap(), bytes);
+}
+
+#[test]
 fn shader_color_edit_preserves_the_other_assignments_and_round_trips() {
     let mut doc = open("shaders");
     let mut history = History::new(8);

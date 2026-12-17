@@ -1427,6 +1427,31 @@ fn paint_row(
                         let _ = apply_tab_ops_ui(tab, &[op], Some("Edit shader select"), None);
                     }
                 }
+                for (i, (_, value)) in details
+                    .shader_booleans
+                    .iter()
+                    .filter(|(paint_index, _)| *paint_index == index)
+                    .enumerate()
+                {
+                    ui.label(&value.label);
+                    let name = format!("{label} shader boolean default {} {}", i + 1, value.label);
+                    if crate::editor::widgets::toggle(
+                        ui,
+                        if value.value { "On" } else { "Off" },
+                        &name,
+                        value.value,
+                    )
+                    .clicked()
+                    {
+                        let op = EditOp::SetShaderBoolDefault {
+                            component: value.component,
+                            prop: value.prop,
+                            value: !value.value,
+                        };
+                        let _ =
+                            apply_tab_ops_ui(tab, &[op], Some("Edit shader boolean default"), None);
+                    }
+                }
             }
         } else if let Some(g) = &gradient {
             if let [id] = ids

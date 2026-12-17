@@ -34,6 +34,34 @@ pub(super) fn compile_component_or_vector_op(
     layout_touched: &mut Vec<Guid>,
 ) -> Result<(), FigError> {
     match op {
+        EditOp::SetShaderBoolDefault {
+            component,
+            prop,
+            value,
+        } => {
+            let owner = doc
+                .node(*component)
+                .ok_or_else(|| FigError::malformed("missing shader component"))?;
+            let default = component_props::shader_code_boolean_defaults(owner)
+                .into_iter()
+                .find(|v| v.prop == *prop)
+                .ok_or_else(|| {
+                    FigError::malformed("expected a unique literal custom-fill boolean default")
+                })?;
+            let mut defs = owner
+                .data
+                .get("componentPropDefs")
+                .ok_or_else(|| FigError::malformed("missing component property definitions"))?
+                .items()
+                .to_vec();
+            defs.get_mut(default.definition)
+                .ok_or_else(|| FigError::malformed("missing shader boolean definition"))?
+                .get_mut("varValue")
+                .and_then(|v| v.get_mut("value"))
+                .ok_or_else(|| FigError::malformed("missing shader boolean default"))?
+                .set("boolValue", Val::Bool(*value));
+            txn.set_field(*component, "componentPropDefs", Val::Arr(defs));
+        }
         EditOp::SetInstanceOverride {
             instance,
             override_path,

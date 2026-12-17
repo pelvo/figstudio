@@ -761,6 +761,105 @@ fn shader_fill_number_edits_the_slider_assignment_and_stops_at_its_range() {
 }
 
 #[test]
+fn shader_fill_boolean_default_is_exposed_as_an_undoable_checkbox() {
+    let mut h = harness_fixture("shaders.fig", 1.0 / 60.0);
+    let (target, component, prop, before) = h.state().tabs[0]
+        .doc
+        .nodes
+        .iter()
+        .find_map(|n| {
+            let paint = n
+                .data
+                .get("fillPaints")?
+                .items()
+                .iter()
+                .find(|p| p.text("type") == Some("CUSTOM"))?;
+            let key = paint
+                .path(&["customEffectId", "assetRef", "key"])
+                .and_then(figstudio_fig::Val::as_str)?;
+            let owner = h.state().tabs[0]
+                .doc
+                .nodes
+                .iter()
+                .find(|c| c.kind == "CODE_COMPONENT" && c.data.text("key") == Some(key))?;
+            owner
+                .data
+                .get("componentPropDefs")?
+                .items()
+                .iter()
+                .find_map(|d| {
+                    if d.text("type") != Some("BOOL") {
+                        return None;
+                    }
+                    let value = d
+                        .path(&["varValue", "value", "boolValue"])
+                        .and_then(figstudio_fig::Val::as_bool)?;
+                    Some((
+                        n.id,
+                        owner.id,
+                        d.get("id").and_then(figstudio_fig::Val::as_guid)?,
+                        value,
+                    ))
+                })
+        })
+        .expect("custom fill references a boolean shader default");
+    h.state_mut().tabs[0].select(Some(target));
+    h.run_steps(3);
+    fold(&mut h, &["Position", "Layout", "Appearance"]);
+    // The inspector shows the humanised definition name; read it from the same resolver.
+    let label = {
+        let doc = &h.state().tabs[0].doc;
+        let paints = doc.node(target).unwrap().data.get("fillPaints").unwrap();
+        (paints.items().iter())
+            .flat_map(|p| {
+                figstudio_fig::edit::component_props::shader_fill_boolean_defaults(doc, p)
+            })
+            .find(|v| v.prop == prop)
+            .expect("the inspector resolves the boolean default")
+            .label
+    };
+    let control = format!("Fill shader boolean default 1 {label}");
+    let mut copied = Vec::new();
+    click_label(&mut h, &mut copied, &control);
+    let value = |h: &Harness<'_, App>| {
+        h.state().tabs[0]
+            .doc
+            .node(component)
+            .unwrap()
+            .data
+            .get("componentPropDefs")
+            .unwrap()
+            .items()
+            .iter()
+            .find(|d| d.get("id").and_then(figstudio_fig::Val::as_guid) == Some(prop))
+            .unwrap()
+            .path(&["varValue", "value", "boolValue"])
+            .and_then(figstudio_fig::Val::as_bool)
+            .unwrap()
+    };
+    assert_eq!(value(&h), !before);
+    let reopened =
+        figstudio_fig::Document::from_bytes(&h.state().tabs[0].doc.to_bytes().unwrap()).unwrap();
+    assert_eq!(
+        reopened
+            .node(component)
+            .unwrap()
+            .data
+            .get("componentPropDefs")
+            .unwrap()
+            .items()
+            .iter()
+            .find(|d| d.get("id").and_then(figstudio_fig::Val::as_guid) == Some(prop))
+            .unwrap()
+            .path(&["varValue", "value", "boolValue"])
+            .and_then(figstudio_fig::Val::as_bool),
+        Some(!before)
+    );
+    crate::editor::undo_tab(&mut h.state_mut().tabs[0]).unwrap();
+    assert_eq!(value(&h), before);
+}
+
+#[test]
 fn shader_fill_select_picks_an_option_in_one_undo_and_keeps_the_other_parameters() {
     use egui_kittest::kittest::{NodeT, Queryable};
     use figstudio_fig::Val;
