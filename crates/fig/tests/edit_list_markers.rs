@@ -51,3 +51,25 @@ fn a_deeper_level_restarts_after_a_shallower_line_and_a_plain_line_ends_the_list
         ["1.", "a.", "b.", "2.", "a.", "", "1."]
     );
 }
+
+#[test]
+fn a_bullet_between_ordered_lines_restarts_the_count() {
+    // Figma: "1. one", "• dot", "1. two".
+    assert_eq!(
+        markers(&[(O, 1.), ("UNORDERED_LIST", 1.), (O, 1.)]),
+        ["1.", "•", "1."]
+    );
+}
+
+#[test]
+fn level_two_letters_run_past_z_as_figma_draws_them() {
+    // Figma: "a. item 01" ... "z. item 26", "aa. item 27".
+    let lines: Vec<(&str, f32)> = std::iter::once((O, 1.))
+        .chain((0..27).map(|_| (O, 2.)))
+        .collect();
+    let all = markers(&lines);
+    assert_eq!(
+        (all[1].as_str(), all[26].as_str(), all[27].as_str()),
+        ("a.", "z.", "aa.")
+    );
+}
