@@ -970,11 +970,16 @@ pub fn letter_spacing(style: &Val, font_size: f64) -> Option<f64> {
 }
 
 /// List markers and estimated left margins, shared by auto-sizing and fallback rendering.
+///
+/// Ordered lines count per level (`indentationLevel` 1 is the top level): a deeper level
+/// restarts after a shallower line, the numbering follows the level (1., a., i.), and a bullet
+/// or plain line ends the list. Seen in Figma on levels 1 to 3; deeper levels and bullets
+/// between ordered lines are not observed, so they cycle the three styles and end the list.
 pub fn list_markers(
     text_data: Option<&Val>,
     font_size: f64,
 ) -> impl Iterator<Item = (String, f64)> {
-    let mut number = 0usize;
+    let mut counts: Vec<usize> = Vec::new();
     text_data
         .and_then(|td| td.get("lines"))
         .map_or(&[][..], Val::items)
@@ -986,10 +991,12 @@ pub fn list_markers(
                 .unwrap_or_default()
                 .clamp(0., 100.);
             let marker = if kind == Some("ORDERED_LIST") {
-                number += 1;
-                format!("{number}.")
+                let depth = (level as usize).max(1) - 1;
+                counts.resize(depth + 1, 0);
+                counts[depth] += 1;
+                ordered_marker(counts[depth], depth)
             } else {
-                number = 0;
+                counts.clear();
                 if kind == Some("UNORDERED_LIST") {
                     "•".into()
                 } else {
@@ -1003,6 +1010,49 @@ pub fn list_markers(
             };
             (marker, font_size * (f64::from(level) * 1.5 + width))
         })
+}
+
+/// `n` (from 1) as the marker of list level `depth` (from 0): 1., a., i., then the cycle again.
+fn ordered_marker(n: usize, depth: usize) -> String {
+    match depth % 3 {
+        1 => {
+            let mut letters = Vec::new();
+            let mut rest = n;
+            while rest > 0 {
+                rest -= 1;
+                letters.push(b'a' + (rest % 26) as u8);
+                rest /= 26;
+            }
+            letters.reverse();
+            format!("{}.", String::from_utf8_lossy(&letters))
+        }
+        2 if n < 4000 => {
+            let mut rest = n;
+            let mut out = String::new();
+            for (value, symbol) in [
+                (1000, "m"),
+                (900, "cm"),
+                (500, "d"),
+                (400, "cd"),
+                (100, "c"),
+                (90, "xc"),
+                (50, "l"),
+                (40, "xl"),
+                (10, "x"),
+                (9, "ix"),
+                (5, "v"),
+                (4, "iv"),
+                (1, "i"),
+            ] {
+                while rest >= value {
+                    out.push_str(symbol);
+                    rest -= value;
+                }
+            }
+            format!("{out}.")
+        }
+        _ => format!("{n}."),
+    }
 }
 
 fn estimate_text_box(
