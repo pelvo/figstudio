@@ -14,6 +14,8 @@ pub struct Details {
     pub motion: Option<Value>,
     /// One entry per shader fill or effect on the layer (`shaders::on_node`).
     pub shaders: Vec<Value>,
+    /// Only existing literal custom-fill assignments are editable.
+    pub shader_colors: Vec<(usize, figstudio_fig::edit::component_props::ShaderColor)>,
 }
 
 /// Layers whose details are kept, so going back and forth between a few does not scan again.
@@ -67,6 +69,19 @@ fn compute(doc: &Document, node: &Node) -> Details {
             .then(|| motion::node_motion(doc, &node.id.to_string()))
             .flatten(),
         shaders: shaders::on_node(doc, node),
+        shader_colors: node
+            .data
+            .get("fillPaints")
+            .into_iter()
+            .flat_map(|v| v.items())
+            .enumerate()
+            .filter(|(_, p)| p.text("type") == Some("CUSTOM"))
+            .flat_map(|(index, p)| {
+                figstudio_fig::edit::component_props::shader_fill_colors(doc, p)
+                    .into_iter()
+                    .map(move |color| (index, color))
+            })
+            .collect(),
     }
 }
 

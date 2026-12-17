@@ -1198,6 +1198,7 @@ fn paint_row(
                     }
                 } else {
                     let what = match kind {
+                        "CUSTOM" => "Shader",
                         "VIDEO" => "Video",
                         _ => "Paint",
                     };
@@ -1331,6 +1332,41 @@ fn paint_row(
                     Some(&format!("design:{label}:opacity")),
                 ),
                 None => {}
+            }
+        } else if kind == "CUSTOM" && slot == PaintSlot::Fill {
+            if let [target] = ids
+                && let Some(node) = tab.doc.node(*target)
+            {
+                let details = tab.inspect.get(&tab.doc, node);
+                for (i, (_, color)) in details
+                    .shader_colors
+                    .iter()
+                    .filter(|(p, _)| *p == index)
+                    .enumerate()
+                {
+                    ui.label(&color.label);
+                    let name = format!("{label} shader color {}", i + 1);
+                    if let Some(change) = colour_row(
+                        ui,
+                        &name,
+                        color.rgba.map(|v| (v * 255.).round() as u8),
+                        tab.doc.revision,
+                    ) {
+                        let (hex, opacity, field) = match change {
+                            ColourChange::Hex(hex) => (Some(hex), None, "rgb"),
+                            ColourChange::Opacity(a) => (None, Some(a), "opacity"),
+                        };
+                        let op = EditOp::SetShaderFillColor {
+                            target: *target,
+                            index,
+                            prop: color.prop,
+                            hex,
+                            opacity,
+                        };
+                        let key = format!("design:shader:{index}:{}:{field}", color.prop);
+                        let _ = apply_tab_ops_ui(tab, &[op], Some("Edit shader color"), Some(&key));
+                    }
+                }
             }
         } else if let Some(g) = &gradient {
             if let [id] = ids

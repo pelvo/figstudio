@@ -631,6 +631,55 @@ fn a_fill_switches_to_a_gradient_changes_kind_edits_stops_and_adds_one() {
 }
 
 #[test]
+fn shader_fill_colour_changes_the_assigned_parameter_and_undo_restores_it() {
+    use figstudio_fig::Val;
+    let mut h = harness_fixture("shaders.fig", 1.0 / 60.0);
+    let (target, assignment) = h.state().tabs[0]
+        .doc
+        .nodes
+        .iter()
+        .find_map(|n| {
+            let paints = n.data.get("fillPaints")?.items();
+            if paints.len() != 1 {
+                return None;
+            }
+            let index = paints[0]
+                .get("componentPropAssignments")?
+                .items()
+                .iter()
+                .position(|a| a.path(&["varValue", "value", "colorValue"]).is_some())?;
+            Some((n.id, index))
+        })
+        .unwrap();
+    h.state_mut().tabs[0].select(Some(target));
+    h.run_steps(3);
+    fold(&mut h, &["Position", "Layout", "Appearance"]);
+    let parameter = |h: &Harness<'_, App>| {
+        data(h, target).get("fillPaints").unwrap().items()[0]
+            .get("componentPropAssignments")
+            .unwrap()
+            .items()[assignment]
+            .path(&["varValue", "value", "colorValue"])
+            .unwrap()
+            .clone()
+            .into_owned()
+    };
+    let original = parameter(&h);
+    type_into(&mut h, "Fill shader color 1 colour hex", "#00FF00");
+    let rgb = parameter(&h);
+    assert_eq!(rgb.num("r"), Some(0.));
+    assert_eq!(rgb.num("g"), Some(1.));
+    assert_eq!(rgb.num("b"), Some(0.));
+    assert_eq!(rgb.get("a"), original.get("a"));
+    type_into(&mut h, "Fill shader color 1 opacity", "50");
+    assert_eq!(parameter(&h).get("a"), Some(&Val::Float(0.5)));
+    crate::editor::undo_tab(&mut h.state_mut().tabs[0]).unwrap();
+    assert_eq!(parameter(&h), rgb);
+    crate::editor::undo_tab(&mut h.state_mut().tabs[0]).unwrap();
+    assert_eq!(parameter(&h), original);
+}
+
+#[test]
 fn an_image_fill_changes_its_scale_mode_and_rotation() {
     use figstudio_fig::edit::{EditOp, PaintSlot, PaintSpec};
     let mut h = harness();

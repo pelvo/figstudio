@@ -287,6 +287,108 @@ fn image_crop_transform_round_trips_and_rejects_singular_values() {
 }
 
 #[test]
+fn shader_color_edit_preserves_the_other_assignments_and_round_trips() {
+    let mut doc = open("shaders");
+    let mut history = History::new(8);
+    let (id, index, assignment, prop) = doc
+        .nodes
+        .iter()
+        .find_map(|n| {
+            n.data
+                .get("fillPaints")?
+                .items()
+                .iter()
+                .enumerate()
+                .find_map(|(i, p)| {
+                    p.get("componentPropAssignments")?
+                        .items()
+                        .iter()
+                        .enumerate()
+                        .find_map(|(j, a)| {
+                            a.path(&["varValue", "value", "colorValue"])?;
+                            Some((n.id, i, j, a.get("defID")?.as_guid()?))
+                        })
+                })
+        })
+        .expect("public shader color assignment");
+    let op = |hex: &str| {
+        serde_json::from_value::<EditOp>(serde_json::json!({
+            "op":"set_shader_fill_color","target":id.to_string(),"index":index,
+            "prop":prop.to_string(),"hex":hex
+        }))
+        .unwrap()
+    };
+    let before = doc.to_bytes().unwrap();
+    let mut expected = list(&doc, id, "fillPaints")[index].clone().into_owned();
+    let mut values = expected
+        .get("componentPropAssignments")
+        .unwrap()
+        .items()
+        .to_vec();
+    let old_alpha = values[assignment]
+        .path(&["varValue", "value", "colorValue", "a"])
+        .unwrap()
+        .clone();
+    let mut color = figstudio_fig::edit::specs::color_val("#FF00FF").unwrap();
+    color.set("a", old_alpha);
+    values[assignment]
+        .get_mut("varValue")
+        .unwrap()
+        .get_mut("value")
+        .unwrap()
+        .set("colorValue", color);
+    expected.set("componentPropAssignments", Val::Arr(values));
+    assert_ne!(list(&doc, id, "fillPaints")[index], expected);
+    run(&mut doc, &mut history, vec![op("#FF00FF")]).unwrap();
+    let saved = doc.to_bytes().unwrap();
+    let reopened = Document::from_bytes(&saved).unwrap();
+    assert_eq!(list(&reopened, id, "fillPaints")[index], expected);
+    history.undo(&mut doc).unwrap();
+    assert_eq!(doc.to_bytes().unwrap(), before);
+    history.redo(&mut doc).unwrap();
+    assert_eq!(doc.to_bytes().unwrap(), saved);
+    assert!(run(&mut doc, &mut history, vec![op("invalid")]).is_err());
+    assert_eq!(doc.to_bytes().unwrap(), saved);
+
+    let mut indirect = list(&doc, id, "fillPaints").to_vec();
+    let mut assignments = indirect[index]
+        .get("componentPropAssignments")
+        .unwrap()
+        .items()
+        .to_vec();
+    let var = assignments[assignment].get_mut("varValue").unwrap();
+    let alias = Val::Obj(figstudio_fig::Obj::from([("guid", prop.to_val())]));
+    var.set(
+        "value",
+        Val::Obj(figstudio_fig::Obj::from([("alias", alias)])),
+    );
+    indirect[index].set("componentPropAssignments", Val::Arr(assignments));
+    let mut indirect_doc = doc.clone();
+    let mut seed = Txn::new("Indirect color");
+    seed.set_field(id, "fillPaints", Val::Arr(indirect));
+    indirect_doc.apply_txn(&seed).unwrap();
+    let original = indirect_doc.to_bytes().unwrap();
+    assert!(run(&mut indirect_doc, &mut History::new(2), vec![op("#00FF00")]).is_err());
+    assert_eq!(indirect_doc.to_bytes().unwrap(), original);
+
+    // Duplicate IDs must never silently select the first assignment.
+    let mut paints = list(&doc, id, "fillPaints").to_vec();
+    let mut entries = paints[index]
+        .get("componentPropAssignments")
+        .unwrap()
+        .items()
+        .to_vec();
+    entries.push(entries[assignment].clone());
+    paints[index].set("componentPropAssignments", Val::Arr(entries));
+    let mut txn = Txn::new("Ambiguous assignment");
+    txn.set_field(id, "fillPaints", Val::Arr(paints));
+    doc.apply_txn(&txn).unwrap();
+    let ambiguous = doc.to_bytes().unwrap();
+    assert!(run(&mut doc, &mut history, vec![op("#00FF00")]).is_err());
+    assert_eq!(doc.to_bytes().unwrap(), ambiguous);
+}
+
+#[test]
 fn image_filter_updates_preserve_other_fields_and_reject_unknown_removals() {
     let mut paint = PaintSpec::Image {
         hash: "0".repeat(40),

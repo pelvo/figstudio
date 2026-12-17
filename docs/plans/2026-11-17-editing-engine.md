@@ -1123,3 +1123,9 @@ Engine first (E0–E3), then the controls (U1–U8). Stacked on PR #90 (`feat/ed
 - The two new tests failed on the missing controls before the change. All 28 Design panel tests and workspace Clippy passed. Tests cover the middle of a three-fill list, disabled endpoints, a single undo across two layers, and a stroke that keeps its blend setting after moving and reopening.
 - The full Rust 1.99.0 gate passed with exit 0, including GPU and Wasm checks.
 - Figma import and a native visual review of the new controls remain open.
+
+### 2026-12-16T160218Z shader-fill-color
+- [x] Edit RGB and opacity separately on an existing literal shader fill assignment. Match the referenced custom fill and definition, preserve the surrounding paint and reject ambiguous or indirect values. The Design panel caches the resolved color controls with the layer details.
+- The public fixture scan found six color definitions on code components and three direct assignments on custom fills. Before implementation, the operation was unknown and the inspector had no field. All 42 focused checks and workspace Clippy passed. A separate GPU-required test rendered red rings from a reopened edit with unchanged alpha. Rejected alias and duplicate edits left the document bytes unchanged.
+- The full Rust 1.99.0 gate passed with exit 0, including workspace, GPU and Wasm checks. A separate GPU-required run verified the rendered result.
+- Ordinary symbol color properties, new assignments, code-component defaults and external Figma import remain unverified.

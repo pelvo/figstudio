@@ -396,6 +396,18 @@ pub enum EditOp {
         index: usize,
         patch: PaintPatch,
     },
+    /// Edits a literal color assignment already stored on a custom fill.
+    SetShaderFillColor {
+        #[serde(with = "guid_wire")]
+        target: Guid,
+        index: usize,
+        #[serde(with = "guid_wire")]
+        prop: Guid,
+        #[serde(default)]
+        hex: Option<String>,
+        #[serde(default)]
+        opacity: Option<f64>,
+    },
     /// Removes the paint at `index`.
     RemovePaint {
         #[serde(with = "guid_wire")]

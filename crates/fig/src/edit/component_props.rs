@@ -15,6 +15,113 @@ use crate::edit::instances::{ComponentPropVal, number_value, parse_variant_name}
 use crate::edit::{GuidAlloc, Txn, fractional};
 use crate::{Document, FigError, Guid, Node, Obj, Val, intern};
 
+/// An existing literal parameter on a custom fill. The assignment index is local to the paint.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShaderColor {
+    pub prop: Guid,
+    pub label: String,
+    pub(crate) assignment: usize,
+    pub rgba: [f32; 4],
+}
+
+/// Resolve only unambiguous literal colors. Never replace an alias or a legacy value.
+pub fn shader_fill_colors(doc: &Document, paint: &Val) -> Vec<ShaderColor> {
+    if paint.text("type") != Some("CUSTOM") {
+        return Vec::new();
+    }
+    let Some(reference) = paint.get("customEffectId") else {
+        return Vec::new();
+    };
+    let key = reference
+        .path(&["assetRef", "key"])
+        .and_then(Val::as_str)
+        .filter(|s| !s.is_empty());
+    let guid = reference.get("guid").and_then(Val::as_guid);
+    let mut owners = doc.nodes.iter().filter(|n| {
+        n.kind == "CODE_COMPONENT"
+            && (guid == Some(n.id) || key.is_some_and(|k| n.data.text("key") == Some(k)))
+    });
+    let Some(owner) = owners.next() else {
+        return Vec::new();
+    };
+    if owners.next().is_some()
+        || owner.data.text("codeObjectType") != Some("CUSTOM_FILL")
+        || guid.is_some_and(|id| id != owner.id)
+        || key.is_some_and(|k| owner.data.text("key") != Some(k))
+    {
+        return Vec::new();
+    }
+    let mut assignments = std::collections::HashMap::new();
+    for (index, item) in paint
+        .get("componentPropAssignments")
+        .map_or(&[][..], Val::items)
+        .iter()
+        .enumerate()
+    {
+        if let Some(id) = item.get("defID").and_then(Val::as_guid) {
+            assignments
+                .entry(id)
+                .and_modify(|v| *v = None)
+                .or_insert(Some((index, item)));
+        }
+    }
+    let defs = owner
+        .data
+        .get("componentPropDefs")
+        .map_or(&[][..], Val::items);
+    let mut seen = HashSet::new();
+    let mut duplicates = HashSet::new();
+    for id in defs
+        .iter()
+        .filter_map(|d| d.get("id").and_then(Val::as_guid))
+    {
+        if !seen.insert(id) {
+            duplicates.insert(id);
+        }
+    }
+    defs.iter()
+        .filter_map(|def| {
+            let prop = def.get("id")?.as_guid()?;
+            let (assignment, item) = assignments.get(&prop).copied().flatten()?;
+            if duplicates.contains(&prop)
+                || def.text("type") != Some("COLOR")
+                || item.get("value").is_some()
+            {
+                return None;
+            }
+            let var = item.get("varValue")?;
+            if var.text("dataType") != Some("COLOR")
+                || var.text("resolvedDataType") != Some("COLOR")
+            {
+                return None;
+            }
+            let Val::Obj(value) = var.get("value")? else {
+                return None;
+            };
+            if value.len() != 1 {
+                return None;
+            }
+            let c = value.get("colorValue")?;
+            let rgba = [c.num("r")?, c.num("g")?, c.num("b")?, c.num("a")?];
+            if !rgba.iter().all(|v| (0.0..=1.0).contains(v)) {
+                return None;
+            }
+            let label = def
+                .path(&["parameterConfig", "label", "value", "textValue"])
+                .and_then(Val::as_str)
+                .or_else(|| def.text("name"))
+                .unwrap_or("Color")
+                .to_owned();
+            Some(ShaderColor {
+                prop,
+                label,
+                assignment,
+                rgba,
+            })
+        })
+        .collect()
+}
+
 /// The kind of a component property.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

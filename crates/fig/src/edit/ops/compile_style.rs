@@ -48,6 +48,57 @@ pub(super) fn compile_style_op(
             index,
             patch,
         } => edit_paints(doc, txn, *target, *slot, |l| patch.apply(item(l, *index)?))?,
+        EditOp::SetShaderFillColor {
+            target,
+            index,
+            prop,
+            hex,
+            opacity,
+        } => {
+            if hex.is_none() && opacity.is_none() {
+                return Err(FigError::malformed(
+                    "a shader color edit needs RGB or opacity",
+                ));
+            }
+            edit_paints(doc, txn, *target, PaintSlot::Fill, |list| {
+                let paint = item(list, *index)?;
+                let parameter = crate::edit::component_props::shader_fill_colors(doc, paint)
+                    .into_iter()
+                    .find(|p| p.prop == *prop)
+                    .ok_or_else(|| {
+                        FigError::malformed("expected a unique literal shader fill color")
+                    })?;
+                let Some(Val::Arr(values)) = paint.get_mut("componentPropAssignments") else {
+                    return Err(FigError::malformed("missing shader assignments"));
+                };
+                let color = values
+                    .get_mut(parameter.assignment)
+                    .and_then(|v| v.get_mut("varValue"))
+                    .and_then(|v| v.get_mut("value"))
+                    .and_then(|v| v.get_mut("colorValue"))
+                    .ok_or_else(|| FigError::malformed("missing shader color"))?;
+                if let Some(hex) = hex {
+                    if hex.trim().trim_start_matches('#').len() != 6 {
+                        return Err(FigError::malformed("expected #RRGGBB for shader color"));
+                    }
+                    let rgb = crate::edit::specs::color_val(hex)?;
+                    for k in ["r", "g", "b"] {
+                        if let Some(v) = rgb.get(k) {
+                            color.set(k, v.clone());
+                        }
+                    }
+                }
+                if let Some(alpha) = opacity {
+                    if !(0.0..=1.0).contains(alpha) {
+                        return Err(FigError::malformed(
+                            "shader opacity must be between 0 and 1",
+                        ));
+                    }
+                    color.set("a", Val::Float(*alpha));
+                }
+                Ok(())
+            })?;
+        }
         EditOp::RemovePaint {
             target,
             slot,

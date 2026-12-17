@@ -35,6 +35,7 @@ fn paint_or_effect_target(op: &EditOp) -> Option<Guid> {
         | EditOp::SetPaints { target, .. }
         | EditOp::AddPaint { target, .. }
         | EditOp::UpdatePaint { target, .. }
+        | EditOp::SetShaderFillColor { target, .. }
         | EditOp::RemovePaint { target, .. }
         | EditOp::MovePaint { target, .. } => Some(*target),
         _ => None,
