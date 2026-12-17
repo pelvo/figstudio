@@ -133,6 +133,38 @@ pub(super) fn compile_style_op(
                 .set("floatValue", Val::Float(f64::from(*value as f32)));
             Ok(())
         })?,
+        EditOp::SetShaderFillSelect {
+            target,
+            index,
+            prop,
+            value,
+        } => edit_paints(doc, txn, *target, PaintSlot::Fill, |list| {
+            let paint = item(list, *index)?;
+            let parameter = crate::edit::component_props::shader_fill_selects(doc, paint)
+                .into_iter()
+                .find(|p| p.prop == *prop)
+                .ok_or_else(|| {
+                    FigError::malformed("expected a unique literal shader fill select")
+                })?;
+            // Only an option's exact stored number is a choice; no rounding to the nearest.
+            let chosen = parameter
+                .options
+                .iter()
+                .find(|o| f64::from(o.value) == *value)
+                .ok_or_else(|| {
+                    FigError::malformed("shader select value is not one of its options")
+                })?;
+            let Some(Val::Arr(values)) = paint.get_mut("componentPropAssignments") else {
+                return Err(FigError::malformed("missing shader assignments"));
+            };
+            values
+                .get_mut(parameter.assignment)
+                .and_then(|v| v.get_mut("varValue"))
+                .and_then(|v| v.get_mut("value"))
+                .ok_or_else(|| FigError::malformed("missing shader select"))?
+                .set("floatValue", Val::Float(f64::from(chosen.value)));
+            Ok(())
+        })?,
         EditOp::RemovePaint {
             target,
             slot,

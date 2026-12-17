@@ -35,6 +35,24 @@ pub struct ShaderNumber {
     pub max: f32,
 }
 
+/// One choice of an existing numeric select parameter on a custom fill.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShaderSelectOption {
+    pub label: String,
+    pub value: f32,
+}
+
+/// An existing literal numeric select parameter on a custom fill. Every option is a named,
+/// distinct literal and the current value is one of them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShaderSelect {
+    pub prop: Guid,
+    pub label: String,
+    pub(crate) assignment: usize,
+    pub value: f32,
+    pub options: Vec<ShaderSelectOption>,
+}
+
 /// Each definition of the paint's custom fill that the paint assigns exactly once, with the
 /// assignment's index. Empty unless one `CUSTOM_FILL` owner matches the paint's reference.
 fn shader_fill_assignments<'a>(
@@ -150,14 +168,17 @@ pub fn shader_fill_colors(doc: &Document, paint: &Val) -> Vec<ShaderColor> {
         .collect()
 }
 
+/// The finite number of a literal `FLOAT` variable value.
+fn finite_float(var: &Val) -> Option<f32> {
+    literal(var, "FLOAT", "floatValue")?
+        .as_f32()
+        .filter(|v| v.is_finite())
+}
+
 /// Resolve only unambiguous literal numbers whose definition is a slider with a literal,
 /// finite `min < max`. Never replace an alias or a legacy value.
 pub fn shader_fill_numbers(doc: &Document, paint: &Val) -> Vec<ShaderNumber> {
-    let float = |var: &Val| {
-        literal(var, "FLOAT", "floatValue")?
-            .as_f32()
-            .filter(|v| v.is_finite())
-    };
+    let float = finite_float;
     shader_fill_assignments(doc, paint)
         .into_iter()
         .filter_map(|(def, prop, assignment, item)| {
@@ -176,6 +197,45 @@ pub fn shader_fill_numbers(doc: &Document, paint: &Val) -> Vec<ShaderNumber> {
                 min,
                 max,
             })
+        })
+        .collect()
+}
+
+/// Resolve only unambiguous literal numeric selects: a `NUMBER` definition with a `SELECT`
+/// control, at least one option, every option a nonempty, distinct label with a distinct finite
+/// literal `FLOAT`, and a current value that is one of them. Never replace an alias or a
+/// legacy value.
+pub fn shader_fill_selects(doc: &Document, paint: &Val) -> Vec<ShaderSelect> {
+    shader_fill_assignments(doc, paint)
+        .into_iter()
+        .filter_map(|(def, prop, assignment, item)| {
+            let config = def.get("parameterConfig")?;
+            if def.text("type") != Some("NUMBER") || config.text("control") != Some("SELECT") {
+                return None;
+            }
+            let value = finite_float(item.get("varValue")?)?;
+            let mut options: Vec<ShaderSelectOption> = Vec::new();
+            for option in config.path(&["selectConfig", "options"])?.items() {
+                let label = option.text("label").filter(|l| !l.trim().is_empty())?;
+                let value = finite_float(option.get("value")?)?;
+                if options.iter().any(|o| o.label == label || o.value == value) {
+                    return None;
+                }
+                options.push(ShaderSelectOption {
+                    label: label.to_owned(),
+                    value,
+                });
+            }
+            options
+                .iter()
+                .any(|o| o.value == value)
+                .then(|| ShaderSelect {
+                    prop,
+                    label: parameter_label(def, "Choice"),
+                    assignment,
+                    value,
+                    options,
+                })
         })
         .collect()
 }

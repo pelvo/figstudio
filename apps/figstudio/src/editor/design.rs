@@ -1395,6 +1395,38 @@ fn paint_row(
                             apply_tab_ops_ui(tab, &[op], Some("Edit shader number"), Some(&key));
                     }
                 }
+                for (i, (_, select)) in details
+                    .shader_selects
+                    .iter()
+                    .filter(|(p, _)| *p == index)
+                    .enumerate()
+                {
+                    ui.label(&select.label);
+                    let options: Vec<(usize, String)> = select
+                        .options
+                        .iter()
+                        .enumerate()
+                        .map(|(at, o)| (at, o.label.clone()))
+                        .collect();
+                    let current = select.options.iter().position(|o| o.value == select.value);
+                    let shown = current.map_or("", |at| options[at].1.as_str());
+                    if let Some(at) = crate::kit::select(
+                        ui,
+                        &format!("{label} shader select {}", i + 1),
+                        shown,
+                        current.as_ref(),
+                        &options,
+                        None,
+                    ) {
+                        let op = EditOp::SetShaderFillSelect {
+                            target: *target,
+                            index,
+                            prop: select.prop,
+                            value: f64::from(select.options[at].value),
+                        };
+                        let _ = apply_tab_ops_ui(tab, &[op], Some("Edit shader select"), None);
+                    }
+                }
             }
         } else if let Some(g) = &gradient {
             if let [id] = ids

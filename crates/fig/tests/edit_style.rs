@@ -506,6 +506,477 @@ fn shader_number_edit_rejects_indirect_ambiguous_and_unbounded_sliders() {
     assert_eq!(list(&endless, target, "fillPaints"), paints);
 }
 
+/// The numeric SELECT assignment in `shaders.fig`: layer, fill index, definition, current value
+/// and the options as (label, value).
+fn literal_select(doc: &Document) -> (Guid, usize, Guid, f32, Vec<(String, f32)>) {
+    doc.nodes
+        .iter()
+        .find_map(|node| {
+            node.data
+                .get("fillPaints")?
+                .items()
+                .iter()
+                .enumerate()
+                .find_map(|(index, paint)| {
+                    let reference = paint
+                        .path(&["customEffectId", "assetRef", "key"])?
+                        .as_str()?;
+                    let owner = doc.nodes.iter().find(|n| {
+                        n.kind == "CODE_COMPONENT" && n.data.text("key") == Some(reference)
+                    })?;
+                    paint
+                        .get("componentPropAssignments")?
+                        .items()
+                        .iter()
+                        .find_map(|a| {
+                            let prop = a.get("defID")?.as_guid()?;
+                            let value = a.path(&["varValue", "value", "floatValue"])?.as_f32()?;
+                            let def = owner
+                                .data
+                                .get("componentPropDefs")?
+                                .items()
+                                .iter()
+                                .find(|d| d.get("id").and_then(Val::as_guid) == Some(prop))?;
+                            let config = def.get("parameterConfig")?;
+                            if def.text("type") != Some("NUMBER")
+                                || config.text("control") != Some("SELECT")
+                            {
+                                return None;
+                            }
+                            let options = config
+                                .path(&["selectConfig", "options"])?
+                                .items()
+                                .iter()
+                                .map(|o| {
+                                    let v = o.path(&["value", "value", "floatValue"])?.as_f32()?;
+                                    Some((o.text("label")?.to_owned(), v))
+                                })
+                                .collect::<Option<Vec<_>>>()?;
+                            Some((node.id, index, prop, value, options))
+                        })
+                })
+        })
+        .expect("numeric select assignment")
+}
+
+fn select_op(target: Guid, index: usize, prop: Guid, value: f64) -> EditOp {
+    // JSON has no NaN or infinity, so those can only be built directly.
+    if !value.is_finite() {
+        return EditOp::SetShaderFillSelect {
+            target,
+            index,
+            prop,
+            value,
+        };
+    }
+    serde_json::from_value(serde_json::json!({
+        "op": "set_shader_fill_select",
+        "target": target.to_string(),
+        "index": index,
+        "prop": prop.to_string(),
+        "value": value,
+    }))
+    .unwrap()
+}
+
+fn assignment_of(paint: &Val, prop: Guid) -> Val {
+    paint
+        .get("componentPropAssignments")
+        .unwrap()
+        .items()
+        .iter()
+        .find(|a| a.get("defID").and_then(Val::as_guid) == Some(prop))
+        .unwrap()
+        .clone()
+}
+
+#[test]
+fn shader_select_edit_changes_only_the_choice_and_round_trips() {
+    let mut doc = open("shaders");
+    let mut history = History::new(8);
+    let (target, index, prop, current, options) = literal_select(&doc);
+    assert!(
+        options.len() >= 3,
+        "the public fixture has a 3 option select"
+    );
+    let (_, new_value) = options.iter().find(|(_, v)| *v != current).unwrap().clone();
+    let before = doc.to_bytes().unwrap();
+    let fills_before = list(&doc, target, "fillPaints").to_vec();
+    run(
+        &mut doc,
+        &mut history,
+        vec![select_op(target, index, prop, f64::from(new_value))],
+    )
+    .unwrap();
+    let saved = doc.to_bytes().unwrap();
+    let reopened = Document::from_bytes(&saved).unwrap();
+    let fills = list(&reopened, target, "fillPaints");
+    let chosen = assignment_of(&fills[index], prop);
+    assert_eq!(
+        chosen
+            .path(&["varValue", "value", "floatValue"])
+            .and_then(Val::as_f32),
+        Some(new_value)
+    );
+    // The wrappers around the number stay as they were.
+    let wrappers = |a: &Val| {
+        let mut a = a.clone();
+        a.get_mut("varValue")
+            .unwrap()
+            .set("value", Val::Bool(false));
+        a
+    };
+    assert_eq!(
+        wrappers(&chosen),
+        wrappers(&assignment_of(&fills_before[index], prop))
+    );
+    // Every other assignment (the slider, the color's alpha, the point) and every other fill is untouched.
+    let others = |paint: &Val| {
+        paint
+            .get("componentPropAssignments")
+            .unwrap()
+            .items()
+            .iter()
+            .filter(|a| a.get("defID").and_then(Val::as_guid) != Some(prop))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert!(!others(&fills[index]).is_empty());
+    assert_eq!(others(&fills[index]), others(&fills_before[index]));
+    let without_assignments = |paint: &Val| {
+        let mut paint = paint.clone();
+        paint.set("componentPropAssignments", Val::Arr(Vec::new()));
+        paint
+    };
+    assert_eq!(fills.len(), fills_before.len());
+    for (i, (after, before)) in fills.iter().zip(&fills_before).enumerate() {
+        assert_eq!(
+            without_assignments(after),
+            without_assignments(before),
+            "fill {i}"
+        );
+        if i != index {
+            assert_eq!(after, before, "fill {i}");
+        }
+    }
+    history.undo(&mut doc).unwrap();
+    assert_eq!(doc.to_bytes().unwrap(), before);
+    history.redo(&mut doc).unwrap();
+    assert_eq!(doc.to_bytes().unwrap(), saved);
+}
+
+#[test]
+fn shader_select_edit_rejects_values_that_are_not_choices_and_unsafe_data() {
+    let doc = open("shaders");
+    let (target, index, prop, current, options) = literal_select(&doc);
+    let valid = f64::from(options.iter().find(|(_, v)| *v != current).unwrap().1);
+    let rejected = |case: &str, mut doc: Document, value: f64| {
+        let before = doc.to_bytes().unwrap();
+        let result = run(
+            &mut doc,
+            &mut History::new(2),
+            vec![select_op(target, index, prop, value)],
+        );
+        assert!(result.is_err(), "{case}");
+        assert_eq!(doc.to_bytes().unwrap(), before, "{case}");
+    };
+    let seeded = |node: Guid, field: &str, value: Val| {
+        let mut seeded = doc.clone();
+        let mut txn = Txn::new("Seed");
+        txn.set_field(node, field, value);
+        seeded.apply_txn(&txn).unwrap();
+        seeded
+    };
+    let is_prop = |v: &Val, key: &str| v.get(key).and_then(Val::as_guid) == Some(prop);
+
+    // The same edit is accepted until one thing is wrong.
+    run(
+        &mut doc.clone(),
+        &mut History::new(2),
+        vec![select_op(target, index, prop, valid)],
+    )
+    .unwrap();
+    for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1e39] {
+        rejected("a value that is not a finite f32", doc.clone(), value);
+    }
+    let largest = options.iter().map(|o| o.1).fold(f32::MIN, f32::max);
+    rejected(
+        "a number between choices",
+        doc.clone(),
+        f64::from(current) + 0.5,
+    );
+    rejected(
+        "a number past the last choice",
+        doc.clone(),
+        f64::from(largest) + 1.0,
+    );
+    rejected(
+        "a choice off by a rounding error",
+        doc.clone(),
+        valid + 1e-9,
+    );
+
+    let with_assignments = |edit: &dyn Fn(&mut Vec<Val>, usize)| {
+        let mut paints = list(&doc, target, "fillPaints").to_vec();
+        let mut entries = paints[index]
+            .get("componentPropAssignments")
+            .unwrap()
+            .items()
+            .to_vec();
+        let at = entries.iter().position(|a| is_prop(a, "defID")).unwrap();
+        edit(&mut entries, at);
+        paints[index].set("componentPropAssignments", Val::Arr(entries));
+        seeded(target, "fillPaints", Val::Arr(paints))
+    };
+    let alias = || {
+        let guid = Val::Obj(figstudio_fig::Obj::from([("guid", prop.to_val())]));
+        Val::Obj(figstudio_fig::Obj::from([("alias", guid)]))
+    };
+    rejected(
+        "an alias assignment",
+        with_assignments(&|e, at| e[at].get_mut("varValue").unwrap().set("value", alias())),
+        valid,
+    );
+    rejected(
+        "a duplicate assignment",
+        with_assignments(&|e, at| e.push(e[at].clone())),
+        valid,
+    );
+    rejected(
+        "a legacy value beside the variable value",
+        with_assignments(&|e, at| {
+            let float = Val::Obj(figstudio_fig::Obj::from([("floatValue", Val::Float(1.0))]));
+            e[at].set("value", float);
+        }),
+        valid,
+    );
+    rejected(
+        "a current value that is not an option",
+        with_assignments(&|e, at| {
+            let value = e[at].get_mut("varValue").unwrap().get_mut("value").unwrap();
+            value.set("floatValue", Val::Float(f64::from(largest) + 5.0));
+        }),
+        valid,
+    );
+    rejected(
+        "a string data type",
+        with_assignments(&|e, at| {
+            let var = e[at].get_mut("varValue").unwrap();
+            var.set("resolvedDataType", Val::Enum("STRING"));
+        }),
+        valid,
+    );
+
+    let owner = doc
+        .nodes
+        .iter()
+        .find(|n| {
+            let defs = n.data.get("componentPropDefs").map_or(&[][..], Val::items);
+            n.kind == "CODE_COMPONENT" && defs.iter().any(|d| is_prop(d, "id"))
+        })
+        .unwrap();
+    let defs_with = |edit: &dyn Fn(&mut Val)| {
+        let mut defs = owner
+            .data
+            .get("componentPropDefs")
+            .unwrap()
+            .items()
+            .to_vec();
+        edit(defs.iter_mut().find(|d| is_prop(d, "id")).unwrap());
+        Val::Arr(defs)
+    };
+    let with_options = |edit: &dyn Fn(&mut Vec<Val>)| {
+        seeded(
+            owner.id,
+            "componentPropDefs",
+            defs_with(&|def| {
+                let select = def
+                    .get_mut("parameterConfig")
+                    .unwrap()
+                    .get_mut("selectConfig")
+                    .unwrap();
+                let mut items = select.get("options").unwrap().items().to_vec();
+                edit(&mut items);
+                select.set("options", Val::Arr(items));
+            }),
+        )
+    };
+    let relabel = |o: &mut Val, label: &str| o.set("label", Val::Str(label.into()));
+    rejected("no options", with_options(&|o| o.clear()), valid);
+    rejected(
+        "an empty label",
+        with_options(&|o| relabel(&mut o[0], "")),
+        valid,
+    );
+    rejected(
+        "a blank label",
+        with_options(&|o| relabel(&mut o[0], "  ")),
+        valid,
+    );
+    rejected(
+        "a missing label",
+        with_options(&|o| {
+            o[0] = Val::Obj(figstudio_fig::Obj::from([(
+                "value",
+                o[0].get("value").unwrap().clone(),
+            )]));
+        }),
+        valid,
+    );
+    let duplicate_label = |o: &mut Vec<Val>| {
+        let first = o[0].text("label").unwrap().to_owned();
+        relabel(&mut o[1], &first);
+    };
+    rejected(
+        "a duplicate label",
+        with_options(&|o| duplicate_label(o)),
+        valid,
+    );
+    rejected(
+        "a duplicate value",
+        with_options(&|o| {
+            let first = o[0].get("value").unwrap().clone();
+            o[1].set("value", first);
+        }),
+        valid,
+    );
+    rejected(
+        "an alias option value",
+        with_options(&|o| o[0].get_mut("value").unwrap().set("value", alias())),
+        valid,
+    );
+    rejected(
+        "an option that is not a float",
+        with_options(&|o| {
+            o[0].get_mut("value")
+                .unwrap()
+                .set("resolvedDataType", Val::Enum("STRING"));
+        }),
+        valid,
+    );
+    rejected(
+        "an option whose value is not a number",
+        with_options(&|o| {
+            let text = Val::Obj(figstudio_fig::Obj::from([(
+                "textValue",
+                Val::Str("a".into()),
+            )]));
+            o[0].get_mut("value").unwrap().set("value", text);
+        }),
+        valid,
+    );
+    rejected(
+        "a duplicate definition",
+        seeded(owner.id, "componentPropDefs", {
+            let mut defs = owner
+                .data
+                .get("componentPropDefs")
+                .unwrap()
+                .items()
+                .to_vec();
+            let at = defs.iter().position(|d| is_prop(d, "id")).unwrap();
+            defs.push(defs[at].clone());
+            Val::Arr(defs)
+        }),
+        valid,
+    );
+    rejected(
+        "a definition that is not a select",
+        seeded(
+            owner.id,
+            "componentPropDefs",
+            defs_with(&|def| {
+                let config = def.get_mut("parameterConfig").unwrap();
+                config.set("control", Val::Enum("SLIDER"));
+            }),
+        ),
+        valid,
+    );
+
+    // Neither a transaction nor the writer takes a float that is not finite, so this option
+    // is put on the node in memory and the fill is compared without saving.
+    let mut endless = doc.clone();
+    let definitions = endless.nodes.iter_mut().find(|n| n.id == owner.id).unwrap();
+    definitions.data.set(
+        "componentPropDefs",
+        defs_with(&|def| {
+            let option = def
+                .get_mut("parameterConfig")
+                .unwrap()
+                .get_mut("selectConfig")
+                .unwrap()
+                .get_mut("options")
+                .unwrap();
+            let Val::Arr(items) = option else { panic!() };
+            let value = items[0].get_mut("value").unwrap().get_mut("value").unwrap();
+            value.set("floatValue", Val::Float(f64::INFINITY));
+        }),
+    );
+    let paints = list(&endless, target, "fillPaints").to_vec();
+    assert!(
+        run(
+            &mut endless,
+            &mut History::new(2),
+            vec![select_op(target, index, prop, valid)]
+        )
+        .is_err()
+    );
+    assert_eq!(list(&endless, target, "fillPaints"), paints);
+}
+
+#[test]
+fn shader_select_edit_is_for_selects_only_and_a_failed_batch_changes_nothing() {
+    let doc = open("shaders");
+    let (target, index, prop, current, options) = literal_select(&doc);
+    let valid = f64::from(options.iter().find(|(_, v)| *v != current).unwrap().1);
+    // Another assignment of the same fill: the slider whose value the select must not reach.
+    let paint = &list(&doc, target, "fillPaints")[index];
+    let slider = paint
+        .get("componentPropAssignments")
+        .unwrap()
+        .items()
+        .iter()
+        .filter_map(|a| a.get("defID")?.as_guid())
+        .find(|id| {
+            *id != prop
+                && figstudio_fig::edit::component_props::shader_fill_numbers(&doc, paint)
+                    .iter()
+                    .any(|n| n.prop == *id)
+        })
+        .expect("a slider beside the select");
+    let before = doc.to_bytes().unwrap();
+    let mut copy = doc.clone();
+    let result = run(
+        &mut copy,
+        &mut History::new(2),
+        vec![select_op(target, index, slider, 0.0)],
+    );
+    assert!(result.is_err(), "a slider is not a select");
+    assert_eq!(copy.to_bytes().unwrap(), before);
+    // The select itself is not a slider and not a color.
+    for op in [
+        serde_json::json!({"op":"set_shader_fill_number","target":target.to_string(),"index":index,"prop":prop.to_string(),"value":valid}),
+        serde_json::json!({"op":"set_shader_fill_color","target":target.to_string(),"index":index,"prop":prop.to_string(),"opacity":0.5}),
+    ] {
+        let mut copy = doc.clone();
+        let op: EditOp = serde_json::from_value(op).unwrap();
+        assert!(run(&mut copy, &mut History::new(2), vec![op]).is_err());
+        assert_eq!(copy.to_bytes().unwrap(), before);
+    }
+    // A good choice followed by a bad one is one batch: nothing is kept.
+    let mut copy = doc.clone();
+    let result = run(
+        &mut copy,
+        &mut History::new(2),
+        vec![
+            select_op(target, index, prop, valid),
+            select_op(target, index, prop, f64::from(current) + 0.5),
+        ],
+    );
+    assert!(result.is_err());
+    assert_eq!(copy.to_bytes().unwrap(), before);
+}
+
 #[test]
 fn shader_color_edit_preserves_the_other_assignments_and_round_trips() {
     let mut doc = open("shaders");

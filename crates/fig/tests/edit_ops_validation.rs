@@ -1018,6 +1018,7 @@ fn edit_help_documents_boolean_operation_field_and_text_restrictions() {
         UpdatePaint => "update_paint",
         SetShaderFillColor => "set_shader_fill_color",
         SetShaderFillNumber => "set_shader_fill_number",
+        SetShaderFillSelect => "set_shader_fill_select",
         RemovePaint => "remove_paint",
         MovePaint => "move_paint",
         SetStrokeBrush => "set_stroke_brush",

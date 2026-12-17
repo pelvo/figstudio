@@ -761,6 +761,111 @@ fn shader_fill_number_edits_the_slider_assignment_and_stops_at_its_range() {
 }
 
 #[test]
+fn shader_fill_select_picks_an_option_in_one_undo_and_keeps_the_other_parameters() {
+    use egui_kittest::kittest::{NodeT, Queryable};
+    use figstudio_fig::Val;
+    let mut h = harness_fixture("shaders.fig", 1.0 / 60.0);
+    let is = |v: &Val, key: &str, id: Guid| v.get(key).and_then(Val::as_guid) == Some(id);
+    // The fill that assigns the one numeric select definition of the public fixture.
+    let (target, index, count, prop, current, options) = {
+        let doc = &h.state().tabs[0].doc;
+        (doc.nodes.iter())
+            .find_map(|n| {
+                let paints = n.data.get("fillPaints")?.items();
+                paints.iter().enumerate().find_map(|(index, paint)| {
+                    let key = paint.path(&["customEffectId", "assetRef", "key"])?.as_str();
+                    let owner = (doc.nodes.iter())
+                        .find(|o| o.kind == "CODE_COMPONENT" && o.data.text("key") == key)?;
+                    owner
+                        .data
+                        .get("componentPropDefs")?
+                        .items()
+                        .iter()
+                        .find_map(|def| {
+                            let config = def.get("parameterConfig")?;
+                            (config.text("control") == Some("SELECT")
+                                && def.text("type") == Some("NUMBER"))
+                            .then_some(())?;
+                            let prop = def.get("id")?.as_guid()?;
+                            let assigned = paint
+                                .get("componentPropAssignments")?
+                                .items()
+                                .iter()
+                                .find(|a| is(a, "defID", prop))?;
+                            let current = assigned
+                                .path(&["varValue", "value", "floatValue"])?
+                                .as_f32()?;
+                            let options: Vec<(String, f32)> = config
+                                .path(&["selectConfig", "options"])?
+                                .items()
+                                .iter()
+                                .map(|o| {
+                                    let v = o.path(&["value", "value", "floatValue"])?.as_f32()?;
+                                    Some((o.text("label")?.to_owned(), v))
+                                })
+                                .collect::<Option<_>>()?;
+                            Some((n.id, index, paints.len(), prop, current, options))
+                        })
+                })
+            })
+            .unwrap()
+    };
+    let label = if index + 1 == count {
+        "Fill".to_string()
+    } else {
+        format!("Fill {}", count - index)
+    };
+    let name = format!("{label} shader select 1");
+    h.state_mut().tabs[0].select(Some(target));
+    h.run_steps(3);
+    fold(&mut h, &["Position", "Layout", "Appearance"]);
+    let assignments = |doc: &figstudio_fig::Document| {
+        doc.node(target)
+            .unwrap()
+            .data
+            .get("fillPaints")
+            .unwrap()
+            .items()[index]
+            .get("componentPropAssignments")
+            .unwrap()
+            .items()
+            .to_vec()
+    };
+    let value = |doc: &figstudio_fig::Document| {
+        let all = assignments(doc);
+        let chosen = all.iter().find(|a| is(a, "defID", prop)).unwrap();
+        chosen
+            .path(&["varValue", "value", "floatValue"])
+            .and_then(Val::as_f32)
+            .unwrap()
+    };
+    let original = assignments(&h.state().tabs[0].doc);
+    let shown = |h: &Harness<'_, App>| {
+        h.get_by_role_and_label(egui::accesskit::Role::ComboBox, &name)
+            .accesskit_node()
+            .value()
+    };
+    let (current_label, _) = options.iter().find(|(_, v)| *v == current).unwrap();
+    assert_eq!(shown(&h).as_deref(), Some(current_label.as_str()));
+
+    let (new_label, new_value) = options.iter().find(|(_, v)| *v != current).unwrap();
+    click_label(&mut h, &mut Vec::new(), &name);
+    click_label(&mut h, &mut Vec::new(), new_label);
+    let edited = assignments(&h.state().tabs[0].doc);
+    assert_eq!(value(&h.state().tabs[0].doc), *new_value);
+    assert_eq!(shown(&h).as_deref(), Some(new_label.as_str()));
+    assert_eq!(edited.len(), original.len());
+    for (after, before) in edited.iter().zip(&original) {
+        assert_eq!(after == before, !is(before, "defID", prop), "{before:?}");
+    }
+    let reopened =
+        figstudio_fig::Document::from_bytes(&h.state().tabs[0].doc.to_bytes().unwrap()).unwrap();
+    assert_eq!(assignments(&reopened), edited, "the edit is saved");
+    crate::editor::undo_tab(&mut h.state_mut().tabs[0]).unwrap();
+    assert_eq!(assignments(&h.state().tabs[0].doc), original, "one undo");
+}
+
+#[test]
 fn an_image_fill_changes_its_scale_mode_and_rotation() {
     use figstudio_fig::edit::{EditOp, PaintSlot, PaintSpec};
     let mut h = harness();

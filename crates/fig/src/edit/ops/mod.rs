@@ -418,6 +418,16 @@ pub enum EditOp {
         prop: Guid,
         value: f64,
     },
+    /// Picks one of the options of a numeric select assignment already stored on a custom
+    /// fill. The value must be one of the definition's literal option values.
+    SetShaderFillSelect {
+        #[serde(with = "guid_wire")]
+        target: Guid,
+        index: usize,
+        #[serde(with = "guid_wire")]
+        prop: Guid,
+        value: f64,
+    },
     /// Removes the paint at `index`.
     RemovePaint {
         #[serde(with = "guid_wire")]
