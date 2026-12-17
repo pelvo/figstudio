@@ -27,9 +27,10 @@ pub use guid::{EDIT_SESSION_BASE, GuidAlloc};
 pub use ops::{
     Action, AlignEdge, AlignTo, AnnotationColor, AnnotationSide, Axis, BindField, CodePlatform,
     Comparison, ComponentPropKind, EditBatchReport, EditOp, EffectPatch, EffectSpec, ExportSpec,
-    GradientKind, GridSpec, ImageScale, MaskKind, PaintPatch, PaintSlot, PaintSpec, Pivot,
-    ReactionSpec, ShadowSpec, StopSpec, StripeSpec, StyleKind, TextLength, Trigger,
-    TypographyExtra, VarScope, VarType, VarValue, VectorEdit, ZOrder, describe_edit_ops_markdown,
-    execute_edit_ops, execute_import_image, execute_paste_html, reactions_of,
+    GradientHandle, GradientKind, GridSpec, HandleMove, ImageScale, MaskKind, PaintPatch,
+    PaintSlot, PaintSpec, Pivot, ReactionSpec, ShadowSpec, StopSpec, StripeSpec, StyleKind,
+    TextLength, Trigger, TypographyExtra, VarScope, VarType, VarValue, VectorEdit, ZOrder,
+    describe_edit_ops_markdown, execute_edit_ops, execute_import_image, execute_paste_html,
+    reactions_of,
 };
 pub use txn::{Dirty, History, NodePatch, Txn};

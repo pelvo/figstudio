@@ -110,6 +110,45 @@ fn gradient_handles_change_the_paint_in_one_step_and_escape_cancels() {
 }
 
 #[test]
+fn angular_gradient_drags_preserve_the_other_axis_and_undo() {
+    use figstudio_render::kurbo::Point;
+    let mut h = harness();
+    let (a, _, _) = layout(&mut h);
+    h.state_mut().tabs[0].select(Some(a));
+    h.run_steps(3);
+    fold(&mut h, &["Position", "Layout", "Appearance", "Constraints"]);
+    for label in ["Fill type", "Angular gradient", "Edit fill on canvas"] {
+        click_label(&mut h, &mut Vec::new(), label);
+    }
+    let matrix = |h: &Harness<'_, App>| {
+        let paints = h.state().tabs[0]
+            .doc
+            .node(a)
+            .unwrap()
+            .data
+            .get("fillPaints")
+            .unwrap();
+        figstudio_render::geom::affine(paints.items()[0].get("transform")).inverse()
+    };
+    let before = matrix(&h);
+    // The centre can cross the line between the old rims. Both rims travel with it.
+    gesture(&mut h, (30., 20.), (45., 30.), Modifiers::NONE);
+    let moved = matrix(&h);
+    let centre = Point::new(0.5, 0.5);
+    assert!((moved * centre).distance(Point::new(0.75, 0.75)) < 0.002);
+    let rim_y = Point::new(0.5, 1.);
+    gesture(&mut h, (75., 30.), (63., 24.), Modifiers::NONE);
+    let changed = matrix(&h);
+    assert!((changed * Point::new(1., 0.5)).distance(Point::new(1.05, 0.6)) < 0.002);
+    assert!((changed * centre).distance(moved * centre) < 0.002);
+    assert!((changed * rim_y).distance(moved * rim_y) < 0.002);
+    undo(&mut h);
+    assert_eq!(matrix(&h), moved);
+    undo(&mut h);
+    assert_eq!(matrix(&h), before);
+}
+
+#[test]
 fn dragging_image_crop_repositions_it_without_moving_the_layer_and_undoes() {
     use figstudio_fig::edit::{EditOp, PaintSlot, PaintSpec};
     let mut h = harness();

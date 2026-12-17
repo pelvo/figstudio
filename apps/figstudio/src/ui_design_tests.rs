@@ -475,6 +475,49 @@ fn a_second_export_can_set_a_suffix_and_width_and_write_a_jpeg() {
 }
 
 #[test]
+fn motion_export_rows_keep_rate_and_format_after_reopening() {
+    let mut h = harness_fixture("motion.fig", 1.0 / 60.0);
+    let (id, index, rate) = h.state().tabs[0]
+        .doc
+        .nodes
+        .iter()
+        .find_map(|n| {
+            let rows = n.data.get("exportSettings")?.items();
+            let index = rows
+                .iter()
+                .position(|r| r.text("imageType") == Some("MP4"))?;
+            Some((n.id, index, rows[index].num("frameRate")?))
+        })
+        .unwrap();
+    h.state_mut().tabs[0].select(Some(id));
+    h.run_steps(3);
+    let label = format!("Export {}", index + 1);
+    type_into(&mut h, &format!("{label} suffix"), "-clip");
+    let mut copied = Vec::new();
+    for format in ["GIF", "MP4"] {
+        click_label(&mut h, &mut copied, &format!("{label} format"));
+        click_label(&mut h, &mut copied, format);
+        let saved = h.state().tabs[0].doc.to_bytes().unwrap();
+        let reopened = figstudio_fig::Document::from_bytes(&saved).unwrap();
+        let row = &reopened
+            .node(id)
+            .unwrap()
+            .data
+            .get("exportSettings")
+            .unwrap()
+            .items()[index];
+        assert_eq!(row.text("imageType"), Some(format));
+        assert_eq!(row.text("suffix"), Some("-clip"));
+        assert_eq!(row.num("frameRate"), Some(rate));
+    }
+    crate::editor::undo_tab(&mut h.state_mut().tabs[0]).unwrap();
+    assert_eq!(
+        data(&h, id).get("exportSettings").unwrap().items()[index].text("imageType"),
+        Some("GIF")
+    );
+}
+
+#[test]
 fn batch_export_keeps_duplicate_names_distinct_and_confines_the_suffix() {
     let mut h = harness();
     let (a, _, _) = layout(&mut h);

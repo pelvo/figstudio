@@ -972,14 +972,13 @@ pub fn letter_spacing(style: &Val, font_size: f64) -> Option<f64> {
 /// List markers and estimated left margins, shared by auto-sizing and fallback rendering.
 ///
 /// Ordered lines count per level (`indentationLevel` 1 is the top level): a deeper level
-/// restarts after a shallower line, the numbering follows the level (1., a., i.), and a bullet
-/// or plain line ends the list. Seen in Figma on levels 1 to 3; deeper levels and bullets
-/// between ordered lines are not observed, so they cycle the three styles and end the list.
+/// restarts after a shallower line. Figma repeats the decimal, alphabetic and Roman styles.
+/// A list's offset is repeated on its lines, so apply it once at the start of each run.
 pub fn list_markers(
     text_data: Option<&Val>,
     font_size: f64,
 ) -> impl Iterator<Item = (String, f64)> {
-    let mut counts: Vec<usize> = Vec::new();
+    let mut counts: Vec<u64> = Vec::new();
     text_data
         .and_then(|td| td.get("lines"))
         .map_or(&[][..], Val::items)
@@ -993,6 +992,13 @@ pub fn list_markers(
             let marker = if kind == Some("ORDERED_LIST") {
                 let depth = (level as usize).max(1) - 1;
                 counts.resize(depth + 1, 0);
+                if counts[depth] == 0 || line.flag("isFirstLineOfList") == Some(true) {
+                    counts[depth] = u64::from(
+                        line.get("listStartOffset")
+                            .and_then(Val::as_u32)
+                            .unwrap_or(0),
+                    );
+                }
                 counts[depth] += 1;
                 ordered_marker(counts[depth], depth)
             } else {
@@ -1003,17 +1009,18 @@ pub fn list_markers(
                     String::new()
                 }
             };
-            let width = if marker.is_empty() {
-                0.
+            // Markers sit inside the indent. A newly styled list may omit its level.
+            let indent = if marker.is_empty() {
+                level
             } else {
-                marker.chars().count() as f64 * 0.65 + 0.5
+                level.max(1.)
             };
-            (marker, font_size * (f64::from(level) * 1.5 + width))
+            (marker, font_size * f64::from(indent) * 1.5)
         })
 }
 
 /// `n` (from 1) as the marker of list level `depth` (from 0): 1., a., i., then the cycle again.
-fn ordered_marker(n: usize, depth: usize) -> String {
+fn ordered_marker(n: u64, depth: usize) -> String {
     match depth % 3 {
         1 => {
             let mut letters = Vec::new();

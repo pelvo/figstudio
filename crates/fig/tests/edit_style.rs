@@ -3,8 +3,8 @@
 use std::path::PathBuf;
 
 use figstudio_fig::edit::{
-    EditOp, EffectPatch, EffectSpec, GradientKind, History, ImageScale, PaintPatch, PaintSlot,
-    PaintSpec, StopSpec, Txn, execute_edit_ops,
+    EditOp, EffectPatch, EffectSpec, GradientHandle, GradientKind, HandleMove, History, ImageScale,
+    PaintPatch, PaintSlot, PaintSpec, StopSpec, Txn, execute_edit_ops,
 };
 use figstudio_fig::{Document, Guid, Val};
 
@@ -1760,4 +1760,192 @@ fn shader_circle_point_edit_writes_only_the_var_value_and_round_trips() {
     assert_eq!(doc.to_bytes().unwrap(), before);
     history.redo(&mut doc).unwrap();
     assert_eq!(doc.to_bytes().unwrap(), saved);
+}
+
+/// A radial or angular gradient's frame in the layer's unit square: its centre and the rim
+/// points one radius out along its x and y axes (the stored matrix maps the unit square into
+/// gradient space, where the gradient is a circle of radius .5 centred at (.5, .5)).
+#[derive(Clone, Copy, Debug)]
+struct Frame {
+    centre: [f64; 2],
+    rim_x: [f64; 2],
+    rim_y: [f64; 2],
+}
+
+fn frame(paint: &Val) -> Frame {
+    let inverse = figstudio_fig::edit::space::Xform::of(paint)
+        .inverse()
+        .unwrap();
+    Frame {
+        centre: inverse.apply((0.5, 0.5)).into(),
+        rim_x: inverse.apply((1.0, 0.5)).into(),
+        rim_y: inverse.apply((0.5, 1.0)).into(),
+    }
+}
+
+fn sub(a: [f64; 2], b: [f64; 2]) -> [f64; 2] {
+    [a[0] - b[0], a[1] - b[1]]
+}
+
+fn assert_near(actual: [f64; 2], expected: [f64; 2]) {
+    assert!(
+        (actual[0] - expected[0]).abs() < 1e-5 && (actual[1] - expected[1]).abs() < 1e-5,
+        "{actual:?} != {expected:?}"
+    );
+}
+
+/// The first fill paint of `kind` in the fixture: its layer and the paint's index.
+fn first_fill(doc: &Document, kind: &str) -> (Guid, usize) {
+    doc.nodes
+        .iter()
+        .find_map(|n| {
+            let index = n
+                .data
+                .get("fillPaints")?
+                .items()
+                .iter()
+                .position(|p| p.text("type") == Some(kind))?;
+            Some((n.id, index))
+        })
+        .unwrap()
+}
+
+#[test]
+fn radial_centre_and_rim_handles_move_only_their_part_of_the_gradient() {
+    // The fixture's radial has a non-circular, rotated stored transform.
+    let mut doc = open("noise_and_grain");
+    let mut h = History::new(20);
+    let (id, index) = first_fill(&doc, "GRADIENT_RADIAL");
+    let edit = |handle, to| EditOp::UpdatePaint {
+        target: id,
+        slot: PaintSlot::Fill,
+        index,
+        patch: PaintPatch {
+            handle: Some(HandleMove { handle, to }),
+            ..Default::default()
+        },
+    };
+    let current = |doc: &Document| frame(&list(doc, id, "fillPaints")[index]);
+    let original = doc.to_bytes().unwrap();
+    let before = current(&doc);
+
+    // The centre moves: both rim points move with it, so both radii and their directions hold.
+    let to = [before.centre[0] + 0.05, before.centre[1] - 0.03];
+    run(&mut doc, &mut h, vec![edit(GradientHandle::Centre, to)]).unwrap();
+    let after = current(&doc);
+    assert_near(after.centre, to);
+    assert_near(
+        sub(after.rim_x, after.centre),
+        sub(before.rim_x, before.centre),
+    );
+    assert_near(
+        sub(after.rim_y, after.centre),
+        sub(before.rim_y, before.centre),
+    );
+
+    // The x rim moves: the centre and the y axis hold.
+    let before = after;
+    let to = [before.rim_x[0] + 0.07, before.rim_x[1] - 0.02];
+    run(&mut doc, &mut h, vec![edit(GradientHandle::RimX, to)]).unwrap();
+    let after = current(&doc);
+    assert_near(after.rim_x, to);
+    assert_near(after.centre, before.centre);
+    assert_near(after.rim_y, before.rim_y);
+
+    // The y rim moves: the centre and the x axis hold.
+    let before = after;
+    let to = [before.rim_y[0] - 0.04, before.rim_y[1] + 0.06];
+    run(&mut doc, &mut h, vec![edit(GradientHandle::RimY, to)]).unwrap();
+    let reopened = Document::from_bytes(&doc.to_bytes().unwrap()).unwrap();
+    let after = current(&reopened);
+    assert_near(after.rim_y, to);
+    assert_near(after.centre, before.centre);
+    assert_near(after.rim_x, before.rim_x);
+    for _ in 0..3 {
+        h.undo(&mut doc).unwrap();
+    }
+    assert_eq!(doc.to_bytes().unwrap(), original);
+}
+
+#[test]
+fn handle_edits_reject_the_wrong_kind_and_a_collapsed_frame_without_changing_the_file() {
+    let (mut doc, mut h, id) = rect();
+    let slot = PaintSlot::Fill;
+    let set = |kind| EditOp::SetPaints {
+        target: id,
+        slot,
+        paints: vec![PaintSpec::Gradient {
+            kind,
+            stops: vec![
+                StopSpec {
+                    position: 0.0,
+                    hex: "#FF0000".into(),
+                },
+                StopSpec {
+                    position: 1.0,
+                    hex: "#0000FF".into(),
+                },
+            ],
+            from: Some([0.0, 0.5]),
+            to: Some([1.0, 0.5]),
+            opacity: None,
+            visible: None,
+            blend_mode: None,
+        }],
+    };
+    let edit = |patch| EditOp::UpdatePaint {
+        target: id,
+        slot,
+        index: 0,
+        patch,
+    };
+    let rejected = |doc: &mut Document, h: &mut History, op| {
+        let before = doc.to_bytes().unwrap();
+        assert!(run(doc, h, vec![op]).is_err());
+        assert_eq!(
+            doc.to_bytes().unwrap(),
+            before,
+            "a rejected edit changed the file"
+        );
+    };
+
+    run(&mut doc, &mut h, vec![set(GradientKind::Linear)]).unwrap();
+    rejected(
+        &mut doc,
+        &mut h,
+        edit(PaintPatch {
+            handle: Some(HandleMove {
+                handle: GradientHandle::Centre,
+                to: [0.5, 0.5],
+            }),
+            ..Default::default()
+        }),
+    );
+
+    run(&mut doc, &mut h, vec![set(GradientKind::Radial)]).unwrap();
+    rejected(
+        &mut doc,
+        &mut h,
+        edit(PaintPatch {
+            handles: Some([[0.0, 0.0], [1.0, 1.0]]),
+            handle: Some(HandleMove {
+                handle: GradientHandle::Centre,
+                to: [0.25, 0.25],
+            }),
+            ..Default::default()
+        }),
+    );
+    // The x rim on the centre leaves the x axis with no length: nothing to draw.
+    let centre = frame(&list(&doc, id, "fillPaints")[0]).centre;
+    rejected(
+        &mut doc,
+        &mut h,
+        edit(PaintPatch {
+            handle: Some(HandleMove {
+                handle: GradientHandle::RimX,
+                to: centre,
+            }),
+            ..Default::default()
+        }),
+    );
 }

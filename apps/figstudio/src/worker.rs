@@ -680,7 +680,13 @@ pub enum ExportFormat {
     Jpeg(f64),
     /// A vector PDF of the SVG: one point per design unit.
     Pdf(f64),
-    Motion(figstudio_video::Format),
+    /// An animation at `scale` pixels per layer unit and `fps` frames a second (`None`: the
+    /// exporter's default).
+    Motion {
+        format: figstudio_video::Format,
+        scale: f64,
+        fps: Option<u32>,
+    },
 }
 
 impl ExportFormat {
@@ -691,7 +697,7 @@ impl ExportFormat {
             Self::Svg(_) => "svg",
             Self::Jpeg(_) => "jpg",
             Self::Pdf(_) => "pdf",
-            Self::Motion(f) => f.extension(),
+            Self::Motion { format, .. } => format.extension(),
         }
     }
 
@@ -703,7 +709,7 @@ impl ExportFormat {
             Self::Svg(_) => "SVG image",
             Self::Jpeg(_) => "JPEG image",
             Self::Pdf(_) => "PDF document",
-            Self::Motion(f) => f.label(),
+            Self::Motion { format, .. } => format.label(),
         }
     }
 }

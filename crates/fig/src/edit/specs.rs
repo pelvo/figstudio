@@ -207,6 +207,50 @@ fn gradient_transform(from: [f64; 2], to: [f64; 2]) -> Result<Val, FigError> {
         .ok_or_else(|| FigError::malformed("gradient handles must not coincide"))
 }
 
+/// A radial or angular gradient's handle: its centre, or the rim point one radius out along the
+/// gradient's x or y axis.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GradientHandle {
+    Centre,
+    RimX,
+    RimY,
+}
+
+/// One radial or angular handle moved to `to`, in the layer's unit square.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HandleMove {
+    pub handle: GradientHandle,
+    pub to: [f64; 2],
+}
+
+/// The inverse maps the gradient centre (.5, .5) and two half-unit radii to layer space.
+fn radial_transform(paint: &Val, moved: HandleMove) -> Result<Val, FigError> {
+    let mut frame = Xform::of(paint)
+        .inverse()
+        .ok_or_else(|| FigError::malformed("gradient transform must not be singular"))?;
+    let [x, y] = moved.to;
+    let to = (finite(x, "handle x")?, finite(y, "handle y")?);
+    let mut centre = frame.apply((0.5, 0.5));
+    match moved.handle {
+        GradientHandle::Centre => centre = to,
+        GradientHandle::RimX => {
+            frame.m00 = 2. * (to.0 - centre.0);
+            frame.m10 = 2. * (to.1 - centre.1);
+        }
+        GradientHandle::RimY => {
+            frame.m01 = 2. * (to.0 - centre.0);
+            frame.m11 = 2. * (to.1 - centre.1);
+        }
+    }
+    frame.m02 = centre.0 - 0.5 * (frame.m00 + frame.m01);
+    frame.m12 = centre.1 - 0.5 * (frame.m10 + frame.m11);
+    frame
+        .inverse()
+        .map(Xform::to_val)
+        .ok_or_else(|| FigError::malformed("gradient handles must not be collinear"))
+}
+
 fn stops_val(stops: &[StopSpec]) -> Result<Val, FigError> {
     if stops.is_empty() {
         return Err(FigError::malformed("a gradient needs at least one stop"));
@@ -364,10 +408,12 @@ pub struct PaintPatch {
     /// Gradients: the stops.
     #[serde(default)]
     pub stops: Option<Vec<StopSpec>>,
-    /// Gradients: both handles (each defaults to the paint's current handle when omitted is
-    /// not supported; give both).
+    /// Replace the whole transform from two endpoints. Use `handle` for one radial or angular axis.
     #[serde(default)]
     pub handles: Option<[[f64; 2]; 2]>,
+    /// Radial and angular gradients: one centre or rim handle moved (see [`GradientHandle`]).
+    #[serde(default)]
+    pub handle: Option<HandleMove>,
     /// Images: the scale mode.
     #[serde(default)]
     pub scale: Option<ImageScale>,
@@ -423,11 +469,19 @@ impl PaintPatch {
             }
             paint.set("stops", stops_val(stops)?);
         }
+        let radial = matches!(kind.as_str(), "GRADIENT_RADIAL" | "GRADIENT_ANGULAR");
         if let Some([from, to]) = self.handles {
-            if !gradient {
+            if !gradient || self.handle.is_some() {
                 return wrong("handles");
             }
             paint.set("transform", gradient_transform(from, to)?);
+        }
+        if let Some(moved) = self.handle {
+            if !radial {
+                return wrong("handle");
+            }
+            let transform = radial_transform(paint, moved)?;
+            paint.set("transform", transform);
         }
         let image = kind == "IMAGE";
         if let Some(s) = self.scale {

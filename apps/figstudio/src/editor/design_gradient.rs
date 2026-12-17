@@ -5,7 +5,8 @@
 
 use egui::{Color32, CornerRadius, Mesh, Sense, Shape, Stroke, StrokeKind, Ui, pos2, vec2};
 use figstudio_fig::edit::{
-    EditOp, GradientKind, ImageScale, PaintPatch, PaintSlot, PaintSpec, StopSpec,
+    EditOp, GradientHandle, GradientKind, HandleMove, ImageScale, PaintPatch, PaintSlot, PaintSpec,
+    StopSpec,
 };
 use figstudio_fig::{Guid, Val};
 use figstudio_render::geom::affine;
@@ -33,18 +34,118 @@ pub(super) const TYPES: [(&str, &str); 6] = [
 /// Most stops a gradient is given in the panel.
 const MAX_STOPS: usize = 16;
 
-/// A gradient as the panel reads it: each stop's position and colour (with alpha), and the two
-/// handles in the layer's unit square.
+/// A gradient as the panel reads it: each stop's position and colour (with alpha), and its handles.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Gradient {
     pub stops: Vec<(f64, [u8; 4])>,
-    pub from: [f64; 2],
-    pub to: [f64; 2],
+    pub handles: Handles,
+}
+
+/// A gradient's handles in the layer's unit square.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Handles {
+    /// Linear and diamond gradients: the start and the end of the gradient.
+    Endpoints { start: [f64; 2], end: [f64; 2] },
+    /// Radial and angular gradients: the centre, and the rim point one radius out along each of
+    /// the gradient's own axes.
+    Radial {
+        centre: [f64; 2],
+        rim_x: [f64; 2],
+        rim_y: [f64; 2],
+    },
+}
+
+/// One handle of a gradient, as the canvas and the panel address it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GradientPoint {
+    Start,
+    End,
+    Centre,
+    RimX,
+    RimY,
+}
+
+impl Handles {
+    /// Each handle with its point, in the order the panel lists them.
+    pub fn points(&self) -> Vec<(GradientPoint, [f64; 2])> {
+        match *self {
+            Handles::Endpoints { start, end } => {
+                vec![(GradientPoint::Start, start), (GradientPoint::End, end)]
+            }
+            Handles::Radial {
+                centre,
+                rim_x,
+                rim_y,
+            } => vec![
+                (GradientPoint::Centre, centre),
+                (GradientPoint::RimX, rim_x),
+                (GradientPoint::RimY, rim_y),
+            ],
+        }
+    }
+
+    /// The `(from, to)` pair the two-point gradient kinds take: the start and end, or for a
+    /// radial one the ends of its x axis.
+    pub fn endpoints(&self) -> ([f64; 2], [f64; 2]) {
+        match *self {
+            Handles::Endpoints { start, end } => (start, end),
+            Handles::Radial { centre, rim_x, .. } => (
+                [2.0 * centre[0] - rim_x[0], 2.0 * centre[1] - rim_x[1]],
+                rim_x,
+            ),
+        }
+    }
+
+    /// The patch that moves `point` to `to`, with the other handles where they are. `None` when
+    /// the move leaves nothing to draw (coincident endpoints, or radial axes on one line) or the
+    /// point is not this gradient's.
+    pub fn move_patch(&self, point: GradientPoint, to: [f64; 2]) -> Option<PaintPatch> {
+        match (*self, point) {
+            (Handles::Endpoints { end, .. }, GradientPoint::Start) => (distance(to, end) >= 1e-6)
+                .then(|| PaintPatch {
+                    handles: Some([to, end]),
+                    ..Default::default()
+                }),
+            (Handles::Endpoints { start, .. }, GradientPoint::End) => (distance(start, to) >= 1e-6)
+                .then(|| PaintPatch {
+                    handles: Some([start, to]),
+                    ..Default::default()
+                }),
+            (
+                Handles::Radial {
+                    centre,
+                    rim_x,
+                    rim_y,
+                },
+                GradientPoint::Centre | GradientPoint::RimX | GradientPoint::RimY,
+            ) => {
+                let (rim_x, rim_y, handle) = match point {
+                    GradientPoint::RimX => (to, rim_y, GradientHandle::RimX),
+                    GradientPoint::RimY => (rim_x, to, GradientHandle::RimY),
+                    _ => (rim_x, rim_y, GradientHandle::Centre),
+                };
+                let ([ux, uy], [vx, vy]) = (
+                    [rim_x[0] - centre[0], rim_x[1] - centre[1]],
+                    [rim_y[0] - centre[0], rim_y[1] - centre[1]],
+                );
+                let collapsed = (ux * vy - uy * vx).abs() < 1e-9;
+                (!collapsed).then(|| PaintPatch {
+                    handle: Some(HandleMove { handle, to }),
+                    ..Default::default()
+                })
+            }
+            _ => None,
+        }
+    }
+}
+
+fn distance(a: [f64; 2], b: [f64; 2]) -> f64 {
+    (a[0] - b[0]).hypot(a[1] - b[1])
 }
 
 /// Reads a gradient paint's stops and handles; `None` for any other paint.
 pub(super) fn read(paint: &Val) -> Option<Gradient> {
-    let [from, to] = handles(paint)?;
+    let handles = handles(paint)?;
     let stops = paint
         .get("stops")
         .map(Val::items)
@@ -59,24 +160,39 @@ pub(super) fn read(paint: &Val) -> Option<Gradient> {
             )
         })
         .collect();
-    Some(Gradient { stops, from, to })
+    Some(Gradient { stops, handles })
 }
 
 /// The canvas only needs the handles, even for a gradient with many stops.
-pub(super) fn handles(paint: &Val) -> Option<[[f64; 2]; 2]> {
-    if !paint.text("type")?.starts_with("GRADIENT_") {
+pub(super) fn handles(paint: &Val) -> Option<Handles> {
+    let kind = paint.text("type")?;
+    if !kind.starts_with("GRADIENT_") {
         return None;
     }
+    // The stored transform maps the layer's unit square into gradient space.
     let inverse = affine(paint.get("transform")).inverse();
-    let points = [0.0, 1.0].map(|x| {
-        let p = inverse * Point::new(x, 0.5);
+    let at = |x: f64, y: f64| {
+        let p = inverse * Point::new(x, y);
         [p.x, p.y]
-    });
-    points
+    };
+    let handles = if matches!(kind, "GRADIENT_RADIAL" | "GRADIENT_ANGULAR") {
+        Handles::Radial {
+            centre: at(0.5, 0.5),
+            rim_x: at(1.0, 0.5),
+            rim_y: at(0.5, 1.0),
+        }
+    } else {
+        Handles::Endpoints {
+            start: at(0.0, 0.5),
+            end: at(1.0, 0.5),
+        }
+    };
+    handles
+        .points()
         .iter()
-        .flatten()
+        .flat_map(|(_, p)| p)
         .all(|v| v.is_finite())
-        .then_some(points)
+        .then_some(handles)
 }
 
 fn hex6(rgb: [u8; 4]) -> String {
@@ -142,15 +258,18 @@ pub(super) fn spec_for(current: &Val, to: &str) -> PaintSpec {
         let c = rgba_of(current.get("color"), 1.0);
         Gradient {
             stops: vec![(0.0, c), (1.0, [c[0], c[1], c[2], 0])],
-            from: [0.0, 0.5],
-            to: [1.0, 0.5],
+            handles: Handles::Endpoints {
+                start: [0.0, 0.5],
+                end: [1.0, 0.5],
+            },
         }
     });
+    let (from, to_point) = gradient.handles.endpoints();
     PaintSpec::Gradient {
         kind: gradient_kind(to),
         stops: stop_specs(&gradient.stops),
-        from: Some(gradient.from),
-        to: Some(gradient.to),
+        from: Some(from),
+        to: Some(to_point),
         opacity,
         visible,
         blend_mode,
@@ -310,45 +429,48 @@ pub(super) fn editor(
     }
     stops.sort_by(|a, b| a.0.total_cmp(&b.0));
 
-    let mut handles = [gradient.from, gradient.to];
-    let mut handles_changed = false;
-    for (which, point) in [(0usize, "start"), (1, "end")] {
+    let mut moved = None;
+    for (point, at) in gradient.handles.points() {
+        let (title, name) = match point {
+            GradientPoint::Start => ("Start point", "start"),
+            GradientPoint::End => ("End point", "end"),
+            GradientPoint::Centre => ("Centre", "centre"),
+            GradientPoint::RimX => ("Rim X", "rim x"),
+            GradientPoint::RimY => ("Rim Y", "rim y"),
+        };
         let faint = theme::of(ui).text_faint;
-        ui.label(
-            egui::RichText::new(if which == 0 {
-                "Start point"
-            } else {
-                "End point"
-            })
-            .size(11.5)
-            .color(faint),
-        );
+        ui.label(egui::RichText::new(title).size(11.5).color(faint));
+        let mut to = at;
+        let mut changed = false;
         ui.columns(2, |cols| {
             let x = num_field(
                 &mut cols[0],
                 "X",
-                &format!("{label} {point} X"),
-                Some(handles[which][0]),
+                &format!("{label} {name} X"),
+                Some(at[0]),
                 0.01,
                 60.0,
             );
             let y = num_field(
                 &mut cols[1],
                 "Y",
-                &format!("{label} {point} Y"),
-                Some(handles[which][1]),
+                &format!("{label} {name} Y"),
+                Some(at[1]),
                 0.01,
                 60.0,
             );
             if let Some(v) = x {
-                handles[which][0] = v;
-                handles_changed = true;
+                to[0] = v;
+                changed = true;
             }
             if let Some(v) = y {
-                handles[which][1] = v;
-                handles_changed = true;
+                to[1] = v;
+                changed = true;
             }
         });
+        if changed {
+            moved = gradient.handles.move_patch(point, to);
+        }
     }
 
     let mut patch = PaintPatch::default();
@@ -357,8 +479,9 @@ pub(super) fn editor(
         patch.stops = Some(stop_specs(&stops));
         key = stops_key;
     }
-    if handles_changed {
-        patch.handles = Some(handles);
+    if let Some(handle_patch) = moved {
+        patch.handles = handle_patch.handles;
+        patch.handle = handle_patch.handle;
         key.get_or_insert(format!("design:{label}:handles"));
     }
     key.map(|k| (patch, k))
@@ -605,3 +728,7 @@ pub(super) fn image_editor(
     );
     out
 }
+
+#[cfg(test)]
+#[path = "design_gradient_tests.rs"]
+mod tests;

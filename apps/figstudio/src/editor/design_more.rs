@@ -1740,6 +1740,21 @@ pub(super) fn export(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
         !list.is_empty(),
         |ui| {
             let mut available = true;
+            let mut formats = vec![
+                ("png", "PNG"),
+                ("jpg", "JPG"),
+                ("svg", "SVG"),
+                ("pdf", "PDF"),
+            ];
+            if let Ok(schema) = tab.doc.decoded_schema()
+                && let Some(types) = schema.def("ImageType")
+            {
+                for (key, label) in [("mp4", "MP4"), ("gif", "GIF")] {
+                    if types.field(label).is_some() {
+                        formats.push((key, label));
+                    }
+                }
+            }
             for (i, row) in list.iter().enumerate() {
                 let label = format!("Export {}", i + 1);
                 let Some(mut spec) = crate::export_settings::spec(row) else {
@@ -1750,12 +1765,6 @@ pub(super) fn export(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
                 let original = spec.clone();
                 let mut remove = false;
                 ui.horizontal(|ui| {
-                    let formats = [
-                        ("png", "PNG"),
-                        ("jpg", "JPG"),
-                        ("svg", "SVG"),
-                        ("pdf", "PDF"),
-                    ];
                     if let Some(format) = combo(
                         ui,
                         &format!("{label} format"),
@@ -1830,6 +1839,10 @@ pub(super) fn export(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
                 if cfg!(target_arch = "wasm32") && spec.format == "pdf" {
                     available = false;
                     ui.weak("PDF export requires the desktop app.");
+                }
+                if spec.format == "mp4" && !figstudio_video::Format::Mp4.available() {
+                    available &= ids.len() * list.len() > 1;
+                    ui.weak("MP4 requires the desktop app. ZIP exports skip this row.");
                 }
                 if remove || spec != original {
                     edit = Some((i, (!remove).then_some(spec)));

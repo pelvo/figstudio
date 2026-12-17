@@ -72,7 +72,7 @@ fn default_count() -> u32 {
 /// An export setting on a layer.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ExportSpec {
-    /// `png`, `jpg`, `svg` or `pdf`.
+    /// `png`, `jpg`, `svg`, `pdf`, `mp4` or `gif`.
     pub format: String,
     /// Scale (`2` = @2x); or give `width` or `height` instead.
     #[serde(default)]
@@ -464,9 +464,11 @@ fn export_val(e: &ExportSpec) -> Result<Val, FigError> {
         "jpg" | "jpeg" => "JPEG",
         "svg" => "SVG",
         "pdf" => "PDF",
+        "mp4" => "MP4",
+        "gif" => "GIF",
         other => {
             return Err(FigError::malformed(format!(
-                "unknown export format {other:?} (png, jpg, svg or pdf)"
+                "unknown export format {other:?} (png, jpg, svg, pdf, mp4 or gif)"
             )));
         }
     };

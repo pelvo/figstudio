@@ -14,6 +14,7 @@ use super::canvas_gizmos::{
     CanvasDrag, GizmoFrame, Handle, moved_to, moved_to_from_page, page_point_to_parent_local,
     parent_abs_transform, vector_in_affine,
 };
+use super::design_gradient::{GradientPoint, Handles};
 use super::{apply_tab_ops_ui, local_xywh};
 use crate::tab::Tab;
 use crate::theme;
@@ -428,9 +429,14 @@ pub(super) fn paint(painter: &egui::Painter, tab: &Tab, origin: Pos2, frame: &Gi
             Stroke::new(1.25, theme::ACCENT),
         );
     } else if let Some((_, points)) = gradient_handles(tab, origin) {
-        painter.line_segment(points, Stroke::new(3.0, Color32::WHITE));
-        painter.line_segment(points, Stroke::new(1.5, theme::ACCENT));
-        for (i, point) in points.into_iter().enumerate() {
+        // Every handle is joined to the first: the start, or a radial's centre and its rim.
+        if let Some(&(_, _, first)) = points.first() {
+            for &(_, _, rim) in points.iter().skip(1) {
+                painter.line_segment([first, rim], Stroke::new(3.0, Color32::WHITE));
+                painter.line_segment([first, rim], Stroke::new(1.5, theme::ACCENT));
+            }
+        }
+        for (i, (_, _, point)) in points.into_iter().enumerate() {
             painter.circle_filled(point, 6.0, Color32::WHITE);
             painter.circle_stroke(point, 6.0, Stroke::new(2.0, theme::ACCENT));
             if i == 0 {
@@ -450,8 +456,11 @@ pub(super) fn paint(painter: &egui::Painter, tab: &Tab, origin: Pos2, frame: &Gi
     }
 }
 
-/// Both endpoints, in unit coordinates and screen points, for the active paint.
-fn gradient_handles(tab: &Tab, origin: Pos2) -> Option<([[f64; 2]; 2], [Pos2; 2])> {
+/// A gradient handle with its unit-square point and its screen point.
+type GradientHits = Vec<(GradientPoint, [f64; 2], Pos2)>;
+
+/// Every handle of the active paint, with its unit-square point and its screen point.
+fn gradient_handles(tab: &Tab, origin: Pos2) -> Option<(Handles, GradientHits)> {
     let (id, slot, index) = tab.gradient?;
     let node = tab.doc.node(id)?;
     if tab.selection != Some(id) || !tab.also.is_empty() || node.data.flag("locked") == Some(true) {
@@ -464,13 +473,18 @@ fn gradient_handles(tab: &Tab, origin: Pos2) -> Option<([[f64; 2]; 2], [Pos2; 2]
     if w <= 0. || h <= 0. || tf.determinant().abs() < 1e-12 {
         return None;
     }
-    let points = handles.map(|[x, y]| {
-        let p = tf * Point::new(x * w, y * h);
-        tab.view.to_screen(origin, pos2(p.x as f32, p.y as f32))
-    });
+    let points: Vec<_> = handles
+        .points()
+        .into_iter()
+        .map(|(point, [x, y])| {
+            let p = tf * Point::new(x * w, y * h);
+            let screen = tab.view.to_screen(origin, pos2(p.x as f32, p.y as f32));
+            (point, [x, y], screen)
+        })
+        .collect();
     points
         .iter()
-        .all(|p| p.is_finite())
+        .all(|(_, _, p)| p.is_finite())
         .then_some((handles, points))
 }
 
@@ -547,13 +561,18 @@ pub(super) fn gestures(
         return frame;
     }
     if let Some((handles, points)) = gradient_handles(tab, origin) {
-        let endpoint = usize::from(pos.distance(points[1]) < pos.distance(points[0]));
-        if pos.distance(points[endpoint]) <= 9. {
+        let nearest = points
+            .iter()
+            .min_by(|a, b| pos.distance(a.2).total_cmp(&pos.distance(b.2)));
+        if let Some(&(point, at, screen)) = nearest
+            && pos.distance(screen) <= 9.
+        {
             if p.pressed {
                 tab.history.seal_coalesce();
                 tab.edit_drag = Some(CanvasDrag::Gradient {
                     start_pointer_page: page,
-                    endpoint,
+                    point,
+                    at,
                     handles,
                     last: page,
                     state: None,
@@ -975,7 +994,8 @@ pub(super) fn drag_tick(
             )
         }
         CanvasDrag::Gradient {
-            endpoint,
+            point,
+            at,
             handles,
             last,
             state,
@@ -1004,20 +1024,16 @@ pub(super) fn drag_tick(
                 return false;
             }
             let (lx, ly) = vector_in_affine(tf, dx, dy);
-            let mut next = *handles;
-            next[*endpoint][0] += lx / w;
-            next[*endpoint][1] += ly / h;
-            if (next[0][0] - next[1][0]).hypot(next[0][1] - next[1][1]) < 1e-6 {
+            let to = [at[0] + lx / w, at[1] + ly / h];
+            // A move that would leave nothing to draw is skipped, as a no-op drag frame.
+            let Some(patch) = handles.move_patch(*point, to) else {
                 return true;
-            }
+            };
             let op = EditOp::UpdatePaint {
                 target,
                 slot,
                 index,
-                patch: figstudio_fig::edit::PaintPatch {
-                    handles: Some(next),
-                    ..Default::default()
-                },
+                patch,
             };
             (
                 vec![op],

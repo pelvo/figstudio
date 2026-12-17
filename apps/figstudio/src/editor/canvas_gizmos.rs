@@ -14,6 +14,7 @@ use crate::theme;
 
 use super::apply_tab_ops_ui;
 use super::canvas_select::{self, Pointer, Start};
+use super::design_gradient::{GradientPoint, Handles};
 
 /// Which of the 8 resize handles around a selected layer is being dragged.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -117,8 +118,10 @@ pub enum CanvasDrag {
     },
     Gradient {
         start_pointer_page: Pos2,
-        endpoint: usize,
-        handles: [[f64; 2]; 2],
+        /// The handle grabbed, and its unit-square point when the drag began.
+        point: GradientPoint,
+        at: [f64; 2],
+        handles: Handles,
         last: Pos2,
         state: Option<u64>,
     },

@@ -325,8 +325,9 @@ Fallback layout and the editor use the same estimated list margins. Auto-sized b
 estimated character advances, so the saved width and wrapping can differ from font shaping.
 Pixel and percentage letter spacing apply between adjacent characters on each line. The
 estimate does not shape ligatures or measure individual glyphs.
-Numbering advances at paragraph breaks and continues across soft breaks. Nested numbering
-and custom starting numbers remain unverified. The system-font counter covers these estimates.
+Numbering advances at paragraph breaks and continues across soft breaks. List markers sit
+inside a 1.5 em indent per level. Figma checks covered five levels and a custom start.
+Wide markers can extend past the indent. The system-font counter covers these estimates.
 A missing marker glyph also increments the text decoration counter for the layer.
 
 Additional limits documented without separate counters:

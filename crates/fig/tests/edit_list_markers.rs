@@ -29,6 +29,36 @@ fn markers(lines: &[(&str, f32)]) -> Vec<String> {
 const O: &str = "ORDERED_LIST";
 
 #[test]
+fn a_custom_start_is_a_zero_based_offset_repeated_on_each_line() {
+    let line = |first| {
+        Val::Obj(Obj::from([
+            ("lineType", Val::Enum(O)),
+            ("indentationLevel", Val::Int(1)),
+            ("isFirstLineOfList", Val::Bool(first)),
+            ("listStartOffset", Val::Int(6)),
+        ]))
+    };
+    let data = Val::Obj(Obj::from([(
+        "lines",
+        Val::Arr(vec![line(true), line(false)]),
+    )]));
+    assert_eq!(
+        list_markers(Some(&data), 16.)
+            .map(|(m, _)| m)
+            .collect::<Vec<_>>(),
+        ["7.", "8."]
+    );
+}
+
+#[test]
+fn nested_markers_cycle_and_the_text_starts_at_a_fixed_indent() {
+    let data = text_data(&[(O, 1.), (O, 2.), (O, 3.), (O, 4.), (O, 5.), (O, 1.)]);
+    let (markers, margins): (Vec<_>, Vec<_>) = list_markers(Some(&data), 16.).unzip();
+    assert_eq!(markers, ["1.", "a.", "i.", "1.", "a.", "2."]);
+    assert_eq!(margins, [24., 48., 72., 96., 120., 24.]);
+}
+
+#[test]
 fn nested_ordered_levels_count_on_their_own_and_use_letters_and_roman_numerals() {
     assert_eq!(
         markers(&[(O, 1.), (O, 2.), (O, 1.), (O, 3.), (O, 3.), (O, 1.)]),

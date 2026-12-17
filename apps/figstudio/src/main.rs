@@ -349,7 +349,7 @@ fn export_bytes(
             .map_err(|e| anyhow::anyhow!("encode the PDF: {e}"))?;
             Ok((pdf, gaps))
         }
-        worker::ExportFormat::Motion(format) => {
+        worker::ExportFormat::Motion { format, scale, fps } => {
             let mut rendering = match source {
                 Some(s) => {
                     let s = s.clone();
@@ -365,18 +365,11 @@ fn export_bytes(
                 }
             };
             rendering.system_fonts = true;
-            // Twice the layer's size for video and frames (sharp on a high-density screen),
-            // its own size for a GIF (256 colours a frame grow fast).
-            let scale = if format == figstudio_video::Format::Gif {
-                1.0
-            } else {
-                2.0
-            };
             let done = figstudio_mcp_core::motion_export::export(
                 doc,
                 &root.to_string(),
                 format,
-                None,
+                fps,
                 Some(scale),
                 &rendering,
             )?;
@@ -2067,7 +2060,22 @@ impl App {
             .get_mut(self.active)
             .and_then(|t| t.pending_motion_export.take())
         {
-            self.export_root(&ctx, root, worker::ExportFormat::Motion(format));
+            // Twice the layer's size for video and frames (sharp on a high-density screen),
+            // its own size for a GIF (256 colours a frame grow fast).
+            let scale = if format == figstudio_video::Format::Gif {
+                1.0
+            } else {
+                2.0
+            };
+            self.export_root(
+                &ctx,
+                root,
+                worker::ExportFormat::Motion {
+                    format,
+                    scale,
+                    fps: None,
+                },
+            );
         }
         self.peek_sidebar(&ctx);
         self.space_popover(&ctx);
