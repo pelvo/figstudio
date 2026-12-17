@@ -408,6 +408,16 @@ pub enum EditOp {
         #[serde(default)]
         opacity: Option<f64>,
     },
+    /// Edits a literal slider number assignment already stored on a custom fill. The value
+    /// must lie within the definition's literal `min..=max`.
+    SetShaderFillNumber {
+        #[serde(with = "guid_wire")]
+        target: Guid,
+        index: usize,
+        #[serde(with = "guid_wire")]
+        prop: Guid,
+        value: f64,
+    },
     /// Removes the paint at `index`.
     RemovePaint {
         #[serde(with = "guid_wire")]

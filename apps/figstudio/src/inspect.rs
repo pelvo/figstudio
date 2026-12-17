@@ -16,6 +16,8 @@ pub struct Details {
     pub shaders: Vec<Value>,
     /// Only existing literal custom-fill assignments are editable.
     pub shader_colors: Vec<(usize, figstudio_fig::edit::component_props::ShaderColor)>,
+    /// Existing literal slider numbers on custom fills, by fill index.
+    pub shader_numbers: Vec<(usize, figstudio_fig::edit::component_props::ShaderNumber)>,
 }
 
 /// Layers whose details are kept, so going back and forth between a few does not scan again.
@@ -63,23 +65,33 @@ impl Cache {
 }
 
 fn compute(doc: &Document, node: &Node) -> Details {
+    use figstudio_fig::edit::component_props::{shader_fill_colors, shader_fill_numbers};
     use figstudio_mcp_core::{motion, shaders};
-    Details {
-        motion: motion::has_motion(&node.data)
-            .then(|| motion::node_motion(doc, &node.id.to_string()))
-            .flatten(),
-        shaders: shaders::on_node(doc, node),
-        shader_colors: node
-            .data
+    let custom_fills = || {
+        node.data
             .get("fillPaints")
             .into_iter()
             .flat_map(|v| v.items())
             .enumerate()
             .filter(|(_, p)| p.text("type") == Some("CUSTOM"))
+    };
+    Details {
+        motion: motion::has_motion(&node.data)
+            .then(|| motion::node_motion(doc, &node.id.to_string()))
+            .flatten(),
+        shaders: shaders::on_node(doc, node),
+        shader_colors: custom_fills()
             .flat_map(|(index, p)| {
-                figstudio_fig::edit::component_props::shader_fill_colors(doc, p)
+                shader_fill_colors(doc, p)
                     .into_iter()
                     .map(move |color| (index, color))
+            })
+            .collect(),
+        shader_numbers: custom_fills()
+            .flat_map(|(index, p)| {
+                shader_fill_numbers(doc, p)
+                    .into_iter()
+                    .map(move |number| (index, number))
             })
             .collect(),
     }

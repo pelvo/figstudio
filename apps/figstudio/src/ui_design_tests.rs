@@ -680,6 +680,87 @@ fn shader_fill_colour_changes_the_assigned_parameter_and_undo_restores_it() {
 }
 
 #[test]
+fn shader_fill_number_edits_the_slider_assignment_and_stops_at_its_range() {
+    use figstudio_fig::Val;
+    let mut h = harness_fixture("shaders.fig", 1.0 / 60.0);
+    let is = |v: &Val, key: &str, id: Guid| v.get(key).and_then(Val::as_guid) == Some(id);
+    // "Shader number 1" is the first slider definition that the layer's only fill assigns.
+    let (target, prop, min, max) = {
+        let doc = &h.state().tabs[0].doc;
+        (doc.nodes.iter())
+            .find_map(|n| {
+                let [paint] = n.data.get("fillPaints")?.items() else {
+                    return None;
+                };
+                let key = paint.path(&["customEffectId", "assetRef", "key"])?.as_str();
+                let owner = (doc.nodes.iter())
+                    .find(|o| o.kind == "CODE_COMPONENT" && o.data.text("key") == key)?;
+                let assigned = paint.get("componentPropAssignments")?.items();
+                let defs = owner.data.get("componentPropDefs")?.items();
+                defs.iter().find_map(|def| {
+                    let slider = def.path(&["parameterConfig", "sliderConfig"])?;
+                    let bound = |k| slider.path(&[k, "value", "floatValue"])?.as_f32();
+                    let prop = def.get("id")?.as_guid()?;
+                    assigned.iter().find(|a| is(a, "defID", prop))?;
+                    Some((n.id, prop, bound("min")?, bound("max")?))
+                })
+            })
+            .unwrap()
+    };
+    h.state_mut().tabs[0].select(Some(target));
+    h.run_steps(3);
+    fold(&mut h, &["Position", "Layout", "Appearance"]);
+    let assignments = |doc: &figstudio_fig::Document| {
+        doc.node(target)
+            .unwrap()
+            .data
+            .get("fillPaints")
+            .unwrap()
+            .items()[0]
+            .get("componentPropAssignments")
+            .unwrap()
+            .items()
+            .to_vec()
+    };
+    let value = |doc: &figstudio_fig::Document| {
+        let all = assignments(doc);
+        let number = all.iter().find(|a| is(a, "defID", prop)).unwrap();
+        number
+            .path(&["varValue", "value", "floatValue"])
+            .and_then(Val::as_f32)
+            .unwrap()
+    };
+    let original = assignments(&h.state().tabs[0].doc);
+    let old = value(&h.state().tabs[0].doc);
+    let new = if old == min { (min + max) / 2.0 } else { min };
+
+    type_into(&mut h, "Fill shader number 1", &new.to_string());
+    let edited = assignments(&h.state().tabs[0].doc);
+    assert_eq!(value(&h.state().tabs[0].doc), new);
+    assert_eq!(edited.len(), original.len());
+    for (after, before) in edited.iter().zip(&original) {
+        assert_eq!(after == before, !is(before, "defID", prop), "{before:?}");
+    }
+    let reopened =
+        figstudio_fig::Document::from_bytes(&h.state().tabs[0].doc.to_bytes().unwrap()).unwrap();
+    assert_eq!(assignments(&reopened), edited, "the edit is saved");
+    crate::editor::undo_tab(&mut h.state_mut().tabs[0]).unwrap();
+    assert_eq!(assignments(&h.state().tabs[0].doc), original);
+
+    // Typing past the end stops at the end, as the slider it stands for does.
+    let (typed, end) = if old == max {
+        (min - 1000.0, min)
+    } else {
+        (max + 1000.0, max)
+    };
+    h.run_steps(2);
+    type_into(&mut h, "Fill shader number 1", &typed.to_string());
+    assert_eq!(value(&h.state().tabs[0].doc), end);
+    crate::editor::undo_tab(&mut h.state_mut().tabs[0]).unwrap();
+    assert_eq!(assignments(&h.state().tabs[0].doc), original);
+}
+
+#[test]
 fn an_image_fill_changes_its_scale_mode_and_rotation() {
     use figstudio_fig::edit::{EditOp, PaintSlot, PaintSpec};
     let mut h = harness();

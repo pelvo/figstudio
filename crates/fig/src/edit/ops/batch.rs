@@ -571,6 +571,7 @@ pub fn describe_edit_ops_markdown() -> &'static str {
         "- `set_auto_layout_grid_child`: `{ target, column?: n, row?: n (one-based, explicit grids only), column_span?: n (1 to the grid's columns), row_span?: n (1 to the row count or implicit child count), align_horizontal?: AUTO|MIN|CENTER|MAX, align_vertical?: AUTO|MIN|CENTER|MAX }`\n",
         "- `set_auto_layout_grid_track`: `{ target: anchor child (the first child placed in the track), axis: COLUMN|ROW, sizing: FIXED|FLEX|HUG, value? (px for FIXED, weight for FLEX, non-negative, ignored for HUG) }`\n",
         "- `set_shader_fill_color`: `{ target, index, prop, hex?: #RRGGBB, opacity?: 0..1 }` changes an existing literal custom fill color by paint index and definition ID. Omitted channels are preserved.\n",
+        "- `set_shader_fill_number`: `{ target, index, prop, value }` changes an existing literal custom fill slider number by paint index and definition ID. The value must be within the definition's literal min and max.\n",
         "- `set_solid_fill`: `{ target, hex: \"#RRGGBB\" | null }`\n",
         "- `set_image_fill`: `{ target, sha1_hex, scale_mode?: FILL|FIT|CROP|TILE, opacity? }`\n",
         "- `set_stroke`: `{ target, hex: \"#RRGGBB\" | null, weight?, align?: INSIDE|CENTER|OUTSIDE }`\n",

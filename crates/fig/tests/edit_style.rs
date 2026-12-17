@@ -286,6 +286,226 @@ fn image_crop_transform_round_trips_and_rejects_singular_values() {
     );
 }
 
+/// A literal slider assignment in `shaders.fig`: layer, fill index, definition, value, min, max.
+fn literal_slider(doc: &Document) -> (Guid, usize, Guid, f32, f32, f32) {
+    doc.nodes
+        .iter()
+        .find_map(|node| {
+            node.data
+                .get("fillPaints")?
+                .items()
+                .iter()
+                .enumerate()
+                .find_map(|(index, paint)| {
+                    let reference = paint
+                        .path(&["customEffectId", "assetRef", "key"])?
+                        .as_str()?;
+                    let owner = doc.nodes.iter().find(|n| {
+                        n.kind == "CODE_COMPONENT" && n.data.text("key") == Some(reference)
+                    })?;
+                    paint
+                        .get("componentPropAssignments")?
+                        .items()
+                        .iter()
+                        .find_map(|a| {
+                            let prop = a.get("defID")?.as_guid()?;
+                            let value = a.path(&["varValue", "value", "floatValue"])?.as_f32()?;
+                            let def = owner
+                                .data
+                                .get("componentPropDefs")?
+                                .items()
+                                .iter()
+                                .find(|d| d.get("id").and_then(Val::as_guid) == Some(prop))?;
+                            let config = def.get("parameterConfig")?;
+                            if def.text("type") != Some("NUMBER")
+                                || config.text("control") != Some("SLIDER")
+                            {
+                                return None;
+                            }
+                            let min = config
+                                .path(&["sliderConfig", "min", "value", "floatValue"])?
+                                .as_f32()?;
+                            let max = config
+                                .path(&["sliderConfig", "max", "value", "floatValue"])?
+                                .as_f32()?;
+                            (min < max).then_some((node.id, index, prop, value, min, max))
+                        })
+                })
+        })
+        .expect("literal slider assignment")
+}
+
+#[test]
+fn shader_number_edit_preserves_assignments_and_rejects_out_of_range() {
+    let mut doc = open("shaders");
+    let mut history = History::new(8);
+    let (target, index, prop, original, min, max) = literal_slider(&doc);
+    let new_value = if original != min { min } else { max };
+    let op = |value| {
+        serde_json::from_value::<EditOp>(serde_json::json!({"op":"set_shader_fill_number","target":target.to_string(),"index":index,"prop":prop.to_string(),"value":value})).unwrap()
+    };
+    let before = doc.to_bytes().unwrap();
+    let paint_before = list(&doc, target, "fillPaints")[index].clone().into_owned();
+    run(&mut doc, &mut history, vec![op(new_value)]).unwrap();
+    let saved = doc.to_bytes().unwrap();
+    let reopened = Document::from_bytes(&saved).unwrap();
+    let paint = &list(&reopened, target, "fillPaints")[index];
+    let assignment = paint
+        .get("componentPropAssignments")
+        .unwrap()
+        .items()
+        .iter()
+        .find(|a| a.get("defID").and_then(Val::as_guid) == Some(prop))
+        .unwrap();
+    assert_eq!(
+        assignment
+            .path(&["varValue", "value", "floatValue"])
+            .and_then(Val::as_f32),
+        Some(new_value)
+    );
+    assert_ne!(*paint, paint_before);
+    assert!(
+        run(
+            &mut doc,
+            &mut history,
+            vec![op(max + (max - min).abs().max(1.))]
+        )
+        .is_err()
+    );
+    assert_eq!(doc.to_bytes().unwrap(), saved);
+    history.undo(&mut doc).unwrap();
+    assert_eq!(doc.to_bytes().unwrap(), before);
+    history.redo(&mut doc).unwrap();
+    assert_eq!(doc.to_bytes().unwrap(), saved);
+}
+
+#[test]
+fn shader_number_edit_rejects_indirect_ambiguous_and_unbounded_sliders() {
+    let doc = open("shaders");
+    let (target, index, prop, original, min, max) = literal_slider(&doc);
+    let valid = f64::from(if original != min { min } else { max });
+    let op = |value| EditOp::SetShaderFillNumber {
+        target,
+        index,
+        prop,
+        value,
+    };
+    let rejected = |case: &str, mut doc: Document, value: f64| {
+        let before = doc.to_bytes().unwrap();
+        let result = run(&mut doc, &mut History::new(2), vec![op(value)]);
+        assert!(result.is_err(), "{case}");
+        assert_eq!(doc.to_bytes().unwrap(), before, "{case}");
+    };
+    let seeded = |node: Guid, field: &str, value: Val| {
+        let mut seeded = doc.clone();
+        let mut txn = Txn::new("Seed");
+        txn.set_field(node, field, value);
+        seeded.apply_txn(&txn).unwrap();
+        seeded
+    };
+    let alias = || {
+        let guid = Val::Obj(figstudio_fig::Obj::from([("guid", prop.to_val())]));
+        Val::Obj(figstudio_fig::Obj::from([("alias", guid)]))
+    };
+    let is_prop = |v: &Val, key: &str| v.get(key).and_then(Val::as_guid) == Some(prop);
+
+    // The same edit is accepted until one thing is wrong.
+    run(&mut doc.clone(), &mut History::new(2), vec![op(valid)]).unwrap();
+    for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1e39] {
+        rejected("a value that is not a finite f32", doc.clone(), value);
+    }
+    rejected("below the minimum", doc.clone(), f64::from(min) - 1.0);
+    rejected(
+        "just above the maximum",
+        doc.clone(),
+        f64::from(max) + f64::from(max.abs().max(1.0)) * 1e-10,
+    );
+
+    let with_assignments = |edit: &dyn Fn(&mut Vec<Val>, usize)| {
+        let mut paints = list(&doc, target, "fillPaints").to_vec();
+        let mut entries = paints[index]
+            .get("componentPropAssignments")
+            .unwrap()
+            .items()
+            .to_vec();
+        let at = entries.iter().position(|a| is_prop(a, "defID")).unwrap();
+        edit(&mut entries, at);
+        paints[index].set("componentPropAssignments", Val::Arr(entries));
+        seeded(target, "fillPaints", Val::Arr(paints))
+    };
+    let indirect = with_assignments(&|entries, at| {
+        entries[at]
+            .get_mut("varValue")
+            .unwrap()
+            .set("value", alias());
+    });
+    rejected("an alias assignment", indirect, valid);
+    let ambiguous = with_assignments(&|entries, at| entries.push(entries[at].clone()));
+    rejected("a duplicate assignment", ambiguous, valid);
+
+    let owner = doc
+        .nodes
+        .iter()
+        .find(|n| {
+            let defs = n.data.get("componentPropDefs").map_or(&[][..], Val::items);
+            n.kind == "CODE_COMPONENT" && defs.iter().any(|d| is_prop(d, "id"))
+        })
+        .unwrap();
+    let slider_defs = |edit: &dyn Fn(&mut Val)| {
+        let mut defs = owner
+            .data
+            .get("componentPropDefs")
+            .unwrap()
+            .items()
+            .to_vec();
+        let def = defs.iter_mut().find(|d| is_prop(d, "id")).unwrap();
+        let config = def.get_mut("parameterConfig").unwrap();
+        edit(config.get_mut("sliderConfig").unwrap());
+        Val::Arr(defs)
+    };
+    let with_slider =
+        |edit: &dyn Fn(&mut Val)| seeded(owner.id, "componentPropDefs", slider_defs(edit));
+    let bound = |slider: &Val, key: &str| slider.get(key).unwrap().clone();
+    let no_max = with_slider(&|slider| {
+        let min = bound(slider, "min");
+        *slider = Val::Obj(figstudio_fig::Obj::from([("min", min)]));
+    });
+    rejected("a slider without a maximum", no_max, valid);
+    let reversed = with_slider(&|slider| {
+        let (min, max) = (bound(slider, "min"), bound(slider, "max"));
+        slider.set("min", max);
+        slider.set("max", min);
+    });
+    // The inspector clamps to the range it is given, so a reversed one must not reach it.
+    let resolved = |doc: &Document| {
+        let paint = &list(doc, target, "fillPaints")[index];
+        figstudio_fig::edit::component_props::shader_fill_numbers(doc, paint)
+            .into_iter()
+            .find(|n| n.prop == prop)
+    };
+    let number = resolved(&doc).unwrap();
+    assert_eq!((number.value, number.min, number.max), (original, min, max));
+    assert_eq!(resolved(&reversed), None);
+    rejected("a slider with its range reversed", reversed, valid);
+    let alias_max = with_slider(&|slider| slider.get_mut("max").unwrap().set("value", alias()));
+    rejected("a slider with an alias maximum", alias_max, valid);
+
+    // Neither a transaction nor the writer takes a float that is not finite, so this bound
+    // is put on the node in memory and the fill is compared without saving.
+    let mut endless = doc.clone();
+    let definitions = endless.nodes.iter_mut().find(|n| n.id == owner.id).unwrap();
+    definitions.data.set(
+        "componentPropDefs",
+        slider_defs(&|slider| {
+            let value = slider.get_mut("max").unwrap().get_mut("value").unwrap();
+            value.set("floatValue", Val::Float(f64::INFINITY));
+        }),
+    );
+    let paints = list(&endless, target, "fillPaints").to_vec();
+    assert!(run(&mut endless, &mut History::new(2), vec![op(valid)]).is_err());
+    assert_eq!(list(&endless, target, "fillPaints"), paints);
+}
+
 #[test]
 fn shader_color_edit_preserves_the_other_assignments_and_round_trips() {
     let mut doc = open("shaders");

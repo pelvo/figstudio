@@ -487,6 +487,7 @@ pub(super) fn compile_prop_op(
         | EditOp::AddPaint { .. }
         | EditOp::UpdatePaint { .. }
         | EditOp::SetShaderFillColor { .. }
+        | EditOp::SetShaderFillNumber { .. }
         | EditOp::RemovePaint { .. }
         | EditOp::MovePaint { .. }
         | EditOp::SetStrokeStyle { .. }

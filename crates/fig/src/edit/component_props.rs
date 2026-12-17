@@ -24,8 +24,23 @@ pub struct ShaderColor {
     pub rgba: [f32; 4],
 }
 
-/// Resolve only unambiguous literal colors. Never replace an alias or a legacy value.
-pub fn shader_fill_colors(doc: &Document, paint: &Val) -> Vec<ShaderColor> {
+/// An existing literal slider parameter on a custom fill, with the range its definition gives.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShaderNumber {
+    pub prop: Guid,
+    pub label: String,
+    pub(crate) assignment: usize,
+    pub value: f32,
+    pub min: f32,
+    pub max: f32,
+}
+
+/// Each definition of the paint's custom fill that the paint assigns exactly once, with the
+/// assignment's index. Empty unless one `CUSTOM_FILL` owner matches the paint's reference.
+fn shader_fill_assignments<'a>(
+    doc: &'a Document,
+    paint: &'a Val,
+) -> Vec<(&'a Val, Guid, usize, &'a Val)> {
     if paint.text("type") != Some("CUSTOM") {
         return Vec::new();
     }
@@ -83,40 +98,83 @@ pub fn shader_fill_colors(doc: &Document, paint: &Val) -> Vec<ShaderColor> {
         .filter_map(|def| {
             let prop = def.get("id")?.as_guid()?;
             let (assignment, item) = assignments.get(&prop).copied().flatten()?;
-            if duplicates.contains(&prop)
-                || def.text("type") != Some("COLOR")
-                || item.get("value").is_some()
-            {
+            // A legacy `value` beside `varValue` is never replaced.
+            (!duplicates.contains(&prop) && item.get("value").is_none())
+                .then_some((def, prop, assignment, item))
+        })
+        .collect()
+}
+
+/// `field` of a literal variable value of `data_type`. An alias or any other shape is `None`.
+fn literal<'a>(var: &'a Val, data_type: &str, field: &str) -> Option<&'a Val> {
+    if var.text("dataType") != Some(data_type) || var.text("resolvedDataType") != Some(data_type) {
+        return None;
+    }
+    let Val::Obj(value) = var.get("value")? else {
+        return None;
+    };
+    if value.len() != 1 {
+        return None;
+    }
+    value.get(field)
+}
+
+fn parameter_label(def: &Val, fallback: &str) -> String {
+    def.path(&["parameterConfig", "label", "value", "textValue"])
+        .and_then(Val::as_str)
+        .or_else(|| def.text("name"))
+        .unwrap_or(fallback)
+        .to_owned()
+}
+
+/// Resolve only unambiguous literal colors. Never replace an alias or a legacy value.
+pub fn shader_fill_colors(doc: &Document, paint: &Val) -> Vec<ShaderColor> {
+    shader_fill_assignments(doc, paint)
+        .into_iter()
+        .filter_map(|(def, prop, assignment, item)| {
+            if def.text("type") != Some("COLOR") {
                 return None;
             }
-            let var = item.get("varValue")?;
-            if var.text("dataType") != Some("COLOR")
-                || var.text("resolvedDataType") != Some("COLOR")
-            {
-                return None;
-            }
-            let Val::Obj(value) = var.get("value")? else {
-                return None;
-            };
-            if value.len() != 1 {
-                return None;
-            }
-            let c = value.get("colorValue")?;
+            let c = literal(item.get("varValue")?, "COLOR", "colorValue")?;
             let rgba = [c.num("r")?, c.num("g")?, c.num("b")?, c.num("a")?];
             if !rgba.iter().all(|v| (0.0..=1.0).contains(v)) {
                 return None;
             }
-            let label = def
-                .path(&["parameterConfig", "label", "value", "textValue"])
-                .and_then(Val::as_str)
-                .or_else(|| def.text("name"))
-                .unwrap_or("Color")
-                .to_owned();
             Some(ShaderColor {
                 prop,
-                label,
+                label: parameter_label(def, "Color"),
                 assignment,
                 rgba,
+            })
+        })
+        .collect()
+}
+
+/// Resolve only unambiguous literal numbers whose definition is a slider with a literal,
+/// finite `min < max`. Never replace an alias or a legacy value.
+pub fn shader_fill_numbers(doc: &Document, paint: &Val) -> Vec<ShaderNumber> {
+    let float = |var: &Val| {
+        literal(var, "FLOAT", "floatValue")?
+            .as_f32()
+            .filter(|v| v.is_finite())
+    };
+    shader_fill_assignments(doc, paint)
+        .into_iter()
+        .filter_map(|(def, prop, assignment, item)| {
+            let config = def.get("parameterConfig")?;
+            if def.text("type") != Some("NUMBER") || config.text("control") != Some("SLIDER") {
+                return None;
+            }
+            let value = float(item.get("varValue")?)?;
+            let min = float(config.path(&["sliderConfig", "min"])?)?;
+            let max = float(config.path(&["sliderConfig", "max"])?)?;
+            (min < max).then(|| ShaderNumber {
+                prop,
+                label: parameter_label(def, "Number"),
+                assignment,
+                value,
+                min,
+                max,
             })
         })
         .collect()

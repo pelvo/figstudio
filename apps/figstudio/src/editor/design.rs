@@ -1367,6 +1367,34 @@ fn paint_row(
                         let _ = apply_tab_ops_ui(tab, &[op], Some("Edit shader color"), Some(&key));
                     }
                 }
+                for (i, (_, number)) in details
+                    .shader_numbers
+                    .iter()
+                    .filter(|(p, _)| *p == index)
+                    .enumerate()
+                {
+                    ui.label(&number.label);
+                    let (min, max) = (f64::from(number.min), f64::from(number.max));
+                    if let Some(value) = num_field(
+                        ui,
+                        "#",
+                        &format!("{label} shader number {}", i + 1),
+                        Some(f64::from(number.value)),
+                        (max - min) / 200.0,
+                        34.0,
+                    ) {
+                        let op = EditOp::SetShaderFillNumber {
+                            target: *target,
+                            index,
+                            prop: number.prop,
+                            // A slider stops at its ends; the operation itself rejects.
+                            value: value.clamp(min, max),
+                        };
+                        let key = format!("design:shader:{index}:{}:number", number.prop);
+                        let _ =
+                            apply_tab_ops_ui(tab, &[op], Some("Edit shader number"), Some(&key));
+                    }
+                }
             }
         } else if let Some(g) = &gradient {
             if let [id] = ids

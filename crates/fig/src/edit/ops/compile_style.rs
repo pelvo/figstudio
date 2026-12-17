@@ -99,6 +99,40 @@ pub(super) fn compile_style_op(
                 Ok(())
             })?;
         }
+        EditOp::SetShaderFillNumber {
+            target,
+            index,
+            prop,
+            value,
+        } => edit_paints(doc, txn, *target, PaintSlot::Fill, |list| {
+            let paint = item(list, *index)?;
+            let parameter = crate::edit::component_props::shader_fill_numbers(doc, paint)
+                .into_iter()
+                .find(|p| p.prop == *prop)
+                .ok_or_else(|| {
+                    FigError::malformed("expected a unique literal shader fill slider number")
+                })?;
+            // Validate the caller's number before narrowing; rounding must not admit out-of-range values.
+            if !value.is_finite()
+                || *value < f64::from(parameter.min)
+                || *value > f64::from(parameter.max)
+            {
+                return Err(FigError::malformed(format!(
+                    "shader number must be between {} and {}",
+                    parameter.min, parameter.max
+                )));
+            }
+            let Some(Val::Arr(values)) = paint.get_mut("componentPropAssignments") else {
+                return Err(FigError::malformed("missing shader assignments"));
+            };
+            values
+                .get_mut(parameter.assignment)
+                .and_then(|v| v.get_mut("varValue"))
+                .and_then(|v| v.get_mut("value"))
+                .ok_or_else(|| FigError::malformed("missing shader number"))?
+                .set("floatValue", Val::Float(f64::from(*value as f32)));
+            Ok(())
+        })?,
         EditOp::RemovePaint {
             target,
             slot,
