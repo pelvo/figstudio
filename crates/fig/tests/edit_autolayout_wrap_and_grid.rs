@@ -8,7 +8,7 @@ use common::{
     open_doc, pos_of, run_ops, size_of,
 };
 use figstudio_fig::edit::autolayout::{apply_auto_layout_to_doc, try_append_auto_layout_patches};
-use figstudio_fig::edit::{EditOp, Txn};
+use figstudio_fig::edit::{EditOp, Txn, fractional};
 use figstudio_fig::{Document, Guid, Obj, Val, intern};
 
 fn rotation_deg_of(doc: &Document, id: Guid) -> f64 {
@@ -1390,4 +1390,133 @@ fn a_reflowing_explicit_grid_places_children_by_sibling_order() {
     assert_eq!(doc.to_bytes().unwrap(), before);
     // A cell edit has no anchor to write while the grid reflows.
     assert!(figstudio_fig::edit::autolayout::grid_cell_tracks(&doc, kids[0]).is_none());
+}
+
+/// Track entries and their fixed sizing for one explicit `GRID` axis, in the order given.
+fn fixed_tracks(ids: &[Guid], size: f64) -> (Val, Val) {
+    let positions = fractional::n_between(None, None, ids.len());
+    let bound = || {
+        Val::Obj(Obj::from([
+            ("type", Val::Enum(intern("FIXED"))),
+            ("value", Val::Float(size)),
+        ]))
+    };
+    let entries: Vec<Val> = ids
+        .iter()
+        .zip(positions)
+        .map(|(id, pos)| {
+            Val::Obj(Obj::from([
+                ("id", id.to_val()),
+                ("position", Val::Str(pos)),
+            ]))
+        })
+        .collect();
+    let sizing: Vec<Val> = ids
+        .iter()
+        .map(|id| {
+            Val::Obj(Obj::from([
+                ("id", id.to_val()),
+                (
+                    "trackSize",
+                    Val::Obj(Obj::from([("minSizing", bound()), ("maxSizing", bound())])),
+                ),
+            ]))
+        })
+        .collect();
+    (
+        Val::Obj(Obj::from([("entries", Val::Arr(entries))])),
+        Val::Obj(Obj::from([("entries", Val::Arr(sizing))])),
+    )
+}
+
+/// A Move that drops a child on a sibling's cell in a reflowing explicit grid takes that
+/// sibling's index, and the solver then places every child by sibling order.
+#[test]
+fn a_reflowing_explicit_grid_reorders_a_moved_child_to_its_drop_cell() {
+    let (mut doc, page, mut history) = open_doc("stacks_wrap.fig");
+    let grid = create_shape(&mut doc, &mut history, "FRAME", page, [0., 0., 100., 300.]);
+    let kids: Vec<Guid> = (0..7)
+        .map(|_| {
+            create_shape(
+                &mut doc,
+                &mut history,
+                "RECTANGLE",
+                grid,
+                [0., 0., 20., 10.],
+            )
+        })
+        .collect();
+    let columns: Vec<Guid> = (1..=2).map(|i| Guid(991, i)).collect();
+    let rows: Vec<Guid> = (3..=9).map(|i| Guid(991, i)).collect();
+    let (col_entries, col_sizing) = fixed_tracks(&columns, 50.);
+    let (row_entries, row_sizing) = fixed_tracks(&rows, 40.);
+    let mut seed = Txn::new("seed reflowing explicit grid");
+    seed.modify(
+        grid,
+        Obj::from([
+            ("stackMode", Val::Enum(intern("GRID"))),
+            ("stackPrimarySizing", Val::Enum(intern("FIXED"))),
+            ("stackCounterSizing", Val::Enum(intern("FIXED"))),
+            ("gridReflowEnabled", Val::Bool(true)),
+            ("gridColumnGap", Val::Float(5.)),
+            ("gridRowGap", Val::Float(5.)),
+            ("gridColumns", col_entries),
+            ("gridColumnsSizing", col_sizing),
+            ("gridRows", row_entries),
+            ("gridRowsSizing", row_sizing),
+        ]),
+        Vec::new(),
+    );
+    doc.apply_txn(&seed).unwrap();
+    apply_auto_layout_to_doc(&mut doc, Some(grid)).unwrap();
+    // Seven children fill two columns row by row: index i sits in column i % 2, row i / 2.
+    let cell = |i: usize| ((i % 2) as f64 * 55., (i / 2) as f64 * 45.);
+    for (i, &kid) in kids.iter().enumerate() {
+        assert_pair_near(pos_of(&doc, kid), cell(i), "sibling order, row by row");
+    }
+
+    // Dropping the seventh child on the cell of the fourth child takes that child's index 3.
+    run_ops(
+        &mut doc,
+        &mut history,
+        &[EditOp::Move {
+            target: kids[6],
+            x: 55.,
+            y: 45.,
+            relative: false,
+        }],
+    );
+    let order = [
+        kids[0], kids[1], kids[2], kids[6], kids[3], kids[4], kids[5],
+    ];
+    assert_eq!(
+        doc.children(grid).to_vec(),
+        order.to_vec(),
+        "sibling order after drop"
+    );
+    for (i, &kid) in order.iter().enumerate() {
+        assert_pair_near(pos_of(&doc, kid), cell(i), "solved position after drop");
+    }
+
+    // A drop inside the child's own cell keeps its sibling order and snaps back to the cell.
+    run_ops(
+        &mut doc,
+        &mut history,
+        &[EditOp::Move {
+            target: kids[1],
+            x: 56.,
+            y: 1.,
+            relative: false,
+        }],
+    );
+    assert_eq!(
+        doc.children(grid).to_vec(),
+        order.to_vec(),
+        "own-cell drop keeps order"
+    );
+    assert_pair_near(
+        pos_of(&doc, kids[1]),
+        cell(1),
+        "own-cell drop snaps to its cell",
+    );
 }

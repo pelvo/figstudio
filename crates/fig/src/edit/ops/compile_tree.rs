@@ -273,8 +273,13 @@ pub(super) fn compile_single_op(
             tf.set("m12", Val::Float(ny));
             txn.set_field(*target, "transform", tf);
             // An Auto-Layout parent places its flow children; moving a container does not change
-            // its own size or internal layout.
+            // its own size or internal layout. A reflowing GRID takes the dropped cell's sibling index.
             if let Some(p) = node.parent {
+                if let Some(index) =
+                    crate::edit::autolayout::reflow_drop_index(doc, *target, p, (nx, ny))
+                {
+                    super::compile_arrange::place(doc, txn, *target, p, index)?;
+                }
                 layout_touched.push(p);
             }
         }

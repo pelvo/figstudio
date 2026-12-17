@@ -1364,6 +1364,41 @@ pub fn grid_cell_tracks(doc: &Document, child: Guid) -> Option<(Vec<Guid>, Vec<G
     Some((columns, rows))
 }
 
+/// The sibling index a reflowing `GRID` child takes when a Move drops it at `(x, y)`: the index
+/// of the flow child whose stored origin is nearest. `None` when that child is the moved one (it
+/// stays in its cell) or the parent does not place children by sibling order.
+pub fn reflow_drop_index(
+    doc: &Document,
+    target: Guid,
+    parent: Guid,
+    (x, y): (f64, f64),
+) -> Option<usize> {
+    let node = doc.node(parent)?;
+    if stack_mode(&node.data) != Some(AxisMode::Grid) || !grid_reflows(&node.data) {
+        return None;
+    }
+    let flow = flow_children(doc, parent);
+    if !flow.contains(&target) {
+        return None;
+    }
+    let origin = |id: Guid| {
+        let tf = doc.node(id)?.data.get("transform")?;
+        Some((f64::from(tf.num("m02")?), f64::from(tf.num("m12")?)))
+    };
+    let nearest = flow
+        .iter()
+        .filter_map(|&id| {
+            let (ox, oy) = origin(id)?;
+            Some((id, (ox - x).powi(2) + (oy - y).powi(2)))
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1))?
+        .0;
+    if nearest == target {
+        return None;
+    }
+    doc.children(parent).iter().position(|&id| id == nearest)
+}
+
 /// Column count and child count of a `GRID` parent, for validating a child's span.
 pub(crate) fn grid_track_counts(doc: &Document, parent: Guid) -> Result<(usize, usize), FigError> {
     let node = doc
