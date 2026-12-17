@@ -29,8 +29,8 @@ pub fn set(
             .try_for_each(|h| finite(*h, "easing handle"))?;
     }
     let frames = keyframes_by_time(doc, track)?;
-    check_float_track(track, &frames)?;
-    check_float_property(doc, track)?;
+    check_track_type(track, &frames, "FLOAT")?;
+    check_bound_type(doc, track, "FLOAT")?;
 
     if let Some((_, keyframe)) = frames.iter().find(|(t, _)| *t == time_us) {
         let mut stored = keyframe
@@ -83,6 +83,47 @@ pub fn set(
     Ok(Some(id))
 }
 
+/// Updates the point of the existing keyframe of a `VECTOR` track at `time_us`; every other
+/// field of the keyframe is kept. Does not insert (a new key would need an easing and a type).
+pub fn set_vector(
+    doc: &Document,
+    txn: &mut Txn,
+    track: Guid,
+    time_us: i64,
+    x: f64,
+    y: f64,
+) -> Result<(), FigError> {
+    finite(x, "value")?;
+    finite(y, "value")?;
+    let frames = keyframes_by_time(doc, track)?;
+    check_track_type(track, &frames, "VECTOR")?;
+    check_bound_type(doc, track, "VECTOR")?;
+    let (_, keyframe) = frames
+        .iter()
+        .find(|(t, _)| *t == time_us)
+        .ok_or_else(|| FigError::malformed(format!("{track} has no keyframe at {time_us} µs")))?;
+    let mut stored = keyframe
+        .data
+        .get("keyframeValue")
+        .cloned()
+        .ok_or_else(|| FigError::malformed(format!("{} has no keyframe value", keyframe.id)))?
+        .into_owned();
+    let point = stored
+        .get_mut("value")
+        .and_then(|value| value.get_mut("vectorValue"))
+        .ok_or_else(|| {
+            FigError::malformed(format!("{} has no VECTOR keyframe value", keyframe.id))
+        })?;
+    for (axis, v) in [("x", x), ("y", y)] {
+        *point
+            .get_mut(axis)
+            .ok_or_else(|| FigError::malformed(format!("{} has no point {axis}", keyframe.id)))? =
+            Val::Float(v);
+    }
+    txn.set_field(keyframe.id, "keyframeValue", stored);
+    Ok(())
+}
+
 /// Moves an existing keyframe in its track without changing its id or any fields other than
 /// `timelinePosition` and sibling order. Refuses a time collision; works on a one-key track.
 pub fn move_time(
@@ -96,8 +137,8 @@ pub fn move_time(
         return Err(FigError::malformed("a keyframe time must not be negative"));
     }
     let frames = keyframes_by_time(doc, track)?;
-    check_float_track(track, &frames)?;
-    check_float_property(doc, track)?;
+    check_track_type(track, &frames, "FLOAT")?;
+    check_bound_type(doc, track, "FLOAT")?;
     let (_, keyframe) = frames
         .iter()
         .find(|(t, _)| *t == time_us)
@@ -174,25 +215,29 @@ pub fn keyframes_by_time(doc: &Document, track: Guid) -> Result<Vec<(i64, &Node)
     Ok(frames)
 }
 
-/// Values are written as floats, so every keyframe of the track must already be a float. An
+/// Values are written as one type, so every keyframe of the track must already be of it. An
 /// empty track has no keyframe to say what its values are.
-fn check_float_track(track: Guid, frames: &[(i64, &Node)]) -> Result<(), FigError> {
+fn check_track_type(
+    track: Guid,
+    frames: &[(i64, &Node)],
+    value_type: &str,
+) -> Result<(), FigError> {
     if frames.is_empty() {
         return Err(FigError::malformed(format!(
             "{track} has no keyframe to type its values by"
         )));
     }
-    let all_float = frames.iter().all(|(_, k)| {
+    let all_match = frames.iter().all(|(_, k)| {
         k.data
             .path(&["keyframeValue", "valueType"])
             .and_then(Val::as_str)
-            == Some("FLOAT")
+            == Some(value_type)
     });
-    if all_float {
+    if all_match {
         Ok(())
     } else {
         Err(FigError::malformed(format!(
-            "{track} is not a FLOAT track: its keyframes hold other value types"
+            "{track} is not a {value_type} track: its keyframes hold other value types"
         )))
     }
 }
@@ -200,6 +245,11 @@ fn check_float_track(track: Guid, frames: &[(i64, &Node)]) -> Result<(), FigErro
 /// Numeric tracks a layer drives directly. Times and values belong to the track,
 /// before the player's timeline offsets and base-value arithmetic.
 pub fn numeric_tracks(data: &Val) -> Vec<(&str, Guid)> {
+    tracks_of_type(data, "FLOAT")
+}
+
+/// Tracks a layer drives directly whose property resolves to `value_type` (`FLOAT`, `VECTOR`).
+pub fn tracks_of_type<'a>(data: &'a Val, value_type: &str) -> Vec<(&'a str, Guid)> {
     let mut tracks = Vec::new();
     for entry in data
         .path(&["parameterConsumptionMap", "entries"])
@@ -218,7 +268,7 @@ pub fn numeric_tracks(data: &Val) -> Vec<(&str, Guid)> {
         let Some((base, rest)) = args.split_first() else {
             continue;
         };
-        if base.text("resolvedDataType") != Some("FLOAT") {
+        if base.text("resolvedDataType") != Some(value_type) {
             continue;
         }
         for arg in rest {
@@ -244,17 +294,17 @@ pub fn numeric_tracks(data: &Val) -> Vec<(&str, Guid)> {
     tracks
 }
 
-fn check_float_property(doc: &Document, track: Guid) -> Result<(), FigError> {
-    let is_float = doc.nodes.iter().any(|node| {
-        numeric_tracks(&node.data)
+fn check_bound_type(doc: &Document, track: Guid, value_type: &str) -> Result<(), FigError> {
+    let is_bound = doc.nodes.iter().any(|node| {
+        tracks_of_type(&node.data, value_type)
             .iter()
             .any(|(_, id)| *id == track)
     });
-    if is_float {
+    if is_bound {
         Ok(())
     } else {
         Err(FigError::malformed(format!(
-            "{track} is not bound to a FLOAT property"
+            "{track} is not bound to a {value_type} property"
         )))
     }
 }

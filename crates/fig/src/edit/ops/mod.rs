@@ -1003,6 +1003,15 @@ pub enum EditOp {
         #[serde(default)]
         easing: Option<[f64; 4]>,
     },
+    /// Sets the point `(x, y)` of the existing keyframe of a `VECTOR` `KEYFRAME_TRACK` at
+    /// `time_us` (µs), keeping its id, easing and other fields. Refuses a time with no keyframe.
+    SetKeyframeVector {
+        #[serde(with = "guid_wire")]
+        track: Guid,
+        time_us: i64,
+        x: f64,
+        y: f64,
+    },
     /// Removes the keyframe of a `KEYFRAME_TRACK` at `time_us`; a track keeps at least one.
     DeleteKeyframe {
         #[serde(with = "guid_wire")]

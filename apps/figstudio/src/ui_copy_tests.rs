@@ -312,6 +312,54 @@ fn the_motion_panel_edits_inserts_moves_and_removes_a_numeric_keyframe() {
 }
 
 #[test]
+fn the_motion_panel_edits_the_point_of_a_vector_keyframe() {
+    use super::design::type_into;
+    use figstudio_fig::edit::keyframes;
+    let mut h = harness_fixture("motion.fig", 1.0 / 60.0);
+    let (layer, field, track, key) = {
+        let doc = &h.state().tabs[0].doc;
+        (doc.nodes.iter())
+            .find_map(|n| {
+                let (field, track) = *keyframes::tracks_of_type(&n.data, "VECTOR").first()?;
+                let keys = keyframes::keyframes_by_time(doc, track).ok()?;
+                Some((n.id, field.to_owned(), track, keys.first()?.1.id))
+            })
+            .expect("motion.fig drives a layer with a VECTOR track")
+    };
+    let point = |doc: &figstudio_fig::Document| {
+        let p = doc
+            .node(key)
+            .unwrap()
+            .data
+            .path(&["keyframeValue", "value", "vectorValue"])
+            .unwrap()
+            .clone()
+            .into_owned();
+        (p.num("x"), p.num("y"))
+    };
+    let before = point(&h.state().tabs[0].doc);
+    h.state_mut().tabs[0].select(Some(layer));
+    h.run_steps(4);
+    let mut copied = Vec::new();
+    click_label(&mut h, &mut copied, "Keyframes");
+    let name = crate::inspect::field_label(&field);
+    type_into(&mut h, &format!("{name} key 1 x"), "0.75");
+    let after = point(&h.state().tabs[0].doc);
+    assert_eq!(after, (Some(0.75), before.1));
+    let saved = h.state().tabs[0].doc.to_bytes().unwrap();
+    let reopened = figstudio_fig::Document::from_bytes(&saved).unwrap();
+    assert_eq!(point(&reopened), after);
+    assert_eq!(
+        h.state().tabs[0].doc.children(track).len(),
+        keyframes::keyframes_by_time(&reopened, track)
+            .unwrap()
+            .len()
+    );
+    crate::editor::undo_tab(&mut h.state_mut().tabs[0]).unwrap();
+    assert_eq!(point(&h.state().tabs[0].doc), before);
+}
+
+#[test]
 fn the_properties_panel_shows_a_shader_fill_and_its_values() {
     let mut h = harness_fixture("shaders.fig", 1.0 / 60.0);
     let mut c = Vec::new();

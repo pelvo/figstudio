@@ -20,7 +20,8 @@ pub(crate) fn section(ui: &mut Ui, tab: &mut Tab, node: &Node) {
         return;
     }
     let tracks = keyframes::numeric_tracks(&node.data);
-    if tracks.is_empty() {
+    let points = keyframes::tracks_of_type(&node.data, "VECTOR");
+    if tracks.is_empty() && points.is_empty() {
         return;
     }
     let mut edit = None;
@@ -128,6 +129,47 @@ pub(crate) fn section(ui: &mut Ui, tab: &mut Tab, node: &Node) {
                 }
             });
         }
+        // Point keys: only the stored x and y are editable (moving or adding them is FLOAT-only).
+        for (field, track) in points {
+            let Ok(keys) = keyframes::keyframes_by_time(&tab.doc, track) else {
+                continue;
+            };
+            let name = field_label(field);
+            ui.push_id((node.id, track), |ui| {
+                ui.strong(&name);
+                for (index, &(time, key)) in keys.iter().enumerate() {
+                    let Some([x, y]) = point_value(key) else {
+                        continue;
+                    };
+                    let label = format!("{name} key {}", index + 1);
+                    ui.push_id(key.id, |ui| {
+                        ui.columns(2, |cols| {
+                            for (col, axis, v, other) in [(0, "x", x, y), (1, "y", y, x)] {
+                                if let Some(new) = num_field(
+                                    &mut cols[col],
+                                    &axis.to_uppercase(),
+                                    &format!("{label} {axis}"),
+                                    Some(v),
+                                    0.01,
+                                    55.,
+                                ) {
+                                    let (x, y) = if col == 0 { (new, other) } else { (other, new) };
+                                    edit = Some((
+                                        EditOp::SetKeyframeVector {
+                                            track,
+                                            time_us: time,
+                                            x,
+                                            y,
+                                        },
+                                        "Keyframe value",
+                                    ));
+                                }
+                            }
+                        });
+                    });
+                }
+            });
+        }
     });
     if let Some((op, label)) = edit {
         let _ = apply_tab_ops_ui(tab, &[op], Some(label), None);
@@ -140,6 +182,15 @@ fn numeric_value(node: &Node) -> Option<f64> {
         return None;
     }
     value.get("value")?.num("floatValue").map(f64::from)
+}
+
+fn point_value(node: &Node) -> Option<[f64; 2]> {
+    let value = node.data.get("keyframeValue")?;
+    if value.text("valueType") != Some("VECTOR") {
+        return None;
+    }
+    let p = value.path(&["value", "vectorValue"])?;
+    Some([f64::from(p.num("x")?), f64::from(p.num("y")?)])
 }
 
 fn curve_name(data: &Val) -> &'static str {

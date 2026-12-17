@@ -999,6 +999,7 @@ fn edit_help_documents_boolean_operation_field_and_text_restrictions() {
         AddMeasurement => "add_measurement",
         RemoveMeasurement => "remove_measurement",
         SetKeyframe => "set_keyframe",
+        SetKeyframeVector => "set_keyframe_vector",
         DeleteKeyframe => "delete_keyframe",
         MoveKeyframe => "move_keyframe",
         PatchRaw => "patch_raw",
