@@ -38,6 +38,7 @@ fn paint_or_effect_target(op: &EditOp) -> Option<Guid> {
         | EditOp::SetShaderFillColor { target, .. }
         | EditOp::SetShaderFillNumber { target, .. }
         | EditOp::SetShaderFillSelect { target, .. }
+        | EditOp::SetShaderFillCirclePoint { target, .. }
         | EditOp::RemovePaint { target, .. }
         | EditOp::MovePaint { target, .. } => Some(*target),
         _ => None,

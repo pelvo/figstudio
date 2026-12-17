@@ -1668,3 +1668,96 @@ fn whole_node_typography_replaces_the_same_setting_on_character_runs() {
     .unwrap();
     assert!(run(&mut doc, &mut h, vec![op]).is_err());
 }
+
+/// A literal circle-point assignment in `shaders.fig`: layer, fill index, definition.
+fn literal_circle_point(doc: &Document) -> (Guid, usize, Guid) {
+    doc.nodes
+        .iter()
+        .find_map(|node| {
+            node.data
+                .get("fillPaints")?
+                .items()
+                .iter()
+                .enumerate()
+                .find_map(|(index, paint)| {
+                    paint.get("customEffectId")?;
+                    paint
+                        .get("componentPropAssignments")?
+                        .items()
+                        .iter()
+                        .find_map(|a| {
+                            a.path(&["varValue", "value", "circlePointValue"])?;
+                            Some((node.id, index, a.get("defID")?.as_guid()?))
+                        })
+                })
+        })
+        .expect("shaders.fig assigns a circle point")
+}
+
+#[test]
+fn shader_circle_point_edit_writes_only_the_var_value_and_round_trips() {
+    let mut doc = open("shaders");
+    let mut history = History::new(8);
+    let (target, index, prop) = literal_circle_point(&doc);
+    let op = |radius: f64| EditOp::SetShaderFillCirclePoint {
+        target,
+        index,
+        prop,
+        center_x: 12.5,
+        center_y: -3.0,
+        radius,
+        angle: 45.0,
+    };
+    let assignment = |doc: &Document| {
+        list(doc, target, "fillPaints")[index]
+            .get("componentPropAssignments")
+            .unwrap()
+            .items()
+            .iter()
+            .find(|a| a.get("defID").and_then(Val::as_guid) == Some(prop))
+            .unwrap()
+            .clone()
+            .into_owned()
+    };
+    let before = doc.to_bytes().unwrap();
+    let original = assignment(&doc);
+    assert!(
+        original.get("value").is_some(),
+        "the public file keeps a legacy value beside varValue"
+    );
+    run(&mut doc, &mut history, vec![op(30.0)]).unwrap();
+    let saved = doc.to_bytes().unwrap();
+    let edited = assignment(&Document::from_bytes(&saved).unwrap());
+    let point = edited
+        .path(&["varValue", "value", "circlePointValue"])
+        .unwrap();
+    assert_eq!(
+        point.path(&["center", "x"]).and_then(Val::as_f32),
+        Some(12.5)
+    );
+    assert_eq!(
+        point.path(&["center", "y"]).and_then(Val::as_f32),
+        Some(-3.0)
+    );
+    assert_eq!(point.get("radius").and_then(Val::as_f32), Some(30.0));
+    assert_eq!(point.get("angle").and_then(Val::as_f32), Some(45.0));
+    // The legacy copy, the type tags and every other field are exactly as they were.
+    assert_eq!(edited.get("value"), original.get("value"));
+    assert_eq!(edited.get("defID"), original.get("defID"));
+    assert_eq!(
+        edited.path(&["varValue", "dataType"]),
+        original.path(&["varValue", "dataType"])
+    );
+    // Out of range or not finite: refused, and nothing changes.
+    for radius in [-1.0, 251.0, f64::NAN, f64::INFINITY, 1e39] {
+        assert!(
+            run(&mut doc, &mut history, vec![op(radius)]).is_err(),
+            "{radius}"
+        );
+        assert_eq!(doc.to_bytes().unwrap(), saved, "{radius}");
+    }
+    history.undo(&mut doc).unwrap();
+    assert_eq!(doc.to_bytes().unwrap(), before);
+    history.redo(&mut doc).unwrap();
+    assert_eq!(doc.to_bytes().unwrap(), saved);
+}

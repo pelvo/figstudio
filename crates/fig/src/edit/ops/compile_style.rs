@@ -133,6 +133,60 @@ pub(super) fn compile_style_op(
                 .set("floatValue", Val::Float(f64::from(*value as f32)));
             Ok(())
         })?,
+        EditOp::SetShaderFillCirclePoint {
+            target,
+            index,
+            prop,
+            center_x,
+            center_y,
+            radius,
+            angle,
+        } => edit_paints(doc, txn, *target, PaintSlot::Fill, |list| {
+            let paint = item(list, *index)?;
+            let parameter = crate::edit::component_props::shader_fill_circle_points(doc, paint)
+                .into_iter()
+                .find(|p| p.prop == *prop)
+                .ok_or_else(|| {
+                    FigError::malformed("expected a unique literal shader fill circle point")
+                })?;
+            // Check every number as the caller gave it, before narrowing to f32.
+            let fits = |v: f64| v.is_finite() && (v as f32).is_finite();
+            if ![center_x, center_y, radius, angle]
+                .into_iter()
+                .all(|v| fits(*v))
+            {
+                return Err(FigError::malformed("shader point values must be finite"));
+            }
+            let below = parameter.min_radius.is_some_and(|m| *radius < f64::from(m));
+            let above = parameter.max_radius.is_some_and(|m| *radius > f64::from(m));
+            if below || above {
+                return Err(FigError::malformed(format!(
+                    "shader point radius must be between {} and {}",
+                    parameter
+                        .min_radius
+                        .map_or("-inf".into(), |v| v.to_string()),
+                    parameter.max_radius.map_or("inf".into(), |v| v.to_string())
+                )));
+            }
+            let Some(Val::Arr(values)) = paint.get_mut("componentPropAssignments") else {
+                return Err(FigError::malformed("missing shader assignments"));
+            };
+            let point = values
+                .get_mut(parameter.assignment)
+                .and_then(|v| v.get_mut("varValue"))
+                .and_then(|v| v.get_mut("value"))
+                .and_then(|v| v.get_mut("circlePointValue"))
+                .ok_or_else(|| FigError::malformed("missing shader point"))?;
+            let narrow = |v: f64| Val::Float(f64::from(v as f32));
+            point.set("radius", narrow(*radius));
+            point.set("angle", narrow(*angle));
+            let center = point
+                .get_mut("center")
+                .ok_or_else(|| FigError::malformed("missing shader point center"))?;
+            center.set("x", narrow(*center_x));
+            center.set("y", narrow(*center_y));
+            Ok(())
+        })?,
         EditOp::SetShaderFillSelect {
             target,
             index,

@@ -19,7 +19,7 @@ pub fn describe_ops() -> Output {
             "set_corner_radii", "set_constraints", "set_auto_layout", "set_auto_layout_child",
             "set_auto_layout_grid_child", "set_auto_layout_grid_track",
             "set_solid_fill", "set_image_fill", "set_shader_fill_color", "set_shader_fill_number",
-            "set_shader_fill_select", "set_shader_bool_default",
+            "set_shader_fill_select", "set_shader_fill_circle_point", "set_shader_bool_default",
             "set_stroke", "set_effects",
             "set_keyframe", "set_keyframe_vector", "move_keyframe", "delete_keyframe", "set_reactions",
             "set_stroke_brush", "set_brush_type", "set_scatter_stroke_settings",

@@ -63,6 +63,81 @@ const LAYERS: [(&str, &str); 11] = [
 ];
 
 #[test]
+fn an_edited_circle_point_reaches_the_shader_after_reopening() {
+    use figstudio_fig::edit::{EditOp, History, execute_edit_ops};
+    use figstudio_mcp_core::shaders;
+    worker();
+    if !gpu() {
+        return;
+    }
+    let doc = Document::open(root().join("shaders.fig")).unwrap();
+    let sources = sources();
+    let mut verified = false;
+    'layers: for node in &doc.nodes {
+        for (index, paint) in node
+            .data
+            .get("fillPaints")
+            .into_iter()
+            .flat_map(|v| v.items())
+            .enumerate()
+        {
+            let Some((source, params)) = shaders::program(&doc, paint, &sources) else {
+                continue;
+            };
+            let Some(main) = source
+                .files
+                .iter()
+                .find(|(name, _)| name == "main.ts")
+                .map(|(_, text)| text)
+            else {
+                continue;
+            };
+            let baseline = figstudio_shader::render(main, &params, 100, 100, 0.0).unwrap();
+            for point in
+                figstudio_fig::edit::component_props::shader_fill_circle_points(&doc, paint)
+            {
+                let mut edited = doc.clone();
+                execute_edit_ops(
+                    &mut edited,
+                    &mut History::new(2),
+                    &[EditOp::SetShaderFillCirclePoint {
+                        target: node.id,
+                        index,
+                        prop: point.prop,
+                        center_x: f64::from(point.center[0]) + 20.0,
+                        center_y: f64::from(point.center[1]) - 15.0,
+                        radius: f64::from(point.radius) * 0.5,
+                        angle: f64::from(point.angle) + 30.0,
+                    }],
+                    None,
+                    None,
+                    false,
+                )
+                .unwrap();
+                let reopened = Document::from_bytes(&edited.to_bytes().unwrap()).unwrap();
+                let paint = &reopened
+                    .node(node.id)
+                    .unwrap()
+                    .data
+                    .get("fillPaints")
+                    .unwrap()
+                    .items()[index];
+                let (_, params) = shaders::program(&reopened, paint, &sources).unwrap();
+                let changed = figstudio_shader::render(main, &params, 100, 100, 0.0).unwrap();
+                if baseline.data() != changed.data() {
+                    verified = true;
+                    break 'layers;
+                }
+            }
+        }
+    }
+    assert!(
+        verified,
+        "an edited, reopened circle point should change its shader output"
+    );
+}
+
+#[test]
 fn an_edited_select_reaches_the_shader_after_reopening() {
     use figstudio_fig::edit::{EditOp, History, execute_edit_ops};
     use figstudio_mcp_core::shaders;

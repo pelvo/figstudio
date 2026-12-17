@@ -1020,6 +1020,7 @@ fn edit_help_documents_boolean_operation_field_and_text_restrictions() {
         SetShaderFillColor => "set_shader_fill_color",
         SetShaderFillNumber => "set_shader_fill_number",
         SetShaderFillSelect => "set_shader_fill_select",
+        SetShaderFillCirclePoint => "set_shader_fill_circle_point",
         SetShaderBoolDefault => "set_shader_bool_default",
         RemovePaint => "remove_paint",
         MovePaint => "move_paint",

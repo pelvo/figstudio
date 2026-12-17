@@ -1395,6 +1395,51 @@ fn paint_row(
                             apply_tab_ops_ui(tab, &[op], Some("Edit shader number"), Some(&key));
                     }
                 }
+                for (i, (_, point)) in details
+                    .shader_circle_points
+                    .iter()
+                    .filter(|(p, _)| *p == index)
+                    .enumerate()
+                {
+                    ui.label(&point.label);
+                    let current = [point.center[0], point.center[1], point.radius, point.angle];
+                    for (at, (axis, step)) in
+                        [("x", 0.5), ("y", 0.5), ("radius", 0.5), ("angle", 1.0)]
+                            .into_iter()
+                            .enumerate()
+                    {
+                        let name = format!("{label} shader point {} {axis}", i + 1);
+                        let Some(value) = num_field(
+                            ui,
+                            &axis[..1].to_uppercase(),
+                            &name,
+                            Some(f64::from(current[at])),
+                            step,
+                            34.0,
+                        ) else {
+                            continue;
+                        };
+                        let mut next = current.map(f64::from);
+                        next[at] = value;
+                        if at == 2 {
+                            // A radius stops at its bounds, as the control it stands for does.
+                            let lo = point.min_radius.map_or(f64::MIN, f64::from);
+                            let hi = point.max_radius.map_or(f64::MAX, f64::from);
+                            next[2] = value.clamp(lo, hi);
+                        }
+                        let op = EditOp::SetShaderFillCirclePoint {
+                            target: *target,
+                            index,
+                            prop: point.prop,
+                            center_x: next[0],
+                            center_y: next[1],
+                            radius: next[2],
+                            angle: next[3],
+                        };
+                        let key = format!("design:shader:{index}:{}:point:{axis}", point.prop);
+                        let _ = apply_tab_ops_ui(tab, &[op], Some("Edit shader point"), Some(&key));
+                    }
+                }
                 for (i, (_, select)) in details
                     .shader_selects
                     .iter()

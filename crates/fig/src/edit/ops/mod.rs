@@ -426,6 +426,20 @@ pub enum EditOp {
         prop: Guid,
         value: f64,
     },
+    /// Edits a literal circle-point assignment already stored on a custom fill. It writes only
+    /// `varValue` (the value Figma and the shader runtime read) and leaves a legacy `value`
+    /// copy untouched. The radius must lie within the definition's literal bounds.
+    SetShaderFillCirclePoint {
+        #[serde(with = "guid_wire")]
+        target: Guid,
+        index: usize,
+        #[serde(with = "guid_wire")]
+        prop: Guid,
+        center_x: f64,
+        center_y: f64,
+        radius: f64,
+        angle: f64,
+    },
     /// Picks one of the options of a numeric select assignment already stored on a custom
     /// fill. The value must be one of the definition's literal option values.
     SetShaderFillSelect {

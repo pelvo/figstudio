@@ -1597,3 +1597,79 @@ fn the_arc_card_shows_only_for_ellipses() {
     h.run_steps(3);
     assert!(!has_arc(&h), "a mixed selection shows no Arc card");
 }
+
+#[test]
+fn shader_fill_circle_point_edits_the_var_value_and_stops_at_its_radius_bounds() {
+    use figstudio_fig::Val;
+    let mut h = harness_fixture("shaders.fig", 1.0 / 60.0);
+    // The Fill section names a paint "Fill" when it is the top one, else "Fill N" from the top.
+    let (target, index, count) = {
+        let doc = &h.state().tabs[0].doc;
+        (doc.nodes.iter())
+            .find_map(|n| {
+                let paints = n.data.get("fillPaints")?.items();
+                let index = paints.iter().position(|p| {
+                    p.get("componentPropAssignments").is_some_and(|a| {
+                        a.items()
+                            .iter()
+                            .any(|a| a.path(&["varValue", "value", "circlePointValue"]).is_some())
+                    })
+                })?;
+                Some((n.id, index, paints.len()))
+            })
+            .expect("shaders.fig assigns a circle point")
+    };
+    let label = if index + 1 == count {
+        "Fill".to_owned()
+    } else {
+        format!("Fill {}", count - index)
+    };
+    h.state_mut().tabs[0].select(Some(target));
+    h.run_steps(3);
+    fold(&mut h, &["Position", "Layout", "Appearance"]);
+    let assignment = |doc: &figstudio_fig::Document| {
+        doc.node(target)
+            .unwrap()
+            .data
+            .get("fillPaints")
+            .unwrap()
+            .items()[index]
+            .get("componentPropAssignments")
+            .unwrap()
+            .items()
+            .iter()
+            .find(|a| a.path(&["varValue", "value", "circlePointValue"]).is_some())
+            .unwrap()
+            .clone()
+            .into_owned()
+    };
+    let num = |v: &Val, path: &[&str]| v.path(path).and_then(Val::as_f32).unwrap();
+    let original = assignment(&h.state().tabs[0].doc);
+    let point = ["varValue", "value", "circlePointValue"];
+    type_into(&mut h, &format!("{label} shader point 1 x"), "7.5");
+    let edited = assignment(&h.state().tabs[0].doc);
+    let p = edited.path(&point).unwrap();
+    assert_eq!(num(p, &["center", "x"]), 7.5);
+    let before = original.path(&point).unwrap();
+    assert_eq!(num(p, &["center", "y"]), num(before, &["center", "y"]));
+    assert_eq!(num(p, &["radius"]), num(before, &["radius"]));
+    assert_eq!(num(p, &["angle"]), num(before, &["angle"]));
+    assert_eq!(
+        edited.get("value"),
+        original.get("value"),
+        "legacy copy untouched"
+    );
+    let reopened =
+        figstudio_fig::Document::from_bytes(&h.state().tabs[0].doc.to_bytes().unwrap()).unwrap();
+    assert_eq!(assignment(&reopened), edited, "the edit is saved");
+    h.run_steps(2);
+    type_into(&mut h, &format!("{label} shader point 1 radius"), "100000");
+    let radius = num(
+        assignment(&h.state().tabs[0].doc).path(&point).unwrap(),
+        &["radius"],
+    );
+    assert_eq!(radius, 250.0, "typing past the maximum stops at it");
+    crate::editor::undo_tab(&mut h.state_mut().tabs[0]).unwrap();
+    crate::editor::undo_tab(&mut h.state_mut().tabs[0]).unwrap();
+    assert_eq!(assignment(&h.state().tabs[0].doc), original);
+}

@@ -20,6 +20,11 @@ pub struct Details {
     pub shader_numbers: Vec<(usize, figstudio_fig::edit::component_props::ShaderNumber)>,
     /// Existing literal numeric selects on custom fills, by fill index.
     pub shader_selects: Vec<(usize, figstudio_fig::edit::component_props::ShaderSelect)>,
+    /// Existing literal circle points on custom fills, by fill index.
+    pub shader_circle_points: Vec<(
+        usize,
+        figstudio_fig::edit::component_props::ShaderCirclePoint,
+    )>,
     /// Existing literal boolean defaults on the shaders used by custom fills.
     pub shader_booleans: Vec<(
         usize,
@@ -73,7 +78,7 @@ impl Cache {
 
 fn compute(doc: &Document, node: &Node) -> Details {
     use figstudio_fig::edit::component_props::{
-        shader_fill_colors, shader_fill_numbers, shader_fill_selects,
+        shader_fill_circle_points, shader_fill_colors, shader_fill_numbers, shader_fill_selects,
     };
     use figstudio_mcp_core::{motion, shaders};
     let custom_fills = || {
@@ -118,6 +123,13 @@ fn compute(doc: &Document, node: &Node) -> Details {
                 shader_fill_selects(doc, p)
                     .into_iter()
                     .map(move |select| (index, select))
+            })
+            .collect(),
+        shader_circle_points: custom_fills()
+            .flat_map(|(index, p)| {
+                shader_fill_circle_points(doc, p)
+                    .into_iter()
+                    .map(move |point| (index, point))
             })
             .collect(),
         shader_booleans,

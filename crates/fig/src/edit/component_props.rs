@@ -112,6 +112,20 @@ pub struct ShaderNumber {
     pub max: f32,
 }
 
+/// An existing literal circle-point parameter on a custom fill, with the radius range its
+/// definition gives (either bound may be absent).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShaderCirclePoint {
+    pub prop: Guid,
+    pub label: String,
+    pub(crate) assignment: usize,
+    pub center: [f32; 2],
+    pub radius: f32,
+    pub angle: f32,
+    pub min_radius: Option<f32>,
+    pub max_radius: Option<f32>,
+}
+
 /// One choice of an existing numeric select parameter on a custom fill.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ShaderSelectOption {
@@ -135,6 +149,17 @@ pub struct ShaderSelect {
 fn shader_fill_assignments<'a>(
     doc: &'a Document,
     paint: &'a Val,
+) -> Vec<(&'a Val, Guid, usize, &'a Val)> {
+    shader_fill_assignments_with(doc, paint, false)
+}
+
+/// As [`shader_fill_assignments`]; `legacy_ok` also keeps assignments that carry a legacy
+/// `value` beside `varValue`. Only circle points need it: Figma writes a zeroed legacy copy
+/// there and reads `varValue`.
+fn shader_fill_assignments_with<'a>(
+    doc: &'a Document,
+    paint: &'a Val,
+    legacy_ok: bool,
 ) -> Vec<(&'a Val, Guid, usize, &'a Val)> {
     if paint.text("type") != Some("CUSTOM") {
         return Vec::new();
@@ -194,7 +219,7 @@ fn shader_fill_assignments<'a>(
             let prop = def.get("id")?.as_guid()?;
             let (assignment, item) = assignments.get(&prop).copied().flatten()?;
             // A legacy `value` beside `varValue` is never replaced.
-            (!duplicates.contains(&prop) && item.get("value").is_none())
+            (!duplicates.contains(&prop) && (legacy_ok || item.get("value").is_none()))
                 .then_some((def, prop, assignment, item))
         })
         .collect()
@@ -273,6 +298,46 @@ pub fn shader_fill_numbers(doc: &Document, paint: &Val) -> Vec<ShaderNumber> {
                 value,
                 min,
                 max,
+            })
+        })
+        .collect()
+}
+
+/// Resolve only unambiguous literal circle points: a `CIRCLE_POINT` definition and a literal
+/// `varValue` whose center, radius and angle are finite numbers. A legacy `value` beside it is
+/// allowed and never read or written, as Figma-authored files keep a zeroed copy there.
+pub fn shader_fill_circle_points(doc: &Document, paint: &Val) -> Vec<ShaderCirclePoint> {
+    shader_fill_assignments_with(doc, paint, true)
+        .into_iter()
+        .filter_map(|(def, prop, assignment, item)| {
+            if def.text("type") != Some("CIRCLE_POINT") {
+                return None;
+            }
+            let point = literal(item.get("varValue")?, "CIRCLE_POINT", "circlePointValue")?;
+            let number = |v: Option<&Val>| v?.as_f32().filter(|n| n.is_finite());
+            let (min_radius, max_radius) = {
+                let config = def.path(&["parameterConfig", "circlePointConfig"]);
+                let bound = |key: &str| match config.and_then(|c| c.get(key)) {
+                    None => Ok(None),
+                    Some(v) => number(Some(v)).map(Some).ok_or(()),
+                };
+                (bound("minRadius").ok()?, bound("maxRadius").ok()?)
+            };
+            if min_radius.zip(max_radius).is_some_and(|(lo, hi)| lo > hi) {
+                return None;
+            }
+            Some(ShaderCirclePoint {
+                prop,
+                label: parameter_label(def, "Point"),
+                assignment,
+                center: [
+                    number(point.path(&["center", "x"]))?,
+                    number(point.path(&["center", "y"]))?,
+                ],
+                radius: number(point.get("radius"))?,
+                angle: number(point.get("angle"))?,
+                min_radius,
+                max_radius,
             })
         })
         .collect()
