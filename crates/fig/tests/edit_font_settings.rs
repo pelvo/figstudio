@@ -175,6 +175,47 @@ fn auto_width_counts_letter_spacing_between_characters_and_respects_utf16_runs()
     );
 }
 
+#[test]
+fn hanging_punctuation_and_list_are_node_flags_that_survive_save_and_undo() {
+    let (mut doc, page, mut history) = open_doc("structure.fig");
+    let text = create_text(
+        &mut doc,
+        &mut history,
+        page,
+        "\u{201c}Figures\u{201d}\n1. Item",
+    );
+    let before = doc.to_bytes().unwrap();
+    let schema = doc.decoded_schema().unwrap();
+    let node_change = schema.def("NodeChange").unwrap();
+    for name in ["hangingPunctuation", "hangingList"] {
+        assert!(node_change.fields.iter().any(|f| f.name == name), "{name}");
+    }
+    let hanging = |punctuation: Option<bool>, list: Option<bool>| {
+        set_typography(
+            text,
+            TypographyExtra {
+                hanging_punctuation: punctuation,
+                hanging_list: list,
+                ..Default::default()
+            },
+        )
+    };
+    run_ops(&mut doc, &mut history, &[hanging(Some(true), Some(true))]);
+    let reopened = Document::from_bytes(&doc.to_bytes().unwrap()).unwrap();
+    let node = &reopened.node(text).unwrap().data;
+    assert_eq!(node.flag("hangingPunctuation"), Some(true));
+    assert_eq!(node.flag("hangingList"), Some(true));
+    run_ops(&mut doc, &mut history, &[hanging(None, Some(false))]);
+    let reopened = Document::from_bytes(&doc.to_bytes().unwrap()).unwrap();
+    let node = &reopened.node(text).unwrap().data;
+    assert_eq!(node.flag("hangingPunctuation"), Some(true), "untouched");
+    assert_eq!(node.flag("hangingList"), Some(false));
+    history.undo(&mut doc).unwrap();
+    assert_eq!(doc.node(text).unwrap().data.flag("hangingList"), Some(true));
+    history.undo(&mut doc).unwrap();
+    assert_eq!(doc.to_bytes().unwrap(), before);
+}
+
 fn enum_names(v: Option<&Val>) -> Vec<&str> {
     v.map_or_else(Vec::new, |v| {
         v.items().iter().filter_map(Val::as_str).collect()

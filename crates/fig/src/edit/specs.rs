@@ -1011,6 +1011,12 @@ pub struct TypographyExtra {
     pub paragraph_spacing: Option<f64>,
     #[serde(default)]
     pub paragraph_indent: Option<f64>,
+    /// Opening and closing marks at a line edge hang outside the text box.
+    #[serde(default)]
+    pub hanging_punctuation: Option<bool>,
+    /// List markers hang outside the left edge, so list text starts on the box edge.
+    #[serde(default)]
+    pub hanging_list: Option<bool>,
     /// `TOP`, `CENTER` or `BOTTOM`.
     #[serde(default)]
     pub align_vertical: Option<String>,
@@ -1056,6 +1062,12 @@ impl TypographyExtra {
                 "paragraphIndent",
                 Val::Float(finite(v, "paragraph indent")?.max(0.0)),
             ));
+        }
+        if let Some(v) = self.hanging_punctuation {
+            out.push(("hangingPunctuation", Val::Bool(v)));
+        }
+        if let Some(v) = self.hanging_list {
+            out.push(("hangingList", Val::Bool(v)));
         }
         if let Some(v) = &self.align_vertical {
             out.push(("textAlignVertical", upper(v)));

@@ -92,6 +92,36 @@ fn decoration_style_approximated(data: &Val, ov: Option<&Val>, tokens: &Tokens) 
     field.and_then(Val::as_str).is_some_and(|s| s != "SOLID")
 }
 
+/// A list line's indent with hanging list: one first-level step comes off, so the text starts on
+/// the box edge and the marker hangs outside it. The step is the one `list_markers` gives level 1.
+fn hanging_list_indent(
+    hanging: bool,
+    font_size: f64,
+    (marker, indent): (String, f64),
+) -> (String, f64) {
+    if hanging && !marker.is_empty() {
+        (marker, (indent - font_size * 1.5).max(0.0))
+    } else {
+        (marker, indent)
+    }
+}
+
+/// Marks that hang outside the left edge with hanging punctuation: quotation marks and
+/// opening brackets.
+// shortcut: CJK brackets and dashes do not hang, add them when a CJK file needs it.
+fn hangs_at_line_start(ch: char) -> bool {
+    matches!(
+        ch,
+        '"' | '\'' | '“' | '‘' | '„' | '‚' | '«' | '‹' | '(' | '[' | '{' | '¿' | '¡'
+    )
+}
+
+/// Marks that hang outside the right edge with hanging punctuation: closing quotation marks and
+/// closing brackets.
+fn hangs_at_line_end(ch: char) -> bool {
+    matches!(ch, '"' | '\'' | '”' | '’' | '»' | '›' | ')' | ']' | '}')
+}
+
 fn style_override_table(data: &Val) -> &[Val] {
     data.path(&["textData", "styleOverrideTable"])
         .map(Val::items)
@@ -633,8 +663,9 @@ mod system {
     use super::{
         DecorationSpan, LineMetricsEm, TextDecoration, TextPaths, axis_values,
         decoration_from_scope, decoration_rect, decoration_style_approximated,
-        effective_decoration, has_feature_settings, has_run_fill_override, lookup_style_override,
-        run_axes, style_override_map, style_override_table,
+        effective_decoration, hanging_list_indent, hangs_at_line_end, hangs_at_line_start,
+        has_feature_settings, has_run_fill_override, lookup_style_override, run_axes,
+        style_override_map, style_override_table,
     };
     use crate::geom::GeomPath;
 
@@ -1063,6 +1094,8 @@ mod system {
                 figstudio_fig::edit::text_runs::letter_spacing(data, font_size).unwrap_or_default();
             let paragraph_indent = f64::from(data.num("paragraphIndent").unwrap_or(0.0)).max(0.0);
             let paragraph_spacing = f64::from(data.num("paragraphSpacing").unwrap_or(0.0)).max(0.0);
+            let hanging_punctuation = data.flag("hangingPunctuation") == Some(true);
+            let hanging_list = data.flag("hangingList") == Some(true);
             let (w, h) = crate::geom::size(data);
             let wrap = data.text("textAutoResize") != Some("WIDTH_AND_HEIGHT") && w > 0.0;
 
@@ -1071,7 +1104,8 @@ mod system {
             let mut line_offsets = vec![0.0];
             let mut list =
                 figstudio_fig::edit::text_runs::list_markers(data.get("textData"), font_size);
-            let (marker, mut margin) = list.next().unwrap_or_default();
+            let (marker, mut margin) =
+                hanging_list_indent(hanging_list, font_size, list.next().unwrap_or_default());
             let mut markers = vec![(marker, margin)];
             let mut x = paragraph_indent + margin;
             let mut last_break: Option<usize> = None;
@@ -1093,7 +1127,11 @@ mod system {
                     let mut next_offset = line_offsets.last().copied().unwrap_or(0.0) + line_height;
                     if ch == '\n' {
                         next_offset += paragraph_spacing;
-                        let (marker, indent) = list.next().unwrap_or_default();
+                        let (marker, indent) = hanging_list_indent(
+                            hanging_list,
+                            font_size,
+                            list.next().unwrap_or_default(),
+                        );
                         margin = indent;
                         markers.push((marker, margin));
                         x = paragraph_indent + margin;
@@ -1274,12 +1312,22 @@ mod system {
                 let last_non_ws = line.iter().rposition(|p| !p.ch.is_whitespace());
                 let width = last_non_ws.map_or(0.0, |idx| {
                     let p = &line[idx];
-                    p.x + p.advance - p.spacing
+                    // A hanging closing mark stays outside the right edge: the line ends at its start.
+                    if hanging_punctuation && align == "RIGHT" && hangs_at_line_end(p.ch) {
+                        p.x
+                    } else {
+                        p.x + p.advance - p.spacing
+                    }
                 });
+                // A hanging opening mark moves out by its glyph width: the text after it starts on the edge.
+                let lead_hang = line
+                    .first()
+                    .filter(|p| hanging_punctuation && hangs_at_line_start(p.ch))
+                    .map_or(0.0, |p| p.advance - p.spacing);
                 let dx = match align {
                     "CENTER" => (w - width) / 2.0,
                     "RIGHT" => w - width,
-                    _ => 0.0,
+                    _ => -lead_hang,
                 };
                 let baseline =
                     top + line_offsets[row] + (line_height - (ascent + descent)) / 2.0 + ascent;
@@ -1405,7 +1453,7 @@ mod tests {
     use crate::text_test_font as test_font;
     use fontdb::{Database, ID};
 
-    use super::SystemFonts;
+    use super::{SystemFonts, TextPaths};
 
     /// A font set of exactly `fonts` (no installed fonts), and their face ids in that order.
     fn fonts(fonts: &[&[u8]]) -> (SystemFonts, Vec<ID>) {
@@ -1523,6 +1571,98 @@ mod tests {
         let second = paths.glyphs[1].path.bounding_box();
         assert!((first.x0 - carets[0].x).abs() < 1.0);
         assert!((second.x0 - carets[1].x).abs() < 1.0);
+    }
+
+    #[test]
+    fn hanging_punctuation_moves_the_edge_quote_out_of_the_box() {
+        use figstudio_fig::{Obj, Val};
+
+        let mut fonts = SystemFonts::with_database(Database::new());
+        fonts.add_font_data(std::sync::Arc::new(HACK_REGULAR.to_vec()), 0);
+        let mut carets_of = |characters: &str, align: &'static str, hanging: bool| {
+            let data = Val::Obj(Obj::from([
+                ("fontSize", Val::Float(20.0)),
+                (
+                    "size",
+                    Val::Obj(Obj::from([
+                        ("x", Val::Float(100.0)),
+                        ("y", Val::Float(0.0)),
+                    ])),
+                ),
+                ("textAlignHorizontal", Val::Enum(align)),
+                ("hangingPunctuation", Val::Bool(hanging)),
+                (
+                    "textData",
+                    Val::Obj(Obj::from([("characters", Val::Str(characters.into()))])),
+                ),
+            ]));
+            fonts.carets(&data).unwrap()
+        };
+
+        // Left: the opening quote hangs out by its own advance, the letter starts on the edge.
+        let off = carets_of("\u{201c}A", "LEFT", false);
+        let on = carets_of("\u{201c}A", "LEFT", true);
+        let quote = off[0].advance;
+        assert!(quote > 0.0);
+        assert!((off[1].x - quote).abs() < 1e-6, "{off:?}");
+        assert!((on[0].x + quote).abs() < 1e-6, "{on:?}");
+        assert!(on[1].x.abs() < 1e-6, "{on:?}");
+
+        // Right: the closing quote hangs past the edge, the letter ends on it.
+        let off = carets_of("A\u{201d}", "RIGHT", false);
+        let on = carets_of("A\u{201d}", "RIGHT", true);
+        assert!((off[1].x + off[1].advance - 100.0).abs() < 1e-6, "{off:?}");
+        assert!((on[0].x + on[0].advance - 100.0).abs() < 1e-6, "{on:?}");
+        assert!((on[1].x - 100.0).abs() < 1e-6, "{on:?}");
+    }
+
+    #[test]
+    fn hanging_list_moves_the_marker_out_and_the_text_onto_the_edge() {
+        use figstudio_fig::{Obj, Val, tokens::Tokens};
+        use vello_cpu::kurbo::Shape;
+
+        let mut fonts = SystemFonts::with_database(Database::new());
+        fonts.add_font_data(std::sync::Arc::new(HACK_REGULAR.to_vec()), 0);
+        let data = |hanging: bool| {
+            Val::Obj(Obj::from([
+                ("fontSize", Val::Float(20.0)),
+                ("hangingList", Val::Bool(hanging)),
+                (
+                    "textData",
+                    Val::Obj(Obj::from([
+                        ("characters", Val::Str("A".into())),
+                        (
+                            "lines",
+                            Val::Arr(vec![Val::Obj(Obj::from([
+                                ("lineType", Val::Enum("ORDERED_LIST")),
+                                ("indentationLevel", Val::Float(1.0)),
+                            ]))]),
+                        ),
+                    ])),
+                ),
+            ]))
+        };
+        // The glyphs are the marker "1." (drawn first, right to left) and then "A".
+        let marker_right = |paths: &TextPaths| {
+            let marker = &paths.glyphs[..paths.glyphs.len() - 1];
+            marker
+                .iter()
+                .map(|g| g.path.bounding_box().x1)
+                .fold(f64::MIN, f64::max)
+        };
+        let off = fonts.layout(&data(false), &Tokens::default()).unwrap();
+        let on = fonts.layout(&data(true), &Tokens::default()).unwrap();
+        let off_carets = fonts.carets(&data(false)).unwrap();
+        let on_carets = fonts.carets(&data(true)).unwrap();
+        // One indent step (1.5 em at 20 px) is the default text start.
+        assert!((off_carets[0].x - 30.0).abs() < 1e-6, "{off_carets:?}");
+        assert!(on_carets[0].x.abs() < 1e-6, "{on_carets:?}");
+        assert!(marker_right(&off) > 0.0, "the marker sits inside the box");
+        assert!(
+            marker_right(&on) < 0.0,
+            "the marker hangs outside: {}",
+            marker_right(&on)
+        );
     }
 
     #[test]

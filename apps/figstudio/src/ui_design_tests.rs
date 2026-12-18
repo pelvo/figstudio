@@ -345,6 +345,39 @@ fn rename_auto_layout_and_child_options_edit_the_layers() {
 }
 
 #[test]
+fn hanging_toggles_edit_the_text_layer() {
+    let mut h = harness();
+    let _ = layout(&mut h);
+    let page = h.state().tabs[0].page;
+    let text = crate::editor::apply_tab_ops(
+        &mut h.state_mut().tabs[0],
+        &[figstudio_fig::edit::EditOp::CreateText {
+            id: None,
+            parent: page,
+            x: 0.0,
+            y: 100.0,
+            characters: "\u{201c}Hello\u{201d}\n1. Item".into(),
+            font_family: "Inter".into(),
+            font_style: "Regular".into(),
+            font_size: 12.0,
+            fill_hex: "#000000".into(),
+        }],
+        None,
+        None,
+    )
+    .unwrap()[0];
+    h.state_mut().tabs[0].select(Some(text));
+    h.run_steps(3);
+    click_label(&mut h, &mut Vec::new(), "Hanging punctuation");
+    assert_eq!(data(&h, text).flag("hangingPunctuation"), Some(true));
+    click_label(&mut h, &mut Vec::new(), "Hanging list");
+    assert_eq!(data(&h, text).flag("hangingList"), Some(true));
+    click_label(&mut h, &mut Vec::new(), "Hanging punctuation");
+    assert_eq!(data(&h, text).flag("hangingPunctuation"), Some(false));
+    assert_eq!(data(&h, text).flag("hangingList"), Some(true));
+}
+
+#[test]
 fn text_settings_and_export_edit_the_layer() {
     let mut h = harness();
     let (a, _, _) = layout(&mut h);

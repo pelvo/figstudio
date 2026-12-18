@@ -1108,6 +1108,8 @@ fn to_range(doc: &figstudio_fig::Document, op: EditOp, start: usize, end: usize)
         letter_spacing,
         paragraph_spacing: None,
         paragraph_indent: None,
+        hanging_punctuation: None,
+        hanging_list: None,
         align_vertical: None,
         decoration,
         case,
@@ -1569,6 +1571,33 @@ fn text_fields(ui: &mut Ui, tab: &mut Tab, ids: &[Guid], range: Option<(Guid, us
                     });
                 }
             });
+            if range.is_none() {
+                let hanging_punctuation =
+                    same(tab, ids, |d| d.flag("hangingPunctuation") == Some(true));
+                let hanging_list = same(tab, ids, |d| d.flag("hangingList") == Some(true));
+                ui.columns(2, |cols| {
+                    let mut on = hanging_punctuation.unwrap_or(false);
+                    if crate::kit::switch(&mut cols[0], "Hanging punctuation", &mut on).changed() {
+                        each(tab, ids, "Hanging punctuation", None, |id| {
+                            type_with(id, |op| {
+                                if let EditOp::SetTypography { extra, .. } = op {
+                                    extra.hanging_punctuation = Some(on);
+                                }
+                            })
+                        });
+                    }
+                    let mut on = hanging_list.unwrap_or(false);
+                    if crate::kit::switch(&mut cols[1], "Hanging list", &mut on).changed() {
+                        each(tab, ids, "Hanging list", None, |id| {
+                            type_with(id, |op| {
+                                if let EditOp::SetTypography { extra, .. } = op {
+                                    extra.hanging_list = Some(on);
+                                }
+                            })
+                        });
+                    }
+                });
+            }
             let align = same(tab, ids, |d| {
                 d.text("textAlignHorizontal").unwrap_or("LEFT").to_string()
             });
