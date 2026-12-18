@@ -27,6 +27,14 @@ pub(super) fn compile_motion_op(
             x,
             y,
         } => keyframes::set_vector(doc, txn, *track, *time_us, *x, *y)?,
+        EditOp::InsertKeyframeVector {
+            track,
+            time_us,
+            x,
+            y,
+        } => created_ids.push(keyframes::insert_vector(
+            doc, txn, alloc, *track, *time_us, *x, *y,
+        )?),
         EditOp::DeleteKeyframe { track, time_us } => {
             keyframes::delete(doc, txn, *track, *time_us)?;
         }

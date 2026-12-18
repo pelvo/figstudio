@@ -1026,6 +1026,16 @@ pub enum EditOp {
         x: f64,
         y: f64,
     },
+    /// Inserts a keyframe holding the point `(x, y)` into a `VECTOR` `KEYFRAME_TRACK` at `time_us`
+    /// (µs). It copies the nearest keyframe's fields (easing and the like) and takes a new id,
+    /// which is in `created_ids`. Refuses a time that already has a keyframe.
+    InsertKeyframeVector {
+        #[serde(with = "guid_wire")]
+        track: Guid,
+        time_us: i64,
+        x: f64,
+        y: f64,
+    },
     /// Removes the keyframe of a `KEYFRAME_TRACK` at `time_us`; a track keeps at least one.
     DeleteKeyframe {
         #[serde(with = "guid_wire")]

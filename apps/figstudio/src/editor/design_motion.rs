@@ -129,14 +129,22 @@ pub(crate) fn section(ui: &mut Ui, tab: &mut Tab, node: &Node) {
                 }
             });
         }
-        // Point keys can be moved or removed, but adding still needs an explicit vector value.
         for (field, track) in points {
             let Ok(keys) = keyframes::keyframes_by_time(&tab.doc, track) else {
                 continue;
             };
             let name = field_label(field);
             ui.push_id((node.id, track), |ui| {
-                ui.strong(&name);
+                ui.horizontal(|ui| {
+                    ui.strong(&name);
+                    if let Some(op) = vector_insertion(track, &keys)
+                        && kit::icon_action_small(ui, Icon::Plus, &format!("Add {name} keyframe"))
+                            .on_hover_text("Insert halfway through the longest interval")
+                            .clicked()
+                    {
+                        edit = Some((op, "Add keyframe"));
+                    }
+                });
                 for (index, &(time, key)) in keys.iter().enumerate() {
                     let Some([x, y]) = point_value(key) else {
                         continue;
@@ -242,26 +250,54 @@ fn curve_name(data: &Val) -> &'static str {
 }
 
 fn insertion(track: Guid, keys: &[(i64, &Node)]) -> Option<EditOp> {
-    let (time_us, value) = if let [(_, key)] = keys {
-        let time = keys[0].0;
-        (if time > 0 { 0 } else { 100_000 }, numeric_value(key)?)
-    } else {
-        let pair = keys
-            .windows(2)
-            .max_by_key(|pair| pair[1].0.saturating_sub(pair[0].0))?;
-        let [(start, a), (end, b)] = *pair else {
-            return None;
-        };
-        let mid = start.midpoint(end);
-        if mid <= start || mid >= end {
-            return None;
-        }
-        (mid, numeric_value(a)?.midpoint(numeric_value(b)?))
-    };
+    let time_us = insertion_time(keys)?;
+    let [value] = insertion_value::<1>(keys, time_us, |key| numeric_value(key).map(|v| [v]))?;
     Some(EditOp::SetKeyframe {
         track,
         time_us,
         value,
         easing: Some(CURVES[0].1),
     })
+}
+
+fn vector_insertion(track: Guid, keys: &[(i64, &Node)]) -> Option<EditOp> {
+    let time_us = insertion_time(keys)?;
+    let [x, y] = insertion_value::<2>(keys, time_us, point_value)?;
+    Some(EditOp::InsertKeyframeVector {
+        track,
+        time_us,
+        x,
+        y,
+    })
+}
+
+/// The middle of the longest interval, or a point 100 ms in (or at 0) beside a lone key.
+fn insertion_time(keys: &[(i64, &Node)]) -> Option<i64> {
+    if let [(time, _)] = keys {
+        return Some(if *time > 0 { 0 } else { 100_000 });
+    }
+    let pair = keys
+        .windows(2)
+        .max_by_key(|pair| pair[1].0.saturating_sub(pair[0].0))?;
+    let [(start, _), (end, _)] = *pair else {
+        return None;
+    };
+    let mid = start.midpoint(end);
+    (mid > start && mid < end).then_some(mid)
+}
+
+/// The value a key added at `time_us` starts with: a lone key's own value, else the midpoint of
+/// the keys either side of `time_us`.
+fn insertion_value<const N: usize>(
+    keys: &[(i64, &Node)],
+    time_us: i64,
+    point: fn(&Node) -> Option<[f64; N]>,
+) -> Option<[f64; N]> {
+    if let [(_, key)] = keys {
+        return point(key);
+    }
+    let before = keys.iter().rev().find(|(t, _)| *t < time_us)?.1;
+    let after = keys.iter().find(|(t, _)| *t > time_us)?.1;
+    let (a, b) = (point(before)?, point(after)?);
+    Some(std::array::from_fn(|i| a[i].midpoint(b[i])))
 }

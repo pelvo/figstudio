@@ -411,6 +411,80 @@ fn the_motion_panel_edits_the_point_of_a_vector_keyframe() {
 }
 
 #[test]
+fn the_motion_panel_adds_a_vector_keyframe_between_its_neighbours() {
+    use figstudio_fig::edit::keyframes;
+    let mut h = harness_fixture("motion.fig", 1.0 / 60.0);
+    let (layer, field, track) = {
+        let doc = &h.state().tabs[0].doc;
+        doc.nodes
+            .iter()
+            .find_map(|n| {
+                let (field, track) = *keyframes::tracks_of_type(&n.data, "VECTOR").first()?;
+                Some((n.id, field.to_owned(), track))
+            })
+            .expect("motion.fig drives a layer with a VECTOR track")
+    };
+    let key_ids = |h: &Harness<'_, App>| -> Vec<Guid> {
+        keyframes::keyframes_by_time(&h.state().tabs[0].doc, track)
+            .unwrap()
+            .iter()
+            .map(|(_, k)| k.id)
+            .collect()
+    };
+    h.state_mut().tabs[0].select(Some(layer));
+    h.run_steps(4);
+    let mut copied = Vec::new();
+    click_label(&mut h, &mut copied, "Keyframes");
+    let before = key_ids(&h);
+    let name = crate::inspect::field_label(&field);
+    click_label(&mut h, &mut copied, &format!("Add {name} keyframe"));
+
+    let point = |key: &figstudio_fig::Node| {
+        let p = key
+            .data
+            .path(&["keyframeValue", "value", "vectorValue"])
+            .unwrap();
+        [
+            f64::from(p.num("x").unwrap()),
+            f64::from(p.num("y").unwrap()),
+        ]
+    };
+    let (time, added_id) = {
+        let frames = keyframes::keyframes_by_time(&h.state().tabs[0].doc, track).unwrap();
+        assert_eq!(frames.len(), before.len() + 1);
+        let index = frames
+            .iter()
+            .position(|(_, k)| !before.contains(&k.id))
+            .unwrap();
+        assert!(index > 0 && index + 1 < frames.len(), "added at an end");
+        let (time, added) = frames[index];
+        assert!(frames[index - 1].0 < time && time < frames[index + 1].0);
+        let (prev, next) = (point(frames[index - 1].1), point(frames[index + 1].1));
+        let added_point = point(added);
+        for axis in 0..2 {
+            let midpoint = (prev[axis] + next[axis]) / 2.0;
+            assert!(
+                (added_point[axis] - midpoint).abs() < 1e-4,
+                "{added_point:?}"
+            );
+        }
+        assert_eq!(
+            added.data.get("easingData"),
+            frames[index - 1].1.data.get("easingData")
+        );
+        (time, added.id)
+    };
+    let saved = h.state().tabs[0].doc.to_bytes().unwrap();
+    let reopened = figstudio_fig::Document::from_bytes(&saved).unwrap();
+    let again = keyframes::keyframes_by_time(&reopened, track).unwrap();
+    assert_eq!(again.len(), before.len() + 1);
+    assert!(again.iter().any(|(t, k)| *t == time && k.id == added_id));
+
+    crate::editor::undo_tab(&mut h.state_mut().tabs[0]).unwrap();
+    assert_eq!(key_ids(&h), before);
+}
+
+#[test]
 fn the_properties_panel_shows_a_shader_fill_and_its_values() {
     let mut h = harness_fixture("shaders.fig", 1.0 / 60.0);
     let mut c = Vec::new();

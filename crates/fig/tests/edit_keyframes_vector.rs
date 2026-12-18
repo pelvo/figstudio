@@ -253,3 +253,126 @@ fn vector_move_rejects_wrong_tracks_mixed_values_and_collisions() {
         .clone_from(&float_type);
     assert!(run(&mut mixed, &mut h, move_key(vector, time, time + 50_000)).is_err());
 }
+
+fn insert_vector(track: Guid, time_us: i64, x: f64, y: f64) -> EditOp {
+    EditOp::InsertKeyframeVector {
+        track,
+        time_us,
+        x,
+        y,
+    }
+}
+
+#[test]
+fn insert_vector_key_copies_its_neighbour_and_survives_save_reopen_and_undo() {
+    let (mut doc, mut h) = open();
+    let track = track_of(&doc, "VECTOR");
+    let keys = keyframes::keyframes_by_time(&doc, track).unwrap();
+    let time = keys[0].0.midpoint(keys[1].0);
+    let neighbour = keys[0].1.clone();
+    let (before_pos, after_pos) = (keys[0].1.position.clone(), keys[1].1.position.clone());
+    let order_before: Vec<Guid> = keys.iter().map(|(_, k)| k.id).collect();
+    let original = doc.to_bytes().unwrap();
+
+    let (report, _) = execute_edit_ops(
+        &mut doc,
+        &mut h,
+        &[insert_vector(track, time, 3.5, -4.25)],
+        None,
+        None,
+        false,
+    )
+    .unwrap();
+    let new_id = report.created_ids[0];
+    let mut expected_order = order_before.clone();
+    expected_order.insert(1, new_id);
+
+    for d in [
+        doc.clone(),
+        Document::from_bytes(&doc.to_bytes().unwrap()).unwrap(),
+    ] {
+        let frames = keyframes::keyframes_by_time(&d, track).unwrap();
+        let order: Vec<Guid> = frames.iter().map(|(_, k)| k.id).collect();
+        assert_eq!(order, expected_order);
+        let (at, key) = frames.iter().find(|(_, k)| k.id == new_id).unwrap();
+        assert_eq!(*at, time);
+        assert_eq!(point(key), (3.5, -4.25));
+        assert_eq!(key.data.get("easingData"), neighbour.data.get("easingData"));
+        assert_eq!(key.data.get("overrideKey"), None);
+        assert_eq!(
+            key.data
+                .path(&["keyframeValue", "valueType"])
+                .and_then(Val::as_str),
+            Some("VECTOR")
+        );
+        assert_eq!(
+            key.data
+                .path(&["parentIndex", "guid"])
+                .and_then(Val::as_guid),
+            Some(track)
+        );
+        assert!(before_pos < key.position && key.position < after_pos);
+    }
+    h.undo(&mut doc).unwrap();
+    assert_eq!(doc.to_bytes().unwrap(), original);
+}
+
+#[test]
+fn insert_vector_refuses_what_it_cannot_add_and_leaves_the_document_alone() {
+    let (doc, _) = open();
+    let vector = track_of(&doc, "VECTOR");
+    let float = track_of(&doc, "FLOAT");
+    let keys = keyframes::keyframes_by_time(&doc, vector).unwrap();
+    let free_time = keys[0].0 + 1;
+    let float_time = keyframes::keyframes_by_time(&doc, float).unwrap()[0].0 + 1;
+    let cases = [
+        (
+            "a time that already has a keyframe",
+            insert_vector(vector, keys[0].0, 1.0, 1.0),
+        ),
+        ("a FLOAT track", insert_vector(float, float_time, 1.0, 1.0)),
+        ("a negative time", insert_vector(vector, -1, 1.0, 1.0)),
+        (
+            "a non-finite x",
+            insert_vector(vector, free_time, f64::NAN, 1.0),
+        ),
+    ];
+    for (name, op) in cases {
+        let (mut doc, mut h) = open();
+        let before = doc.to_bytes().unwrap();
+        assert!(run(&mut doc, &mut h, op).is_err(), "{name} was accepted");
+        assert_eq!(
+            doc.to_bytes().unwrap(),
+            before,
+            "{name} changed the document"
+        );
+    }
+
+    // A VECTOR track that no layer drives is refused: drop the layer's parameter bindings.
+    let (mut unbound, mut h) = open();
+    let layer = unbound
+        .nodes
+        .iter()
+        .find(|n| {
+            keyframes::tracks_of_type(&n.data, "VECTOR")
+                .iter()
+                .any(|(_, t)| *t == vector)
+        })
+        .unwrap()
+        .id;
+    let node = unbound.nodes.iter_mut().find(|n| n.id == layer).unwrap();
+    let mut data = node.data.clone().into_owned();
+    if let Val::Obj(obj) = &mut data {
+        obj.remove("parameterConsumptionMap");
+    }
+    node.data = data;
+    let before = unbound.to_bytes().unwrap();
+    let err = run(
+        &mut unbound,
+        &mut h,
+        insert_vector(vector, free_time, 1.0, 1.0),
+    )
+    .unwrap_err();
+    assert!(err.contains("not bound to a VECTOR"), "{err}");
+    assert_eq!(unbound.to_bytes().unwrap(), before);
+}

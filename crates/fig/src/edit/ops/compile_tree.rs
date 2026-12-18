@@ -388,6 +388,7 @@ pub(super) fn compile_single_op(
         }
         EditOp::SetKeyframe { .. }
         | EditOp::SetKeyframeVector { .. }
+        | EditOp::InsertKeyframeVector { .. }
         | EditOp::DeleteKeyframe { .. }
         | EditOp::MoveKeyframe { .. } => {
             super::compile_motion::compile_motion_op(doc, txn, alloc, op, created_ids)?

@@ -84,7 +84,7 @@ pub fn set(
 }
 
 /// Updates the point of the existing keyframe of a `VECTOR` track at `time_us`; every other
-/// field of the keyframe is kept. Does not insert (a new key would need an easing and a type).
+/// field of the keyframe is kept. Does not insert; see [`insert_vector`].
 pub fn set_vector(
     doc: &Document,
     txn: &mut Txn,
@@ -122,6 +122,65 @@ pub fn set_vector(
     }
     txn.set_field(keyframe.id, "keyframeValue", stored);
     Ok(())
+}
+
+/// Inserts a keyframe holding the point `(x, y)` into the `VECTOR` track `track` at `time_us`.
+/// It copies the fields of its nearest neighbour (the one before, else the one after), so the
+/// easing and structure match the track; `overrideKey` is left out because it names an instance
+/// override, and a copy would share it. Refuses a time that already has a keyframe.
+pub fn insert_vector(
+    doc: &Document,
+    txn: &mut Txn,
+    alloc: &mut GuidAlloc,
+    track: Guid,
+    time_us: i64,
+    x: f64,
+    y: f64,
+) -> Result<Guid, FigError> {
+    if time_us < 0 {
+        return Err(FigError::malformed("a keyframe time must not be negative"));
+    }
+    finite(x, "value")?;
+    finite(y, "value")?;
+    let frames = keyframes_by_time(doc, track)?;
+    check_track_type(track, &frames, "VECTOR")?;
+    check_bound_type(doc, track, "VECTOR")?;
+    if frames.iter().any(|(t, _)| *t == time_us) {
+        return Err(FigError::malformed(format!(
+            "{track} already has a keyframe at {time_us} µs"
+        )));
+    }
+    let prev = frames
+        .iter()
+        .rev()
+        .find(|(t, _)| *t < time_us)
+        .map(|(_, k)| *k);
+    let next = frames.iter().find(|(t, _)| *t > time_us).map(|(_, k)| *k);
+    let template = prev
+        .or(next)
+        .ok_or_else(|| FigError::malformed(format!("{track} has no keyframe to copy")))?;
+    let mut data = template.data.clone().into_owned();
+    if let Val::Obj(obj) = &mut data {
+        obj.remove("overrideKey");
+    }
+    data.set("timelinePosition", Val::Int(time_us));
+    data.set(
+        "parentIndex",
+        Val::Obj(Obj::from([
+            ("guid", track.to_val()),
+            (
+                "position",
+                Val::Str(fractional::between(
+                    prev.map(|k| k.position.as_str()),
+                    next.map(|k| k.position.as_str()),
+                )),
+            ),
+        ])),
+    );
+    data.set("keyframeValue", vector_value(x, y));
+    let id = alloc.next_guid();
+    txn.create_node(id, data);
+    Ok(id)
 }
 
 /// Moves an existing keyframe in its track without changing its id or any fields other than
@@ -326,6 +385,19 @@ fn finite(v: f64, what: &str) -> Result<(), FigError> {
             "a keyframe {what} must be a finite number"
         )))
     }
+}
+
+fn vector_value(x: f64, y: f64) -> Val {
+    Val::Obj(Obj::from([
+        (
+            "value",
+            Val::Obj(Obj::from([(
+                "vectorValue",
+                Val::Obj(Obj::from([("x", Val::Float(x)), ("y", Val::Float(y))])),
+            )])),
+        ),
+        ("valueType", Val::Enum(intern("VECTOR"))),
+    ]))
 }
 
 fn float_value(value: f64) -> Val {
