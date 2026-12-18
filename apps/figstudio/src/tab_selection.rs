@@ -9,19 +9,36 @@ use figstudio_render::{absolute_transform, kurbo::Affine};
 impl Tab {
     /// Transient text data and its node-local to page transform, exactly as rendered.
     pub fn text_layout(&self) -> Option<(Guid, Affine, Val)> {
-        if let Some(path) = &self.inner {
-            return self.pick_cache.with(&self.doc, |renderer, definitions| {
+        let (id, tf, mut data) = if let Some(path) = &self.inner {
+            self.pick_cache.with(&self.doc, |renderer, definitions| {
                 let resolved = resolve::resolve_path_with(&self.doc, definitions, path).ok()?;
                 if self.doc.node(resolved.node)?.kind != "TEXT" {
                     return None;
                 }
                 let (tf, data) = renderer.path_layout(&self.doc, path)?;
                 Some((resolved.node, tf, data))
-            });
+            })?
+        } else {
+            let id = self.selection?;
+            let node = self.doc.node(id)?;
+            if node.kind != "TEXT" {
+                return None;
+            }
+            (id, absolute_transform(&self.doc, id), node.data.clone())
+        };
+        // An edit drops the stored glyphs: lay the text out again for carets and hit tests.
+        let stored = data
+            .path(&["derivedTextData", "glyphs"])
+            .is_some_and(|g| !g.items().is_empty());
+        if !stored
+            && let Some(layout) = self
+                .pick_cache
+                .with(&self.doc, |r, _| r.text_glyph_layout(&data))
+            && let Val::Obj(fields) = &mut data
+        {
+            fields.insert("derivedTextData", layout);
         }
-        let id = self.selection?;
-        let node = self.doc.node(id)?;
-        (node.kind == "TEXT").then(|| (id, absolute_transform(&self.doc, id), node.data.clone()))
+        Some((id, tf, data))
     }
 
     pub fn set_inner(&mut self, path: Option<InstancePath>) {
@@ -92,12 +109,105 @@ impl Tab {
         }
     }
 
+    /// Every selected layer: the primary one first, then the others in the order they joined.
+    pub fn selected(&self) -> Vec<Guid> {
+        self.selection
+            .into_iter()
+            .chain(self.also.iter().copied())
+            .collect()
+    }
+
+    /// Adds `id` to the selection, or removes it when it is already in (Shift-click). Removing
+    /// the primary layer promotes the next one. Layers of another page start a new selection.
+    pub fn toggle_selected(&mut self, id: Guid) {
+        self.gradient = None;
+        self.image_crop = None;
+        let Some(primary) = self.selection else {
+            self.select(Some(id));
+            return;
+        };
+        if self.doc.page_of(id) != self.doc.page_of(primary) {
+            self.select(Some(id));
+            return;
+        }
+        self.text_select = None;
+        self.inner = None;
+        if primary == id {
+            let next = (!self.also.is_empty()).then(|| self.also.remove(0));
+            self.selection = next;
+        } else if let Some(i) = self.also.iter().position(|g| *g == id) {
+            self.also.remove(i);
+        } else {
+            self.also.push(id);
+        }
+    }
+
+    /// Selects exactly `ids` (the first is the primary one); an empty list clears the selection.
+    pub fn select_all_of(&mut self, ids: &[Guid]) {
+        self.select(ids.first().copied());
+        let mut seen: std::collections::HashSet<Guid> = ids.first().copied().into_iter().collect();
+        self.also = ids[ids.len().min(1)..]
+            .iter()
+            .copied()
+            .filter(|g| seen.insert(*g))
+            .collect();
+    }
+
+    /// Repair layer and text selections after document edits, undo, or redo.
+    pub fn prune_selection(&mut self) {
+        let doc = &self.doc;
+        self.also.retain(|g| doc.node(*g).is_some());
+        self.image_crop = self.image_crop.filter(|&(id, slot, index)| {
+            self.selection == Some(id)
+                && self.also.is_empty()
+                && doc
+                    .node(id)
+                    .and_then(|node| node.data.get(slot.field()))
+                    .and_then(|list| list.items().get(index))
+                    .is_some_and(|paint| {
+                        paint.text("type") == Some("IMAGE")
+                            && paint.text("imageScaleMode") == Some("STRETCH")
+                    })
+        });
+        self.gradient = self.gradient.filter(|&(id, slot, index)| {
+            self.selection == Some(id)
+                && self.also.is_empty()
+                && doc
+                    .node(id)
+                    .and_then(|node| node.data.get(slot.field()))
+                    .and_then(|list| list.items().get(index))
+                    .and_then(|p| p.text("type"))
+                    .is_some_and(|kind| kind.starts_with("GRADIENT_"))
+        });
+        if self.selection.is_some_and(|g| doc.node(g).is_none()) {
+            self.selection = (!self.also.is_empty()).then(|| self.also.remove(0));
+            self.inner = None;
+            self.text_select = None;
+        }
+        if let Some(sel) = self.text_select {
+            let bounded = |data: &Val| sel.bounded(crate::text_select::characters(data));
+            self.text_select = if let Some(path) = &self.inner {
+                self.pick_cache.with(doc, |_, definitions| {
+                    let resolved = resolve::resolve_path_with(doc, definitions, path).ok()?;
+                    (resolved.node == sel.node).then(|| bounded(&resolved.data))
+                })
+            } else {
+                doc.node(sel.node)
+                    .filter(|node| node.kind == "TEXT")
+                    .map(|node| bounded(&node.data))
+            };
+        }
+    }
+
     /// Selects a node, switching page if needed and expanding its ancestors in the Layers tree.
     pub fn select(&mut self, id: Option<Guid>) {
         if self.selection != id {
+            self.gradient = None;
+            self.image_crop = None;
             self.text_select = None;
             self.inner = None;
         }
+        self.also.clear();
         self.selection = id;
         let Some(id) = id else { return };
         if let Some(page) = self.doc.page_of(id)

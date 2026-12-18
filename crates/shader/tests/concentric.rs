@@ -82,6 +82,108 @@ fn concentric_rings_are_drawn() {
     assert!(bands >= 5, "bands {bands}: {alpha:?}");
     // Straight-alpha black: colour stays black wherever it is drawn.
     assert!((0..200).all(|x| pixmap.sample(x, 100).r == 0));
+
+    // Reopen the edited file and render through the same parameter resolver.
+    use figstudio_fig::edit::{EditOp, History, execute_edit_ops};
+    let prop = paint
+        .get("componentPropAssignments")
+        .unwrap()
+        .items()
+        .iter()
+        .find(|a| a.path(&["varValue", "value", "colorValue"]).is_some())
+        .and_then(|a| a.get("defID"))
+        .and_then(figstudio_fig::Val::as_guid)
+        .unwrap();
+    let mut edited = doc.clone();
+    execute_edit_ops(
+        &mut edited,
+        &mut History::new(2),
+        &[EditOp::SetShaderFillColor {
+            target: LAYER,
+            index: 1,
+            prop,
+            hex: Some("#FF0000".into()),
+            opacity: None,
+        }],
+        None,
+        None,
+        false,
+    )
+    .unwrap();
+    let reopened = Document::from_bytes(&edited.to_bytes().unwrap()).unwrap();
+    let paint = &reopened
+        .node(LAYER)
+        .unwrap()
+        .data
+        .get("fillPaints")
+        .unwrap()
+        .items()[1];
+    let (_, params) = shaders::program(&reopened, paint, &sources).unwrap();
+    let red = render(main, &params, 200, 200, 0.0).unwrap();
+    for x in 0..200 {
+        let original = pixmap.sample(x, 100);
+        let updated = red.sample(x, 100);
+        assert_eq!(original.a, updated.a);
+        if original.a == 255 {
+            assert_eq!((updated.r, updated.g, updated.b), (255, 0, 0));
+        }
+    }
+    assert!((0..200).any(|x| red.sample(x, 100).r == 255));
+
+    // An edited slider must reach the GPU after save/reopen, not only the inspector.
+    let original_paint = &doc
+        .node(LAYER)
+        .unwrap()
+        .data
+        .get("fillPaints")
+        .unwrap()
+        .items()[1];
+    let sliders = figstudio_fig::edit::component_props::shader_fill_numbers(&doc, original_paint);
+    assert!(
+        !sliders.is_empty(),
+        "public fill should have a literal slider"
+    );
+    let mut pixels_changed = false;
+    for slider in sliders {
+        let new_value = if slider.value != slider.min {
+            slider.min
+        } else {
+            slider.max
+        };
+        let mut edited = doc.clone();
+        execute_edit_ops(
+            &mut edited,
+            &mut History::new(2),
+            &[EditOp::SetShaderFillNumber {
+                target: LAYER,
+                index: 1,
+                prop: slider.prop,
+                value: f64::from(new_value),
+            }],
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        let reopened = Document::from_bytes(&edited.to_bytes().unwrap()).unwrap();
+        let paint = &reopened
+            .node(LAYER)
+            .unwrap()
+            .data
+            .get("fillPaints")
+            .unwrap()
+            .items()[1];
+        let (_, params) = shaders::program(&reopened, paint, &sources).unwrap();
+        let changed = render(main, &params, 200, 200, 0.0).unwrap();
+        if changed.data() != pixmap.data() {
+            pixels_changed = true;
+            break;
+        }
+    }
+    assert!(
+        pixels_changed,
+        "a changed slider should affect the rendered shader"
+    );
 }
 
 #[test]

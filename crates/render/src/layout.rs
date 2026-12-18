@@ -10,34 +10,20 @@ pub(crate) fn approximate_ink(
     stale_glyphs: bool,
     outer_scale: impl Fn(&str) -> f64,
 ) -> bool {
-    let lists = ["fillGeometry", "strokeGeometry", "dashPattern", "effects"];
-    let radii = [
-        "cornerRadius",
-        "rectangleTopLeftCornerRadius",
-        "rectangleTopRightCornerRadius",
-        "rectangleBottomRightCornerRadius",
-        "rectangleBottomLeftCornerRadius",
-    ];
-    lists
-        .iter()
-        .any(|key| outer_scale(key) != 1.0 && data.get(key).is_some_and(|v| !v.items().is_empty()))
-        || radii
+    kind == "TEXT"
+        && (outer_scale("fontSize") != 1.0
+            || [
+                "lineHeight",
+                "letterSpacing",
+                "textDecorationThickness",
+                "textUnderlineOffset",
+            ]
             .iter()
-            .any(|key| outer_scale(key) != 1.0 && data.num(key).is_some_and(|v| v != 0.0))
-        || (kind == "TEXT"
-            && (outer_scale("fontSize") != 1.0
-                || [
-                    "lineHeight",
-                    "letterSpacing",
-                    "textDecorationThickness",
-                    "textUnderlineOffset",
-                ]
-                .iter()
-                .any(|key| outer_scale(key) != 1.0 && data.get(key).is_some()))
-            && (stale_glyphs
-                || data
-                    .path(&["derivedTextData", "glyphs"])
-                    .is_none_or(|v| v.items().is_empty())))
+            .any(|key| outer_scale(key) != 1.0 && data.get(key).is_some()))
+        && (stale_glyphs
+            || data
+                .path(&["derivedTextData", "glyphs"])
+                .is_none_or(|v| v.items().is_empty()))
 }
 
 pub(crate) fn constrain(

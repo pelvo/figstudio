@@ -8,7 +8,7 @@ use common::{
     open_doc, pos_of, run_ops, size_of,
 };
 use figstudio_fig::edit::autolayout::{apply_auto_layout_to_doc, try_append_auto_layout_patches};
-use figstudio_fig::edit::{EditOp, Txn};
+use figstudio_fig::edit::{EditOp, Txn, fractional};
 use figstudio_fig::{Document, Guid, Obj, Val, intern};
 
 fn rotation_deg_of(doc: &Document, id: Guid) -> f64 {
@@ -81,7 +81,7 @@ fn child_op(
         counter_stretch,
         positioning: positioning.map(str::to_owned),
         min_size: None,
-        max_size,
+        max_size: max_size.map(|[w, h]| [Some(w), Some(h)]),
     }
 }
 
@@ -348,6 +348,7 @@ fn wrap_counter_hug_with_hidden_absolute_or_deleted_last_child_converges() {
     );
 
     let set_vis = |visible: bool| EditOp::SetLayerProps {
+        proportions_locked: None,
         target: flow,
         visible: Some(visible),
         locked: None,
@@ -390,9 +391,260 @@ fn wrap_counter_hug_with_hidden_absolute_or_deleted_last_child_converges() {
     assert_pair_near(size_of(&doc, wrap), (200.0, 70.0), "undo restores child");
 }
 
-/// Moving, rotating, or renaming inside an explicit `GRID` (with explicit tracks, sizing, and
-/// cell anchors) succeeds while preserving interior cell positions, whereas layout edits inside
-/// the grid or direct `apply_auto_layout_to_doc` reject atomically.
+#[test]
+fn grid_cell_moves_use_ordered_track_ids_and_refuse_collisions() {
+    let (mut doc, page, mut history) = open_doc("stacks_wrap.fig");
+    let grid = create_shape(&mut doc, &mut history, "FRAME", page, [0., 0., 300., 300.]);
+    let cell = create_shape(
+        &mut doc,
+        &mut history,
+        "RECTANGLE",
+        grid,
+        [140., 0., 80., 40.],
+    );
+    let other = create_shape(
+        &mut doc,
+        &mut history,
+        "RECTANGLE",
+        grid,
+        [0., 0., 30., 30.],
+    );
+    let (c1, c2, r1, r2) = (Guid(991, 1), Guid(991, 2), Guid(991, 3), Guid(991, 4));
+    seed_fixed_explicit_grid(&mut doc, grid, cell, c1, c2, true);
+    let mut rows = explicit_grid_cols(r1, r2);
+    if let Some(Val::Arr(entries)) = rows.get_mut("entries") {
+        entries.reverse();
+    }
+    apply_field(&mut doc, grid, "gridRows", rows);
+    apply_field(
+        &mut doc,
+        grid,
+        "gridRowsSizing",
+        explicit_grid_sizing(r1, r2),
+    );
+    apply_field(&mut doc, cell, "gridRowAnchor", r1.to_val());
+    apply_field(&mut doc, other, "gridRowAnchor", r1.to_val());
+    apply_field(&mut doc, other, "gridColumnAnchor", c1.to_val());
+    let place = |column: Option<u32>, row: Option<u32>| -> EditOp {
+        serde_json::from_value(serde_json::json!({
+            "op":"set_auto_layout_grid_child","target":cell.to_string(),"column":column,"row":row
+        }))
+        .unwrap()
+    };
+    let before = doc.to_bytes().unwrap();
+    run_ops(&mut doc, &mut history, &[place(None, Some(2))]);
+    assert_pair_near(
+        pos_of(&doc, cell),
+        (140., 120.),
+        "row edit preserves column",
+    );
+    run_ops(&mut doc, &mut history, &[place(Some(1), None)]);
+    let reopened = Document::from_bytes(&doc.to_bytes().unwrap()).unwrap();
+    assert_pair_near(
+        pos_of(&reopened, cell),
+        (0., 120.),
+        "column edit preserves row",
+    );
+    let data = &reopened.node(cell).unwrap().data;
+    assert_eq!(
+        data.get("gridColumnAnchor").and_then(Val::as_guid),
+        Some(c1)
+    );
+    assert_eq!(data.get("gridRowAnchor").and_then(Val::as_guid), Some(r2));
+    for invalid in [
+        place(Some(1), Some(1)),
+        place(Some(0), None),
+        place(None, Some(3)),
+    ] {
+        common::assert_atomic_err(&mut doc, &mut history, &[invalid]);
+    }
+    history.undo(&mut doc).unwrap();
+    history.undo(&mut doc).unwrap();
+    assert_eq!(doc.to_bytes().unwrap(), before);
+}
+
+#[test]
+fn an_empty_hug_row_between_fill_rows_keeps_its_share_of_a_fixed_grid() {
+    let (mut doc, page, mut history) = open_doc("stacks_wrap.fig");
+    let grid = create_shape(&mut doc, &mut history, "FRAME", page, [0., 0., 120., 140.]);
+    let first = create_shape(
+        &mut doc,
+        &mut history,
+        "RECTANGLE",
+        grid,
+        [0., 0., 40., 20.],
+    );
+    let last = create_shape(
+        &mut doc,
+        &mut history,
+        "RECTANGLE",
+        grid,
+        [0., 100., 40., 20.],
+    );
+    let (c1, c2) = (Guid(992, 1), Guid(992, 2));
+    seed_fixed_explicit_grid(&mut doc, grid, first, c1, c2, false);
+    let rows = [Guid(993, 1), Guid(993, 2), Guid(993, 3)];
+    let mut entries = explicit_grid_cols(rows[0], rows[1])
+        .get("entries")
+        .unwrap()
+        .items()
+        .to_vec();
+    entries.push(Val::Obj(Obj::from([
+        ("id", rows[2].to_val()),
+        ("position", Val::Str("#".into())),
+    ])));
+    apply_field(
+        &mut doc,
+        grid,
+        "gridRows",
+        Val::Obj(Obj::from([("entries", Val::Arr(entries))])),
+    );
+    apply_field(&mut doc, grid, "gridRowGap", Val::Float(10.));
+    apply_field(&mut doc, first, "gridRowAnchor", rows[0].to_val());
+    apply_field(&mut doc, last, "gridColumnAnchor", c2.to_val());
+    apply_field(&mut doc, last, "gridRowAnchor", rows[2].to_val());
+    let ops = rows
+        .into_iter()
+        .zip(["FLEX", "HUG", "FLEX"])
+        .map(|(target, kind)| EditOp::SetAutoLayoutGridTrack {
+            target,
+            axis: "ROW".into(),
+            sizing: kind.into(),
+            value: 1.,
+        })
+        .collect::<Vec<_>>();
+    run_ops(&mut doc, &mut history, &ops);
+    assert_pair_near(
+        pos_of(&doc, last),
+        (0., 100.),
+        "three 40px rows with two 10px gaps",
+    );
+    run_ops(
+        &mut doc,
+        &mut history,
+        &[EditOp::SetAutoLayoutGridChild {
+            target: last,
+            row: Some(2),
+            column: None,
+            column_span: None,
+            row_span: None,
+            align_horizontal: None,
+            align_vertical: None,
+        }],
+    );
+    assert_pair_near(
+        pos_of(&doc, last),
+        (0., 60.),
+        "occupied Hug row uses content height",
+    );
+}
+
+#[test]
+fn explicit_grid_tracks_layout_and_size_empty_track_by_id() {
+    let (mut doc, page, mut history) = open_doc("stacks_wrap.fig");
+    let grid = create_shape(
+        &mut doc,
+        &mut history,
+        "FRAME",
+        page,
+        [10.0, 20.0, 300.0, 120.0],
+    );
+    let cell = create_shape(
+        &mut doc,
+        &mut history,
+        "RECTANGLE",
+        grid,
+        [140.0, 0.0, 80.0, 40.0],
+    );
+    let c1 = Guid(992, 1);
+    let c2 = Guid(992, 2);
+    seed_fixed_explicit_grid(&mut doc, grid, cell, c1, c2, true);
+    let (r1, r2) = (Guid(993, 1), Guid(993, 2));
+    let mut rows = explicit_grid_cols(r1, r2);
+    if let Some(Val::Arr(entries)) = rows.get_mut("entries") {
+        entries.reverse();
+    }
+    apply_field(&mut doc, grid, "gridRows", rows);
+    apply_field(
+        &mut doc,
+        grid,
+        "gridRowsSizing",
+        explicit_grid_sizing(r1, r2),
+    );
+    apply_field(&mut doc, cell, "gridRowAnchor", r1.to_val());
+
+    apply_auto_layout_to_doc(&mut doc, Some(grid)).unwrap();
+    assert_pair_near(pos_of(&doc, cell), (140.0, 0.0), "explicit second column");
+    assert_eq!(
+        figstudio_fig::edit::autolayout::grid_tracks(&doc, grid, true).unwrap(),
+        vec![
+            figstudio_fig::edit::autolayout::GridTrack {
+                anchor: Some(c1),
+                sizing: figstudio_fig::edit::autolayout::GridTrackSizing::Fixed(120.0)
+            },
+            figstudio_fig::edit::autolayout::GridTrack {
+                anchor: Some(c2),
+                sizing: figstudio_fig::edit::autolayout::GridTrackSizing::Flex(1.0)
+            },
+        ]
+    );
+
+    run_ops(
+        &mut doc,
+        &mut history,
+        &[EditOp::SetAutoLayoutGridTrack {
+            target: c1,
+            axis: "COLUMN".into(),
+            sizing: "FLEX".into(),
+            value: 2.0,
+        }],
+    );
+    assert_eq!(
+        figstudio_fig::edit::autolayout::grid_tracks(&doc, grid, true).unwrap()[0].sizing,
+        figstudio_fig::edit::autolayout::GridTrackSizing::Flex(2.0)
+    );
+    let reopened = Document::from_bytes(&doc.to_bytes().unwrap()).unwrap();
+    assert_eq!(
+        figstudio_fig::edit::autolayout::grid_tracks(&reopened, grid, false).unwrap()[0].anchor,
+        Some(r1)
+    );
+    assert_pair_near(
+        pos_of(&reopened, cell),
+        (20. + 280. * 2. / 3., 0.),
+        "flex share survives reopening",
+    );
+    history.undo(&mut doc).unwrap();
+    assert_eq!(
+        figstudio_fig::edit::autolayout::grid_tracks(&doc, grid, true).unwrap()[0].sizing,
+        figstudio_fig::edit::autolayout::GridTrackSizing::Fixed(120.0)
+    );
+    // Imported alignment uses the full spanned rectangle, including the column gap.
+    apply_field(&mut doc, cell, "gridColumnAnchor", c1.to_val());
+    apply_field(&mut doc, cell, "gridColumnSpan", Val::Int(2));
+    apply_field(
+        &mut doc,
+        cell,
+        "gridChildHorizontalAlign",
+        Val::Enum(intern("CENTER")),
+    );
+    apply_field(
+        &mut doc,
+        cell,
+        "gridChildVerticalAlign",
+        Val::Enum(intern("MAX")),
+    );
+    apply_auto_layout_to_doc(&mut doc, Some(grid)).unwrap();
+    assert_pair_near(
+        pos_of(&doc, cell),
+        (110., 80.),
+        "aligned across two columns",
+    );
+    apply_field(&mut doc, cell, "gridColumnAnchor", Guid(992, 99).to_val());
+    assert!(apply_auto_layout_to_doc(&mut doc, Some(grid)).is_err());
+    assert!(figstudio_fig::edit::autolayout::grid_tracks(&doc, grid, true).is_err());
+}
+
+/// An incomplete explicit grid (columns but no row list) must keep its interior unchanged.
 #[test]
 fn explicit_grid_frame_allows_move_rotate_and_cell_rename_while_rejecting_interior_layout_edits() {
     let (mut doc, page, mut history) = open_doc("stacks_wrap.fig");
@@ -433,6 +685,7 @@ fn explicit_grid_frame_allows_move_rotate_and_cell_rename_while_rejecting_interi
         &mut doc,
         &mut history,
         &[EditOp::Rotate {
+            pivot: Default::default(),
             target: grid,
             degrees: 30.0,
         }],
@@ -453,6 +706,7 @@ fn explicit_grid_frame_allows_move_rotate_and_cell_rename_while_rejecting_interi
             relative: false,
         },
         EditOp::Rotate {
+            pivot: Default::default(),
             target: cell,
             degrees: 15.0,
         },
@@ -1005,6 +1259,7 @@ fn explicit_grid_sibling_does_not_block_unrelated_layout_edits() {
         &mut doc,
         &mut history,
         &[EditOp::Rotate {
+            pivot: Default::default(),
             target: abs_grid,
             degrees: 45.0,
         }],
@@ -1052,4 +1307,216 @@ fn explicit_grid_sibling_does_not_block_unrelated_layout_edits() {
         "GRID",
     );
     assert_eq!(size_of(&doc, grid), (300.0, 120.0));
+}
+
+/// A Figma-authored 2 x 7 explicit grid with `gridReflowEnabled` and automatic positioning keeps
+/// stored column and row anchors on only some children, and after a child is moved in the
+/// sibling order (7th to 4th) every child sits in the cell its sibling index gives, row by row,
+/// whatever its stored anchors say. Rebuilt here from those measurements, not from the file.
+#[test]
+fn a_reflowing_explicit_grid_places_children_by_sibling_order() {
+    let (mut doc, page, mut history) = open_doc("stacks_wrap.fig");
+    let grid = create_shape(&mut doc, &mut history, "FRAME", page, [0., 0., 100., 80.]);
+    let kids: Vec<Guid> = (0..4)
+        .map(|_| {
+            create_shape(
+                &mut doc,
+                &mut history,
+                "RECTANGLE",
+                grid,
+                [0., 0., 20., 10.],
+            )
+        })
+        .collect();
+    let (c1, c2, r1, r2) = (Guid(991, 1), Guid(991, 2), Guid(991, 3), Guid(991, 4));
+    seed_fixed_explicit_grid(&mut doc, grid, kids[0], c1, c2, true);
+    apply_field(&mut doc, grid, "gridColumnGap", Val::Float(0.));
+    apply_field(&mut doc, grid, "gridColumnsSizing", {
+        let mut v = explicit_grid_sizing(c1, c2);
+        if let Some(Val::Arr(e)) = v.get_mut("entries") {
+            for entry in e {
+                let fixed = Val::Obj(Obj::from([
+                    ("type", Val::Enum(intern("FIXED"))),
+                    ("value", Val::Float(50.)),
+                ]));
+                let size = entry.get_mut("trackSize").unwrap();
+                size.set("minSizing", fixed.clone());
+                size.set("maxSizing", fixed);
+            }
+        }
+        v
+    });
+    apply_field(&mut doc, grid, "gridRows", explicit_grid_cols(r1, r2));
+    apply_field(&mut doc, grid, "gridRowsSizing", {
+        let mut v = explicit_grid_sizing(r1, r2);
+        if let Some(Val::Arr(e)) = v.get_mut("entries") {
+            for entry in e {
+                let fixed = Val::Obj(Obj::from([
+                    ("type", Val::Enum(intern("FIXED"))),
+                    ("value", Val::Float(40.)),
+                ]));
+                let size = entry.get_mut("trackSize").unwrap();
+                size.set("minSizing", fixed.clone());
+                size.set("maxSizing", fixed);
+            }
+        }
+        v
+    });
+    apply_field(&mut doc, grid, "gridReflowEnabled", Val::Bool(true));
+    // Stale anchors: the first child still names the last cell.
+    apply_field(&mut doc, kids[0], "gridColumnAnchor", c2.to_val());
+    apply_field(&mut doc, kids[0], "gridRowAnchor", r2.to_val());
+    apply_auto_layout_to_doc(&mut doc, Some(grid)).unwrap();
+    for (i, want) in [(0., 0.), (50., 0.), (0., 40.), (50., 40.)]
+        .into_iter()
+        .enumerate()
+    {
+        assert_pair_near(pos_of(&doc, kids[i]), want, "sibling order, row by row");
+    }
+    // A fifth child would need a third row, and the grid stores two: refused, nothing changes.
+    let before = doc.to_bytes().unwrap();
+    let err = common::assert_atomic_err(
+        &mut doc,
+        &mut history,
+        &[common::shape_op(
+            "RECTANGLE",
+            grid,
+            None,
+            [0., 0., 20., 10.],
+            None,
+        )],
+    );
+    assert!(err.to_string().contains("more rows"), "{err}");
+    assert_eq!(doc.to_bytes().unwrap(), before);
+    // A cell edit has no anchor to write while the grid reflows.
+    assert!(figstudio_fig::edit::autolayout::grid_cell_tracks(&doc, kids[0]).is_none());
+}
+
+/// Track entries and their fixed sizing for one explicit `GRID` axis, in the order given.
+fn fixed_tracks(ids: &[Guid], size: f64) -> (Val, Val) {
+    let positions = fractional::n_between(None, None, ids.len());
+    let bound = || {
+        Val::Obj(Obj::from([
+            ("type", Val::Enum(intern("FIXED"))),
+            ("value", Val::Float(size)),
+        ]))
+    };
+    let entries: Vec<Val> = ids
+        .iter()
+        .zip(positions)
+        .map(|(id, pos)| {
+            Val::Obj(Obj::from([
+                ("id", id.to_val()),
+                ("position", Val::Str(pos)),
+            ]))
+        })
+        .collect();
+    let sizing: Vec<Val> = ids
+        .iter()
+        .map(|id| {
+            Val::Obj(Obj::from([
+                ("id", id.to_val()),
+                (
+                    "trackSize",
+                    Val::Obj(Obj::from([("minSizing", bound()), ("maxSizing", bound())])),
+                ),
+            ]))
+        })
+        .collect();
+    (
+        Val::Obj(Obj::from([("entries", Val::Arr(entries))])),
+        Val::Obj(Obj::from([("entries", Val::Arr(sizing))])),
+    )
+}
+
+/// A Move that drops a child on a sibling's cell in a reflowing explicit grid takes that
+/// sibling's index, and the solver then places every child by sibling order.
+#[test]
+fn a_reflowing_explicit_grid_reorders_a_moved_child_to_its_drop_cell() {
+    let (mut doc, page, mut history) = open_doc("stacks_wrap.fig");
+    let grid = create_shape(&mut doc, &mut history, "FRAME", page, [0., 0., 100., 300.]);
+    let kids: Vec<Guid> = (0..7)
+        .map(|_| {
+            create_shape(
+                &mut doc,
+                &mut history,
+                "RECTANGLE",
+                grid,
+                [0., 0., 20., 10.],
+            )
+        })
+        .collect();
+    let columns: Vec<Guid> = (1..=2).map(|i| Guid(991, i)).collect();
+    let rows: Vec<Guid> = (3..=9).map(|i| Guid(991, i)).collect();
+    let (col_entries, col_sizing) = fixed_tracks(&columns, 50.);
+    let (row_entries, row_sizing) = fixed_tracks(&rows, 40.);
+    let mut seed = Txn::new("seed reflowing explicit grid");
+    seed.modify(
+        grid,
+        Obj::from([
+            ("stackMode", Val::Enum(intern("GRID"))),
+            ("stackPrimarySizing", Val::Enum(intern("FIXED"))),
+            ("stackCounterSizing", Val::Enum(intern("FIXED"))),
+            ("gridReflowEnabled", Val::Bool(true)),
+            ("gridColumnGap", Val::Float(5.)),
+            ("gridRowGap", Val::Float(5.)),
+            ("gridColumns", col_entries),
+            ("gridColumnsSizing", col_sizing),
+            ("gridRows", row_entries),
+            ("gridRowsSizing", row_sizing),
+        ]),
+        Vec::new(),
+    );
+    doc.apply_txn(&seed).unwrap();
+    apply_auto_layout_to_doc(&mut doc, Some(grid)).unwrap();
+    // Seven children fill two columns row by row: index i sits in column i % 2, row i / 2.
+    let cell = |i: usize| ((i % 2) as f64 * 55., (i / 2) as f64 * 45.);
+    for (i, &kid) in kids.iter().enumerate() {
+        assert_pair_near(pos_of(&doc, kid), cell(i), "sibling order, row by row");
+    }
+
+    // Dropping the seventh child on the cell of the fourth child takes that child's index 3.
+    run_ops(
+        &mut doc,
+        &mut history,
+        &[EditOp::Move {
+            target: kids[6],
+            x: 55.,
+            y: 45.,
+            relative: false,
+        }],
+    );
+    let order = [
+        kids[0], kids[1], kids[2], kids[6], kids[3], kids[4], kids[5],
+    ];
+    assert_eq!(
+        doc.children(grid).to_vec(),
+        order.to_vec(),
+        "sibling order after drop"
+    );
+    for (i, &kid) in order.iter().enumerate() {
+        assert_pair_near(pos_of(&doc, kid), cell(i), "solved position after drop");
+    }
+
+    // A drop inside the child's own cell keeps its sibling order and snaps back to the cell.
+    run_ops(
+        &mut doc,
+        &mut history,
+        &[EditOp::Move {
+            target: kids[1],
+            x: 56.,
+            y: 1.,
+            relative: false,
+        }],
+    );
+    assert_eq!(
+        doc.children(grid).to_vec(),
+        order.to_vec(),
+        "own-cell drop keeps order"
+    );
+    assert_pair_near(
+        pos_of(&doc, kids[1]),
+        cell(1),
+        "own-cell drop snaps to its cell",
+    );
 }

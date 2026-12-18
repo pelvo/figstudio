@@ -43,10 +43,11 @@ pub struct RenderJob {
     pub doc: Arc<Document>,
     /// Where unread images come from (lazily opened documents).
     pub source: Option<Source>,
-    pub root: Guid,
     pub background: Option<AlphaColor<Srgb>>,
     /// `Workers::images_arrived` when requested, echoed back (see `tiles::Entry::images`).
     pub images: u64,
+    /// The tiles to render; each draws the frame its key's `page` names (the screen, or an
+    /// overlay in Preview).
     pub tiles: VecDeque<tiles::Key>,
     /// Prototype state drawn on top of the document (Preview); empty otherwise. Tiles of a
     /// state have their own document number (`Tab::tile_doc`).
@@ -97,7 +98,6 @@ pub enum Loaded {
         /// resolved here so the UI thread never has to.
         real_path: Option<PathBuf>,
         source: Option<Source>,
-        elapsed: Duration,
         /// What CJK the names or text need (the browser fetches a font for it).
         cjk: crate::theme::CjkNeed,
         /// Shader code in the folder next to the file (`FILE.fig.shaders/`).
@@ -573,7 +573,6 @@ impl Workers {
         let count = self.in_flight.clone();
         count.fetch_add(1, Ordering::Relaxed);
         spawn(move || {
-            let start = Instant::now();
             let msg = match read() {
                 Ok((doc, source, doc_key)) => {
                     let name = path.file_name().map(|n| n.to_string_lossy());
@@ -594,7 +593,6 @@ impl Workers {
                         doc: Arc::new(doc),
                         doc_key,
                         source,
-                        elapsed: start.elapsed(),
                     }
                 }
                 Err(e) => Loaded::Err {
@@ -673,28 +671,45 @@ fn export_png(
 
 /// What File → Export writes: a PNG at a scale, an SVG in design units, or a layer's
 /// animation (Properties → Motion → Export).
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum ExportFormat {
+    Batch(Vec<crate::export_settings::Job>),
     Png(f64),
-    Svg,
-    Motion(figstudio_video::Format),
+    Svg(f64),
+    /// A JPEG at a scale (white behind transparent areas).
+    Jpeg(f64),
+    /// A vector PDF of the SVG: one point per design unit.
+    Pdf(f64),
+    /// An animation at `scale` pixels per layer unit and `fps` frames a second (`None`: the
+    /// exporter's default).
+    Motion {
+        format: figstudio_video::Format,
+        scale: f64,
+        fps: Option<u32>,
+    },
 }
 
 impl ExportFormat {
-    pub fn extension(self) -> &'static str {
+    pub fn extension(&self) -> &'static str {
         match self {
+            Self::Batch(_) => "zip",
             Self::Png(_) => "png",
-            Self::Svg => "svg",
-            Self::Motion(f) => f.extension(),
+            Self::Svg(_) => "svg",
+            Self::Jpeg(_) => "jpg",
+            Self::Pdf(_) => "pdf",
+            Self::Motion { format, .. } => format.extension(),
         }
     }
 
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub fn label(self) -> &'static str {
+    pub fn label(&self) -> &'static str {
         match self {
+            Self::Batch(_) => "ZIP archive",
             Self::Png(_) => "PNG image",
-            Self::Svg => "SVG image",
-            Self::Motion(f) => f.label(),
+            Self::Svg(_) => "SVG image",
+            Self::Jpeg(_) => "JPEG image",
+            Self::Pdf(_) => "PDF document",
+            Self::Motion { format, .. } => format.label(),
         }
     }
 }
@@ -711,9 +726,10 @@ pub fn export_with(
     path: &std::path::Path,
 ) -> anyhow::Result<String> {
     use anyhow::Context;
+    let extension = format.extension();
     let (bytes, gaps) = crate::export_bytes(images, doc, source, root, format)?;
     std::fs::write(path, bytes)
-        .with_context(|| format!("write the {}", format.extension().to_uppercase()))?;
+        .with_context(|| format!("write the {}", extension.to_uppercase()))?;
     Ok(gaps)
 }
 
@@ -753,6 +769,108 @@ mod export_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Width and height of `root` exported as a JPEG at `scale`.
+    fn jpeg_size(doc: &Document, root: Guid, scale: f64) -> (u32, u32) {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("export.jpg");
+        export_with(
+            Images::default(),
+            doc,
+            None,
+            root,
+            ExportFormat::Jpeg(scale),
+            &out,
+        )
+        .unwrap();
+        let img = image::open(&out).unwrap();
+        (img.width(), img.height())
+    }
+
+    #[test]
+    fn a_jpeg_export_at_2x_is_twice_the_size_of_1x() {
+        let doc = structure();
+        let (w1, h1) = jpeg_size(&doc, doc.pages[0], 1.0);
+        let (w2, h2) = jpeg_size(&doc, doc.pages[0], 2.0);
+        // Rounding to whole pixels may add one pixel at 2x.
+        assert!(w2.abs_diff(w1 * 2) <= 1, "width {w1} -> {w2}");
+        assert!(h2.abs_diff(h1 * 2) <= 1, "height {h1} -> {h2}");
+    }
+
+    #[test]
+    fn a_selection_jpeg_export_has_the_selection_pixel_size() {
+        let doc = structure();
+        let layer = Guid(1, 34);
+        let png = Renderer::new()
+            .render_export_complete(&doc, layer, 1.0, None, |_| None)
+            .unwrap();
+        assert_eq!(
+            jpeg_size(&doc, layer, 1.0),
+            (
+                u32::from(png.pixmap.width()),
+                u32::from(png.pixmap.height())
+            )
+        );
+    }
+
+    /// The MediaBox of the first page of a PDF, as `[x0, y0, x1, y1]`.
+    fn media_box(pdf: &[u8]) -> Vec<f64> {
+        let text = String::from_utf8_lossy(pdf);
+        let at = text.find("/MediaBox").expect("a MediaBox");
+        let rest = &text[at..];
+        let (open, close) = (rest.find('[').unwrap(), rest.find(']').unwrap());
+        rest[open + 1..close]
+            .split_whitespace()
+            .map(|n| n.parse().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn a_pdf_export_of_the_page_is_a_pdf_the_size_of_the_frame() {
+        let doc = structure();
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("page.pdf");
+        export_with(
+            Images::default(),
+            &doc,
+            None,
+            doc.pages[0],
+            ExportFormat::Pdf(1.0),
+            &out,
+        )
+        .unwrap();
+        let bytes = std::fs::read(&out).unwrap();
+        assert!(bytes.starts_with(b"%PDF"), "not a PDF");
+        // One PDF point is one design unit, so the page is as big as its frame.
+        let frame = Renderer::new()
+            .render_export_complete(&doc, doc.pages[0], 1.0, None, |_| None)
+            .unwrap();
+        let mb = media_box(&bytes);
+        let (w, h) = (
+            f64::from(frame.pixmap.width()),
+            f64::from(frame.pixmap.height()),
+        );
+        assert!(
+            (mb[2] - mb[0] - w).abs() < 1.0 && (mb[3] - mb[1] - h).abs() < 1.0,
+            "MediaBox {mb:?} is not the {w}x{h} frame"
+        );
+    }
+
+    #[test]
+    fn a_pdf_export_of_a_missing_node_is_an_error_not_a_panic() {
+        let doc = structure();
+        let dir = tempfile::tempdir().unwrap();
+        let err = export_with(
+            Images::default(),
+            &doc,
+            None,
+            Guid(9, 9),
+            ExportFormat::Pdf(1.0),
+            &dir.path().join("missing.pdf"),
+        )
+        .expect_err("no such node");
+        assert!(format!("{err:#}").contains("nothing to export"), "{err:#}");
+    }
+
     #[test]
     fn an_export_says_what_it_does_not_draw_exactly() {
         let path = concat!(
@@ -763,8 +881,9 @@ mod export_tests {
         let dir = std::env::temp_dir().join(format!("figstudio-gaps-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         for (format, file) in [
-            (ExportFormat::Svg, "page.svg"),
+            (ExportFormat::Svg(1.0), "page.svg"),
             (ExportFormat::Png(1.0), "page.png"),
+            (ExportFormat::Pdf(1.0), "page.pdf"),
         ] {
             let gaps = export_with(
                 Images::default(),
@@ -788,7 +907,7 @@ mod export_tests {
             &corners,
             None,
             corners.pages[0],
-            ExportFormat::Svg,
+            ExportFormat::Svg(1.0),
             &dir.join("clean.svg"),
         )
         .unwrap();
@@ -808,7 +927,7 @@ mod export_tests {
             &doc,
             None,
             layer,
-            ExportFormat::Svg,
+            ExportFormat::Svg(1.0),
             &out,
         )
         .unwrap();

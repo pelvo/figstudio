@@ -183,6 +183,15 @@ fn read_system_html_clipboard() -> Result<String, String> {
     Err("Pasting Figma layers needs the desktop app (or the MCP paste_from_figma tool)".into())
 }
 
+/// The system clipboard's text, if it has any (none in unit tests). For the menu bar's ⌘V.
+#[cfg_attr(not(any(target_os = "macos", windows, test)), expect(dead_code))]
+pub fn clipboard_text() -> Option<String> {
+    read_system_plain_text()
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(|s| s.replace("\r\n", "\n"))
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn read_system_plain_text() -> Result<String, String> {
     if cfg!(test) {

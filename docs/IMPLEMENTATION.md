@@ -266,9 +266,10 @@ tree from `root` (a page or any node). For each node, `Ctx::draw`:
    layers for the siblings above them.
 9. Pop the layers.
 
-Paints are resolved in `paint::resolve()`. SOLID, linear / radial / angular gradients and
-IMAGE (stretch / fill / fit / tile) are drawn; diamond gradients are approximated as radial
-(`approximated_paints`); a missing image draws a grey placeholder (`missing_images`).
+Paints are resolved in `paint::resolve()`. SOLID, linear / radial / angular / diamond gradients
+and IMAGE (stretch / fill / fit / tile) are drawn; diamond gradients are drawn as pixels
+(see `docs/APPROXIMATIONS.md`, "Diamond gradients"); a missing image draws a grey placeholder
+(`missing_images`).
 
 **Instances.** The override merge lives in `figstudio_fig::resolve` and is shared by the
 renderer and the MCP tools. `resolve_instance(doc, instance)` lists every node inside an
@@ -1148,6 +1149,12 @@ Debug spans (`RUST_LOG=debug`): `open`/`from_bytes` (bytes, node/page/image coun
   missing, so grey placeholders are correct even though its thumbnail shows photos.
 - **NaN** appears in real files. `Val` equality treats identical NaN bits as equal.
 - **Sibling order** is the byte order of the fractional index `position` string.
+- **New node GUIDs must keep `sessionID` at or below `i32::MAX`.** Figma's file import
+  refuses a file with any created node or style whose session is larger ("Server temporarily
+  unavailable"). `EDIT_SESSION_BASE` is 2,000,000,000 for that reason; real files use small
+  sessions. A client-supplied explicit `id` above `i32::MAX` is not checked and can fail the
+  same way. `figstudio-cli synth` still uses 3,000,000,000, which is fine because its stress
+  files are not meant for Figma.
 - **Image cache** entries are keyed by SHA-1 and shared between documents; a document that
   lacks an image must not cache "missing" for the others.
 - **Vello CPU sizes are `u16`**; `MAX_SIDE` is 16 384 px. Large exports must be capped.

@@ -264,6 +264,227 @@ fn the_properties_panel_shows_motion_tracks_and_copies_their_css() {
 }
 
 #[test]
+fn the_motion_panel_edits_inserts_moves_and_removes_a_numeric_keyframe() {
+    use super::design::type_into;
+    let mut h = harness_fixture("motion-probe.fig", 1.0 / 60.0);
+    let track = Guid(2, 4);
+    h.state_mut().tabs[0].select(Some(Guid(2, 3)));
+    h.run_steps(4);
+    let mut copied = Vec::new();
+    click_label(&mut h, &mut copied, "Keyframes");
+    click_label(&mut h, &mut copied, "Add Position X keyframe");
+    let key = |h: &Harness<'_, App>| {
+        let doc = &h.state().tabs[0].doc;
+        assert_eq!(doc.children(track).len(), 3);
+        doc.node(doc.children(track)[1]).unwrap().clone()
+    };
+    let inserted = key(&h);
+    assert_eq!(inserted.data.num("timelinePosition"), Some(500_000.0));
+    type_into(&mut h, "Position X key 2 value", "320");
+    type_into(&mut h, "Position X key 2 time", "600");
+    let edited = key(&h);
+    assert_eq!(edited.id, inserted.id);
+    assert_eq!(edited.data.num("timelinePosition"), Some(600_000.0));
+    assert_eq!(
+        edited
+            .data
+            .path(&["keyframeValue", "value"])
+            .unwrap()
+            .num("floatValue"),
+        Some(320.0)
+    );
+    click_label(&mut h, &mut copied, "Position X key 2 easing");
+    click_label(&mut h, &mut copied, "Ease in");
+    let saved = h.state().tabs[0].doc.to_bytes().unwrap();
+    let reopened = figstudio_fig::Document::from_bytes(&saved).unwrap();
+    let data = &reopened.node(inserted.id).unwrap().data;
+    assert_eq!(data.num("timelinePosition"), Some(600_000.0));
+    assert_eq!(
+        data.path(&["easingData", "easingValue", "bezierEasing"])
+            .unwrap()
+            .num("p1x"),
+        Some(0.42)
+    );
+    click_label(&mut h, &mut copied, "Remove Position X key 2");
+    assert_eq!(h.state().tabs[0].doc.children(track).len(), 2);
+    crate::editor::undo_tab(&mut h.state_mut().tabs[0]).unwrap();
+    assert_eq!(key(&h).id, inserted.id);
+}
+
+#[test]
+fn the_motion_panel_edits_the_point_of_a_vector_keyframe() {
+    use super::design::type_into;
+    use figstudio_fig::edit::keyframes;
+    let mut h = harness_fixture("motion.fig", 1.0 / 60.0);
+    let (layer, field, track, key) = {
+        let doc = &h.state().tabs[0].doc;
+        (doc.nodes.iter())
+            .find_map(|n| {
+                let (field, track) = *keyframes::tracks_of_type(&n.data, "VECTOR").first()?;
+                let keys = keyframes::keyframes_by_time(doc, track).ok()?;
+                Some((n.id, field.to_owned(), track, keys.first()?.1.id))
+            })
+            .expect("motion.fig drives a layer with a VECTOR track")
+    };
+    let point = |doc: &figstudio_fig::Document| {
+        let p = doc
+            .node(key)
+            .unwrap()
+            .data
+            .path(&["keyframeValue", "value", "vectorValue"])
+            .unwrap()
+            .clone()
+            .into_owned();
+        (p.num("x"), p.num("y"))
+    };
+    let before = point(&h.state().tabs[0].doc);
+    h.state_mut().tabs[0].select(Some(layer));
+    h.run_steps(4);
+    let mut copied = Vec::new();
+    click_label(&mut h, &mut copied, "Keyframes");
+    let name = crate::inspect::field_label(&field);
+    type_into(&mut h, &format!("{name} key 1 x"), "0.75");
+    let after = point(&h.state().tabs[0].doc);
+    assert_eq!(after, (Some(0.75), before.1));
+    let saved = h.state().tabs[0].doc.to_bytes().unwrap();
+    let reopened = figstudio_fig::Document::from_bytes(&saved).unwrap();
+    assert_eq!(point(&reopened), after);
+    assert_eq!(
+        h.state().tabs[0].doc.children(track).len(),
+        keyframes::keyframes_by_time(&reopened, track)
+            .unwrap()
+            .len()
+    );
+    let time_label = format!("{} key 1 time", crate::inspect::field_label(&field));
+    let original_time = keyframes::keyframes_by_time(&h.state().tabs[0].doc, track).unwrap()[0].0;
+    let destination = keyframes::keyframes_by_time(&h.state().tabs[0].doc, track)
+        .unwrap()
+        .last()
+        .unwrap()
+        .0
+        + 1_000_000;
+    type_into(&mut h, &time_label, &(destination / 1_000).to_string());
+    assert_eq!(
+        keyframes::keyframes_by_time(&h.state().tabs[0].doc, track)
+            .unwrap()
+            .iter()
+            .find(|(_, k)| k.id == key)
+            .unwrap()
+            .0,
+        destination
+    );
+    let moved =
+        figstudio_fig::Document::from_bytes(&h.state().tabs[0].doc.to_bytes().unwrap()).unwrap();
+    assert_eq!(
+        keyframes::keyframes_by_time(&moved, track)
+            .unwrap()
+            .iter()
+            .find(|(_, k)| k.id == key)
+            .unwrap()
+            .0,
+        destination
+    );
+    let moved_index = keyframes::keyframes_by_time(&h.state().tabs[0].doc, track)
+        .unwrap()
+        .iter()
+        .position(|(_, frame)| frame.id == key)
+        .unwrap()
+        + 1;
+    click_label(
+        &mut h,
+        &mut copied,
+        &format!(
+            "Remove {} key {moved_index}",
+            crate::inspect::field_label(&field)
+        ),
+    );
+    assert!(h.state().tabs[0].doc.node(key).is_none());
+    crate::editor::undo_tab(&mut h.state_mut().tabs[0]).unwrap();
+    assert!(h.state().tabs[0].doc.node(key).is_some());
+    crate::editor::undo_tab(&mut h.state_mut().tabs[0]).unwrap();
+    assert_eq!(
+        keyframes::keyframes_by_time(&h.state().tabs[0].doc, track).unwrap()[0].0,
+        original_time
+    );
+    crate::editor::undo_tab(&mut h.state_mut().tabs[0]).unwrap();
+    assert_eq!(point(&h.state().tabs[0].doc), before);
+}
+
+#[test]
+fn the_motion_panel_adds_a_vector_keyframe_between_its_neighbours() {
+    use figstudio_fig::edit::keyframes;
+    let mut h = harness_fixture("motion.fig", 1.0 / 60.0);
+    let (layer, field, track) = {
+        let doc = &h.state().tabs[0].doc;
+        doc.nodes
+            .iter()
+            .find_map(|n| {
+                let (field, track) = *keyframes::tracks_of_type(&n.data, "VECTOR").first()?;
+                Some((n.id, field.to_owned(), track))
+            })
+            .expect("motion.fig drives a layer with a VECTOR track")
+    };
+    let key_ids = |h: &Harness<'_, App>| -> Vec<Guid> {
+        keyframes::keyframes_by_time(&h.state().tabs[0].doc, track)
+            .unwrap()
+            .iter()
+            .map(|(_, k)| k.id)
+            .collect()
+    };
+    h.state_mut().tabs[0].select(Some(layer));
+    h.run_steps(4);
+    let mut copied = Vec::new();
+    click_label(&mut h, &mut copied, "Keyframes");
+    let before = key_ids(&h);
+    let name = crate::inspect::field_label(&field);
+    click_label(&mut h, &mut copied, &format!("Add {name} keyframe"));
+
+    let point = |key: &figstudio_fig::Node| {
+        let p = key
+            .data
+            .path(&["keyframeValue", "value", "vectorValue"])
+            .unwrap();
+        [
+            f64::from(p.num("x").unwrap()),
+            f64::from(p.num("y").unwrap()),
+        ]
+    };
+    let (time, added_id) = {
+        let frames = keyframes::keyframes_by_time(&h.state().tabs[0].doc, track).unwrap();
+        assert_eq!(frames.len(), before.len() + 1);
+        let index = frames
+            .iter()
+            .position(|(_, k)| !before.contains(&k.id))
+            .unwrap();
+        assert!(index > 0 && index + 1 < frames.len(), "added at an end");
+        let (time, added) = frames[index];
+        assert!(frames[index - 1].0 < time && time < frames[index + 1].0);
+        let (prev, next) = (point(frames[index - 1].1), point(frames[index + 1].1));
+        let added_point = point(added);
+        for axis in 0..2 {
+            let midpoint = (prev[axis] + next[axis]) / 2.0;
+            assert!(
+                (added_point[axis] - midpoint).abs() < 1e-4,
+                "{added_point:?}"
+            );
+        }
+        assert_eq!(
+            added.data.get("easingData"),
+            frames[index - 1].1.data.get("easingData")
+        );
+        (time, added.id)
+    };
+    let saved = h.state().tabs[0].doc.to_bytes().unwrap();
+    let reopened = figstudio_fig::Document::from_bytes(&saved).unwrap();
+    let again = keyframes::keyframes_by_time(&reopened, track).unwrap();
+    assert_eq!(again.len(), before.len() + 1);
+    assert!(again.iter().any(|(t, k)| *t == time && k.id == added_id));
+
+    crate::editor::undo_tab(&mut h.state_mut().tabs[0]).unwrap();
+    assert_eq!(key_ids(&h), before);
+}
+
+#[test]
 fn the_properties_panel_shows_a_shader_fill_and_its_values() {
     let mut h = harness_fixture("shaders.fig", 1.0 / 60.0);
     let mut c = Vec::new();
@@ -303,6 +524,7 @@ fn code_connect_suggests_connects_and_removes_a_component() {
     assert_eq!(h.state().tabs[0].selection, Some(Guid(1, 37)));
     assert!(h.query_by_label("Not connected").is_some());
 
+    reveal(&mut h, "Source");
     h.get_by_label("Source").click();
     step(&mut h, &mut c);
     h.get_by_label("Source").type_text("src/Button.tsx");
@@ -421,4 +643,26 @@ fn export_in_the_motion_section_saves_the_animation() {
     let _ = std::fs::remove_file(&path);
     assert!(bytes.starts_with(b"GIF89a"), "{toast}");
     assert!(path.ends_with(".gif"));
+}
+
+#[test]
+fn a_menu_row_lights_up_under_the_pointer() {
+    let mut h = harness();
+    let at = centre_of(&h, figstudio_fig::Guid(1, 34));
+    right_click(&mut h, &mut Vec::new(), at);
+    h.run_steps(4);
+    let row = h.get_by_label("Duplicate layer").rect();
+    // The wash is a translucent rounded rect as tall as a row, on that row.
+    let lit = |h: &Harness<'_, App>| {
+        h.output().shapes.iter().any(|s| {
+            matches!(&s.shape, egui::Shape::Rect(r)
+                if r.fill.a() > 8
+                    && (r.rect.height() - 30.0).abs() < 0.5
+                    && (r.rect.center().y - row.center().y).abs() < 1.0)
+        })
+    };
+    assert!(!lit(&h), "nothing is lit before the pointer arrives");
+    h.get_by_label("Duplicate layer").hover();
+    h.run_steps(8);
+    assert!(lit(&h), "the hovered row is lit");
 }

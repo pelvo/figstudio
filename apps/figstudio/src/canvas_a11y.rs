@@ -497,7 +497,6 @@ mod tests {
             std::path::PathBuf::from("synthetic.fig"),
             std::sync::Arc::new(document(nodes)),
             None,
-            std::time::Duration::ZERO,
         );
         tab.page = Guid(9, 1);
         tab.view = View {
@@ -856,7 +855,6 @@ mod tests {
             std::path::PathBuf::from("bench.fig"),
             std::sync::Arc::new(doc),
             None,
-            std::time::Duration::ZERO,
         );
         t.page = page;
         let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 880.0));

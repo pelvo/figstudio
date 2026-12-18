@@ -8,6 +8,7 @@ use vello_cpu::kurbo::{BezPath, Point, Vec2};
 use vello_cpu::peniko::Fill;
 
 use crate::geom::{GeomPath, size};
+use crate::stroke::unit;
 
 struct Reader<'a>(&'a [u8]);
 
@@ -168,6 +169,43 @@ fn directed_loop(net: &Network, edges: &[usize], reverse: bool) -> Option<BezPat
     }
     path.close_path();
     Some(path)
+}
+
+/// Both ends of each open chain of the network, as `stroke_path` draws it: a vertex that one
+/// segment meets, with the unit direction pointing past it. Interior joints have two segments
+/// and so no end.
+pub(crate) fn open_ends(data: &Val, blobs: &[Vec<u8>]) -> Vec<(Point, Vec2)> {
+    let Some((net, scale)) = decode(data, blobs, false) else {
+        return Vec::new();
+    };
+    let mut degree = vec![0usize; net.vertices.len()];
+    for s in &net.segments {
+        for v in [s.start, s.end] {
+            if let Some(d) = degree.get_mut(v) {
+                *d += 1;
+            }
+        }
+    }
+    let mut ends = Vec::new();
+    for s in &net.segments {
+        let (Some(&(p, _)), Some(&(q, _))) = (net.vertices.get(s.start), net.vertices.get(s.end))
+        else {
+            continue;
+        };
+        // Past each end, the segment's tangent there: its handle, or the chord for a line.
+        let here = [
+            (s.start, p, if s.a == Vec2::ZERO { p - q } else { -s.a }),
+            (s.end, q, if s.b == Vec2::ZERO { q - p } else { -s.b }),
+        ];
+        for (v, point, out) in here {
+            if degree.get(v) == Some(&1)
+                && let Some(dir) = unit((scale * out.to_point()).to_vec2())
+            {
+                ends.push((scale * point, dir));
+            }
+        }
+    }
+    ends
 }
 
 pub(crate) fn closed(data: &Val, blobs: &[Vec<u8>]) -> bool {
@@ -347,4 +385,23 @@ fn decode(
         net,
         vello_cpu::kurbo::Affine::scale_non_uniform(w / nw, h / nh),
     ))
+}
+
+/// Every segment of a vector's network as one path (each segment its own subpath), for
+/// stroking a vector that stores no stroke geometry (an edited stroke style drops it).
+pub(crate) fn stroke_path(data: &Val, blobs: &[Vec<u8>]) -> Option<BezPath> {
+    let (net, scale) = decode(data, blobs, false)?;
+    let mut path = BezPath::new();
+    for s in &net.segments {
+        let p = net.vertices.get(s.start)?.0;
+        let q = net.vertices.get(s.end)?.0;
+        path.move_to(p);
+        if s.a == Vec2::ZERO && s.b == Vec2::ZERO {
+            path.line_to(q);
+        } else {
+            path.curve_to(p + s.a, q + s.b, q);
+        }
+    }
+    let path = scale * path;
+    (!path.elements().is_empty() && path.is_finite()).then_some(path)
 }

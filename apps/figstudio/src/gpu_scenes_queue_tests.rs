@@ -45,7 +45,7 @@ impl Model {
             .unwrap(),
         );
         Model {
-            tab: Tab::new(1, PathBuf::from("t.fig"), doc, None, Duration::ZERO),
+            tab: Tab::new(1, PathBuf::from("t.fig"), doc, None),
             cache: Cache::new(1000),
             worker: Queue::default(),
             pending: Pending::default(),
@@ -91,7 +91,6 @@ impl Model {
                 tab: self.tab.id,
                 doc: self.tab.doc.clone(),
                 source: None,
-                root: page,
                 background: None,
                 images: 0,
                 tiles: batch.iter().copied().collect(),

@@ -110,10 +110,19 @@ pub fn import_image_bytes(txn: &mut Txn, bytes: Vec<u8>) -> Result<String, FigEr
     Ok(hash)
 }
 
+/// Figma stores the Crop image scale mode as `STRETCH`.
+pub(crate) fn image_scale_mode(mode: &str) -> &str {
+    if mode.eq_ignore_ascii_case("CROP") {
+        "STRETCH"
+    } else {
+        mode
+    }
+}
+
 /// Builds an `IMAGE` paint referencing a 40-character lowercase hex SHA-1 hash.
 pub fn image_paint(sha1_hex: &str, scale_mode: &str, opacity: f64) -> Result<Val, FigError> {
-    let mode = match scale_mode {
-        "STRETCH" | "FIT" | "FILL" | "TILE" | "CROP" => Val::Enum(intern(scale_mode)),
+    let mode = match image_scale_mode(scale_mode) {
+        mode @ ("STRETCH" | "FIT" | "FILL" | "TILE") => Val::Enum(intern(mode)),
         other => {
             return Err(FigError::malformed(format!(
                 "unsupported imageScaleMode {other:?}"
@@ -334,6 +343,18 @@ pub fn bind_style(
             {
                 set.insert(dst_f, cached.clone());
             }
+            if slot == "text" {
+                // A layer stores the style's text settings itself, as Figma does.
+                for (k, v) in crate::edit::styles::text_fields(doc, sid)?.iter() {
+                    set.insert(k, v.clone());
+                }
+                if doc
+                    .node(node_id)
+                    .is_some_and(|n| n.data.get("derivedTextData").is_some())
+                {
+                    unset.push("derivedTextData".into());
+                }
+            }
         }
         None => {
             if node.data.get(style_field).is_some() {
@@ -442,6 +463,14 @@ pub fn bind_paint_color_variable(
     let Some(node) = doc.node(node_id) else {
         return Err(FigError::malformed(format!("missing node {node_id}")));
     };
+    if let Some(var) = var_id.and_then(|vid| doc.node(vid))
+        && !crate::edit::variables::paint_scopes_allow(var, node, paint_list_field)
+    {
+        return Err(FigError::malformed(format!(
+            "{} is scoped to other paints than {paint_list_field}",
+            var.id
+        )));
+    }
     let mut paints: Vec<Val> = node
         .data
         .get(paint_list_field)
@@ -456,25 +485,132 @@ pub fn bind_paint_color_variable(
     if let Val::Obj(ref mut po) = *paint {
         match var_id {
             Some(vid) => {
-                po.insert(
-                    "colorVar",
-                    Val::Obj(Obj::from([
-                        ("dataType", Val::Enum(intern("ALIAS"))),
-                        ("resolvedDataType", Val::Enum(intern("COLOR"))),
-                        (
-                            "value",
-                            Val::Obj(Obj::from([(
-                                "alias",
-                                Val::Obj(Obj::from([("guid", vid.to_val())])),
-                            )])),
-                        ),
-                    ])),
-                );
+                po.insert("colorVar", color_var_alias(vid));
             }
             None => {
                 po.remove("colorVar");
             }
         }
+    }
+    // Keep the stored colour in step with the variable, as Figma does.
+    let mut staged = node.clone();
+    staged.data.set(paint_list_field, Val::Arr(paints.clone()));
+    let tokens = crate::tokens::Tokens::new(doc);
+    if let Some(fresh) =
+        crate::edit::variables::refreshed_paints(doc, &tokens, &staged, paint_list_field)
+    {
+        paints = fresh.items().to_vec();
+    }
+    txn.set_field(node_id, paint_list_field, Val::Arr(paints));
+    Ok(())
+}
+
+/// The `colorVar` that binds the `COLOR` variable `vid` to a paint or a gradient stop.
+fn color_var_alias(vid: Guid) -> Val {
+    Val::Obj(Obj::from([
+        ("dataType", Val::Enum(intern("ALIAS"))),
+        ("resolvedDataType", Val::Enum(intern("COLOR"))),
+        (
+            "value",
+            Val::Obj(Obj::from([(
+                "alias",
+                Val::Obj(Obj::from([("guid", vid.to_val())])),
+            )])),
+        ),
+    ]))
+}
+
+/// Binds a `COLOR` variable `var_id` onto stop `stop_index` of paint `paint_index` of `fillPaints`
+/// or `strokePaints`, through the paint's `stopsVar` (one entry per stop, as Figma stores it).
+/// `None` unbinds the stop and keeps the colour it last had.
+pub fn bind_stop_color_variable(
+    doc: &Document,
+    txn: &mut Txn,
+    node_id: Guid,
+    paint_list_field: &str,
+    paint_index: usize,
+    stop_index: usize,
+    var_id: Option<Guid>,
+) -> Result<(), FigError> {
+    if !matches!(paint_list_field, "fillPaints" | "strokePaints") {
+        return Err(FigError::malformed(format!(
+            "unsupported paint field {paint_list_field:?} (expected fillPaints or strokePaints)"
+        )));
+    }
+    let Some(node) = doc.node(node_id) else {
+        return Err(FigError::malformed(format!("missing node {node_id}")));
+    };
+    if let Some(vid) = var_id {
+        let Some(var) = doc.node(vid) else {
+            return Err(FigError::malformed(format!("missing variable {vid}")));
+        };
+        if crate::edit::variables::VarType::of(var) != Some(crate::edit::variables::VarType::Color)
+        {
+            return Err(FigError::malformed(format!(
+                "{vid} is not a COLOR variable"
+            )));
+        }
+        if !crate::edit::variables::paint_scopes_allow(var, node, paint_list_field) {
+            return Err(FigError::malformed(format!(
+                "{vid} is scoped to other paints than {paint_list_field}"
+            )));
+        }
+    }
+    let mut paints: Vec<Val> = node
+        .data
+        .get(paint_list_field)
+        .map(|v| v.items().to_vec())
+        .unwrap_or_default();
+    let Some(paint) = paints.get_mut(paint_index) else {
+        return Err(FigError::malformed(format!(
+            "node {node_id} {paint_list_field}[{paint_index}] out of range"
+        )));
+    };
+    *paint = paint.clone().into_owned();
+    let stops: Vec<Val> = paint
+        .get("stops")
+        .map(|v| v.items().to_vec())
+        .unwrap_or_default();
+    if stop_index >= stops.len() {
+        return Err(FigError::malformed(format!(
+            "node {node_id} {paint_list_field}[{paint_index}] has no stop {stop_index}"
+        )));
+    }
+    // One `stopsVar` entry per stop: the stop's position and colour, with the binding it had.
+    let previous: Vec<Val> = paint
+        .get("stopsVar")
+        .map(|v| v.items().to_vec())
+        .unwrap_or_default();
+    let mut stop_vars: Vec<Val> = stops
+        .into_iter()
+        .enumerate()
+        .map(|(k, stop)| {
+            let mut entry = stop;
+            if let Some(cv) = previous.get(k).and_then(|e| e.get("colorVar")) {
+                entry.set("colorVar", cv.clone());
+            }
+            entry
+        })
+        .collect();
+    if let Some(entry) = stop_vars.get_mut(stop_index) {
+        match var_id {
+            Some(vid) => entry.set("colorVar", color_var_alias(vid)),
+            None => {
+                if let Val::Obj(o) = entry {
+                    o.remove("colorVar");
+                }
+            }
+        }
+    }
+    paint.set("stopsVar", Val::Arr(stop_vars));
+    // Keep the stored colours in step with the variables, as Figma does.
+    let mut staged = node.clone();
+    staged.data.set(paint_list_field, Val::Arr(paints.clone()));
+    let tokens = crate::tokens::Tokens::new(doc);
+    if let Some(fresh) =
+        crate::edit::variables::refreshed_paints(doc, &tokens, &staged, paint_list_field)
+    {
+        paints = fresh.items().to_vec();
     }
     txn.set_field(node_id, paint_list_field, Val::Arr(paints));
     Ok(())
@@ -576,6 +712,8 @@ mod tests {
         assert_eq!(h, "a9993e364706816aba3e25717850c26c9cd0d89d");
         let ip = image_paint(&h, "FILL", 1.0).expect("image paint");
         assert_eq!(ip.text("type"), Some("IMAGE"));
+        let crop = image_paint(&h, "CROP", 1.0).expect("crop paint");
+        assert_eq!(crop.text("imageScaleMode"), Some("STRETCH"));
         assert_eq!(
             ip.path(&["image", "hash"])
                 .unwrap()

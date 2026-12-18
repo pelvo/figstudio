@@ -920,7 +920,12 @@ impl App {
                 self.show_left = show;
             }
             let menu = self.show_drawn_menu();
-            let rest = ui.available_width() - if menu { 30.0 } else { 0.0 };
+            // The title strip's Variables button, shown with a file open.
+            let tab_id = self.tabs.get(self.active).map(|tab| tab.id);
+            let variables = !sidebar && tab_id.is_some();
+            let rest = ui.available_width()
+                - if menu { 30.0 } else { 0.0 }
+                - if variables { 30.0 } else { 0.0 };
             let (rect, r) = ui.allocate_exact_size(vec2(rest.max(0.0), 28.0), WINDOW_DRAG);
             crate::a11y::hide(&r);
             self.drag_window(ui, &r);
@@ -939,6 +944,14 @@ impl App {
                     rect.center().y - g.size().y / 2.0,
                 );
                 ui.painter().galley(at, g, p.text_dim);
+            }
+            if variables
+                && let Some(tab_id) = tab_id
+                && icons::button(ui, Icon::Variable, "Variables", false).clicked()
+            {
+                self.show_left = true;
+                self.show_assets = true;
+                crate::assets::show_variables(ui.ctx(), tab_id);
             }
             if menu {
                 self.menu_button(ui);
@@ -1220,11 +1233,48 @@ impl App {
             .max_height(pages_height)
             .show(ui, |ui| panels::pages(ui, tab));
         split_handle(ui, &mut self.pages_share);
-        section_label(ui, "Layers", None);
+        // Layers | Assets: two section titles, the one shown in full colour.
+        ui.horizontal(|ui| {
+            ui.add_space(2.0);
+            for (title, assets) in [("Layers", false), ("Assets", true)] {
+                let on = self.show_assets == assets;
+                let p = theme::of(ui);
+                let r = ui.add(
+                    egui::Label::new(
+                        RichText::new(title)
+                            .font(theme::semibold(11.0))
+                            .color(if on { p.text } else { p.text_faint }),
+                    )
+                    .sense(Sense::click()),
+                );
+                r.widget_info(|| {
+                    WidgetInfo::selected(
+                        WidgetType::SelectableLabel,
+                        true,
+                        on,
+                        format!("{title} tab"),
+                    )
+                });
+                crate::a11y::author(&r, format!("sidebar.{}", title.to_lowercase()));
+                crate::icons::focus_ring(ui, &r, r.rect.expand(2.0), 4);
+                if r.clicked() {
+                    self.show_assets = assets;
+                }
+            }
+        });
         let fill = theme::of(ui).field;
-        filter_field(ui, &mut self.layer_filter, "Filter layers", fill);
+        let hint = if self.show_assets {
+            "Filter assets"
+        } else {
+            "Filter layers"
+        };
+        filter_field(ui, &mut self.layer_filter, hint, fill);
         ui.add_space(4.0);
-        panels::layers(ui, tab, &self.layer_filter);
+        if self.show_assets {
+            crate::assets::assets(ui, tab, &self.layer_filter);
+        } else {
+            panels::layers(ui, tab, &self.layer_filter);
+        }
     }
 
     /// The bottom of the sidebar: one dot per open file in its colour, like Arc's spaces.
@@ -1456,9 +1506,24 @@ impl App {
         };
         self.card_rect = Some(card);
         let radius = CornerRadius::same(corner);
+        // With the Properties panel open the canvas and the panel share one container (painted
+        // by `update`, in the page's colour); the canvas card then paints no shadow of its own.
+        let joined = (!present)
+            .then_some(self.props_rect)
+            .flatten()
+            .zip(self.tabs.get(self.active));
+        self.joined_rect = joined
+            .map(|(props, _)| Rect::from_min_max(card.min, pos2(props.max.x - GAP, card.max.y)));
         let painter = ui.painter();
-        painter.add(card_shadow(&p, 16).as_shape(card, radius));
-        painter.rect_filled(card, radius, p.card);
+        match joined {
+            Some((_, tab)) => {
+                painter.rect_filled(card, radius, canvas::to_color32(tab.background()));
+            }
+            None => {
+                painter.add(card_shadow(&p, 16).as_shape(card, radius));
+                painter.rect_filled(card, radius, p.card);
+            }
+        }
         let mut actions = Vec::new();
         let mut cursor = None;
         let mut open_clicked = false;
@@ -1488,6 +1553,7 @@ impl App {
                         radius: f32::from(corner),
                         frame_labels: self.prefs.frame_labels,
                         scroll_zooms: self.prefs.scroll_zooms,
+                        snapping: self.prefs.snapping,
                         scaling: self.preview_scaling,
                     };
                     // Another file or page fades in over the last one, painted again from the
@@ -1688,6 +1754,19 @@ impl App {
         let ctx = ui.ctx().clone();
         let p = theme::of(ui);
         let accent = self.tint_now(&ctx).accent;
+        let tool_tip = |tool, name| {
+            let keys = self
+                .prefs
+                .keymap
+                .for_action(Action::SelectTool(tool))
+                .map(|k| ctx.format_shortcut(&k))
+                .unwrap_or_default();
+            with_keys(name, &keys)
+        };
+        let star = tool_tip(Tool::Star, "Star");
+        let polygon = tool_tip(Tool::Polygon, "Polygon");
+        let slice = tool_tip(Tool::Slice, "Slice");
+        let pencil = tool_tip(Tool::Pencil, "Pencil");
         let full_tools: &[(Tool, Icon, &str, &str)] = &[
             (Tool::Select, Icon::Select, "Select tool", "Select (V)"),
             (Tool::Frame, Icon::Frame, "Frame tool", "Frame (F)"),
@@ -1699,7 +1778,12 @@ impl App {
             ),
             (Tool::Ellipse, Icon::Ellipse, "Ellipse tool", "Ellipse (O)"),
             (Tool::Line, Icon::Line, "Line tool", "Line (L)"),
+            (Tool::Star, Icon::Star, "Star tool", &star),
+            (Tool::Polygon, Icon::Polygon, "Polygon tool", &polygon),
+            (Tool::Slice, Icon::Slice, "Slice tool", &slice),
             (Tool::Text, Icon::Text, "Text tool", "Text (T)"),
+            (Tool::Pen, Icon::Vector, "Pen tool", "Pen (P)"),
+            (Tool::Pencil, Icon::Pencil, "Pencil tool", &pencil),
             (Tool::Hand, Icon::Hand, "Hand tool", "Hand (H)"),
             (
                 Tool::Zoom,
@@ -2223,7 +2307,7 @@ impl App {
              Figma. Click to see the shaders that need their code."
         } else if tab.preview.is_some() {
             "Parts of this page use features figstudio does not draw yet, so it may differ from \
-             Figma. Interactions Preview does not play yet (overlays, scroll to, links to a URL, \
+             Figma. Interactions Preview does not play yet (hover overlays, scroll to, links to a URL, \
              variables) are counted here."
         } else {
             "Parts of this page use features figstudio does not draw yet, so it may differ from \
@@ -2534,13 +2618,7 @@ mod pager_tests {
     fn the_zoom_shown_is_the_picture_s_while_it_eases() {
         let bytes = include_bytes!("../../../tests/fixtures/structure.fig");
         let doc = figstudio_fig::Document::from_bytes(bytes).expect("fixture");
-        let mut tab = crate::tab::Tab::new(
-            1,
-            "a.fig".into(),
-            std::sync::Arc::new(doc),
-            None,
-            std::time::Duration::ZERO,
-        );
+        let mut tab = crate::tab::Tab::new(1, "a.fig".into(), std::sync::Arc::new(doc), None);
         tab.shown.zoom = 1.0;
         tab.view.zoom = 2.0;
         assert_eq!(zoom_percent(Some(&tab)), 100.0, "on its way to 200%");

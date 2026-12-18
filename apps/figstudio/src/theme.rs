@@ -52,6 +52,8 @@ pub struct Palette {
     /// Components and instances in the layer tree.
     pub component: Color32,
     pub warning: Color32,
+    /// Destructive rows in a menu (Delete).
+    pub danger: Color32,
     /// The keyboard focus ring: 3:1 on every surface it is drawn on (WCAG 1.4.11), which
     /// `ACCENT` misses on the light tints.
     pub focus: Color32,
@@ -73,6 +75,7 @@ pub const LIGHT: Palette = Palette {
     shadow: Color32::from_black_alpha(34),
     component: Color32::from_rgb(99, 62, 204),
     warning: Color32::from_rgb(132, 78, 0),
+    danger: Color32::from_rgb(196, 30, 58),
     focus: Color32::from_rgb(10, 96, 210),
 };
 
@@ -92,6 +95,7 @@ pub const DARK: Palette = Palette {
     shadow: Color32::from_black_alpha(120),
     component: Color32::from_rgb(206, 188, 255),
     warning: Color32::from_rgb(240, 180, 70),
+    danger: Color32::from_rgb(255, 115, 125),
     focus: Color32::from_rgb(120, 180, 255),
 };
 
@@ -428,10 +432,20 @@ fn visuals(p: &Palette) -> Visuals {
 }
 
 /// The highlight of the row under the pointer in menus, as macOS draws it.
-pub const MENU_HIGHLIGHT: Color32 = Color32::from_rgb(10, 105, 230);
+/// Remembers the current space's accent for [`accent`]; the app sets it once per frame.
+pub fn set_accent(ctx: &egui::Context, accent: Color32) {
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new("space-accent"), accent));
+}
 
-/// Menus in the macOS style (Arc uses the system's): rounded, roomy rows, a blue highlight
-/// with white text. Used for every popup and context menu the app opens.
+/// The current space's accent (the active tool's colour), or [`ACCENT`] before one is set.
+pub fn accent(ctx: &egui::Context) -> Color32 {
+    ctx.data(|d| d.get_temp(egui::Id::new("space-accent")))
+        .unwrap_or(ACCENT)
+}
+
+/// Menus in the app's glass style: roomy rounded surface, soft accent-washed rows (the kit's
+/// `menu_row` paints its own), a hairline edge and a deep shadow. Used for every popup and
+/// context menu the app opens.
 pub fn menu_style(style: &mut egui::Style) {
     egui::containers::menu::menu_style(style);
     let dark = style.visuals.dark_mode;
@@ -439,9 +453,9 @@ pub fn menu_style(style: &mut egui::Style) {
     let v = &mut style.visuals;
     v.override_text_color = None;
     v.window_fill = if dark {
-        Color32::from_rgb(40, 40, 44)
+        Color32::from_rgb(38, 36, 50)
     } else {
-        Color32::from_rgb(246, 246, 248)
+        Color32::from_rgb(248, 248, 251)
     };
     v.window_stroke = Stroke::new(
         1.0,
@@ -451,26 +465,37 @@ pub fn menu_style(style: &mut egui::Style) {
             Color32::from_black_alpha(30)
         },
     );
-    v.menu_corner_radius = CornerRadius::same(10);
+    v.window_shadow = egui::Shadow {
+        offset: [0, 12],
+        blur: 32,
+        spread: 0,
+        color: Color32::from_black_alpha(if dark { 150 } else { 60 }),
+    };
+    v.menu_corner_radius = CornerRadius::same(14);
     v.widgets.inactive.fg_stroke = Stroke::new(1.0, p.text);
     v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, p.text_dim);
     v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, p.separator);
+    let wash = if dark {
+        white(26)
+    } else {
+        Color32::from_black_alpha(16)
+    };
     for w in [
         &mut v.widgets.hovered,
         &mut v.widgets.active,
         &mut v.widgets.open,
     ] {
-        w.weak_bg_fill = MENU_HIGHLIGHT;
-        w.bg_fill = MENU_HIGHLIGHT;
+        w.weak_bg_fill = wash;
+        w.bg_fill = wash;
         w.bg_stroke = Stroke::NONE;
-        w.fg_stroke = Stroke::new(1.0, Color32::WHITE);
-        w.corner_radius = CornerRadius::same(5);
+        w.fg_stroke = Stroke::new(1.0, p.text);
+        w.corner_radius = CornerRadius::same(8);
         w.expansion = 0.0;
     }
-    style.spacing.button_padding = egui::vec2(10.0, 3.0);
-    style.spacing.interact_size.y = 22.0;
-    style.spacing.menu_margin = Margin::same(5);
-    style.spacing.item_spacing = egui::vec2(6.0, 1.0);
+    style.spacing.button_padding = egui::vec2(10.0, 5.0);
+    style.spacing.interact_size.y = 26.0;
+    style.spacing.menu_margin = Margin::same(6);
+    style.spacing.item_spacing = egui::vec2(6.0, 2.0);
 }
 
 /// Installs both appearances; egui picks one from the system setting (or View > Appearance).

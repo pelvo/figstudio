@@ -5,6 +5,7 @@
 
 mod a11y;
 mod anim;
+mod assets;
 mod canvas;
 mod canvas_a11y;
 mod canvas_pick;
@@ -23,6 +24,7 @@ mod editor;
 mod emoji_canvas;
 #[cfg(any(target_arch = "wasm32", test))]
 mod emoji_canvas_bounds;
+mod export_settings;
 mod find;
 #[cfg(windows)]
 mod foreground_win;
@@ -42,10 +44,13 @@ mod handoff;
 mod icons;
 mod inspect;
 mod instance_pick;
+mod jpeg_export;
 #[cfg(any(windows, test))]
 mod jump_list;
 mod keymap;
+mod kit;
 mod labels;
+mod layers_edit;
 mod link_open;
 mod marquee;
 #[cfg(any(test, target_arch = "wasm32"))]
@@ -100,6 +105,7 @@ mod session;
 mod session_store;
 mod settings;
 mod shader_code;
+mod smart_animate_preview;
 mod source;
 mod space_editor;
 mod spaces;
@@ -109,6 +115,7 @@ mod swipe;
 mod symbols;
 mod tab;
 mod tab_selection;
+mod text_edit;
 mod text_select;
 mod theme;
 mod tile_cache;
@@ -264,6 +271,35 @@ fn export_frame(
 /// Largest SVG export: the markup of a huge page is dropped past this (an error, not a cut file).
 const MAX_SVG_EXPORT_BYTES: usize = 256 * 1024 * 1024;
 
+/// The SVG markup of `root` in design units, and what in it is not drawn exactly. SVG and PDF
+/// export share it.
+fn export_svg(
+    scale: f64,
+    images: figstudio_render::images::Images,
+    doc: &figstudio_fig::Document,
+    source: Option<&source::Source>,
+    root: figstudio_fig::Guid,
+) -> anyhow::Result<(String, String)> {
+    use anyhow::Context;
+    let svg = renderer(images)
+        .render_export_svg_complete(doc, root, scale, None, MAX_SVG_EXPORT_BYTES, |want| {
+            source.and_then(|s| s.read(&want.entry).ok())
+        })
+        .context("nothing to export")?;
+    anyhow::ensure!(
+        !svg.over_limit,
+        "the SVG is over 256 MiB; export a smaller layer"
+    );
+    let mut gaps = region_png::gaps(&svg.stats);
+    if svg.approximated > 0 {
+        if !gaps.is_empty() {
+            gaps.push_str(", ");
+        }
+        gaps.push_str(&format!("{} steps SVG cannot express", svg.approximated));
+    }
+    Ok((svg.markup, gaps))
+}
+
 /// Encodes `root` in `format` for export, reading every image it needs at full sharpness.
 /// Returns the bytes and what is not drawn exactly, listed as the status bar lists it (empty
 /// when everything is), so the export says so instead of hiding it.
@@ -276,32 +312,44 @@ fn export_bytes(
 ) -> anyhow::Result<(Vec<u8>, String)> {
     use anyhow::Context;
     match format {
+        worker::ExportFormat::Batch(jobs) => export_settings::archive(images, doc, source, jobs),
         worker::ExportFormat::Png(scale) => {
             let frame =
                 export_frame(images, doc, source, root, scale).context("nothing to export")?;
             let gaps = region_png::gaps(&frame.stats);
             Ok((frame.pixmap.into_png().context("encode the PNG")?, gaps))
         }
-        worker::ExportFormat::Svg => {
-            let svg = renderer(images)
-                .render_export_svg_complete(doc, root, 1.0, None, MAX_SVG_EXPORT_BYTES, |want| {
-                    source.and_then(|s| s.read(&want.entry).ok())
-                })
-                .context("nothing to export")?;
-            anyhow::ensure!(
-                !svg.over_limit,
-                "the SVG is over 256 MiB; export a smaller layer"
+        worker::ExportFormat::Jpeg(scale) => {
+            let frame =
+                export_frame(images, doc, source, root, scale).context("nothing to export")?;
+            let gaps = region_png::gaps(&frame.stats);
+            let (w, h) = (
+                u32::from(frame.pixmap.width()),
+                u32::from(frame.pixmap.height()),
             );
-            let mut gaps = region_png::gaps(&svg.stats);
-            if svg.approximated > 0 {
-                if !gaps.is_empty() {
-                    gaps.push_str(", ");
-                }
-                gaps.push_str(&format!("{} steps SVG cannot express", svg.approximated));
-            }
-            Ok((svg.markup.into_bytes(), gaps))
+            let bytes = jpeg_export::encode_over_white(frame.pixmap.data_as_u8_slice(), w, h)?;
+            Ok((bytes, gaps))
         }
-        worker::ExportFormat::Motion(format) => {
+        worker::ExportFormat::Svg(scale) => {
+            let (markup, gaps) = export_svg(scale, images, doc, source, root)?;
+            Ok((markup.into_bytes(), gaps))
+        }
+        #[cfg(target_arch = "wasm32")]
+        worker::ExportFormat::Pdf(_) => anyhow::bail!("PDF export is only in the desktop app"),
+        #[cfg(not(target_arch = "wasm32"))]
+        worker::ExportFormat::Pdf(scale) => {
+            let (markup, gaps) = export_svg(scale, images, doc, source, root)?;
+            let tree = svg2pdf::usvg::Tree::from_str(&markup, &svg2pdf::usvg::Options::default())
+                .context("read the SVG back for the PDF")?;
+            let pdf = svg2pdf::to_pdf(
+                &tree,
+                svg2pdf::ConversionOptions::default(),
+                svg2pdf::PageOptions::default(),
+            )
+            .map_err(|e| anyhow::anyhow!("encode the PDF: {e}"))?;
+            Ok((pdf, gaps))
+        }
+        worker::ExportFormat::Motion { format, scale, fps } => {
             let mut rendering = match source {
                 Some(s) => {
                     let s = s.clone();
@@ -317,18 +365,11 @@ fn export_bytes(
                 }
             };
             rendering.system_fonts = true;
-            // Twice the layer's size for video and frames (sharp on a high-density screen),
-            // its own size for a GIF (256 colours a frame grow fast).
-            let scale = if format == figstudio_video::Format::Gif {
-                1.0
-            } else {
-                2.0
-            };
             let done = figstudio_mcp_core::motion_export::export(
                 doc,
                 &root.to_string(),
                 format,
-                None,
+                fps,
                 Some(scale),
                 &rendering,
             )?;
@@ -421,6 +462,8 @@ struct Prefs {
     frame_labels: bool,
     /// A plain scroll wheel zooms (and pans with ⌘ / Ctrl).
     scroll_zooms: bool,
+    /// Moved layers snap to their siblings and frame, with guides.
+    snapping: bool,
     /// Shortcuts changed in Settings → Shortcuts.
     keymap: keymap::Keymap,
     /// The Recents page lists files in rows instead of cards.
@@ -449,6 +492,7 @@ impl Default for Prefs {
             renderer: settings::Renderer::Automatic,
             frame_labels: true,
             scroll_zooms: false,
+            snapping: true,
             keymap: keymap::Keymap::default(),
             recents_list: false,
             agents: settings::AgentPrefs::default(),
@@ -485,6 +529,8 @@ struct App {
     /// Finished "Copy as PNG" renders (`region_png.rs`).
     png: region_png::Inbox,
     layer_filter: String,
+    /// The sidebar lists assets (components, styles, variables) instead of layers.
+    show_assets: bool,
     /// Share of the left dock's height given to the page list (the rest is layers).
     pages_share: f32,
     show_left: bool,
@@ -514,6 +560,10 @@ struct App {
     shown_file: Option<u64>,
     /// The canvas card from the last frame (toasts and the drop overlay sit on it).
     card_rect: Option<egui::Rect>,
+    /// The Properties panel's rect this frame, and the rect of the container that holds it and
+    /// the canvas card (`canvas_card` sets it for the next frame to paint).
+    props_rect: Option<egui::Rect>,
+    joined_rect: Option<egui::Rect>,
     /// What the canvas showed, so another file or page fades in over it (`chrome.rs`).
     crossfade: chrome::Crossfade,
     /// Closed files whose tiles a fade may still paint; dropped once none does.
@@ -655,6 +705,7 @@ impl App {
             toasts: Vec::new(),
             png: Default::default(),
             layer_filter: String::new(),
+            show_assets: false,
             pages_share: 0.55,
             show_left: true,
             show_right: true,
@@ -675,6 +726,8 @@ impl App {
             preview_scaling: preview::Scaling::default(),
             shown_file: None,
             card_rect: None,
+            props_rect: None,
+            joined_rect: None,
             crossfade: chrome::Crossfade::default(),
             tiles_closed: Vec::new(),
             peek: false,
@@ -932,6 +985,39 @@ impl App {
             .filter(|n| !n.is_empty())
             .unwrap_or("export")
             .replace(['/', '\\'], "_");
+        self.export_named(ctx, root, format, name);
+    }
+
+    fn export_settings(&mut self, ctx: &egui::Context) {
+        let Some(tab) = self.tabs.get(self.active) else {
+            return;
+        };
+        match export_settings::jobs(&tab.doc, &tab.selected()) {
+            Ok(mut jobs) if jobs.len() == 1 => {
+                if let Some(job) = jobs.pop() {
+                    self.export_named(ctx, job.root, job.format, job.name);
+                }
+            }
+            Ok(jobs) => self.export_named(
+                ctx,
+                tab.page,
+                worker::ExportFormat::Batch(jobs),
+                "exports".into(),
+            ),
+            Err(e) => self.toast(ctx, e.to_string(), true),
+        }
+    }
+
+    fn export_named(
+        &mut self,
+        ctx: &egui::Context,
+        root: figstudio_fig::Guid,
+        format: worker::ExportFormat,
+        name: String,
+    ) {
+        let Some(tab) = self.tabs.get(self.active) else {
+            return;
+        };
         let (doc, source) = (tab.doc.clone(), tab.source.clone());
         #[cfg(target_arch = "wasm32")]
         {
@@ -1094,7 +1180,6 @@ impl App {
                     doc_key,
                     real_path,
                     source,
-                    elapsed,
                     cjk,
                     shaders,
                 } => {
@@ -1119,7 +1204,7 @@ impl App {
                     web::bind_upload(&path, id);
                     #[cfg(target_arch = "wasm32")]
                     self.web.load_cjk_for(ctx, cjk, id);
-                    let mut tab = Tab::new(id, path.clone(), doc, source, elapsed)
+                    let mut tab = Tab::new(id, path.clone(), doc, source)
                         .with_doc_key(doc_key)
                         .with_real_path(real_path);
                     tab.shaders.beside = shaders;
@@ -1408,10 +1493,18 @@ impl App {
             .tabs
             .get(self.active)
             .is_some_and(|t| t.preview.is_some());
-        let modal_open = self.command.is_up(ctx)
-            || self.find.is_open()
-            || self.link.window
-            || self.settings.is_up(ctx);
+        let modal_open = self.find.is_open() || self.link.window || self.settings.is_up(ctx);
+        // Canvas editing modes take their keys before document shortcuts when the canvas can edit.
+        if !quiet
+            && !modal_open
+            && !in_preview
+            && let Some(tab) = self.tabs.get_mut(self.active)
+        {
+            text_edit::keys(ctx, tab);
+            if !editor::shape_builder_keys(ctx, tab) {
+                editor::vector_keys(ctx, tab, self.tool == canvas::Tool::Pen);
+            }
+        }
         let mut captured_paste: Option<String> = None;
         let mut run = Vec::new();
         for (binding, shortcut) in bindings {
@@ -1431,7 +1524,11 @@ impl App {
                     | B::RectTool
                     | B::EllipseTool
                     | B::LineTool
+                    | B::StarTool
+                    | B::PolygonTool
+                    | B::SliceTool
                     | B::TextTool
+                    | B::PenTool
             );
             if (is_edit_or_create && in_preview)
                 || (matches!(binding, B::SelectChild | B::SelectParent)
@@ -1443,12 +1540,9 @@ impl App {
                         B::Copy | B::PasteFromFigma | B::Undo | B::Redo | B::DuplicateSelection
                     ))
                     && quiet)
-                || (binding == B::SelectAll
-                    && (quiet
-                        || !self
-                            .tabs
-                            .get(self.active)
-                            .is_some_and(|t| t.text_select.is_some())))
+                || (binding == B::SelectAll && quiet)
+                // ⌥ letters type characters in fields (⌥A is "å"), so edit shortcuts wait too.
+                || (matches!(binding, B::Edit(_)) && (quiet || in_preview))
                 || self.native_takes(action, Some(shortcut))
                 || (matches!(binding, B::NextMatch | B::PreviousMatch) && !self.find.is_open())
             {
@@ -1510,13 +1604,26 @@ impl App {
         }
         // Escape cancels an active canvas drag first (keeping selection), then Preview, then
         // the find bar, and finally clears the selection.
-        if !quiet && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
+        if !quiet
+            && !layers_edit::is_renaming(ctx)
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape))
+        {
             if let Some(tab) = self
                 .tabs
                 .get_mut(self.active)
                 .filter(|t| t.edit_drag.is_some())
             {
                 crate::editor::cancel_edit_drag(tab);
+            } else if let Some(tab) = self.tabs.get_mut(self.active)
+                && tab.preview.is_none()
+                && tab.image_crop.take().is_some()
+            {
+                // Escape leaves image repositioning before clearing the layer selection.
+            } else if let Some(tab) = self.tabs.get_mut(self.active)
+                && tab.preview.is_none()
+                && tab.gradient.take().is_some()
+            {
+                // Escape leaves gradient handles before clearing the layer selection.
             } else if let Some(tab) = self
                 .tabs
                 .get_mut(self.active)
@@ -1527,6 +1634,34 @@ impl App {
                 self.find.hide();
             } else {
                 self.apply(menu::Action::ClearSelection, ctx);
+            }
+        }
+        // Arrow keys nudge the selection by 1, with Shift by 10 (page units).
+        if !quiet
+            && !in_preview
+            && !modal_open
+            && let Some(tab) = self.tabs.get_mut(self.active)
+            && !tab.selected().is_empty()
+            && tab.text_select.is_none()
+        {
+            let step = if ctx.input(|i| i.modifiers.shift) {
+                10.0
+            } else {
+                1.0
+            };
+            for (key, dx, dy) in [
+                (Key::ArrowLeft, -step, 0.0),
+                (Key::ArrowRight, step, 0.0),
+                (Key::ArrowUp, 0.0, -step),
+                (Key::ArrowDown, 0.0, step),
+            ] {
+                let pressed = ctx.input_mut(|i| {
+                    i.consume_key(egui::Modifiers::NONE, key)
+                        || i.consume_key(egui::Modifiers::SHIFT, key)
+                });
+                if pressed {
+                    editor::nudge(tab, dx, dy);
+                }
             }
         }
     }
@@ -1693,6 +1828,9 @@ impl App {
         let ctx = ui.ctx().clone();
         self.poll(&ctx);
         self.poll_shader_code(&ctx);
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            editor::image_pick::poll(&ctx, tab);
+        }
         if let Some(error) = self.mcp.frame(&mut self.tabs, &mut self.active) {
             self.toast(&ctx, error, true);
         }
@@ -1742,6 +1880,9 @@ impl App {
         if !unsaved_blocked {
             self.shortcuts(&ctx);
         }
+        // The right-click menus show shortcuts from the user's keymap.
+        let keymap = self.prefs.keymap.clone();
+        ctx.data_mut(|d| d.insert_temp(crate::menu_egui::keymap_id(), keymap));
         self.menu_windows(&ctx);
         let space_held = ctx.input(|i| i.key_down(Key::Space)) && !ctx.egui_wants_keyboard_input();
         let hovering_files = ctx.input(|i| !i.raw.hovered_files.is_empty());
@@ -1805,39 +1946,64 @@ impl App {
         let has_tab = self.tabs.get(self.active).is_some();
         let mut show_right = has_tab && self.show_right && !present;
         // The Properties card follows the space's colour, crossfading with the window.
-        let card_p = p.on_tint(self.tint_now(&ctx));
-        let card = egui::Frame::new()
+        let space_tint = self.tint_now(&ctx);
+        let card_p = p.on_tint(space_tint);
+        // The kit's active states (tabs, sliders, hovered menu rows) read the space's accent.
+        theme::set_accent(&ctx, space_tint.accent);
+        // The Properties card sits inside the canvas card, as an element sits inside its page:
+        // one container (the page's colour) holds the canvas and, inset at its right, the panel.
+        // It is painted first, from last frame's rect, so both draw over it.
+        if show_right
+            && let Some(rect) = self.joined_rect
+            && let Some(tab) = self.tabs.get(self.active)
+        {
+            let radius = egui::CornerRadius::same(theme::CARD_RADIUS);
+            ui.painter()
+                .add(chrome::card_shadow(&p, 16).as_shape(rect, radius));
+            ui.painter()
+                .rect_filled(rect, radius, canvas::to_color32(tab.background()));
+        }
+        let gap = theme::GAP as i8;
+        let frame = egui::Frame::new()
+            .inner_margin(egui::Margin::same(gap))
+            .outer_margin(egui::Margin {
+                left: 0,
+                right: gap,
+                top: gap,
+                bottom: gap,
+            });
+        let inspector = egui::Frame::new()
             .fill(card_p.card)
             .corner_radius(egui::CornerRadius::same(theme::CARD_RADIUS))
             .stroke(egui::Stroke::new(1.0, p.card_stroke))
-            .shadow(chrome::card_shadow(&p, 16))
-            .inner_margin(egui::Margin::same(14))
-            .outer_margin(egui::Margin {
-                left: 0,
-                right: theme::GAP as i8,
-                top: theme::GAP as i8,
-                bottom: theme::GAP as i8,
-            });
-        egui::Panel::right("properties")
-            .frame(card)
+            .inner_margin(egui::Margin::same(14));
+        let panel = egui::Panel::right("properties")
+            .frame(frame)
             .resizable(true)
             .show_separator_line(false)
-            .default_size(276.0)
-            .size_range(220.0..=560.0)
+            .default_size((ctx.content_rect().width() * 0.26).clamp(256.0, 312.0))
+            .size_range(240.0..=560.0)
             .show_collapsible(ui, &mut show_right, |ui| {
-                // The section wells (`panels::section`) read this.
-                ui.visuals_mut().faint_bg_color = card_p.well;
-                if let Some(tab) = self.tabs.get_mut(self.active) {
-                    // Another selection's properties fade in.
-                    ui.multiply_opacity(anim::arrive(
-                        ui.ctx(),
-                        egui::Id::new("properties-in"),
-                        (tab.id, tab.selection),
-                        0.15,
-                    ));
-                    tab.pending_copy = panels::properties(ui, tab).or(tab.pending_copy.take());
-                }
+                // The card fills the panel's height.
+                let room = ui.available_size();
+                inspector.show(ui, |ui| {
+                    // Height only: the panel reports its widest width on the first frame.
+                    ui.set_min_height(room.y - 28.0);
+                    // The section wells (`panels::section`) read this.
+                    ui.visuals_mut().faint_bg_color = card_p.well;
+                    if let Some(tab) = self.tabs.get_mut(self.active) {
+                        // Another selection's properties fade in.
+                        ui.multiply_opacity(anim::arrive(
+                            ui.ctx(),
+                            egui::Id::new("properties-in"),
+                            (tab.id, tab.selection),
+                            0.15,
+                        ));
+                        tab.pending_copy = panels::properties(ui, tab).or(tab.pending_copy.take());
+                    }
+                });
             });
+        self.props_rect = panel.map(|p| p.response.rect);
         if has_tab && !present {
             self.show_right = show_right;
         }
@@ -1871,6 +2037,13 @@ impl App {
         for (text, error) in region_png::drive(&ctx, &self.workers, &self.png, tab) {
             self.toast(&ctx, text, error);
         }
+        if let Some(action) = self
+            .tabs
+            .get_mut(self.active)
+            .and_then(|t| t.pending_action.take())
+        {
+            self.apply(action, &ctx);
+        }
         if let Some(tab) = self.tabs.get_mut(self.active) {
             if let Some(root) = tab.pending_motion.take() {
                 tab.motion_preview = motion_preview::Preview::new(
@@ -1887,7 +2060,22 @@ impl App {
             .get_mut(self.active)
             .and_then(|t| t.pending_motion_export.take())
         {
-            self.export_root(&ctx, root, worker::ExportFormat::Motion(format));
+            // Twice the layer's size for video and frames (sharp on a high-density screen),
+            // its own size for a GIF (256 colours a frame grow fast).
+            let scale = if format == figstudio_video::Format::Gif {
+                1.0
+            } else {
+                2.0
+            };
+            self.export_root(
+                &ctx,
+                root,
+                worker::ExportFormat::Motion {
+                    format,
+                    scale,
+                    fps: None,
+                },
+            );
         }
         self.peek_sidebar(&ctx);
         self.space_popover(&ctx);

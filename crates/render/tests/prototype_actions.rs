@@ -1,0 +1,216 @@
+//! Prototype actions that run in order: a click sets a variable, and a conditional takes the
+//! branch its variable picks. Documents are built in the test.
+mod common;
+
+use common::{document, node, obj};
+use figstudio_fig::{Document, Val, intern};
+use figstudio_render::Renderer;
+use figstudio_render::kurbo::Point;
+use figstudio_render::prototype::{Player, Pointer, Screen};
+
+const CANVAS: u32 = 1;
+const START: u32 = 2;
+const BUTTON: u32 = 3;
+const YES: u32 = 4;
+const NO: u32 = 5;
+const SET: u32 = 10;
+const MODE: u32 = 11;
+const SHOW: u32 = 12;
+
+fn name(value: &str) -> Val {
+    Val::Enum(intern(value))
+}
+
+fn guid(n: u32) -> Val {
+    common::id(n).to_val()
+}
+
+/// A boolean variable's stored value, as Figma stores it.
+fn boolean(value: bool) -> Val {
+    obj(&[
+        ("value", obj(&[("boolValue", Val::Bool(value))])),
+        ("dataType", name("BOOLEAN")),
+        ("resolvedDataType", name("BOOLEAN")),
+    ])
+}
+
+/// "Set variable": `SHOW` takes `value`.
+fn set_show(value: bool) -> Val {
+    obj(&[
+        ("connectionType", name("SET_VARIABLE")),
+        ("targetVariableID", guid(SHOW)),
+        ("targetVariableData", boolean(value)),
+    ])
+}
+
+fn navigate(to: u32) -> Val {
+    obj(&[
+        ("transitionNodeID", guid(to)),
+        ("connectionType", name("INTERNAL_NODE")),
+        ("navigationType", name("NAVIGATE")),
+        ("transitionType", name("INSTANT_TRANSITION")),
+    ])
+}
+
+/// A condition comparing `SHOW` with `true` by `function` (`EQUALS` is the one played).
+fn show_is(function: &str) -> Val {
+    let alias = obj(&[("value", obj(&[("alias", obj(&[("guid", guid(SHOW))]))]))]);
+    obj(&[
+        (
+            "value",
+            obj(&[(
+                "expressionValue",
+                obj(&[
+                    ("expressionFunction", name(function)),
+                    ("expressionArguments", Val::Arr(vec![alias, boolean(true)])),
+                ]),
+            )]),
+        ),
+        ("dataType", name("EXPRESSION")),
+        ("resolvedDataType", name("BOOLEAN")),
+    ])
+}
+
+/// "Conditional": when `condition` holds, navigate to YES, otherwise to NO.
+fn branch(condition: Val) -> Val {
+    obj(&[
+        ("connectionType", name("CONDITIONAL")),
+        (
+            "conditionalActions",
+            Val::Arr(vec![
+                obj(&[
+                    ("condition", condition),
+                    ("actions", Val::Arr(vec![navigate(YES)])),
+                ]),
+                obj(&[("actions", Val::Arr(vec![navigate(NO)]))]),
+            ]),
+        ),
+    ])
+}
+
+/// A click on the button that runs `actions` in order.
+fn on_click(actions: Vec<Val>) -> Val {
+    Val::Arr(vec![obj(&[
+        ("id", guid(9000)),
+        ("event", obj(&[("interactionType", name("ON_CLICK"))])),
+        ("actions", Val::Arr(actions)),
+    ])])
+}
+
+/// Frame START with a button running `actions` on click, frames YES and NO, and the boolean
+/// variable SHOW stored as `stored` in its only mode.
+fn doc(actions: Vec<Val>, stored: bool) -> Document {
+    let mut button = node(BUTTON, START, "RECTANGLE");
+    button.data.set("prototypeInteractions", on_click(actions));
+    let mut collection = node(SET, CANVAS, "VARIABLE_SET");
+    collection.data.set(
+        "variableSetModes",
+        Val::Arr(vec![obj(&[
+            ("id", guid(MODE)),
+            ("name", Val::Str("Default".into())),
+            ("sortPosition", Val::Str("a".into())),
+        ])]),
+    );
+    let mut variable = node(SHOW, CANVAS, "VARIABLE");
+    variable.data.set("variableSetID", guid(SET));
+    variable.data.set("variableResolvedType", name("BOOLEAN"));
+    variable.data.set(
+        "variableDataValues",
+        obj(&[(
+            "entries",
+            Val::Arr(vec![obj(&[
+                ("modeID", guid(MODE)),
+                ("variableData", boolean(stored)),
+            ])]),
+        )]),
+    );
+    document(vec![
+        node(CANVAS, 0, "CANVAS"),
+        node(START, CANVAS, "FRAME"),
+        button,
+        node(YES, CANVAS, "FRAME"),
+        node(NO, CANVAS, "FRAME"),
+        collection,
+        variable,
+    ])
+}
+
+/// Clicks the button on START; returns the player and the screen it clicked on.
+fn click_button(doc: &Document) -> (Player, Screen) {
+    let mut player = Player::new(common::id(START));
+    let screen = Screen::read(&mut Renderer::new(), doc, common::id(START));
+    let at = Point::new(20.0, 20.0);
+    player.pointer(&screen, Pointer::Down(at), 0.0);
+    player.pointer(&screen, Pointer::Up(at), 0.1);
+    (player, screen)
+}
+
+#[test]
+fn a_click_sets_a_variable_then_the_conditional_takes_the_branch_it_picks() {
+    let (player, screen) =
+        click_button(&doc(vec![set_show(true), branch(show_is("EQUALS"))], false));
+    assert_eq!(
+        screen.links.len(),
+        2,
+        "both actions of the click are listed"
+    );
+    assert_eq!(screen.skipped(), 0, "both actions are played");
+    assert_eq!(
+        player.screen(),
+        common::id(YES),
+        "the true branch goes to YES"
+    );
+}
+
+#[test]
+fn a_conditional_reads_the_variable_as_the_document_stores_it_until_a_set() {
+    let (player, _) = click_button(&doc(vec![branch(show_is("EQUALS"))], false));
+    assert_eq!(player.screen(), common::id(NO));
+    let (player, _) = click_button(&doc(vec![branch(show_is("EQUALS"))], true));
+    assert_eq!(player.screen(), common::id(YES));
+}
+
+#[test]
+fn a_not_equal_conditional_navigates_only_when_the_variable_differs() {
+    let (player, _) = click_button(&doc(vec![branch(show_is("NOT_EQUAL"))], true));
+    assert_eq!(
+        player.screen(),
+        common::id(NO),
+        "true equals true: else branch"
+    );
+    let (player, _) = click_button(&doc(vec![branch(show_is("NOT_EQUAL"))], false));
+    assert_eq!(player.screen(), common::id(YES), "false differs from true");
+}
+
+#[test]
+fn a_conditional_it_cannot_read_is_listed_and_counted_not_played() {
+    let (player, screen) = click_button(&doc(vec![branch(show_is("GREATER_THAN"))], false));
+    assert_eq!(screen.skipped(), 1, "the unreadable conditional is counted");
+    assert_eq!(player.screen(), common::id(START), "and not played");
+}
+
+#[test]
+fn a_set_variable_mode_is_listed_and_counted_not_played() {
+    // The preview does not switch a collection's mode yet, so the action is counted, not played.
+    let set_mode = obj(&[
+        ("connectionType", name("SET_VARIABLE_MODE")),
+        ("targetVariableSetID", obj(&[("guid", guid(SET))])),
+        ("targetVariableModeID", guid(MODE)),
+    ]);
+    let (player, screen) = click_button(&doc(vec![set_mode], false));
+    assert_eq!(screen.links.len(), 1, "the action is listed");
+    assert_eq!(screen.skipped(), 1, "and counted");
+    assert_eq!(player.screen(), common::id(START), "and not played");
+}
+
+#[test]
+fn a_set_variable_of_something_that_is_not_a_variable_is_counted_not_played() {
+    let not_a_variable = obj(&[
+        ("connectionType", name("SET_VARIABLE")),
+        ("targetVariableID", guid(START)),
+        ("targetVariableData", boolean(true)),
+    ]);
+    let (player, screen) = click_button(&doc(vec![not_a_variable], false));
+    assert_eq!(screen.skipped(), 1);
+    assert_eq!(player.screen(), common::id(START));
+}

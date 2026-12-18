@@ -23,7 +23,18 @@ use crate::{Document, FigError, Guid, Node, Obj, Val, intern};
 pub enum ComponentPropVal {
     Bool(bool),
     Text(String),
+    Number(f64),
     InstanceSwap(#[serde(with = "crate::edit::ops::guid_wire")] Guid),
+}
+
+/// The `ComponentPropValue` of a NUMBER: a finite value that the file's 32-bit float holds.
+pub(crate) fn number_value(n: f64) -> Result<Obj, FigError> {
+    if !(n as f32).is_finite() {
+        return Err(FigError::malformed(format!(
+            "a NUMBER property needs a finite 32-bit value, got {n}"
+        )));
+    }
+    Ok(Obj::from([("floatValue", Val::Float(n))]))
 }
 
 /// Sets or merges fields on an inner node inside `outermost_instance` via `symbolOverrides`.
@@ -249,6 +260,7 @@ pub fn set_component_prop_assignment(
     let expected_type = match &val {
         ComponentPropVal::Bool(_) => "BOOL",
         ComponentPropVal::Text(_) => "TEXT",
+        ComponentPropVal::Number(_) => "NUMBER",
         ComponentPropVal::InstanceSwap(_) => "INSTANCE_SWAP",
     };
     let actual_type = resolve_prop_def_type(doc, def);
@@ -272,6 +284,7 @@ pub fn set_component_prop_assignment(
             "textValue",
             Val::Obj(Obj::from([("characters", Val::Str(s))])),
         )]),
+        ComponentPropVal::Number(n) => number_value(n)?,
         ComponentPropVal::InstanceSwap(sym) => {
             if doc.node(sym).is_none_or(|n| n.kind != "SYMBOL") {
                 return Err(FigError::malformed(format!("node {sym} is not SYMBOL")));

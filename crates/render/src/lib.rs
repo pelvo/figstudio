@@ -35,9 +35,11 @@ mod gpu;
 mod gpu_bytes;
 #[cfg(feature = "gpu")]
 mod gpu_scan;
+mod image_adjust;
 pub mod images;
 mod ink;
 mod layout;
+mod morphology;
 pub mod motion;
 mod network;
 pub mod paint;
@@ -46,6 +48,7 @@ mod record;
 #[cfg(feature = "parallel")]
 mod replay;
 pub mod shader;
+pub mod smart_animate;
 mod stroke;
 pub mod svg;
 mod text;
@@ -67,7 +70,7 @@ use vello_cpu::{ImageSource, PaintType, Pixmap, RenderContext, RenderSettings, R
 
 use crate::effects::casts_shadow;
 use crate::geom::{
-    GeomPath, affine, base_shape, clips_content, closed_network, geometry, is_container, size,
+    GeomPath, affine, base_shape, clips_content, geometry, geometry_scaled, is_container, size,
     transformed_bounds,
 };
 use crate::images::{ImageRequest, Images};
@@ -93,12 +96,19 @@ pub struct Stats {
     pub text_stored_glyphs: usize,
     pub text_system_fonts: usize,
     pub text_missing: usize,
-    /// Truncated text (`textTruncation`) without usable stored glyphs: the fallback layout
-    /// draws every line instead of ending with an ellipsis.
+    /// Truncation (`textTruncation` with `maxLines`) the fallback layout could not draw: text
+    /// that does not wrap, or no font with an ellipsis glyph. Truncated fallback text is drawn.
     pub text_truncation_ignored: usize,
     /// Text nodes whose requested decoration was missing from stored `derivedTextData.decorations`,
     /// used an unsupported style (`DOTTED`/`WAVY`), or carried an unknown `textDecoration` value.
     pub approximated_text_decorations: usize,
+    /// Text nodes (or runs) whose variable-font axis (`fontVariations`) the face that drew their
+    /// glyphs lacks, so those glyphs use the face's default for it. Counted on the fallback layout,
+    /// the only path where the renderer sets axes; stored outlines already carry Figma's result.
+    pub text_axes_unsupported: usize,
+    /// Text nodes that set OpenType features (`toggledOnOTFeatures`, `fontVariant*`) on the fallback
+    /// layout, which applies no GSUB/GPOS substitution, so the features are not drawn.
+    pub text_features_unapplied: usize,
     /// Stored emoji drawn monochromatically or as the first base of a sequence.
     pub emoji_approximated: usize,
     /// Stored emoji not drawn because no usable font glyph was available.
@@ -111,7 +121,8 @@ pub struct Stats {
     pub masks: usize,
     pub shadows: usize,
     pub inner_shadows: usize,
-    /// Drawn shadows with approximate geometry, paint alpha, spread, blend or blur.
+    /// Drawn effects that are approximate: shadows with approximate geometry, paint alpha,
+    /// spread, blend or blur, and noise or texture drawn as a seeded speck pattern.
     /// Each effect is counted once even when it has several limitations.
     pub approximated_effects: usize,
     pub blurs: usize,
@@ -123,7 +134,7 @@ pub struct Stats {
     pub approximated_strokes: usize,
     /// Boolean operations drawn from operands because no usable computed geometry is stored.
     pub approximated_booleans: usize,
-    /// Inherited stored geometry or other ink lengths not recomputed for a uniform instance scale.
+    /// Text or other ink that cannot be recomputed for a uniform instance scale.
     pub approximated_instance_ink: usize,
     /// Layers skipped because they are outside the viewport or smaller than a pixel.
     pub culled: usize,
@@ -138,6 +149,10 @@ pub struct Stats {
     /// Tiles drawn on the CPU because `vello_gpu` cannot draw something in them (feature
     /// `gpu`, `GpuUnsupported`; set by the app).
     pub gpu_fallback_tiles: usize,
+    /// Smart Animate layers drawn as an estimate on a transition frame (see
+    /// [`smart_animate`]): matched layers that cross-fade, and unmatched layers nested in a
+    /// moved layer that swap at once. Set on the frame the app draws mid-transition.
+    pub smart_animate_approximated: usize,
 }
 
 impl Stats {
@@ -153,6 +168,8 @@ impl Stats {
             text_missing,
             text_truncation_ignored,
             approximated_text_decorations,
+            text_axes_unsupported,
+            text_features_unapplied,
             emoji_approximated,
             emoji_skipped,
             missing_images,
@@ -177,6 +194,7 @@ impl Stats {
             attempted_work,
             unrecorded_tiles,
             gpu_fallback_tiles,
+            smart_animate_approximated,
         } = other;
         self.nodes = self.nodes.max(*nodes);
         self.instances = self.instances.max(*instances);
@@ -187,6 +205,8 @@ impl Stats {
         self.approximated_text_decorations = self
             .approximated_text_decorations
             .max(*approximated_text_decorations);
+        self.text_axes_unsupported = self.text_axes_unsupported.max(*text_axes_unsupported);
+        self.text_features_unapplied = self.text_features_unapplied.max(*text_features_unapplied);
         self.emoji_approximated = self.emoji_approximated.max(*emoji_approximated);
         self.emoji_skipped = self.emoji_skipped.max(*emoji_skipped);
         self.missing_images = self.missing_images.max(*missing_images);
@@ -213,6 +233,9 @@ impl Stats {
         self.attempted_work = self.attempted_work.max(*attempted_work);
         self.unrecorded_tiles = self.unrecorded_tiles.max(*unrecorded_tiles);
         self.gpu_fallback_tiles = self.gpu_fallback_tiles.max(*gpu_fallback_tiles);
+        self.smart_animate_approximated = self
+            .smart_animate_approximated
+            .max(*smart_animate_approximated);
     }
 }
 
@@ -234,12 +257,17 @@ impl fmt::Display for Stats {
             self.approximated_text_decorations,
             "text decorations approximated",
         )?;
+        note(self.text_axes_unsupported, "text axes unsupported")?;
+        note(
+            self.text_features_unapplied,
+            "text OpenType features not drawn",
+        )?;
         note(self.emoji_approximated, "emoji approximated")?;
         note(self.emoji_skipped, "emoji skipped")?;
         note(self.masks, "masks")?;
         note(self.shadows, "drop shadows")?;
         note(self.inner_shadows, "inner shadows")?;
-        note(self.approximated_effects, "shadow effects approximated")?;
+        note(self.approximated_effects, "effects approximated")?;
         note(self.blurs, "blurs")?;
         note(self.skipped_effects, "effects skipped")?;
         note(self.missing_images, "images missing")?;
@@ -262,6 +290,10 @@ impl fmt::Display for Stats {
         note(
             self.gpu_fallback_tiles,
             "tiles drawn on the CPU (GPU unsupported)",
+        )?;
+        note(
+            self.smart_animate_approximated,
+            "smart animate layers approximated",
         )
     }
 }
@@ -365,7 +397,7 @@ impl Default for Renderer {
 
 struct Ctx<'a> {
     doc: &'a Document,
-    rc: &'a mut dyn Canvas,
+    rc: record::Drawing<'a>,
     stats: Stats,
     images: &'a Images,
     wanted: Vec<ImageRequest>,
@@ -663,6 +695,54 @@ impl Renderer {
         })
     }
 
+    /// Glyph records like `derivedTextData.glyphs` (`firstCharacter`, `position`, `fontSize`,
+    /// `advance` per unit of font size), laid out with installed fonts: carets and hit tests
+    /// for text whose stored glyphs an edit dropped. `None` without a usable font.
+    pub fn text_glyphs(&mut self, data: &Val) -> Option<Val> {
+        self.text_glyph_layout(data)?.get("glyphs").cloned()
+    }
+
+    /// Fallback glyph records and truncation metadata for editing text whose stored glyphs
+    /// were dropped. The ellipsis has no source character.
+    pub fn text_glyph_layout(&mut self, data: &Val) -> Option<Val> {
+        if !self.system_fonts {
+            return None;
+        }
+        let carets = self.fonts.carets(data)?;
+        let truncated = data.text("textTruncation") == Some("ENDING")
+            && carets
+                .last()
+                .is_some_and(|c| c.ordinal == text::characters(data).chars().count());
+        let mut layout = figstudio_fig::Obj::new();
+        let count = carets.len();
+        if truncated {
+            layout.insert("truncationStartIndex", Val::Int(count as i64));
+        }
+        let glyphs = carets
+            .into_iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let mut fields = figstudio_fig::Obj::from([
+                    (
+                        "position",
+                        Val::Obj(figstudio_fig::Obj::from([
+                            ("x", Val::Float(c.x)),
+                            ("y", Val::Float(c.baseline)),
+                        ])),
+                    ),
+                    ("fontSize", Val::Float(c.font_size)),
+                    ("advance", Val::Float(c.advance / c.font_size.max(1e-9))),
+                ]);
+                if !truncated || i + 1 < count {
+                    fields.insert("firstCharacter", Val::Int(c.ordinal as i64));
+                }
+                Val::Obj(fields)
+            })
+            .collect();
+        layout.insert("glyphs", Val::Arr(glyphs));
+        Some(Val::Obj(layout))
+    }
+
     /// Node-local to page transform and transient resolved data, including constraints and
     /// uniform scale. Stale stored glyphs are removed, as they cannot locate the shown text.
     /// Hidden or unresolvable paths return `None`; the writable document is never changed.
@@ -856,7 +936,7 @@ impl Renderer {
         let (definitions, variables) = self.document_indexes(doc);
         Ctx {
             doc,
-            rc: canvas,
+            rc: record::Drawing::new(canvas),
             stats: Stats {
                 preparation_skipped,
                 ..Stats::default()
@@ -975,6 +1055,17 @@ impl Renderer {
         background: Option<AlphaColor<Srgb>>,
         read: impl FnMut(&ImageRequest) -> Option<Vec<u8>>,
     ) -> Option<Frame> {
+        if let Some((content, viewport)) = slice_export(doc, root, scale, None) {
+            let mut frame = self.render_complete(doc, content, &viewport, read);
+            let full = Rect::new(
+                0.0,
+                0.0,
+                f64::from(viewport.width),
+                f64::from(viewport.height),
+            );
+            frame.pixmap = crop_pixmap(&frame.pixmap, full, background);
+            return Some(frame);
+        }
         let (mut viewport, _, _) = fit_viewport(doc, root, scale, 0.0, None)?;
         let crop = self.export_crop(doc, root, &viewport)?;
         // The crop starts between pixels: move the drawing so its corner falls on one, and
@@ -1000,6 +1091,24 @@ impl Renderer {
         limit: usize,
         read: impl FnMut(&ImageRequest) -> Option<Vec<u8>>,
     ) -> Option<svg::Svg> {
+        if let Some((content, viewport)) = slice_export(doc, root, scale, background) {
+            let full = Rect::new(
+                0.0,
+                0.0,
+                f64::from(viewport.width),
+                f64::from(viewport.height),
+            );
+            return Some(self.complete_svg(doc, read, |this, originals| {
+                this.render_svg_view(
+                    doc,
+                    Target::Node(content),
+                    &viewport,
+                    limit,
+                    Some(full),
+                    originals,
+                )
+            }));
+        }
         let (viewport, _, _) = fit_viewport(doc, root, scale, 0.0, background)?;
         let crop = self.export_crop(doc, root, &viewport)?;
         Some(self.complete_svg(doc, read, |this, originals| {
@@ -1168,6 +1277,41 @@ fn fit_viewport(
     }
 }
 
+/// The export of `root` when it is a slice: its parent, drawn through a viewport that maps the
+/// slice's box to the output at `scale`, so the content under the slice shows. `None` for any
+/// other node.
+fn slice_export(
+    doc: &Document,
+    root: Guid,
+    scale: f64,
+    background: Option<AlphaColor<Srgb>>,
+) -> Option<(Guid, Viewport)> {
+    let node = doc.node(root)?;
+    if node.kind != "SLICE" {
+        return None;
+    }
+    let (w, h) = size(&node.data);
+    let origin = absolute_transform(doc, root).translation();
+    let mut scale = scale.max(0.01);
+    let longest = w.max(h) * scale;
+    if longest > f64::from(MAX_SIDE) {
+        scale *= f64::from(MAX_SIDE) / longest;
+    }
+    let viewport = Viewport {
+        width: (w * scale).ceil().max(1.0) as u16,
+        height: (h * scale).ceil().max(1.0) as u16,
+        transform: Affine::scale(scale) * Affine::translate(-origin),
+        background,
+    };
+    Some((node.parent?, viewport))
+}
+
+/// Whether a node is an open path, the only kind that takes line-end caps: a `LINE`, or a
+/// `VECTOR` whose network is not closed.
+pub fn is_open_path(kind: &str, data: &Val, blobs: &[Vec<u8>]) -> bool {
+    kind == "LINE" || (kind == "VECTOR" && !network::closed(data, blobs))
+}
+
 /// The page background colour Figma shows behind a canvas.
 pub fn page_background(doc: &Document, page: Guid) -> AlphaColor<Srgb> {
     doc.node(page)
@@ -1298,6 +1442,23 @@ pub fn clips_hits(kind: &str, data: &Val, blobs: &[Vec<u8>]) -> bool {
                 geometry(data, "strokeGeometry", blobs, &mut ignored).len(),
             )
         })
+}
+
+fn computed_boolean_paths(doc: &Document, id: Guid, data: &Val) -> Option<BezPath> {
+    use figstudio_fig::edit::{outline::combine, vector_net::BooleanOp};
+
+    let operation = BooleanOp::from_figma_name(data.text("booleanOperation")?)?;
+    let mut operands = Vec::new();
+    for child_id in children_topmost_first(doc.children(id), data).rev() {
+        let child = doc.node(child_id)?;
+        if !visible(&child.data) || !matches!(child.kind.as_str(), "RECTANGLE" | "ELLIPSE") {
+            return None;
+        }
+        let shape = base_shape(&child.kind, &child.data)?;
+        operands.push(affine(child.data.get("transform")) * shape);
+    }
+    (operands.len() >= 2).then_some(())?;
+    combine(operation, &operands).ok()
 }
 
 /// Whether a boolean draws its stored result instead of its operands, given how many of its
@@ -1536,6 +1697,14 @@ impl Ctx<'_> {
         (Cow::Owned(data), stale_glyphs, approximate_ink)
     }
 
+    fn geometry_scale(&self, path: Option<&[Guid]>, field: &str) -> f64 {
+        path.map(|path| {
+            let matches = self.overrides.matches(path);
+            self.overrides.outer_scale(&matches, field)
+        })
+        .unwrap_or(1.0)
+    }
+
     fn draw(&mut self, node: &Node, parent: Affine, path: Option<&[Guid]>) {
         self.draw_with_data(node, parent, path, None);
     }
@@ -1662,13 +1831,14 @@ impl Ctx<'_> {
         self.stats.nodes += 1;
         self.stats.approximated_instance_ink += usize::from(approximate_ink);
         let blend = paint::blend_mode(data.text("blendMode"));
-        self.stats.approximated_blends += usize::from(blend.is_none());
         // The shape the node's fills and its shadows follow.
-        let mut fill_paths = geometry(
+        let fill_scale = self.geometry_scale(path, "fillGeometry");
+        let mut fill_paths = geometry_scaled(
             data,
             "fillGeometry",
             &self.doc.blobs,
             &mut self.stats.unsupported_paints,
+            fill_scale,
         );
         if kind == "VECTOR" && fill_paths.is_empty() {
             // No stored geometry: rebuild the fill from the editable vector network. `fills`
@@ -1681,6 +1851,8 @@ impl Ctx<'_> {
             fill_paths = paths.glyphs;
             text_decorations = paths.decorations;
             self.stats.approximated_text_decorations += usize::from(paths.decoration_approximated);
+            self.stats.text_axes_unsupported += usize::from(paths.axes_unsupported);
+            self.stats.text_features_unapplied += usize::from(paths.features_unapplied);
         } else if fill_paths.is_empty()
             && let Some(shape) = base_shape(kind, data)
         {
@@ -1691,6 +1863,7 @@ impl Ctx<'_> {
         let stroked = data
             .get("strokePaints")
             .is_some_and(|p| !p.items().is_empty());
+        let stroke_scale = self.geometry_scale(path, "strokeGeometry");
         let mut stroke_paths = if stroked || kind == "BOOLEAN_OPERATION" {
             let mut unpainted = 0;
             let skipped = if stroked {
@@ -1698,7 +1871,13 @@ impl Ctx<'_> {
             } else {
                 &mut unpainted
             };
-            geometry(data, "strokeGeometry", &self.doc.blobs, skipped)
+            geometry_scaled(
+                data,
+                "strokeGeometry",
+                &self.doc.blobs,
+                skipped,
+                stroke_scale,
+            )
         } else {
             Vec::new()
         };
@@ -1707,6 +1886,16 @@ impl Ctx<'_> {
             if paths.len() == stroke_paths.len());
         let boolean_result = kind == "BOOLEAN_OPERATION"
             && draws_stored_result(data, fill_paths.len(), stroke_paths.len());
+        let computed_boolean = (kind == "BOOLEAN_OPERATION"
+            && !boolean_result
+            && data.get("fillGeometry").is_none()
+            && data.get("strokeGeometry").is_none())
+        .then(|| computed_boolean_paths(self.doc, node.id, data));
+        let computed_boolean = computed_boolean.flatten();
+        let boolean_result = boolean_result || computed_boolean.is_some();
+        if let Some(path) = computed_boolean {
+            fill_paths = vec![GeomPath::plain(path)];
+        }
         if kind == "BOOLEAN_OPERATION" && !boolean_result {
             // The operands stand in for the fill; a whole stored stroke is still the
             // result's outline, and nothing else would draw it.
@@ -1729,7 +1918,13 @@ impl Ctx<'_> {
         let shadow_paths = fill_paths;
         let fill_paths = &shadow_paths[..fill_count];
         let casts = casts_shadow(data, &shadow_paths);
+        let burn = paint::is_linear_burn(data.text("blendMode"))
+            .then(|| self.lone_solid(node, data, fill_paths, stroked, kind))
+            .flatten();
+        self.stats.approximated_blends += usize::from(blend.is_none() && burn.is_none());
         let mut shadows = Vec::new();
+        let mut noise = Vec::new();
+        let mut spread_shadows = Vec::new();
         let mut layers = 0;
         // Outermost, so the node's effects and opacity are blended with what is below too.
         if let Some(mode) = blend.filter(|m| *m != BlendMode::default()) {
@@ -1737,7 +1932,9 @@ impl Ctx<'_> {
             self.rc.push_blend_layer(mode);
             layers += 1;
         }
+        let opacity = data.num("opacity").unwrap_or(1.0).clamp(0.0, 1.0);
         let mut shadow_layers = 0;
+        let mut split_shadow = None;
         let outer_reach = self.inherited_reach;
         let silhouette = casts
             && (!emojis.is_empty()
@@ -1748,6 +1945,9 @@ impl Ctx<'_> {
                     (!boolean_result && !self.doc.children(node.id).is_empty())
                         || kind == "INSTANCE",
                 ));
+        // Text keeps the silhouette: its run and decoration paints and its emoji rectangles are
+        // not yet part of the layer's alpha, so those shadows stay counted.
+        let layer_cast = silhouette && kind != "TEXT" && effects::casts_from_layer(data, opacity);
 
         for effect in data.get("effects").map(Val::items).unwrap_or_default() {
             if effect.flag("visible") == Some(false) {
@@ -1756,8 +1956,41 @@ impl Ctx<'_> {
             if !self.admit_effect(effect, &mut shadow_layers) {
                 continue;
             }
+            if effect.text("type") == Some("DROP_SHADOW")
+                && kind != "TEXT"
+                && effects::spreads_silhouette(data, effect, casts, silhouette)
+                && let Some(grid) = effects::spread_grid(effect, (w, h), world)
+            {
+                spread_shadows.push((effect, grid));
+                continue;
+            }
             let radius = effect.num("radius").unwrap_or(0.0).max(0.0);
             let primitive = match effect.text("type") {
+                // Cast over the drawn layer when `layer_cast` (the fallback below); a layer with
+                // a blend or filter before it keeps the fill silhouette.
+                Some("DROP_SHADOW") if layers == 0 && (!casts || layer_cast) => {
+                    self.stats.shadows += 1;
+                    let merged = self.fallback_shadow(effect);
+                    if let Some(mode) = paint::blend_mode(effect.text("blendMode"))
+                        .filter(|m| *m != BlendMode::default())
+                        && self.rc.begin_shadow(
+                            mode,
+                            world,
+                            effect_reach(effect),
+                            Filter::from_primitive(merged.clone()),
+                            self.clip.as_ref(),
+                        )
+                    {
+                        split_shadow = Some(effect);
+                        // Reserve the same filter slot and culling reach as a merged shadow.
+                        layers += 1;
+                        self.inherited_reach += effect_reach(effect) * paint::linear_scale(world);
+                        continue;
+                    }
+                    self.stats.approximated_effects +=
+                        usize::from(effects::is_approximate(effect, &[], world, false, true));
+                    merged
+                }
                 Some("DROP_SHADOW" | "INNER_SHADOW") if casts => {
                     self.stats.approximated_effects += usize::from(effects::is_approximate(
                         effect,
@@ -1768,12 +2001,6 @@ impl Ctx<'_> {
                     ));
                     shadows.push(effect);
                     continue;
-                }
-                Some("DROP_SHADOW") if layers == 0 => {
-                    self.stats.shadows += 1;
-                    self.stats.approximated_effects +=
-                        usize::from(effects::is_approximate(effect, &[], world, false, true));
-                    self.fallback_shadow(effect)
                 }
                 // Progressive blur fades in across the layer; a uniform blur looks far worse
                 // than none, so it is skipped (and counted) until it is implemented.
@@ -1790,6 +2017,11 @@ impl Ctx<'_> {
                         edge_mode: EdgeMode::None,
                     }
                 }
+                // Noise and texture need a fill shape to clip to; without one they are skipped.
+                Some("NOISE" | "GRAIN") if !fill_paths.is_empty() && self.charge_work() => {
+                    noise.push(effect);
+                    continue;
+                }
                 _ => {
                     self.stats.skipped_effects += 1;
                     continue;
@@ -1802,7 +2034,6 @@ impl Ctx<'_> {
             );
             self.inherited_reach += effect_reach(effect) * paint::linear_scale(world);
         }
-        let opacity = data.num("opacity").unwrap_or(1.0).clamp(0.0, 1.0);
         if opacity < 1.0 {
             self.rc.set_transform(world);
             self.rc.push_opacity_layer(opacity);
@@ -1810,13 +2041,26 @@ impl Ctx<'_> {
         }
 
         // Fills.
+        for (effect, grid) in spread_shadows {
+            let cut = self.draw_spread_shadow(
+                node,
+                data,
+                effect,
+                &grid,
+                path,
+                (stale_glyphs, approximate_ink),
+            );
+            self.stats.approximated_effects += usize::from(cut);
+        }
         let (behind, above): (Vec<_>, Vec<_>) = shadows
             .into_iter()
             .partition(|e| e.text("type") == Some("DROP_SHADOW"));
         for effect in behind {
             self.draw_drop_shadow(effect, &shadow_paths, world);
         }
-        if !text_decorations.is_empty()
+        if let Some(colour) = burn {
+            self.burn_paths(fill_paths, colour, world);
+        } else if !text_decorations.is_empty()
             || (kind == "TEXT" && fill_paths.iter().any(|g| g.style != 0))
         {
             self.paint_text_paths(data, fill_paths, &text_decorations, world, w, h);
@@ -1826,6 +2070,9 @@ impl Ctx<'_> {
         self.draw_placed_emojis(data, world, w, h, emojis);
         for effect in above {
             self.draw_inner_shadow(effect, &shadow_paths, world);
+        }
+        for effect in noise {
+            self.draw_noise(effect, fill_paths, world);
         }
 
         // A frame that clips its content draws its stroke above its children; others below.
@@ -1869,8 +2116,17 @@ impl Ctx<'_> {
                 self.draw_strokes(kind, data, (fill_paths, &stroke_paths), world, (w, h));
             }
         }
-        for _ in 0..layers {
+        for _ in usize::from(split_shadow.is_some())..layers {
             self.rc.pop_layer();
+        }
+        if let Some(effect) = split_shadow {
+            let only = self.shadow_only_filter(effect);
+            let split = self.rc.end_shadow(only);
+            self.stats.approximated_effects += usize::from(
+                !split
+                    || effect.num("spread").unwrap_or(0.0) != 0.0
+                    || effects::is_approximate(effect, &[], world, false, false),
+            );
         }
         self.inherited_reach = outer_reach;
         self.pop_modes(pushed_modes);
@@ -1929,17 +2185,7 @@ impl Ctx<'_> {
     /// clip what a filter spreads, so under a clipping frame or a mask the filter layer goes
     /// into a clip layer of the innermost clip, whose result the outer clip paths do clip.
     pub(crate) fn push_filter_layer(&mut self, filter: Filter, reach: f64, world: Affine) -> usize {
-        let mut layers = 1;
-        if let Some((clip, at)) = &self.clip {
-            // Nonzero covers the region of every fill rule, so this never cuts into the clip.
-            self.rc.set_transform(*at);
-            self.rc.set_fill_rule(vello_cpu::peniko::Fill::NonZero);
-            self.rc.push_clip_layer(clip);
-            layers += 1;
-        }
-        self.rc.set_transform(world);
-        self.rc.push_filter_layer(filter, reach);
-        layers
+        record::push_filter(&mut self.rc, self.clip.as_ref(), world, filter, reach)
     }
 
     /// Strokes: precomputed outline geometry, or stroke the base shape.
@@ -1955,6 +2201,16 @@ impl Ctx<'_> {
             .get("strokePaints")
             .is_some_and(|p| !p.items().is_empty())
         {
+            if data.get("strokeBrushGuid").is_some() {
+                self.stats.approximated_strokes += 1;
+                if kind == "LINE"
+                    && outlines.is_empty()
+                    && let Some(paths) = stroke::line_brush(self.doc, data)
+                {
+                    self.paint_paths(data, "strokePaints", &paths, world, w, h);
+                    return;
+                }
+            }
             // Per-side borders are built already aligned, so they skip the clip below.
             let ring = (outlines.is_empty() && is_box_shape(kind))
                 .then(|| stroke::sides(kind, data))
@@ -1972,14 +2228,15 @@ impl Ctx<'_> {
                             || kind == "TEXT"
                             // Only drawn from its stored result: a closed fill shape.
                             || kind == "BOOLEAN_OPERATION"
-                            || (kind == "VECTOR" && closed_network(data, &self.doc.blobs))) =>
+                            // Any fill region of the network, open paths included (none if no region).
+                            || kind == "VECTOR") =>
                 {
                     Some(a == "OUTSIDE")
                 }
                 _ => None,
             };
-            // shortcut: open vectors and other vector-like kinds draw stored inside/outside
-            // strokes unclipped (counted); clip them too when a case needs it.
+            // shortcut: nodes with no fill region (open paths, lines, other vector-like kinds)
+            // draw stored inside/outside strokes unclipped (counted); clip them when a case needs it.
             if align.is_some() && aligned.is_none() && ring.is_none() {
                 self.stats.approximated_strokes += 1;
             }
@@ -1999,21 +2256,31 @@ impl Ctx<'_> {
                 self.paint_paths(data, "strokePaints", outlines, world, w, h);
             } else if let Some(ring) = ring {
                 self.paint_paths(data, "strokePaints", &[ring], world, w, h);
-            } else if let (Some(weight), Some(shape)) =
-                (data.num("strokeWeight"), geom::stroke_shape(kind, data))
-                && weight > 0.0
+            } else if let (Some(weight), Some(shape)) = (
+                data.num("strokeWeight"),
+                geom::stroke_shape(kind, data).or_else(|| {
+                    (kind == "VECTOR")
+                        .then(|| network::stroke_path(data, &self.doc.blobs))
+                        .flatten()
+                }),
+            ) && weight > 0.0
             {
                 let width = f64::from(weight) * if aligned.is_some() { 2.0 } else { 1.0 };
-                let (outline, approximated) = stroke::outline(data, &shape, width);
+                let (outline, mut approximated) = stroke::outline(data, &shape, width);
+                // Markers are sized from the weight itself, not the doubled aligned width.
+                let ends = if kind == "VECTOR" {
+                    network::open_ends(data, &self.doc.blobs)
+                } else {
+                    stroke::open_ends(&shape)
+                };
+                let (markers, marked) = stroke::markers(data, &ends, f64::from(weight));
+                approximated |= marked;
                 self.stats.approximated_strokes += usize::from(approximated);
-                self.paint_paths(
-                    data,
-                    "strokePaints",
-                    &[GeomPath::plain(outline)],
-                    world,
-                    w,
-                    h,
-                );
+                let parts: Vec<GeomPath> = std::iter::once(outline)
+                    .chain(markers)
+                    .map(GeomPath::plain)
+                    .collect();
+                self.paint_paths(data, "strokePaints", &parts, world, w, h);
             }
             if aligned == Some(true) {
                 // Each fill erases the stroke under it (DestOut), so the band is kept only
@@ -2046,9 +2313,6 @@ impl Ctx<'_> {
         if text::characters(data).trim().is_empty() {
             return text::TextPaths::default();
         }
-        if data.text("textTruncation") == Some("ENDING") {
-            self.stats.text_truncation_ignored += 1;
-        }
         if let Some(paths) = self
             .fonts
             .as_mut()
@@ -2056,6 +2320,7 @@ impl Ctx<'_> {
             && !paths.glyphs.is_empty()
         {
             self.stats.text_system_fonts += 1;
+            self.stats.text_truncation_ignored += usize::from(paths.truncation_ignored);
             return paths;
         }
         self.stats.text_missing += 1;
@@ -2072,6 +2337,82 @@ impl Ctx<'_> {
             let data = Cow::Borrowed(&part.data);
             self.draw_with_data(&part, world * parent, None, Some((data, false, false)));
         }
+    }
+
+    /// The colour of a node that draws nothing but one opaque solid fill: no children, effects,
+    /// strokes or opacity, and one visible paint. Only such a `LINEAR_BURN` node is drawn by
+    /// [`Ctx::burn_paths`]; any other one stays counted.
+    fn lone_solid(
+        &self,
+        node: &Node,
+        data: &Val,
+        fills: &[GeomPath],
+        stroked: bool,
+        kind: &str,
+    ) -> Option<AlphaColor<Srgb>> {
+        let mut visible = data
+            .get("fillPaints")
+            .map(Val::items)
+            .unwrap_or_default()
+            .iter()
+            .filter(|p| p.flag("visible") != Some(false));
+        let (Some(fill), None) = (visible.next(), visible.next()) else {
+            return None;
+        };
+        let plain = kind != "TEXT"
+            && !fills.is_empty()
+            && fills.iter().all(|g| g.style == 0)
+            && !stroked
+            && data.num("opacity").unwrap_or(1.0) >= 1.0
+            && data
+                .get("effects")
+                .map(Val::items)
+                .unwrap_or_default()
+                .iter()
+                .all(|e| e.flag("visible") == Some(false))
+            && self.doc.children(node.id).is_empty()
+            && fill.text("type").unwrap_or("SOLID") == "SOLID"
+            && matches!(
+                fill.text("blendMode"),
+                None | Some("NORMAL" | "PASS_THROUGH")
+            );
+        let colour = paint::color(fill.get("color"), fill.num("opacity").unwrap_or(1.0))?;
+        (plain && colour.components[3] >= 1.0).then_some(colour)
+    }
+
+    /// Draws `LINEAR_BURN` of an opaque `colour` over what is drawn inside `paths`: per channel
+    /// `max(0, backdrop + colour - 1)`. Vello has no such mix, so it takes four fills: white
+    /// under the backdrop (a transparent backdrop then gives the colour itself), white
+    /// Difference inverts the backdrop, Plus adds the inverted colour, and white Difference
+    /// inverts back.
+    fn burn_paths<P: std::borrow::Borrow<GeomPath>>(
+        &mut self,
+        paths: &[P],
+        colour: AlphaColor<Srgb>,
+        world: Affine,
+    ) {
+        let [red, green, blue, _] = colour.components;
+        let white = || PaintType::Solid(AlphaColor::new([1.0, 1.0, 1.0, 1.0]));
+        let steps = [
+            (BlendMode::new(Mix::Normal, Compose::DestOver), white()),
+            (BlendMode::new(Mix::Difference, Compose::SrcOver), white()),
+            (
+                BlendMode::new(Mix::Normal, Compose::Plus),
+                PaintType::Solid(AlphaColor::new([1.0 - red, 1.0 - green, 1.0 - blue, 1.0])),
+            ),
+            (BlendMode::new(Mix::Difference, Compose::SrcOver), white()),
+        ];
+        self.rc.set_transform(world);
+        for (mode, source) in steps {
+            self.rc.set_blend_mode(mode);
+            self.rc.set_paint(source);
+            for path in paths {
+                let path = path.borrow();
+                self.rc.set_fill_rule(path.rule);
+                self.rc.fill_path(&path.path);
+            }
+        }
+        self.rc.set_blend_mode(BlendMode::default());
     }
 
     fn paint_paths(
@@ -2215,6 +2556,13 @@ impl Ctx<'_> {
             {
                 continue;
             }
+            if let PaintType::Solid(c) = resolved.paint
+                && c.components[3] >= 1.0
+                && paint::is_linear_burn(p.text("blendMode"))
+            {
+                self.burn_paths(paths, c, world);
+                continue;
+            }
             let mode = paint::blend_mode(p.text("blendMode"));
             self.stats.approximated_blends += usize::from(mode.is_none());
             let blend = mode.filter(|m| *m != BlendMode::default());
@@ -2346,7 +2694,7 @@ impl Ctx<'_> {
         );
         let mut sub = Ctx {
             doc: self.doc,
-            rc,
+            rc: record::Drawing::new(rc),
             stats: std::mem::take(&mut self.stats),
             images: self.images,
             wanted: std::mem::take(&mut self.wanted),
@@ -2424,11 +2772,13 @@ impl Ctx<'_> {
                     break;
                 }
                 let tf = world * affine(child_data.get("transform"));
-                let mut shapes = geometry(
+                let fill_scale = self.geometry_scale(child_path.as_deref(), "fillGeometry");
+                let mut shapes = geometry_scaled(
                     &child_data,
                     "fillGeometry",
                     &self.doc.blobs,
                     &mut self.stats.unsupported_paints,
+                    fill_scale,
                 );
                 let boolean = child.kind == "BOOLEAN_OPERATION";
                 let stored_boolean = boolean

@@ -665,7 +665,11 @@ fn command_icon(e: &Entry) -> Icon {
             Action::ExportPage(_)
             | Action::ExportSelection(_)
             | Action::ExportPageSvg
-            | Action::ExportSelectionSvg,
+            | Action::ExportSelectionSvg
+            | Action::ExportPageJpg(_)
+            | Action::ExportSelectionJpg(_)
+            | Action::ExportPagePdf
+            | Action::ExportSelectionPdf,
         ) => Icon::Image,
         Target::Action(Action::CloseTab | Action::Quit) => Icon::Close,
         Target::Action(Action::ZoomFit | Action::ActualSize) => Icon::Fit,
@@ -683,7 +687,12 @@ fn command_icon(e: &Entry) -> Icon {
         Target::Action(Action::SelectTool(crate::canvas::Tool::Rectangle)) => Icon::Rect,
         Target::Action(Action::SelectTool(crate::canvas::Tool::Ellipse)) => Icon::Ellipse,
         Target::Action(Action::SelectTool(crate::canvas::Tool::Line)) => Icon::Vector,
+        Target::Action(Action::SelectTool(crate::canvas::Tool::Star)) => Icon::Star,
+        Target::Action(Action::SelectTool(crate::canvas::Tool::Polygon)) => Icon::Polygon,
+        Target::Action(Action::SelectTool(crate::canvas::Tool::Slice)) => Icon::Slice,
         Target::Action(Action::SelectTool(crate::canvas::Tool::Text)) => Icon::Text,
+        Target::Action(Action::SelectTool(crate::canvas::Tool::Pen)) => Icon::Vector,
+        Target::Action(Action::SelectTool(crate::canvas::Tool::Pencil)) => Icon::Pencil,
         _ => Icon::More,
     }
 }
@@ -736,13 +745,7 @@ mod tests {
         let mut doc = Document::from_bytes(bytes).expect("fixture");
         doc.set_nodes(nodes).expect("nodes");
         doc.pages = vec![page];
-        let mut tab = crate::tab::Tab::new(
-            1,
-            "a.fig".into(),
-            std::sync::Arc::new(doc),
-            None,
-            std::time::Duration::ZERO,
-        );
+        let mut tab = crate::tab::Tab::new(1, "a.fig".into(), std::sync::Arc::new(doc), None);
         tab.page = page;
         tab
     }

@@ -2,7 +2,6 @@
 //! MCP mutations (`handle_wasm_mutation`), and plain-text clipboard paste fallback.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use figstudio_fig::edit::{EditOp, execute_edit_ops};
 use figstudio_fig::resolve::{InstancePath, resolve_path};
@@ -19,7 +18,7 @@ use crate::text_select::Selection;
 fn open_tab() -> Tab {
     let path = crate::ui_tests::fixture("structure.fig");
     let doc = Arc::new(Document::open(&path).unwrap());
-    Tab::new(1, path, doc, None, Duration::ZERO)
+    Tab::new(1, path, doc, None)
 }
 
 fn shape_op(kind: &str, parent: Guid, x: f64, y: f64, w: f64, h: f64) -> EditOp {
@@ -634,6 +633,7 @@ fn reparenting_nodes_to_another_page_clears_selection_hover_and_fit_node() {
     apply(
         &mut tab,
         &[EditOp::Reparent {
+            keep_position: false,
             target: rect,
             new_parent: page_2,
             index: None,
@@ -658,6 +658,7 @@ fn reparenting_nodes_to_another_page_clears_selection_hover_and_fit_node() {
     apply(
         &mut tab,
         &[EditOp::Reparent {
+            keep_position: false,
             target: sibling,
             new_parent: page_2,
             index: None,
@@ -676,6 +677,7 @@ fn reparenting_nodes_to_another_page_clears_selection_hover_and_fit_node() {
     apply(
         &mut tab,
         &[EditOp::Reparent {
+            keep_position: false,
             target: child,
             new_parent: container,
             index: None,

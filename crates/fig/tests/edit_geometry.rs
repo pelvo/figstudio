@@ -77,8 +77,8 @@ fn rsz(target: Guid, width: f64, height: f64) -> EditOp {
 fn comb(operation: BooleanOp, a: Guid, b: Guid) -> EditOp {
     EditOp::BooleanCombine {
         operation,
-        a,
-        b,
+        targets: vec![a, b],
+        ordered: true,
         name: None,
     }
 }
@@ -94,6 +94,7 @@ fn raw_op(target: Guid, set: serde_json::Value) -> EditOp {
 
 fn set_vis(target: Guid, visible: bool) -> EditOp {
     EditOp::SetLayerProps {
+        proportions_locked: None,
         target,
         visible: Some(visible),
         locked: None,
@@ -157,42 +158,24 @@ fn cmds_bbox(cmds: &[PathCmd]) -> (f32, f32, f32, f32) {
     (min_x, min_y, max_x, max_y)
 }
 
+/// Signed area of every contour (outer loops positive, holes negative), curves included: the
+/// exact boolean engine keeps arcs as cubics, so end points alone would under-measure them.
 fn contour_signed_areas(cmds: &[PathCmd]) -> Vec<f64> {
-    let ring_area = |ring: &[(f64, f64)]| -> f64 {
-        let mut a = 0.0;
-        for i in 0..ring.len() {
-            let (x0, y0) = ring[i];
-            let (x1, y1) = ring[(i + 1) % ring.len()];
-            a += x0 * y1 - x1 * y0;
-        }
-        a * 0.5
-    };
-    let mut areas = Vec::new();
-    let mut cur: Vec<(f64, f64)> = Vec::new();
+    use figstudio_fig::edit::outline::to_bez;
+    use kurbo::Shape;
+
+    let mut contours: Vec<Vec<PathCmd>> = Vec::new();
     for &c in cmds {
-        match c {
-            PathCmd::MoveTo(x, y) => {
-                if cur.len() >= 3 {
-                    areas.push(ring_area(&cur));
-                }
-                cur.clear();
-                cur.push((f64::from(x), f64::from(y)));
-            }
-            PathCmd::LineTo(x, y)
-            | PathCmd::QuadTo(_, _, x, y)
-            | PathCmd::CubicTo(_, _, _, _, x, y) => cur.push((f64::from(x), f64::from(y))),
-            PathCmd::Close => {
-                if cur.len() >= 3 {
-                    areas.push(ring_area(&cur));
-                }
-                cur.clear();
-            }
+        if matches!(c, PathCmd::MoveTo(..)) || contours.is_empty() {
+            contours.push(Vec::new());
         }
+        contours.last_mut().unwrap().push(c);
     }
-    if cur.len() >= 3 {
-        areas.push(ring_area(&cur));
-    }
-    areas
+    contours
+        .iter()
+        .filter(|contour| contour.len() >= 3)
+        .map(|contour| to_bez(contour).area())
+        .collect()
 }
 
 fn first_fill_blob(doc: &Document, id: Guid) -> usize {
@@ -492,6 +475,7 @@ fn boolean_combine_honours_rotation_scale_cross_parent_and_local_bounds() {
         &mut doc,
         &mut history,
         &[EditOp::Rotate {
+            pivot: Default::default(),
             target: a_id,
             degrees: 90.0,
         }],
@@ -762,6 +746,7 @@ fn geometry_and_stroke_edits_invalidate_stale_stroke_geometry_and_style_refs() {
                 opacity: 1.0,
             },
             EditOp::SetEffects {
+                effects: None,
                 target: r_styles,
                 drop_shadow: None,
                 blur_radius: Some(4.0),
@@ -857,6 +842,7 @@ fn derived_cache_invalidation_covers_text_patch_raw_hidden_stroke_and_bind_style
             },
         },
         EditOp::SetTypography {
+            extra: Default::default(),
             target: text_id,
             font_family: None,
             font_style: Some("Bold".into()),
@@ -1364,6 +1350,7 @@ fn boolean_operand_edits_recompute_geometry_bounds_rebasing_nested_and_undo() {
         set_vis(hid, false),
         mv(b, 20.0, 0.0),
         EditOp::Rotate {
+            pivot: Default::default(),
             target: bid,
             degrees: 90.0,
         },
@@ -1452,12 +1439,14 @@ fn boolean_sequential_batch_ops_observe_recomputed_state() {
     c1.run(&[
         mv(x1, -50.0, 0.0),
         EditOp::Rotate {
+            pivot: Default::default(),
             target: b1,
             degrees: 90.0,
         },
     ]);
     c2.run(&[mv(x2, -50.0, 0.0)]);
     c2.run(&[EditOp::Rotate {
+        pivot: Default::default(),
         target: b2,
         degrees: 90.0,
     }]);
@@ -1515,6 +1504,7 @@ fn boolean_autolayout_vector_resize_and_creation_compatibility() {
     let vid = vc.d.nodes.iter().find(|n| n.kind == "VECTOR").unwrap().id;
     vc.run(&[
         EditOp::Reparent {
+            keep_position: false,
             target: vid,
             new_parent: vc.p,
             index: None,
@@ -1678,6 +1668,7 @@ fn boolean_unsupported_edits_fail_closed_atomically_and_preserve_noops() {
     let txt = c.run(&[text_op(c.p, 0.0, 0.0, "Hi")])[0];
     c.atomic_err(
         &[EditOp::Reparent {
+            keep_position: false,
             target: txt,
             new_parent: bid,
             index: None,
@@ -1855,6 +1846,7 @@ fn rotate_preserves_scale_reflection_and_shear_and_rejects_degenerate_x_basis() 
             &mut doc,
             &mut history,
             &[EditOp::Rotate {
+                pivot: Default::default(),
                 target: rect,
                 degrees: target_deg,
             }],
@@ -1876,6 +1868,7 @@ fn rotate_preserves_scale_reflection_and_shear_and_rejects_degenerate_x_basis() 
         &mut doc,
         &mut history,
         &[EditOp::Rotate {
+            pivot: Default::default(),
             target: rect,
             degrees: 45.0,
         }],
@@ -1912,6 +1905,7 @@ fn text_edits_inside_visible_boolean_fail_closed_and_outside_drop_stale_fill_geo
             &mut doc,
             &mut history,
             &[EditOp::SetTypography {
+                extra: Default::default(),
                 target: txt,
                 font_family: None,
                 font_style: None,
@@ -1951,6 +1945,7 @@ fn text_edits_inside_visible_boolean_fail_closed_and_outside_drop_stale_fill_geo
                 },
             },
             EditOp::SetTypography {
+                extra: Default::default(),
                 target: txt,
                 font_family: None,
                 font_style: None,

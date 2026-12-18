@@ -179,7 +179,7 @@ fn has_ancestor_kind(doc: &Document, start: Guid, kind: &str) -> bool {
 }
 
 /// [`paste_kiwi_into`] drawing new guids from `alloc`.
-fn paste_kiwi_into_with(
+pub(crate) fn paste_kiwi_into_with(
     target_doc: &Document,
     kiwi_bytes: &[u8],
     target_parent: Guid,

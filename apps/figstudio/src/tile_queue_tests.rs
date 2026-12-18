@@ -30,7 +30,6 @@ fn batch(tab: u64, xs: &[i32], received: &[i32]) -> Msg {
         tab,
         doc: doc(),
         source: None,
-        root: Guid(0, 1),
         background: None,
         images: 0,
         tiles: xs.iter().map(|&x| key(x)).collect(),

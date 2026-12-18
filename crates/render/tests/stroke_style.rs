@@ -50,6 +50,69 @@ fn top_edge_red(px: &[u8]) -> usize {
 }
 
 #[test]
+fn a_stretched_brush_uses_its_taper_and_scatter_leaves_gaps() {
+    use figstudio_fig::edit::geometry::{PathCmd::*, encode_path_commands, make_path_entry};
+    let mut line = node(2, 1, "LINE");
+    line.data.set(
+        "transform",
+        obj(&[("m02", Val::Float(10.)), ("m12", Val::Float(30.))]),
+    );
+    line.data.set("size", size(60., 0.));
+    line.data.set("strokePaints", paint(1., 0., 0.));
+    line.data.set("strokeWeight", Val::Float(12.));
+    line.data.set("strokeBrushGuid", id(3).to_val());
+    let mut brush = node(3, 0, "BRUSH");
+    brush.data.set("brushType", text("STRETCH"));
+    brush.data.set("size", size(12., 12.));
+    let mut doc = document(vec![node(1, 0, "CANVAS"), line, brush]);
+    let index = doc.blobs.len();
+    doc.blobs.push(encode_path_commands(&[
+        MoveTo(0., 0.),
+        LineTo(12., 6.),
+        LineTo(0., 12.),
+        Close,
+    ]));
+    doc.nodes[2].data.set(
+        "fillGeometry",
+        Val::Arr(vec![make_path_entry(index, false)]),
+    );
+    let px = pixels(&doc);
+    assert!(red(&px, 14, 26));
+    assert_eq!(pixel(&px, 64, 26)[3], 0, "the tip narrows");
+    doc.nodes[2].data.set("brushType", text("SCATTER"));
+    doc.nodes[2]
+        .data
+        .set("scatterStrokeSettings", obj(&[("gap", Val::Float(1.))]));
+    let px = pixels(&doc);
+    assert!(red(&px, 12, 30));
+    assert_eq!(pixel(&px, 28, 30)[3], 0, "gap between stamps");
+    assert!(red(&px, 36, 30));
+}
+
+#[test]
+fn bound_brush_is_counted_as_an_approximation() {
+    let mut line = node(2, 1, "LINE");
+    line.data.set("size", size(40.0, 0.0));
+    line.data.set("strokePaints", paint(1.0, 0.0, 0.0));
+    line.data.set("strokeWeight", Val::Float(4.0));
+    line.data.set("strokeBrushGuid", id(3).to_val());
+    let doc = document(vec![node(1, 0, "CANVAS"), line]);
+    let mut renderer = figstudio_render::Renderer::new();
+    renderer.system_fonts = false;
+    let frame = renderer.render(
+        &doc,
+        id(1),
+        &figstudio_render::Viewport {
+            width: 80,
+            height: 80,
+            transform: vello_cpu::kurbo::Affine::IDENTITY,
+            background: None,
+        },
+    );
+    assert_eq!(frame.stats.approximated_strokes, 1);
+}
+
+#[test]
 fn miter_joins_keep_the_outer_corner_square() {
     let px = render(frame(8.0, "CENTER", &[("strokeJoin", text("MITER"))]));
 
@@ -83,6 +146,45 @@ fn square_caps_lengthen_every_dash() {
     let square = top_edge_red(&dashed("SQUARE"));
 
     assert!(square > butt, "square {square} vs butt {butt}");
+}
+
+/// A horizontal LINE from x = 20 to x = 60 at y = 40, a 12-unit red stroke with `cap`.
+fn line(cap: &str) -> Vec<u8> {
+    let mut line = node(2, 1, "LINE");
+    line.data.set(
+        "transform",
+        obj(&[("m02", Val::Float(20.0)), ("m12", Val::Float(40.0))]),
+    );
+    line.data.set("size", size(40.0, 0.0));
+    line.data.set("strokePaints", paint(1.0, 0.0, 0.0));
+    line.data.set("strokeWeight", Val::Float(12.0));
+    line.data.set("strokeCap", text(cap));
+    pixels(&document(vec![node(1, 0, "CANVAS"), line]))
+}
+
+/// Red pixels in the strip just past the line's end at x = 60, where a butt cap stops.
+fn ink_past_end(px: &[u8]) -> usize {
+    (60..64)
+        .flat_map(|x| (28..52).map(move |y| (x, y)))
+        .filter(|(x, y)| red(px, *x, *y))
+        .count()
+}
+
+#[test]
+fn an_arrow_line_cap_draws_ink_past_the_end_of_the_line() {
+    let butt = ink_past_end(&line("NONE"));
+    let arrow = ink_past_end(&line("ARROW_LINES"));
+
+    assert_eq!(butt, 0, "butt cap stops at the line end");
+    assert!(arrow > 0, "arrow head draws past the line end, got {arrow}");
+}
+
+#[test]
+fn a_closed_frame_takes_no_line_end_markers() {
+    let none = render(frame(2.0, "CENTER", &[("strokeCap", text("NONE"))]));
+    let arrow = render(frame(2.0, "CENTER", &[("strokeCap", text("ARROW_LINES"))]));
+
+    assert!(none == arrow, "closed outline has no ends to mark");
 }
 
 fn sides(top: f64, right: Option<f64>, bottom: f64, left: f64) -> Vec<(&'static str, Val)> {

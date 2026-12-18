@@ -32,6 +32,7 @@ pub enum Icon {
     Rect,
     Ellipse,
     Vector,
+    Pencil,
     Line,
     Section,
     Slice,
@@ -50,6 +51,54 @@ pub enum Icon {
     Chevron,
     /// Start again (a circular arrow).
     Restart,
+    /// Visible (an eye) and hidden (the eye struck through), for layer rows.
+    Eye,
+    EyeOff,
+    /// Locked and unlocked padlocks, for layer rows.
+    Lock,
+    Unlock,
+    /// Align the selection to its left, centre or right edge, or its top, middle or bottom.
+    AlignLeft,
+    AlignHCenter,
+    AlignRight,
+    AlignTop,
+    AlignVCenter,
+    AlignBottom,
+    /// A stack of layers (arrange), two overlapping shapes (boolean operations).
+    Layers,
+    Boolean,
+    /// Duplicate, copy to the clipboard, delete, mirror, and a link.
+    Duplicate,
+    Copy,
+    Trash,
+    FlipH,
+    FlipV,
+    Link,
+    Check,
+    Move,
+    Resize,
+    Drop,
+    Fill,
+    StrokeBox,
+    Variable,
+    AutoLayout,
+    Constraints,
+    Export,
+    Opacity,
+    Corner,
+    Blur,
+    ArrowDown,
+    ArrowRight,
+    Wrap,
+    TextLeft,
+    TextCenter,
+    TextRight,
+    TextJustify,
+    Star,
+    Polygon,
+    Undo,
+    Redo,
+    Clock,
 }
 
 /// The icon for a node type in the layer tree.
@@ -140,6 +189,39 @@ pub fn paint(painter: &Painter, icon: Icon, rect: Rect, color: Color32) {
                 line((5.0, 7.0), (9.0, 7.0));
                 line((7.0, 5.0), (7.0, 9.0));
             }
+        }
+        Icon::Eye | Icon::EyeOff => {
+            // An almond: two arcs between the corners of the eye.
+            let arc = |sign: f32| -> Vec<(f32, f32)> {
+                (0..=12)
+                    .map(|i| {
+                        let t = i as f32 / 12.0;
+                        (
+                            1.5 + 13.0 * t,
+                            8.0 + sign * 4.6 * (std::f32::consts::PI * t).sin(),
+                        )
+                    })
+                    .collect()
+            };
+            let mut outline = arc(-1.0);
+            outline.extend(arc(1.0).into_iter().rev());
+            path(&outline, true);
+            painter.circle_stroke(g.p(8.0, 8.0), 1.9 * g.scale, stroke);
+            if icon == Icon::EyeOff {
+                capsule((2.5, 13.5), (13.5, 2.5));
+            }
+        }
+        Icon::Lock | Icon::Unlock => {
+            round_rect(g.rect(3.5, 7.5, 12.5, 14.0), 1.5);
+            // The shackle: a half circle on two legs; unlocked, the right leg lifts out.
+            let right = if icon == Icon::Lock { 7.5 } else { 5.0 };
+            let mut shackle = vec![(5.5, 7.5)];
+            shackle.extend((0..=8).map(|i| {
+                let a = std::f32::consts::PI * (1.0 + i as f32 / 8.0);
+                (8.0 + 2.5 * a.cos(), 5.0 + 2.5 * a.sin())
+            }));
+            shackle.push((10.5, right));
+            path(&shackle, false);
         }
         Icon::Plus => {
             capsule((8.0, 3.0), (8.0, 13.0));
@@ -257,6 +339,16 @@ pub fn paint(painter: &Painter, icon: Icon, rect: Rect, color: Color32) {
             painter.circle_filled(g.p(2.8, 12.5), 1.5 * g.scale, color);
             painter.circle_filled(g.p(13.2, 3.5), 1.5 * g.scale, color);
         }
+        Icon::Pencil => path(
+            &[
+                (3.0, 13.0),
+                (5.0, 11.0),
+                (11.5, 4.5),
+                (13.5, 6.5),
+                (7.0, 13.0),
+            ],
+            true,
+        ),
         Icon::Line => capsule((3.0, 13.0), (13.0, 3.0)),
         Icon::Section => path(
             &[
@@ -364,6 +456,265 @@ pub fn paint(painter: &Painter, icon: Icon, rect: Rect, color: Color32) {
         }
         // The app's chevron, pointing down.
         Icon::Chevron => chevron(painter, rect, color, 1.0),
+        Icon::AlignLeft => {
+            line((2.5, 2.0), (2.5, 14.0));
+            round_rect(g.rect(4.5, 4.0, 12.5, 7.0), 0.8);
+            round_rect(g.rect(4.5, 9.0, 9.5, 12.0), 0.8);
+        }
+        Icon::AlignRight => {
+            line((13.5, 2.0), (13.5, 14.0));
+            round_rect(g.rect(3.5, 4.0, 11.5, 7.0), 0.8);
+            round_rect(g.rect(6.5, 9.0, 11.5, 12.0), 0.8);
+        }
+        Icon::AlignHCenter => {
+            line((8.0, 2.0), (8.0, 14.0));
+            round_rect(g.rect(3.0, 4.0, 13.0, 7.0), 0.8);
+            round_rect(g.rect(5.0, 9.0, 11.0, 12.0), 0.8);
+        }
+        Icon::AlignTop => {
+            line((2.0, 2.5), (14.0, 2.5));
+            round_rect(g.rect(4.5, 4.5, 7.5, 11.0), 0.8);
+            round_rect(g.rect(8.5, 4.5, 11.5, 8.0), 0.8);
+        }
+        Icon::AlignVCenter => {
+            line((2.0, 8.0), (14.0, 8.0));
+            round_rect(g.rect(4.5, 3.0, 7.5, 13.0), 0.8);
+            round_rect(g.rect(8.5, 5.0, 11.5, 11.0), 0.8);
+        }
+        Icon::AlignBottom => {
+            line((2.0, 13.5), (14.0, 13.5));
+            round_rect(g.rect(4.5, 5.0, 7.5, 12.0), 0.8);
+            round_rect(g.rect(8.5, 8.0, 11.5, 12.0), 0.8);
+        }
+        Icon::Layers => {
+            path(&[(8.0, 2.5), (14.0, 5.5), (8.0, 8.5), (2.0, 5.5)], true);
+            path(&[(2.0, 8.5), (8.0, 11.5), (14.0, 8.5)], false);
+            path(&[(2.0, 11.5), (8.0, 14.5), (14.0, 11.5)], false);
+        }
+        Icon::Boolean => {
+            painter.circle_stroke(g.p(6.0, 8.0), 4.2 * g.scale, stroke);
+            painter.circle_stroke(g.p(10.0, 8.0), 4.2 * g.scale, stroke);
+        }
+        Icon::Duplicate => {
+            round_rect(g.rect(2.5, 5.5, 10.5, 13.5), 1.5);
+            path(
+                &[
+                    (5.5, 5.5),
+                    (5.5, 2.5),
+                    (13.5, 2.5),
+                    (13.5, 10.5),
+                    (10.5, 10.5),
+                ],
+                false,
+            );
+        }
+        Icon::Copy => {
+            round_rect(g.rect(3.0, 3.0, 13.0, 14.0), 1.5);
+            round_rect(g.rect(6.0, 1.5, 10.0, 4.5), 1.0);
+        }
+        Icon::Trash => {
+            line((2.5, 4.0), (13.5, 4.0));
+            path(&[(6.0, 4.0), (6.0, 2.5), (10.0, 2.5), (10.0, 4.0)], false);
+            path(&[(4.0, 4.0), (4.8, 13.5), (11.2, 13.5), (12.0, 4.0)], false);
+        }
+        Icon::FlipH => {
+            line((8.0, 2.0), (8.0, 14.0));
+            path(&[(6.5, 4.0), (2.5, 8.0), (6.5, 12.0)], true);
+            path(&[(9.5, 4.0), (13.5, 8.0), (9.5, 12.0)], true);
+        }
+        Icon::FlipV => {
+            line((2.0, 8.0), (14.0, 8.0));
+            path(&[(4.0, 6.5), (8.0, 2.5), (12.0, 6.5)], true);
+            path(&[(4.0, 9.5), (8.0, 13.5), (12.0, 9.5)], true);
+        }
+        Icon::Check => path(&[(3.0, 8.5), (6.5, 12.0), (13.0, 4.5)], false),
+        Icon::Move => {
+            line((8.0, 1.5), (8.0, 14.5));
+            line((1.5, 8.0), (14.5, 8.0));
+            path(&[(6.0, 3.5), (8.0, 1.5), (10.0, 3.5)], false);
+            path(&[(6.0, 12.5), (8.0, 14.5), (10.0, 12.5)], false);
+            path(&[(3.5, 6.0), (1.5, 8.0), (3.5, 10.0)], false);
+            path(&[(12.5, 6.0), (14.5, 8.0), (12.5, 10.0)], false);
+        }
+        Icon::Resize => {
+            round_rect(g.rect(2.5, 5.5, 10.5, 13.5), 1.5);
+            path(&[(8.5, 2.5), (13.5, 2.5), (13.5, 7.5)], false);
+            line((13.5, 2.5), (9.5, 6.5));
+        }
+        Icon::Drop => {
+            path(&[(8.0, 1.8), (12.2, 7.4), (12.2, 10.0)], false);
+            path(&[(8.0, 1.8), (3.8, 7.4), (3.8, 10.0)], false);
+            let c = g.p(8.0, 10.0);
+            let pts: Vec<Pos2> = (0..=16)
+                .map(|i| {
+                    let a = std::f32::consts::PI * i as f32 / 16.0;
+                    c + vec2(a.cos(), a.sin()) * 4.2 * g.scale
+                })
+                .collect();
+            painter.add(Shape::line(pts, stroke));
+        }
+        Icon::Fill => {
+            round_rect(g.rect(2.5, 2.5, 13.5, 13.5), 3.0);
+            painter.rect_filled(
+                g.rect(4.5, 4.5, 11.5, 11.5),
+                CornerRadius::same((1.5 * g.scale) as u8),
+                color,
+            );
+        }
+        Icon::StrokeBox => {
+            let thick = Stroke::new((2.2 * g.scale).max(1.5), color);
+            painter.rect_stroke(
+                g.rect(3.0, 3.0, 13.0, 13.0),
+                CornerRadius::same((3.0 * g.scale) as u8),
+                thick,
+                StrokeKind::Middle,
+            );
+        }
+        Icon::Variable => {
+            path(
+                &[
+                    (6.0, 2.5),
+                    (4.0, 2.5),
+                    (4.0, 6.5),
+                    (2.5, 8.0),
+                    (4.0, 9.5),
+                    (4.0, 13.5),
+                    (6.0, 13.5),
+                ],
+                false,
+            );
+            path(
+                &[
+                    (10.0, 2.5),
+                    (12.0, 2.5),
+                    (12.0, 6.5),
+                    (13.5, 8.0),
+                    (12.0, 9.5),
+                    (12.0, 13.5),
+                    (10.0, 13.5),
+                ],
+                false,
+            );
+        }
+        Icon::AutoLayout => {
+            round_rect(g.rect(2.0, 2.0, 14.0, 14.0), 2.5);
+            round_rect(g.rect(4.5, 4.5, 7.0, 11.5), 0.8);
+            round_rect(g.rect(9.0, 4.5, 11.5, 9.0), 0.8);
+        }
+        Icon::Constraints => {
+            round_rect(g.rect(5.0, 5.0, 11.0, 11.0), 1.5);
+            line((8.0, 1.5), (8.0, 5.0));
+            line((8.0, 11.0), (8.0, 14.5));
+            line((1.5, 8.0), (5.0, 8.0));
+            line((11.0, 8.0), (14.5, 8.0));
+        }
+        Icon::Export => {
+            path(&[(3.0, 9.0), (3.0, 13.5), (13.0, 13.5), (13.0, 9.0)], false);
+            line((8.0, 2.0), (8.0, 10.0));
+            path(&[(5.0, 5.0), (8.0, 2.0), (11.0, 5.0)], false);
+        }
+        Icon::Opacity => {
+            painter.circle_stroke(g.p(8.0, 8.0), 5.5 * g.scale, stroke);
+            let pts: Vec<Pos2> = (0..=16)
+                .map(|i| {
+                    let a = std::f32::consts::FRAC_PI_2 + std::f32::consts::PI * i as f32 / 16.0;
+                    g.p(8.0, 8.0) + vec2(a.cos(), a.sin()) * 5.5 * g.scale
+                })
+                .collect();
+            painter.add(Shape::convex_polygon(pts, color, Stroke::NONE));
+        }
+        Icon::Corner => {
+            let pts: Vec<Pos2> = (0..=10)
+                .map(|i| {
+                    let a = std::f32::consts::PI + std::f32::consts::FRAC_PI_2 * i as f32 / 10.0;
+                    g.p(12.0, 12.0) + vec2(a.cos(), a.sin()) * 8.0 * g.scale
+                })
+                .collect();
+            painter.add(Shape::line(pts, stroke));
+        }
+        Icon::Blur => {
+            painter.circle_stroke(g.p(8.0, 8.0), 5.5 * g.scale, stroke);
+            painter.circle_stroke(g.p(8.0, 8.0), 2.5 * g.scale, stroke);
+        }
+        Icon::ArrowDown => {
+            line((8.0, 2.5), (8.0, 13.5));
+            path(&[(4.5, 10.0), (8.0, 13.5), (11.5, 10.0)], false);
+        }
+        Icon::ArrowRight => {
+            line((2.5, 8.0), (13.5, 8.0));
+            path(&[(10.0, 4.5), (13.5, 8.0), (10.0, 11.5)], false);
+        }
+        Icon::Wrap => {
+            line((2.5, 4.0), (13.5, 4.0));
+            path(&[(13.5, 4.0), (13.5, 9.0), (4.0, 9.0)], false);
+            path(&[(6.5, 6.5), (4.0, 9.0), (6.5, 11.5)], false);
+        }
+        Icon::TextLeft => {
+            line((2.5, 3.5), (13.5, 3.5));
+            line((2.5, 6.5), (9.5, 6.5));
+            line((2.5, 9.5), (13.5, 9.5));
+            line((2.5, 12.5), (8.5, 12.5));
+        }
+        Icon::TextCenter => {
+            line((2.5, 3.5), (13.5, 3.5));
+            line((4.5, 6.5), (11.5, 6.5));
+            line((2.5, 9.5), (13.5, 9.5));
+            line((5.0, 12.5), (11.0, 12.5));
+        }
+        Icon::TextRight => {
+            line((2.5, 3.5), (13.5, 3.5));
+            line((6.5, 6.5), (13.5, 6.5));
+            line((2.5, 9.5), (13.5, 9.5));
+            line((7.5, 12.5), (13.5, 12.5));
+        }
+        Icon::TextJustify => {
+            line((2.5, 3.5), (13.5, 3.5));
+            line((2.5, 6.5), (13.5, 6.5));
+            line((2.5, 9.5), (13.5, 9.5));
+            line((2.5, 12.5), (13.5, 12.5));
+        }
+        Icon::Undo => {
+            path(&[(5.5, 3.0), (2.5, 6.0), (5.5, 9.0)], false);
+            path(&[(2.5, 6.0), (9.0, 6.0), (13.0, 8.5), (13.0, 12.5)], false);
+        }
+        Icon::Redo => {
+            path(&[(10.5, 3.0), (13.5, 6.0), (10.5, 9.0)], false);
+            path(&[(13.5, 6.0), (7.0, 6.0), (3.0, 8.5), (3.0, 12.5)], false);
+        }
+        Icon::Clock => {
+            painter.circle_stroke(g.p(8.0, 8.0), 6.0 * g.scale, stroke);
+            path(&[(8.0, 4.5), (8.0, 8.0), (10.5, 9.5)], false);
+        }
+        Icon::Star => path(
+            &[
+                (8.0, 1.5),
+                (9.53, 5.9),
+                (14.18, 5.99),
+                (10.47, 8.8),
+                (11.82, 13.26),
+                (8.0, 10.6),
+                (4.18, 13.26),
+                (5.53, 8.8),
+                (1.82, 5.99),
+                (6.47, 5.9),
+            ],
+            true,
+        ),
+        Icon::Polygon => path(
+            &[
+                (8.0, 2.0),
+                (13.2, 5.0),
+                (13.2, 11.0),
+                (8.0, 14.0),
+                (2.8, 11.0),
+                (2.8, 5.0),
+            ],
+            true,
+        ),
+        Icon::Link => {
+            round_rect(g.rect(1.5, 5.5, 9.0, 10.5), 2.5);
+            round_rect(g.rect(7.0, 5.5, 14.5, 10.5), 2.5);
+        }
         Icon::Warning => {
             path(&[(8.0, 2.0), (14.5, 13.5), (1.5, 13.5)], true);
             capsule((8.0, 6.2), (8.0, 9.4));

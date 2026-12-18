@@ -14,6 +14,22 @@ pub struct Details {
     pub motion: Option<Value>,
     /// One entry per shader fill or effect on the layer (`shaders::on_node`).
     pub shaders: Vec<Value>,
+    /// Only existing literal custom-fill assignments are editable.
+    pub shader_colors: Vec<(usize, figstudio_fig::edit::component_props::ShaderColor)>,
+    /// Existing literal slider numbers on custom fills, by fill index.
+    pub shader_numbers: Vec<(usize, figstudio_fig::edit::component_props::ShaderNumber)>,
+    /// Existing literal numeric selects on custom fills, by fill index.
+    pub shader_selects: Vec<(usize, figstudio_fig::edit::component_props::ShaderSelect)>,
+    /// Existing literal circle points on custom fills, by fill index.
+    pub shader_circle_points: Vec<(
+        usize,
+        figstudio_fig::edit::component_props::ShaderCirclePoint,
+    )>,
+    /// Existing literal boolean defaults on the shaders used by custom fills.
+    pub shader_booleans: Vec<(
+        usize,
+        figstudio_fig::edit::component_props::ShaderBooleanDefault,
+    )>,
 }
 
 /// Layers whose details are kept, so going back and forth between a few does not scan again.
@@ -61,12 +77,62 @@ impl Cache {
 }
 
 fn compute(doc: &Document, node: &Node) -> Details {
+    use figstudio_fig::edit::component_props::{
+        shader_fill_circle_points, shader_fill_colors, shader_fill_numbers, shader_fill_selects,
+    };
     use figstudio_mcp_core::{motion, shaders};
+    let custom_fills = || {
+        node.data
+            .get("fillPaints")
+            .into_iter()
+            .flat_map(|v| v.items())
+            .enumerate()
+            .filter(|(_, p)| p.text("type") == Some("CUSTOM"))
+    };
+    let mut shader_booleans = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for (index, paint) in custom_fills() {
+        for value in figstudio_fig::edit::component_props::shader_fill_boolean_defaults(doc, paint)
+        {
+            if seen.insert((value.component, value.prop)) {
+                shader_booleans.push((index, value));
+            }
+        }
+    }
     Details {
         motion: motion::has_motion(&node.data)
             .then(|| motion::node_motion(doc, &node.id.to_string()))
             .flatten(),
         shaders: shaders::on_node(doc, node),
+        shader_colors: custom_fills()
+            .flat_map(|(index, p)| {
+                shader_fill_colors(doc, p)
+                    .into_iter()
+                    .map(move |color| (index, color))
+            })
+            .collect(),
+        shader_numbers: custom_fills()
+            .flat_map(|(index, p)| {
+                shader_fill_numbers(doc, p)
+                    .into_iter()
+                    .map(move |number| (index, number))
+            })
+            .collect(),
+        shader_selects: custom_fills()
+            .flat_map(|(index, p)| {
+                shader_fill_selects(doc, p)
+                    .into_iter()
+                    .map(move |select| (index, select))
+            })
+            .collect(),
+        shader_circle_points: custom_fills()
+            .flat_map(|(index, p)| {
+                shader_fill_circle_points(doc, p)
+                    .into_iter()
+                    .map(move |point| (index, point))
+            })
+            .collect(),
+        shader_booleans,
     }
 }
 

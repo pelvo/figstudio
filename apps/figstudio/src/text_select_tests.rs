@@ -46,6 +46,25 @@ fn stored_fixture_hits_characters_and_line_edges() {
 }
 
 #[test]
+fn word_hit_uses_the_clicked_glyph_even_after_its_caret_midpoint() {
+    let doc = fixture("noise_and_grain.fig");
+    let data = &doc.node(Guid(1, 5)).unwrap().data;
+    let (start, word) = characters(data).unicode_word_indices().next().unwrap();
+    let end = start + word.len();
+    let glyph = laid_out(data)
+        .into_iter()
+        .filter(|g| (start..end).contains(&g.index))
+        .max_by_key(|g| g.index)
+        .unwrap();
+    let point = Point::new(
+        glyph.rect.x0 + glyph.rect.width() * 0.75,
+        glyph.rect.center().y,
+    );
+    assert_eq!(word_at(data, point), Some((start, end)));
+    assert_eq!(word_at(data, Point::new(-1000.0, point.y)), None);
+}
+
+#[test]
 fn missing_or_invalid_glyphs_use_fallback_without_panics() {
     let doc = fixture("structure.fig");
     let data = &doc.node(Guid(1, 42)).expect("public text").data;

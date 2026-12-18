@@ -107,7 +107,7 @@ fn native_menu_clicks_explicitly_copy_the_canvas_even_with_field_focus() {
 }
 
 #[test]
-fn properties_copy_and_preview_copy_use_full_text_but_canvas_copy_uses_range() {
+fn canvas_copy_uses_the_selected_range() {
     let (mut h, mut c) = (selected(), Vec::new());
     h.state_mut().tabs[0].text_select = Some(crate::text_select::Selection {
         node: TEXT,
@@ -115,55 +115,11 @@ fn properties_copy_and_preview_copy_use_full_text_but_canvas_copy_uses_range() {
         head: 3,
     });
     step(&mut h, &mut c);
-    click_label(&mut h, &mut c, "Copy");
-    assert_eq!(c, ["ABC"]);
-    let at = h
-        .get_all_by_label("ABC")
-        .map(|node| node.rect().center())
-        .max_by(|a, b| a.x.total_cmp(&b.x))
-        .unwrap();
-    right_click(&mut h, &mut c, at);
-    step(&mut h, &mut c);
-    click_label(&mut h, &mut c, "Copy text");
-    assert_eq!(c, ["ABC", "ABC"]);
     let at = centre_of(&h, TEXT);
     right_click(&mut h, &mut c, at);
     step(&mut h, &mut c);
     click_label(&mut h, &mut c, "Copy text");
-    assert_eq!(c, ["ABC", "ABC", "BC"]);
-}
-
-#[test]
-fn resolved_preview_copies_full_characters_even_with_an_empty_canvas_caret() {
-    for head in [1, 3] {
-        let mut app = selected();
-        let mut tab = app.state_mut().tabs.remove(0);
-        tab.select(Some(Guid(1, 38)));
-        tab.set_inner(Some(
-            figstudio_fig::resolve::InstancePath::new(vec![Guid(1, 38), TEXT]).unwrap(),
-        ));
-        tab.text_select = Some(crate::text_select::Selection {
-            node: TEXT,
-            anchor: 1,
-            head,
-        });
-        let (id, _, data) = tab.text_layout().unwrap();
-        let mut node = tab.doc.node(id).unwrap().clone();
-        node.data = data;
-        let mut h = Harness::builder().build_ui_state(
-            move |ui, picked| crate::copy_menu::text_block(ui, &tab, &node, picked),
-            None,
-        );
-        h.get_by_label("Copy").click();
-        h.run();
-        assert_eq!(h.state().as_ref().unwrap().text, "XYZ");
-        *h.state_mut() = None;
-        h.get_by_label("XYZ").click_secondary();
-        h.run();
-        h.get_by_label("Copy text").click();
-        h.run();
-        assert_eq!(h.state().as_ref().unwrap().text, "XYZ");
-    }
+    assert_eq!(c, ["BC"]);
 }
 
 #[test]
@@ -235,4 +191,53 @@ fn context_copy_uses_the_canvas_range_and_resolved_inner_text() {
     });
     assert_eq!(copied(tab, Guid(1, 38)), tab.selected_text());
     assert_eq!(copied(tab, Guid(1, 38)), Some("YZ".into()));
+}
+
+#[test]
+fn menu_bar_paste_pastes_layers_but_leaves_a_focused_field_and_preview_alone() {
+    // On macOS the menu bar owns Cmd+V, because egui sends no paste for a clipboard holding only
+    // Figma's HTML. Its paste must leave a focused field and Preview to themselves, as the egui
+    // shortcut does.
+    #[cfg(target_os = "macos")]
+    assert_eq!(
+        crate::menu_native::accelerator(
+            Action::PasteFromFigma,
+            Some(&crate::keymap::Keymap::default())
+        ),
+        Some(muda::accelerator::Accelerator::new(
+            muda::accelerator::Modifiers::META,
+            muda::accelerator::Code::KeyV
+        ))
+    );
+    let (mut h, mut c) = (selected(), Vec::new());
+    let ctx = h.ctx.clone();
+    let paste_errors = |h: &Harness<'_, App>| {
+        h.state()
+            .toasts
+            .iter()
+            .filter(|t| t.error && t.text.contains("Clipboard"))
+            .count()
+    };
+    h.state_mut()
+        .apply_native(vec![Action::PasteFromFigma], &ctx);
+    step(&mut h, &mut c);
+    assert_eq!(
+        paste_errors(&h),
+        1,
+        "no field focused: the layer paste runs (the test clipboard is empty)"
+    );
+    focus_find(&mut h, &mut c);
+    h.state_mut()
+        .apply_native(vec![Action::PasteFromFigma], &ctx);
+    step(&mut h, &mut c);
+    assert_eq!(paste_errors(&h), 1, "the focused field takes the paste");
+    h.state_mut().find.hide();
+    h.run_steps(3);
+    h.state_mut().apply(Action::Preview, &ctx);
+    h.run_steps(4);
+    assert!(h.state().tabs[0].preview.is_some());
+    h.state_mut()
+        .apply_native(vec![Action::PasteFromFigma], &ctx);
+    step(&mut h, &mut c);
+    assert_eq!(paste_errors(&h), 1, "Preview pastes nothing");
 }

@@ -1,12 +1,17 @@
 //! Appearance, Auto-Layout, constraint, and typography [`EditOp`] compilation.
 
+use crate::edit::autolayout::{
+    GridTrackSizing, check_grid_anchor, grid_cell_tracks, grid_sizing_with_track, grid_track_counts,
+};
+use std::collections::BTreeMap;
+
 use crate::edit::schema_check::{intern_node_enum, intern_node_enum_path, require_finite_f32};
 use crate::edit::styles_vars::{
     blur_effect, hex_paint, image_paint_with_scale_mode, shadow_effect,
 };
 use crate::edit::text_runs::{
-    apply_text_range_style_with_schema, commit_text_data, ensure_text_node, set_text_plain,
-    splice_text_utf16, update_auto_resize_box,
+    apply_text_range_style_with_schema, auto_resize_box, clear_font_settings, commit_text_data,
+    ensure_text_node, font_setting_fields, set_text_plain, splice_text_utf16,
 };
 use crate::edit::{GuidAlloc, Txn};
 use crate::{Document, FigError, Guid, Obj, Val, intern};
@@ -224,34 +229,155 @@ pub(super) fn compile_prop_op(
                     intern_node_enum(&schema, "stackPositioning", pos, &at)?,
                 );
             }
-            if let Some([mw, mh]) = min_size {
-                require_finite_f32(*mw, "set_auto_layout_child min_size[0]")?;
-                require_finite_f32(*mh, "set_auto_layout_child min_size[1]")?;
-                set.insert(
-                    "minSize",
-                    Val::Obj(Obj::from([(
-                        "value",
-                        Val::Obj(Obj::from([("x", Val::Float(*mw)), ("y", Val::Float(*mh))])),
-                    )])),
-                );
+            let min = min_size
+                .map(|axes| bound_axes(axes, 0.0, "min_size"))
+                .transpose()?;
+            let max = max_size
+                .map(|axes| bound_axes(axes, UNBOUNDED_SIZE, "max_size"))
+                .transpose()?;
+            let eff_min = min.unwrap_or_else(|| bound_pair(&node.data, "minSize", 0.0));
+            let eff_max = max.unwrap_or_else(|| bound_pair(&node.data, "maxSize", UNBOUNDED_SIZE));
+            for (axis, name) in [(0, "width"), (1, "height")] {
+                if eff_min[axis] > eff_max[axis] {
+                    return Err(FigError::malformed(format!(
+                        "cannot set Auto-Layout bounds on {target}: min {name} {} exceeds max {name} {}",
+                        eff_min[axis], eff_max[axis]
+                    )));
+                }
             }
-            if let Some([xw, xh]) = max_size {
-                require_finite_f32(*xw, "set_auto_layout_child max_size[0]")?;
-                require_finite_f32(*xh, "set_auto_layout_child max_size[1]")?;
-                set.insert(
-                    "maxSize",
-                    Val::Obj(Obj::from([(
-                        "value",
-                        Val::Obj(Obj::from([("x", Val::Float(*xw)), ("y", Val::Float(*xh))])),
-                    )])),
-                );
-            } else if max_size.is_none() {
-                let _ = &mut unset;
+            if let Some(axes) = min_size {
+                if axes.iter().all(Option::is_none) {
+                    unset.push("minSize".to_string());
+                } else {
+                    set.insert("minSize", bound_val(eff_min));
+                }
+            }
+            if let Some(axes) = max_size {
+                if axes.iter().all(Option::is_none) {
+                    unset.push("maxSize".to_string());
+                } else {
+                    set.insert("maxSize", bound_val(eff_max));
+                }
             }
             txn.modify(*target, set, unset);
             if let Some(p) = node.parent {
                 layout_touched.push(p);
             }
+        }
+        EditOp::SetAutoLayoutGridChild {
+            target,
+            column,
+            row,
+            column_span,
+            row_span,
+            align_horizontal,
+            align_vertical,
+        } => {
+            let node = ensure_exists(doc, *target)?;
+            let parent = node.parent.ok_or_else(|| {
+                FigError::malformed(format!("node {target} has no GRID Auto-Layout parent"))
+            })?;
+            let (cols, children) = grid_track_counts(doc, parent)?;
+            let mut set = Obj::new();
+            if column.is_some() || row.is_some() {
+                let (columns, rows) = grid_cell_tracks(doc, *target).ok_or_else(|| {
+                    FigError::malformed(
+                        "grid placement requires a visible child with explicit tracks and anchors",
+                    )
+                })?;
+                for (field, position, tracks) in [
+                    ("gridColumnAnchor", column, columns),
+                    ("gridRowAnchor", row, rows),
+                ] {
+                    if let Some(n) = position {
+                        let id = n
+                            .checked_sub(1)
+                            .and_then(|i| tracks.get(i as usize))
+                            .ok_or_else(|| {
+                                FigError::malformed(format!("{field} position outside grid"))
+                            })?;
+                        set.insert(field, id.to_val());
+                    }
+                }
+            }
+            if let Some(cs) = column_span {
+                if *cs < 1 || *cs as usize > cols {
+                    return Err(FigError::malformed(format!(
+                        "set_auto_layout_grid_child column_span {cs} must be between 1 and the {cols} columns of {parent}"
+                    )));
+                }
+                set.insert("gridColumnSpan", Val::Int(i64::from(*cs)));
+            }
+            if let Some(rs) = row_span {
+                // Rows are not fixed in a GRID, so a row span is bounded by the child count.
+                if *rs < 1 || *rs as usize > children {
+                    return Err(FigError::malformed(format!(
+                        "set_auto_layout_grid_child row_span {rs} must be between 1 and the {children} children of {parent}"
+                    )));
+                }
+                set.insert("gridRowSpan", Val::Int(i64::from(*rs)));
+            }
+            if align_horizontal.is_some() || align_vertical.is_some() {
+                let schema = doc.decoded_schema()?;
+                for (field, value) in [
+                    ("gridChildHorizontalAlign", align_horizontal),
+                    ("gridChildVerticalAlign", align_vertical),
+                ] {
+                    if let Some(value) = value {
+                        set.insert(
+                            field,
+                            intern_node_enum(&schema, field, value, "grid child")?,
+                        );
+                    }
+                }
+            }
+            txn.modify(*target, set, Vec::new());
+            layout_touched.push(parent);
+        }
+        EditOp::SetAutoLayoutGridTrack {
+            target,
+            axis,
+            sizing,
+            value,
+        } => {
+            let columns = match axis.as_str() {
+                "COLUMN" => true,
+                "ROW" => false,
+                other => {
+                    return Err(FigError::malformed(format!(
+                        "set_auto_layout_grid_track axis {other} must be COLUMN or ROW"
+                    )));
+                }
+            };
+            if !value.is_finite() || *value < 0.0 {
+                return Err(FigError::malformed(format!(
+                    "set_auto_layout_grid_track value {value} must be a finite, non-negative number"
+                )));
+            }
+            let track = match sizing.as_str() {
+                "FIXED" => GridTrackSizing::Fixed(*value),
+                "FLEX" => GridTrackSizing::Flex(*value),
+                "HUG" => GridTrackSizing::Hug,
+                other => {
+                    return Err(FigError::malformed(format!(
+                        "set_auto_layout_grid_track sizing {other} must be FIXED, FLEX or HUG"
+                    )));
+                }
+            };
+            let parent = check_grid_anchor(doc, *target, columns)?;
+            let field = if columns {
+                "gridColumnsSizing"
+            } else {
+                "gridRowsSizing"
+            };
+            let parent_node = ensure_exists(doc, parent)?;
+            let mut set = Obj::new();
+            set.insert(
+                field,
+                grid_sizing_with_track(&parent_node.data, field, *target, track),
+            );
+            txn.modify(parent, set, Vec::new());
+            layout_touched.push(parent);
         }
         EditOp::SetSolidFill { target, hex } => {
             let node = ensure_exists(doc, *target)?;
@@ -277,8 +403,12 @@ pub(super) fn compile_prop_op(
             let node = ensure_exists(doc, *target)?;
             let schema = doc.decoded_schema()?;
             let at = format!("node {target}");
-            let scale_enum =
-                intern_node_enum_path(&schema, &["fillPaints", "imageScaleMode"], scale_mode, &at)?;
+            let scale_enum = intern_node_enum_path(
+                &schema,
+                &["fillPaints", "imageScaleMode"],
+                crate::edit::styles_vars::image_scale_mode(scale_mode),
+                &at,
+            )?;
             let paint = image_paint_with_scale_mode(sha1_hex, scale_enum, *opacity)?;
             let mut set = Obj::with_capacity(1);
             set.insert("fillPaints", Val::Arr(vec![paint]));
@@ -348,9 +478,36 @@ pub(super) fn compile_prop_op(
         }
         EditOp::SetEffects {
             target,
+            effects: Some(list),
+            ..
+        } => {
+            super::compile_style::set_effect_list(doc, txn, *target, list)?;
+        }
+        EditOp::SetPaints { .. }
+        | EditOp::AddPaint { .. }
+        | EditOp::UpdatePaint { .. }
+        | EditOp::SetShaderFillColor { .. }
+        | EditOp::SetShaderFillNumber { .. }
+        | EditOp::SetShaderFillSelect { .. }
+        | EditOp::SetShaderFillCirclePoint { .. }
+        | EditOp::RemovePaint { .. }
+        | EditOp::MovePaint { .. }
+        | EditOp::SetStrokeStyle { .. }
+        | EditOp::SetStrokeBrush { .. }
+        | EditOp::SetBrushType { .. }
+        | EditOp::SetScatterStrokeSettings { .. }
+        | EditOp::AddEffect { .. }
+        | EditOp::UpdateEffect { .. }
+        | EditOp::RemoveEffect { .. }
+        | EditOp::MoveEffect { .. } => {
+            super::compile_style::compile_style_op(doc, txn, op, layout_touched)?;
+        }
+        EditOp::SetEffects {
+            target,
             drop_shadow,
             blur_radius,
             background_blur,
+            effects: None,
         } => {
             let node = ensure_exists(doc, *target)?;
             let mut effs = Vec::new();
@@ -417,14 +574,25 @@ pub(super) fn compile_prop_op(
                 .get("textData")
                 .cloned()
                 .unwrap_or_else(|| Val::Obj(Obj::new()));
+            let inherited_link = node.data.get("hyperlink").filter(|_| {
+                utf16_start != utf16_end
+                    && style
+                        .link_url
+                        .as_deref()
+                        .is_some_and(|url| url.trim().is_empty())
+            });
             let next = apply_text_range_style_with_schema(
                 Some(&schema),
                 &base,
                 *utf16_start,
                 *utf16_end,
                 style,
+                inherited_link,
             )?;
             commit_text_data(doc, txn, *target, next)?;
+            if inherited_link.is_some() {
+                txn.unset_field(*target, "hyperlink");
+            }
             layout_touched.push(*target);
         }
         EditOp::SetTypography {
@@ -434,9 +602,65 @@ pub(super) fn compile_prop_op(
             font_size,
             align_horizontal,
             auto_resize,
+            extra,
         } => {
             let node = ensure_text_node(doc, *target)?;
             let mut set = Obj::new();
+            let fields = extra.fields()?;
+            let has_font_settings =
+                extra.font_variations.is_some() || extra.opentype_features.is_some();
+            if (!fields.is_empty() || has_font_settings) && node.kind != "TEXT" {
+                return Err(FigError::malformed(format!("{target} is not a TEXT layer")));
+            }
+            let font_tags: Vec<&str> = extra
+                .font_variations
+                .iter()
+                .flat_map(BTreeMap::keys)
+                .chain(extra.opentype_features.iter().flat_map(BTreeMap::keys))
+                .map(String::as_str)
+                .collect();
+            // A whole-node setting replaces the same setting on every character run.
+            if let Some(td) = node.data.get("textData")
+                && td.get("styleOverrideTable").is_some()
+                && (!fields.is_empty() || has_font_settings)
+            {
+                let mut td = td.clone().into_owned();
+                let table: Vec<Val> = td
+                    .get("styleOverrideTable")
+                    .map(Val::items)
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|e| {
+                        let mut e = e.clone().into_owned();
+                        if let Val::Obj(o) = &mut e {
+                            for (k, _) in &fields {
+                                o.remove(k);
+                            }
+                            clear_font_settings(o, &font_tags);
+                        }
+                        e
+                    })
+                    .collect();
+                td.set("styleOverrideTable", Val::Arr(table));
+                set.insert("textData", td);
+            }
+            if has_font_settings {
+                let schema = doc.decoded_schema()?;
+                if let Val::Obj(current) = &node.data {
+                    let font_fields = font_setting_fields(
+                        Some(&schema),
+                        current,
+                        extra.font_variations.as_ref(),
+                        extra.opentype_features.as_ref(),
+                    )?;
+                    for (k, v) in font_fields {
+                        set.insert(k, v);
+                    }
+                }
+            }
+            for (k, v) in fields {
+                set.insert(k, v);
+            }
             if font_family.is_some() || font_style.is_some() {
                 let fam = font_family
                     .clone()
@@ -489,6 +713,10 @@ pub(super) fn compile_prop_op(
                 || font_style.is_some()
                 || font_size.is_some()
                 || auto_resize.is_some()
+                || extra.line_height.is_some()
+                || extra.letter_spacing.is_some()
+                || extra.paragraph_spacing.is_some()
+                || extra.paragraph_indent.is_some()
             {
                 let mut preview = node.data.clone().into_owned();
                 if let Val::Obj(ref mut map) = preview {
@@ -496,11 +724,9 @@ pub(super) fn compile_prop_op(
                         map.insert(k, v.clone());
                     }
                 }
-                let chars = preview
-                    .path(&["textData", "characters"])
-                    .and_then(Val::as_str)
-                    .unwrap_or("");
-                update_auto_resize_box(&preview, chars, &mut set);
+                if let Some(size) = auto_resize_box(&preview, preview.get("textData")) {
+                    set.insert("size", size);
+                }
             }
             txn.modify(*target, set, Vec::new());
             layout_touched.push(*target);
@@ -518,4 +744,46 @@ fn unset_present(data: &Val, keys: &[&str], out: &mut Vec<String>) {
             out.push(key.to_string());
         }
     }
+}
+
+/// The stored size of an unbounded `maxSize` axis.
+// shortcut: an unbounded max axis is stored as f32::MAX, not omitted, because this writer has no per-axis absent Vector form; upgrade when Figma's OptionalVector per-axis shape is confirmed.
+const UNBOUNDED_SIZE: f64 = f32::MAX as f64;
+
+/// Resolves a `minSize` / `maxSize` argument: a `null` axis takes `absent`, a given axis must be
+/// finite and not negative.
+fn bound_axes(axes: [Option<f64>; 2], absent: f64, label: &str) -> Result<[f64; 2], FigError> {
+    let mut out = [absent; 2];
+    for (axis, value) in axes.into_iter().enumerate() {
+        if let Some(v) = value {
+            let v = require_finite_f32(v, &format!("set_auto_layout_child {label}[{axis}]"))?;
+            if v < 0.0 {
+                return Err(FigError::malformed(format!(
+                    "set_auto_layout_child {label}[{axis}] must not be negative"
+                )));
+            }
+            out[axis] = v;
+        }
+    }
+    Ok(out)
+}
+
+/// The stored `minSize` or `maxSize` axes of a node, or `absent` for a missing axis.
+fn bound_pair(data: &Val, field: &str, absent: f64) -> [f64; 2] {
+    let axis = |name: &str| {
+        data.path(&[field, "value", name])
+            .and_then(Val::as_f32)
+            .map_or(absent, f64::from)
+    };
+    [axis("x"), axis("y")]
+}
+
+fn bound_val(axes: [f64; 2]) -> Val {
+    Val::Obj(Obj::from([(
+        "value",
+        Val::Obj(Obj::from([
+            ("x", Val::Float(axes[0])),
+            ("y", Val::Float(axes[1])),
+        ])),
+    )]))
 }

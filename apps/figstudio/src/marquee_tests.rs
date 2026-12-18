@@ -58,7 +58,7 @@ fn interrupted_marquee_drag_clears_partial_rectangle() {
     let path =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/structure.fig");
     let doc = std::sync::Arc::new(figstudio_fig::Document::open(&path).unwrap());
-    let mut tab = crate::tab::Tab::new(1, path, doc, None, std::time::Duration::ZERO);
+    let mut tab = crate::tab::Tab::new(1, path, doc, None);
     let page = tab.page;
     tab.marquee = Marquee {
         rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(20.0, 20.0))),

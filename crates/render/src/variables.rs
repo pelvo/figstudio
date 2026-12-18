@@ -41,6 +41,17 @@ const STYLED_PAINT_SLOTS: [(&[&str], &str); 2] = [
 /// Paint lists on a node or style-override entry that can hold bound `colorVar` aliases.
 const PAINT_LIST_KEYS: [&str; 3] = ["fillPaints", "strokePaints", "textDecorationFillPaints"];
 
+/// Whether a paint binds a colour variable: its solid `colorVar`, or a `colorVar` on a stop.
+fn paint_has_binding(paint: &Val) -> bool {
+    paint.get("colorVar").is_some()
+        || paint
+            .get("stopsVar")
+            .map(Val::items)
+            .unwrap_or_default()
+            .iter()
+            .any(|stop| stop.get("colorVar").is_some())
+}
+
 /// Containers whose `styleOverrideTable` entries carry per-region or per-run paint overrides.
 const OVERRIDE_TABLE_CONTAINERS: [&str; 2] = ["vectorData", "textData"];
 
@@ -134,8 +145,45 @@ impl Variables {
                 .map(Val::items)
                 .unwrap_or_default()
                 .iter()
-                .any(|p| p.get("colorVar").is_some())
+                .any(paint_has_binding)
         })
+    }
+
+    /// Writes each bound stop's colour (its `stopsVar` entry's `colorVar`, resolved in the active
+    /// modes) into the paint's `stops`, which is what the renderer draws. Returns the number of
+    /// unresolved aliases.
+    fn resolve_stop_colors(&self, paint: &mut Val, active_modes: &HashMap<Guid, Guid>) -> usize {
+        let bound: Vec<(usize, Option<Val>)> = paint
+            .get("stopsVar")
+            .map(Val::items)
+            .unwrap_or_default()
+            .iter()
+            .enumerate()
+            .filter_map(|(k, entry)| {
+                let variable = entry.get("colorVar")?;
+                Some((k, self.color_in_modes(variable, active_modes, 0)))
+            })
+            .collect();
+        let Some(Val::Arr(stops)) = paint.get_mut("stops") else {
+            return 0;
+        };
+        let mut unresolved = 0;
+        for (k, color) in bound {
+            let Some(stop) = stops.get_mut(k) else {
+                continue;
+            };
+            match color {
+                Some(mut color) => {
+                    // The stop's own alpha stays, as the paint's does for a solid `colorVar`.
+                    if let Some(alpha) = stop.get("color").and_then(|c| c.get("a")).cloned() {
+                        color.set("a", alpha);
+                    }
+                    stop.set("color", color);
+                }
+                None => unresolved += 1,
+            }
+        }
+        unresolved
     }
 
     /// Resolves attached paint styles and bound `colorVar` aliases on a single node or
@@ -163,7 +211,7 @@ impl Variables {
                 .map(Val::items)
                 .unwrap_or_default()
                 .iter()
-                .any(|p| p.get("colorVar").is_some());
+                .any(paint_has_binding);
             if !has_var {
                 continue;
             }
@@ -171,19 +219,19 @@ impl Variables {
                 continue;
             };
             for paint in paints {
-                let Some(variable) = paint.get("colorVar") else {
-                    continue;
-                };
-                if let Some(mut color) = self.color_in_modes(variable, active_modes, 0) {
-                    // A bound variable gives the colour; its alpha is already in the paint's
-                    // opacity, as Figma stores it, so the stored alpha stays (else it counts twice).
-                    if let Some(alpha) = paint.get("color").and_then(|c| c.get("a")).cloned() {
-                        color.set("a", alpha);
+                if let Some(variable) = paint.get("colorVar") {
+                    if let Some(mut color) = self.color_in_modes(variable, active_modes, 0) {
+                        // A bound variable gives the colour; its alpha is already in the paint's
+                        // opacity, as Figma stores it, so the stored alpha stays (else it counts twice).
+                        if let Some(alpha) = paint.get("color").and_then(|c| c.get("a")).cloned() {
+                            color.set("a", alpha);
+                        }
+                        paint.set("color", color);
+                    } else {
+                        unresolved += 1;
                     }
-                    paint.set("color", color);
-                } else {
-                    unresolved += 1;
                 }
+                unresolved += self.resolve_stop_colors(paint, active_modes);
             }
         }
         unresolved

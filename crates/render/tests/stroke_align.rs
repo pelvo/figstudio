@@ -99,15 +99,18 @@ fn center_strokes_straddle_the_edge() {
 }
 
 /// Vector network blob (header, vertices, segments, regions) for a closed square, or for the
-/// same four segments with no region loop (an open path).
-fn square_network(closed: bool) -> Vec<u8> {
+/// same four segments with no region loop (an open path). `tail` adds an open segment that
+/// leaves the right edge upwards, outside the square.
+fn square_network(closed: bool, tail: bool) -> Vec<u8> {
     let mut b = Vec::new();
     let u = |b: &mut Vec<u8>, v: u32| b.extend(v.to_le_bytes());
-    let (regions, corners) = (
-        u32::from(closed),
-        [(0.0f32, 0.0f32), (40.0, 0.0), (40.0, 40.0), (0.0, 40.0)],
-    );
-    for v in [4, 4, regions] {
+    let regions = u32::from(closed);
+    let mut corners = vec![(0.0f32, 0.0f32), (40.0, 0.0), (40.0, 40.0), (0.0, 40.0)];
+    if tail {
+        corners.push((40.0, -20.0));
+    }
+    let segments = 4 + u32::from(tail);
+    for v in [corners.len() as u32, segments, regions] {
         u(&mut b, v);
     }
     for (x, y) in corners {
@@ -122,6 +125,13 @@ fn square_network(closed: bool) -> Vec<u8> {
         u(&mut b, (s + 1) % 4);
         b.extend([0u8; 8]);
     }
+    if tail {
+        u(&mut b, 0);
+        u(&mut b, 1);
+        b.extend([0u8; 8]);
+        u(&mut b, 4);
+        b.extend([0u8; 8]);
+    }
     if closed {
         for v in [0, 1, 4, 0, 1, 2, 3] {
             u(&mut b, v);
@@ -134,7 +144,7 @@ fn square_network(closed: bool) -> Vec<u8> {
 fn stored_vector(align: &str, closed: bool) -> Document {
     let mut doc = stored(align);
     let blob = doc.blobs.len() as i64;
-    doc.blobs.push(square_network(closed));
+    doc.blobs.push(square_network(closed, false));
     let mut nodes = doc.nodes.clone();
     let vector = nodes.iter_mut().find(|n| n.id == id(2)).unwrap();
     vector.kind = "VECTOR".into();
@@ -170,9 +180,53 @@ fn closed_vector_inside_and_outside_strokes_are_clipped_to_the_weight() {
     );
 }
 
+/// A 40x40 VECTOR with a closed square and an open tail, and no stored geometry: its inside
+/// stroke is built from the network, so the tail's band is drawn outside the square unless clipped.
+fn compound_vector() -> Document {
+    let mut doc = stroked("INSIDE");
+    let blob = doc.blobs.len() as i64;
+    doc.blobs.push(square_network(true, true));
+    let mut nodes = doc.nodes.clone();
+    let vector = nodes.iter_mut().find(|n| n.id == id(2)).unwrap();
+    vector.kind = "VECTOR".into();
+    vector.data.set("type", Val::Str("VECTOR".into()));
+    vector.data.set("size", size(40.0, 40.0));
+    vector
+        .data
+        .set("vectorData", obj(&[("vectorNetworkBlob", Val::Int(blob))]));
+    vector.data.set("fillPaints", paint(0.0, 0.0, 1.0));
+    doc.set_nodes(nodes).unwrap();
+    doc
+}
+
+#[test]
+fn inside_stroke_of_a_compound_vector_stays_within_its_fill() {
+    let px = pixels(&compound_vector());
+
+    assert!(
+        red(&px, 20, 40) && red(&px, 21, 40),
+        "inside band of the square drawn"
+    );
+    assert!(!red(&px, 19, 40), "nothing outside the square's left edge");
+    assert!(
+        !red(&px, 60, 10),
+        "the open tail lies outside the fill, so it draws no ink"
+    );
+}
+
 #[test]
 fn open_vector_strokes_are_left_unclipped() {
-    let px = pixels(&stored_vector("INSIDE", false));
+    // An open path has no fill region, so it stores no fill geometry either.
+    let mut doc = stored_vector("INSIDE", false);
+    let mut nodes = doc.nodes.clone();
+    nodes
+        .iter_mut()
+        .find(|n| n.id == id(2))
+        .unwrap()
+        .data
+        .set("fillGeometry", Val::Arr(Vec::new()));
+    doc.set_nodes(nodes).unwrap();
+    let px = pixels(&doc);
 
     assert!(
         red(&px, 18, 40) && red(&px, 21, 40),

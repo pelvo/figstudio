@@ -28,6 +28,9 @@ pub(crate) fn native_owned(macos: bool, attached: bool, action: Action) -> bool 
                 | Action::ToggleLayers
                 | Action::FindOnPage
                 | Action::Settings
+                // An HTML-only clipboard (what Figma's Copy writes) sends egui no paste for ⌘V,
+                // so the menu bar takes the key; `apply_native` keeps fields their paste.
+                | Action::PasteFromFigma
         )
 }
 
@@ -125,8 +128,41 @@ impl App {
             if self.command.is_up(ctx) && !matches!(action, Action::CommandBar | Action::Quit) {
                 continue;
             }
+            if action == Action::PasteFromFigma && !self.menu_paste_reaches_canvas(ctx) {
+                continue;
+            }
             self.apply(action, ctx);
         }
+    }
+
+    /// ⌘V from the menu bar, which takes the key before the window: a focused field, or a text
+    /// layer edited on the canvas, gets the clipboard's text as egui's own paste would (menu picks are handled before the widgets of
+    /// the frame run); with a panel up or in Preview nothing happens, as with the egui shortcut.
+    /// Returns whether layers are pasted.
+    #[cfg(any(target_os = "macos", windows, test))]
+    fn menu_paste_reaches_canvas(&mut self, ctx: &egui::Context) -> bool {
+        // A text layer edited on the canvas takes it too (`text_edit::keys` reads this frame's
+        // paste), or the layer paste would replace its text.
+        let editing_text = self
+            .tabs
+            .get(self.active)
+            .is_some_and(|t| crate::text_edit::editing(t).is_some());
+        if ctx.egui_wants_keyboard_input() || editing_text {
+            if let Some(text) = crate::editor::clipboard_text() {
+                ctx.input_mut(|i| i.events.push(egui::Event::Paste(text)));
+            }
+            return false;
+        }
+        let in_preview = self
+            .tabs
+            .get(self.active)
+            .is_some_and(|t| t.preview.is_some());
+        !(in_preview
+            || self.find.is_open()
+            || self.link.window
+            || self.settings.is_up(ctx)
+            || self.space_popover_up()
+            || self.update_notes_up())
     }
 
     pub(crate) fn show_drawn_menu(&self) -> bool {
@@ -266,6 +302,7 @@ mod tests {
             Action::ToggleLayers,
             Action::FindOnPage,
             Action::Settings,
+            Action::PasteFromFigma,
         ] {
             assert!(native_owned(true, true, action));
             assert!(

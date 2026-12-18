@@ -1,14 +1,16 @@
 //! Prototype flows and links read from a document, and a player that follows them. Shared by
 //! the app's Preview, the CLI `prototype` command and the MCP `get_prototype` tool.
 //!
-//! Played: "On click" links that navigate to a frame or go back. Every other interaction
-//! (hover, after delay, overlays, swap state, scroll to, URLs, variables) is listed with
-//! [`Link::step`] `None`, so each surface can count it instead of hiding it.
+//! Played: links that navigate to a frame, go back, change a variant, open, swap or close an
+//! overlay, set a variable, or take a branch of a conditional.
+//! Every other interaction (hover overlays, scroll to, URLs) is listed with [`Link::step`]
+//! `None`, so each surface can count it instead of hiding it.
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::Arc;
 
 use figstudio_fig::resolve::{self, InstancePath};
+use figstudio_fig::tokens::{Tokens, Value};
 use figstudio_fig::{Document, Guid, Node, Val};
 use vello_cpu::color::{AlphaColor, Srgb};
 use vello_cpu::kurbo::{Affine, Point, Rect, Vec2};
@@ -567,7 +569,7 @@ impl fmt::Display for Layer {
 }
 
 /// What a played link does.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Step {
     Navigate(Guid),
     Back,
@@ -575,6 +577,38 @@ pub enum Step {
     Swap {
         target: Layer,
         to: Guid,
+    },
+    /// Open frame `to` over the screen, placed as its overlay settings say. `at` is the page
+    /// point its top left goes to for a manual position: the trigger layer's top left plus
+    /// the link's stored offset.
+    Overlay {
+        to: Guid,
+        at: Option<Point>,
+    },
+    /// Figma's "Swap overlay": replace the newest overlay with `to` (placed as for
+    /// [`Step::Overlay`]); with none open, go to the frame as a screen (checked by playing a
+    /// file in Figma).
+    SwapOverlay {
+        to: Guid,
+        at: Option<Point>,
+    },
+    /// Close the newest overlay.
+    Close,
+    /// Figma's "Set variable": the variable takes `value` for the rest of the session.
+    SetVariable {
+        variable: Guid,
+        value: Value,
+    },
+    /// Figma's conditional actions: `then` when `variable` equals `equals` (differs from it when
+    /// `negated`), else `otherwise`. The variable is what the session set it to, else `default`,
+    /// its value in the document.
+    Branch {
+        variable: Guid,
+        equals: Value,
+        negated: bool,
+        default: Option<Value>,
+        then: Vec<Step>,
+        otherwise: Vec<Step>,
     },
 }
 
@@ -628,6 +662,12 @@ pub struct Link {
     pub url: Option<String>,
     /// Figma's transition type, such as `INSTANT_TRANSITION` or `SMART_ANIMATE`.
     pub transition: &'static str,
+    /// Seconds the transition takes (Figma's default, 0.3, when none is stored).
+    pub duration: f64,
+    /// Figma's easing type of the transition, such as `OUT_CUBIC` (default `OUT_CUBIC`).
+    pub easing: &'static str,
+    /// The stored cubic-bezier control points of a `CUSTOM_CUBIC` easing (`x1, y1, x2, y2`).
+    pub easing_points: Option<[f64; 4]>,
     /// What the player does on it; `None` when the link is not played.
     pub step: Option<Step>,
     /// Seconds before an `AFTER_TIMEOUT` link fires.
@@ -643,9 +683,47 @@ pub struct Screen {
     pub truncated: bool,
     /// The frames that scroll their content, back to front.
     pub scrollers: Vec<Scroller>,
+    /// The frame's page-space bounding box.
+    pub bounds: Rect,
+    /// Whether, as an overlay, a click outside the frame closes it.
+    pub close_outside: bool,
 }
 
 impl Screen {
+    /// The screen with everything moved by `by` (an overlay where it is placed).
+    pub fn moved(&self, by: Vec2) -> Screen {
+        let to = Affine::translate(by);
+        let area = |a: &Area| Area {
+            transform: to * a.transform,
+            ..*a
+        };
+        Screen {
+            frame: self.frame,
+            links: self
+                .links
+                .iter()
+                .map(|l| Link {
+                    bounds: l.bounds + by,
+                    area: area(&l.area),
+                    clips: l.clips.iter().map(area).collect(),
+                    ..l.clone()
+                })
+                .collect(),
+            truncated: self.truncated,
+            scrollers: self
+                .scrollers
+                .iter()
+                .map(|s| Scroller {
+                    area: area(&s.area),
+                    clips: s.clips.iter().map(area).collect(),
+                    ..s.clone()
+                })
+                .collect(),
+            bounds: self.bounds + by,
+            close_outside: self.close_outside,
+        }
+    }
+
     /// The links of `frame`, inside instances too, found in one walk the way the renderer
     /// draws it (overrides applied, hidden layers left out).
     pub fn read(renderer: &mut Renderer, doc: &Document, frame: Guid) -> Screen {
@@ -665,6 +743,11 @@ impl Screen {
             links: Vec::new(),
             truncated: ctx.exhausted || ctx.stats.depth_skipped > 0,
             scrollers: std::mem::take(&mut ctx.scrollers),
+            bounds: node_bounds(doc, frame).unwrap_or(Rect::ZERO),
+            close_outside: doc
+                .node(frame)
+                .and_then(|n| n.data.text("overlayBackgroundInteraction"))
+                == Some("CLOSE_ON_CLICK_OUTSIDE"),
         };
         let mut variants: HashMap<Vec<Guid>, Option<Guid>> = std::mem::take(&mut ctx.variants)
             .into_iter()
@@ -696,6 +779,12 @@ impl Screen {
         let data = &data;
         let bounds = area.bounds();
         let name = data.text("name").unwrap_or("");
+        let mut scope = Scope {
+            doc,
+            state,
+            definitions,
+            variants,
+        };
         for interaction in interactions(doc, data) {
             if interaction.flag("isDeleted") == Some(true) {
                 continue;
@@ -704,17 +793,7 @@ impl Screen {
                 name_of(interaction.path(&["event", "interactionType"])).unwrap_or("NONE");
             for action in interaction.get("actions").map_or(&[][..], Val::items) {
                 let destination = action.get("transitionNodeID").and_then(Val::as_guid);
-                let connection =
-                    name_of(action.get("connectionType")).unwrap_or(if destination.is_some() {
-                        "INTERNAL_NODE"
-                    } else {
-                        "NONE"
-                    });
-                let kind = if connection == "INTERNAL_NODE" {
-                    name_of(action.get("navigationType")).unwrap_or("NAVIGATE")
-                } else {
-                    connection
-                };
+                let kind = kind_of(action, destination);
                 if trigger == "NONE" || kind == "NONE" {
                     continue;
                 }
@@ -725,16 +804,15 @@ impl Screen {
                 let step = if !TRIGGERS.contains(&trigger) {
                     None
                 } else {
-                    match kind {
-                        "NAVIGATE" => destination.filter(|d| shown(doc, *d)).map(Step::Navigate),
-                        "BACK" => Some(Step::Back),
-                        "SWAP_STATE" => destination.and_then(|to| {
-                            let (target, to) =
-                                swap_target(doc, state, definitions, variants, &layer, to)?;
-                            Some(Step::Swap { target, to })
-                        }),
-                        _ => None,
-                    }
+                    step_of(
+                        &mut scope,
+                        &layer,
+                        bounds,
+                        trigger,
+                        action,
+                        kind,
+                        destination,
+                    )
                 };
                 self.links.push(Link {
                     layer: layer.clone(),
@@ -748,6 +826,15 @@ impl Screen {
                     url: action.text("connectionURL").map(str::to_owned),
                     transition: name_of(action.get("transitionType"))
                         .unwrap_or("INSTANT_TRANSITION"),
+                    duration: action
+                        .get("transitionDuration")
+                        .and_then(Val::as_f32)
+                        // Figma stores whole milliseconds; undo the f32 rounding.
+                        .map_or(DEFAULT_DURATION, |d| {
+                            (f64::from(d) * 1000.0).round().max(0.0) / 1000.0
+                        }),
+                    easing: name_of(action.get("easingType")).unwrap_or("OUT_CUBIC"),
+                    easing_points: custom_points(action),
                     step,
                     delay: interaction
                         .path(&["event", "transitionTimeout"])
@@ -828,6 +915,375 @@ pub enum Pointer {
     Scroll(Point, Vec2),
 }
 
+/// How far overlay frame `overlay` moves from its own place to where it opens over `base`,
+/// by the stored position of `style`, the overlay whose placement applies (the frame itself,
+/// or the overlay a swap replaced; centred when none is stored). `at` is the point a manual
+/// position puts its top left on ([`Step::Overlay`]). `None` when either has no bounds.
+pub fn overlay_offset(
+    doc: &Document,
+    base: Guid,
+    overlay: Guid,
+    style: Guid,
+    at: Option<Point>,
+) -> Option<Vec2> {
+    let (b, o) = (node_bounds(doc, base)?, node_bounds(doc, overlay)?);
+    let (w, h) = (o.width(), o.height());
+    let position = doc
+        .node(style)
+        .and_then(|n| n.data.text("overlayPositionType"));
+    let centre = (b.center().x - w / 2.0, b.center().y - h / 2.0);
+    let (x, y) = match position.unwrap_or("CENTER") {
+        "TOP_LEFT" => (b.x0, b.y0),
+        "TOP_CENTER" => (centre.0, b.y0),
+        "TOP_RIGHT" => (b.x1 - w, b.y0),
+        "BOTTOM_LEFT" => (b.x0, b.y1 - h),
+        "BOTTOM_CENTER" => (centre.0, b.y1 - h),
+        "BOTTOM_RIGHT" => (b.x1 - w, b.y1 - h),
+        // Figma anchors a manual position to the trigger layer (checked by playing a file in
+        // Figma: top left = the trigger's top left + the link's `overlayRelativePosition`).
+        "MANUAL" => at.map_or(centre, |p| (p.x, p.y)),
+        _ => centre,
+    };
+    Some(Vec2::new(x - o.x0, y - o.y0))
+}
+
+/// The colour (`r, g, b, a`, straight alpha) an overlay frame dims the screen under it with,
+/// from its "Background" setting; `None` when it has none.
+pub fn overlay_dim(doc: &Document, overlay: Guid) -> Option<[f32; 4]> {
+    let appearance = doc.node(overlay)?.data.get("overlayBackgroundAppearance")?;
+    if appearance.text("backgroundType")? != "SOLID_COLOR" {
+        return None;
+    }
+    let c = appearance.get("backgroundColor")?;
+    Some([c.num("r")?, c.num("g")?, c.num("b")?, c.num("a")?])
+}
+
+/// Seconds a transition takes when the file stores none (Figma's default).
+const DEFAULT_DURATION: f64 = 0.3;
+
+/// The cubic-bezier control points (`x1, y1, x2, y2`) of a stored easing type, as the rest of
+/// figstudio reads them; `None` for a straight line.
+fn curve(easing: &str) -> Option<[f64; 4]> {
+    Some(match easing {
+        "LINEAR" => return None,
+        "IN_CUBIC" | "EASE_IN" => [0.42, 0.0, 1.0, 1.0],
+        "INOUT_CUBIC" | "EASE_IN_AND_OUT" => [0.42, 0.0, 0.58, 1.0],
+        "IN_BACK_CUBIC" | "EASE_IN_BACK" => [0.3, -0.05, 0.7, -0.5],
+        "OUT_BACK_CUBIC" | "EASE_OUT_BACK" => [0.45, 1.45, 0.8, 1.0],
+        "INOUT_BACK_CUBIC" | "EASE_IN_AND_OUT_BACK" => [0.7, -0.4, 0.4, 1.4],
+        // CSS's `ease`, what Figma plays for a custom curve that stores no handles (as motion.rs).
+        "CUSTOM_CUBIC" => [0.25, 0.1, 0.25, 1.0],
+        // shortcut: unknown names play as ease out; upgrade when a file stores one we do not know.
+        _ => [0.0, 0.0, 0.58, 1.0],
+    })
+}
+
+/// The stored control points of a custom cubic bezier (`easingFunction`), for a `CUSTOM_CUBIC`
+/// action only.
+fn custom_points(action: &Val) -> Option<[f64; 4]> {
+    if name_of(action.get("easingType")) != Some("CUSTOM_CUBIC") {
+        return None;
+    }
+    let [x1, y1, x2, y2] = action.get("easingFunction")?.items() else {
+        return None;
+    };
+    Some([x1.as_f32()?, y1.as_f32()?, x2.as_f32()?, y2.as_f32()?].map(f64::from))
+}
+
+/// Figma's spring presets as (stiffness, damping) with mass 1. Estimates: the values of the
+/// motion probe's stored springs, see docs/APPROXIMATIONS.md.
+fn spring(easing: &str) -> Option<(f64, f64)> {
+    Some(match easing {
+        "GENTLE_SPRING" => (100.0, 15.0),
+        "SPRING_PRESET_ONE" => (300.0, 20.0),
+        "SPRING_PRESET_TWO" => (600.0, 15.0),
+        "SPRING_PRESET_THREE" => (80.0, 20.0),
+        // shortcut: a custom spring's constants are not on the action (no public file stores
+        // them there), so it plays the GENTLE stand-in; upgrade when a file shows where they are.
+        "SPRING" | "CUSTOM_SPRING" => (100.0, 15.0),
+        _ => return None,
+    })
+}
+
+/// Progress of a damped spring (mass 1) released from 0 toward 1, at `t` (0 to 1) of its
+/// settling time, normalised to end at exactly 1. Closed form; a damping ratio of 1 or more
+/// plays critically damped, as Figma does.
+fn spring_progress(stiffness: f64, damping: f64, t: f64) -> f64 {
+    let omega = stiffness.sqrt();
+    let zeta = damping / (2.0 * omega);
+    let under = zeta < 1.0;
+    let wd = omega * (1.0 - zeta * zeta).max(0.0).sqrt();
+    let k = if under { zeta * omega / wd } else { 0.0 };
+    let step = |s: f64| {
+        if under {
+            1.0 - (-zeta * omega * s).exp() * ((wd * s).cos() + k * (wd * s).sin())
+        } else {
+            1.0 - (1.0 + omega * s) * (-omega * s).exp()
+        }
+    };
+    // Bounds the distance to 1 at time s; both bounds only fall with time.
+    let envelope = |s: f64| {
+        if under {
+            (1.0 + k * k).sqrt() * (-zeta * omega * s).exp()
+        } else {
+            (1.0 + omega * s) * (-omega * s).exp()
+        }
+    };
+    // The settling time: the first time the envelope is under 0.1% of the travel (bisected).
+    let (mut lo, mut hi) = (0.0, 100.0 / omega);
+    for _ in 0..60 {
+        let mid = (lo + hi) / 2.0;
+        if envelope(mid) > 1e-3 {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    step(t * hi) / step(hi)
+}
+
+/// How far a transition has come at `t` (0 to 1 of its time) under the stored `easing`.
+pub fn ease(easing: &str, t: f64) -> f64 {
+    ease_with(easing, None, t)
+}
+
+/// [`ease`] with the action's own stored bezier control points (see [`Link::easing_points`]).
+pub fn ease_with(easing: &str, points: Option<[f64; 4]>, t: f64) -> f64 {
+    let t = t.clamp(0.0, 1.0);
+    if let Some((stiffness, damping)) = spring(easing) {
+        return spring_progress(stiffness, damping, t);
+    }
+    let Some([x1, y1, x2, y2]) = points
+        .filter(|_| easing == "CUSTOM_CUBIC")
+        .or_else(|| curve(easing))
+    else {
+        return t;
+    };
+    // Handles outside 0..=1 are clamped (as CSS does), which keeps x rising with s; y may overshoot.
+    let (x1, x2) = (x1.clamp(0.0, 1.0), x2.clamp(0.0, 1.0));
+    let bez = |a: f64, b: f64, s: f64| {
+        let u = 1.0 - s;
+        3.0 * u * u * s * a + 3.0 * u * s * s * b + s * s * s
+    };
+    // x rises with s for every curve above (x1, x2 within 0..=1), so bisect for the s at t.
+    let (mut lo, mut hi) = (0.0, 1.0);
+    for _ in 0..40 {
+        let mid = (lo + hi) / 2.0;
+        if bez(x1, x2, mid) < t {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    bez(y1, y2, (lo + hi) / 2.0)
+}
+
+/// A screen change in progress: the screen left, how it moves and how far along it is.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Transition {
+    /// The screen being left.
+    pub from: Guid,
+    /// Figma's transition type of the link, such as `DISSOLVE` or `PUSH`.
+    pub kind: &'static str,
+    /// Eased progress, 0 (all of `from`) to 1 (all of the new screen).
+    pub progress: f64,
+}
+
+/// Where one screen is during a transition: moved by (`dx`, `dy`) times its own width and
+/// height, drawn with `alpha`, under black at `dim` opacity.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Pose {
+    pub dx: f64,
+    pub dy: f64,
+    pub alpha: f64,
+    pub dim: f64,
+}
+
+/// Both screens of a transition at its current progress.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Placement {
+    /// The screen being left.
+    pub old: Pose,
+    /// The screen being entered.
+    pub new: Pose,
+    /// Whether the old screen is drawn over the new one (the "out to" moves).
+    pub old_on_top: bool,
+}
+
+impl Transition {
+    /// How the two screens sit at this progress, following Figma's transition names:
+    /// `DISSOLVE` fades the new screen in over the old; `MOVE_FROM_x` and `SLIDE_FROM_x` bring
+    /// it in from side `x` over the old; `PUSH_FROM_x` also pushes the old one out the opposite
+    /// side; `MOVE_OUT_TO_x` and `SLIDE_OUT_TO_x` move the old one off towards the side opposite
+    /// `x`, uncovering the new one (Figma names the side the new screen comes from). A slide
+    /// also moves the screen underneath a quarter of the way and darkens it, as Figma does.
+    pub fn placement(&self) -> Placement {
+        // Measured from Figma's presentation: the screen under a slide travels a quarter of
+        // the frame and is darkened by up to half.
+        const UNDER_TRAVEL: f64 = 0.25;
+        const UNDER_DIM: f64 = 0.5;
+        let still = Pose {
+            dx: 0.0,
+            dy: 0.0,
+            alpha: 1.0,
+            dim: 0.0,
+        };
+        let p = self.progress;
+        let side = |name: &str| match name {
+            "LEFT" => (-1.0, 0.0),
+            "RIGHT" => (1.0, 0.0),
+            "TOP" => (0.0, -1.0),
+            _ => (0.0, 1.0),
+        };
+        let moved = |(x, y): (f64, f64), by: f64| Pose {
+            dx: x * by,
+            dy: y * by,
+            ..still
+        };
+        if let Some(from) = self.kind.strip_prefix("MOVE_FROM_") {
+            return Placement {
+                old: still,
+                new: moved(side(from), 1.0 - p),
+                old_on_top: false,
+            };
+        }
+        if let Some(from) = self.kind.strip_prefix("SLIDE_FROM_") {
+            let (x, y) = side(from);
+            return Placement {
+                old: Pose {
+                    dim: UNDER_DIM * p,
+                    ..moved((-x, -y), UNDER_TRAVEL * p)
+                },
+                new: moved((x, y), 1.0 - p),
+                old_on_top: false,
+            };
+        }
+        if let Some(from) = self.kind.strip_prefix("PUSH_FROM_") {
+            let d = side(from);
+            return Placement {
+                old: moved((-d.0, -d.1), p),
+                new: moved(d, 1.0 - p),
+                old_on_top: false,
+            };
+        }
+        if let Some(to) = self.kind.strip_prefix("MOVE_OUT_TO_") {
+            let (x, y) = side(to);
+            return Placement {
+                old: moved((-x, -y), p),
+                new: still,
+                old_on_top: true,
+            };
+        }
+        if let Some(to) = self.kind.strip_prefix("SLIDE_OUT_TO_") {
+            let (x, y) = side(to);
+            return Placement {
+                old: moved((-x, -y), p),
+                new: Pose {
+                    dim: UNDER_DIM * (1.0 - p),
+                    ..moved((x, y), UNDER_TRAVEL * (1.0 - p))
+                },
+                old_on_top: true,
+            };
+        }
+        // Dissolve, fade, and (shortcut) smart animate, magic move and scroll animate, which
+        // would need the layers of both screens matched: all play as a cross-fade.
+        Placement {
+            old: still,
+            new: Pose { alpha: p, ..still },
+            old_on_top: false,
+        }
+    }
+}
+
+/// How an overlay moves in and out: its opening link's transition (an overlay closes by
+/// mirroring it).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Motion {
+    kind: &'static str,
+    easing: &'static str,
+    points: Option<[f64; 4]>,
+    duration: f64,
+}
+
+/// An open overlay.
+#[derive(Clone, Debug, PartialEq)]
+struct Open {
+    frame: Guid,
+    /// The overlay whose placement setting applies: its own, or the one a swap replaced.
+    style: Guid,
+    at: Option<Point>,
+    motion: Option<Motion>,
+    /// When it opened.
+    since: f64,
+}
+
+/// An overlay playing its way out; it takes no pointer.
+#[derive(Clone, Debug, PartialEq)]
+struct Closing {
+    open: Open,
+    started: f64,
+}
+
+/// An overlay as it is drawn now.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OverlayView {
+    pub frame: Guid,
+    /// The overlay whose placement setting applies (see [`Open`]).
+    pub style: Guid,
+    /// The point a manual position puts its top left on.
+    pub at: Option<Point>,
+    /// Figma's transition type it moves with, or `INSTANT_TRANSITION`.
+    pub kind: &'static str,
+    /// How far in it is: 1 shown, 0 gone (eased; a back curve can pass 1).
+    pub progress: f64,
+    /// Whether it still takes the pointer (false while it closes).
+    pub open: bool,
+}
+
+/// Where an overlay sits at `progress` and how opaque it is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OverlayPose {
+    /// How far it is moved from its place, page units.
+    pub shift: Vec2,
+    pub alpha: f64,
+}
+
+/// The pose of an overlay `placed` over `screen` at `progress` (1: in place), following Figma
+/// (checked by playing files in Figma): a dissolve fades it in and out in place; a
+/// `MOVE_FROM_x` or `SLIDE_FROM_x` brings it in from just outside the screen's edge `x`
+/// (and back out to it).
+pub fn overlay_pose(kind: &str, progress: f64, screen: Rect, placed: Rect) -> OverlayPose {
+    let out = 1.0 - progress;
+    if let Some(from) = kind
+        .strip_prefix("MOVE_FROM_")
+        .or_else(|| kind.strip_prefix("SLIDE_FROM_"))
+    {
+        // shortcut: a slide moves like a move (the screen under it stays).
+        let shift = match from {
+            "LEFT" => Vec2::new(-(placed.x1 - screen.x0) * out, 0.0),
+            "RIGHT" => Vec2::new((screen.x1 - placed.x0) * out, 0.0),
+            "TOP" => Vec2::new(0.0, -(placed.y1 - screen.y0) * out),
+            _ => Vec2::new(0.0, (screen.y1 - placed.y0) * out),
+        };
+        return OverlayPose { shift, alpha: 1.0 };
+    }
+    OverlayPose {
+        shift: Vec2::ZERO,
+        // shortcut: smart animate, magic move and other kinds play as a dissolve.
+        alpha: progress.clamp(0.0, 1.0),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Running {
+    from: Guid,
+    kind: &'static str,
+    easing: &'static str,
+    points: Option<[f64; 4]>,
+    started: f64,
+    duration: f64,
+}
+
 /// Runs a prototype: the screens visited (newest last, never empty), the variants instances
 /// show, and what the pointer is over or pressing. Time is in seconds, from the caller.
 #[derive(Clone, Debug, PartialEq)]
@@ -848,6 +1304,15 @@ pub struct Player {
     /// When the screen or the state last changed: "after delay" counts from here.
     since: f64,
     now: f64,
+    /// The animated screen change a played link started, until its time is up.
+    running: Option<Running>,
+    /// Frames open over the screen, newest last; a new screen closes them.
+    overlays: Vec<Open>,
+    /// Overlays closing with their transition mirrored.
+    closing: Vec<Closing>,
+    /// Variables set during the session, by id; they are not drawn, so setting one is no change
+    /// of screen or state.
+    variables: HashMap<Guid, Value>,
 }
 
 const HOVER: &[&str] = &[
@@ -870,7 +1335,144 @@ impl Player {
             scroll_rest: None,
             since: 0.0,
             now: 0.0,
+            running: None,
+            overlays: Vec::new(),
+            closing: Vec::new(),
+            variables: HashMap::new(),
         }
+    }
+
+    /// The open overlays, oldest first, each with the point a manual position puts it on.
+    pub fn overlays(&self) -> impl Iterator<Item = (Guid, Option<Point>)> + '_ {
+        self.overlays.iter().map(|o| (o.frame, o.at))
+    }
+
+    /// The newest open overlay, which takes the pointer.
+    pub fn overlay(&self) -> Option<Guid> {
+        self.overlays.last().map(|o| o.frame)
+    }
+
+    /// The placement setting that applies to the newest overlay (see [`OverlayView::style`]).
+    pub fn overlay_style(&self) -> Option<Guid> {
+        self.overlays.last().map(|o| o.style)
+    }
+
+    /// Where the newest overlay's manual position puts its top left.
+    pub fn overlay_at(&self) -> Option<Point> {
+        self.overlays.last().and_then(|o| o.at)
+    }
+
+    /// The overlays to draw at `now`, back to front: the open ones, then those still closing.
+    pub fn overlay_views(&self, now: f64) -> Vec<OverlayView> {
+        let view = |o: &Open, progress: f64, open: bool| OverlayView {
+            frame: o.frame,
+            style: o.style,
+            at: o.at,
+            kind: o.motion.map_or("INSTANT_TRANSITION", |m| m.kind),
+            progress,
+            open,
+        };
+        let opening = |o: &Open| match o.motion {
+            Some(m) if now - o.since < m.duration => {
+                ease_with(m.easing, m.points, (now - o.since) / m.duration)
+            }
+            _ => 1.0,
+        };
+        let mut out: Vec<OverlayView> = self
+            .overlays
+            .iter()
+            .map(|o| view(o, opening(o), true))
+            .collect();
+        for c in &self.closing {
+            if let Some(m) = c.open.motion {
+                let t = (now - c.started) / m.duration;
+                if (0.0..1.0).contains(&t) {
+                    // Figma closes with the curve played forward and mirrored, not reversed in time.
+                    out.push(view(&c.open, 1.0 - ease_with(m.easing, m.points, t), false));
+                }
+            }
+        }
+        out
+    }
+
+    /// When the last overlay animation under way ends, for a caller that repaints until then.
+    pub fn motion_end(&self, now: f64) -> Option<f64> {
+        let opening = self.overlays.iter().filter_map(|o| {
+            let m = o.motion?;
+            (now < o.since + m.duration).then_some(o.since + m.duration)
+        });
+        let closing = self.closing.iter().filter_map(|c| {
+            let end = c.started + c.open.motion?.duration;
+            (now < end).then_some(end)
+        });
+        opening.chain(closing).reduce(f64::max)
+    }
+
+    /// Closes the newest overlay: at once, or by playing its transition mirrored.
+    fn close_top(&mut self) -> bool {
+        let Some(open) = self.overlays.pop() else {
+            return false;
+        };
+        let now = self.now;
+        self.closing
+            .retain(|c| c.open.motion.is_some_and(|m| now < c.started + m.duration));
+        if open.motion.is_some() {
+            self.closing.push(Closing { open, started: now });
+        }
+        true
+    }
+
+    /// The screen change in progress at `now`, if a played link's transition is animated and
+    /// its time is not up.
+    pub fn transition(&self, now: f64) -> Option<Transition> {
+        let r = self.running.as_ref()?;
+        let t = (now - r.started) / r.duration;
+        (0.0..1.0).contains(&t).then(|| Transition {
+            from: r.from,
+            kind: r.kind,
+            progress: ease_with(r.easing, r.points, t),
+        })
+    }
+
+    /// When the running transition ends, for a caller that repaints until then.
+    pub fn transition_end(&self) -> Option<f64> {
+        self.running.as_ref().map(|r| r.started + r.duration)
+    }
+
+    /// Follows `link`'s step as [`Self::go`] does, and starts its transition when it changes
+    /// the screen and is animated.
+    fn go_link(&mut self, link: &Link) -> bool {
+        let Some(step) = link.step.clone() else {
+            return false;
+        };
+        let from = self.screen();
+        let opens = matches!(step, Step::Overlay { .. } | Step::SwapOverlay { .. });
+        let changed = self.go(step);
+        if changed
+            && opens
+            && self.screen() == from
+            && let Some(open) = self.overlays.last_mut()
+        {
+            open.motion = (link.transition != "INSTANT_TRANSITION" && link.duration > 0.0)
+                .then_some(Motion {
+                    kind: link.transition,
+                    easing: link.easing,
+                    points: link.easing_points,
+                    duration: link.duration,
+                });
+        }
+        if changed && self.screen() != from {
+            self.running = (link.transition != "INSTANT_TRANSITION" && link.duration > 0.0)
+                .then_some(Running {
+                    from,
+                    kind: link.transition,
+                    easing: link.easing,
+                    points: link.easing_points,
+                    started: self.now,
+                    duration: link.duration,
+                });
+        }
+        changed
     }
 
     /// The screen shown.
@@ -891,6 +1493,39 @@ impl Player {
     /// Follows `step`; returns whether the screen or the state changed.
     pub fn go(&mut self, step: Step) -> bool {
         let changed = match step {
+            Step::Overlay { to, at } => {
+                let open = !self.overlays.iter().any(|o| o.frame == to) && to != self.screen();
+                if open {
+                    self.overlays.push(Open {
+                        frame: to,
+                        style: to,
+                        at,
+                        motion: None,
+                        since: self.now,
+                    });
+                }
+                open
+            }
+            Step::SwapOverlay { to, at } => match self.overlays.last_mut() {
+                Some(top) if top.frame == to => false,
+                Some(top) => {
+                    // Figma places the swapped-in overlay as the one it replaces (checked by
+                    // playing files in Figma: a bottom-right overlay swaps to a bottom-right one).
+                    // shortcut: the overlay it replaces goes at once; Figma may animate it out.
+                    let style = top.style;
+                    *top = Open {
+                        frame: to,
+                        style,
+                        at,
+                        motion: None,
+                        since: self.now,
+                    };
+                    true
+                }
+                None => return self.go(Step::Navigate(to)),
+            },
+            Step::Close | Step::Back if !self.overlays.is_empty() => self.close_top(),
+            Step::Close => false,
             Step::Navigate(to) if to != self.screen() => {
                 self.history.push(to);
                 self.left_screen();
@@ -902,6 +1537,27 @@ impl Player {
                 true
             }
             Step::Swap { target, to } => self.state.swaps.insert(target.key(), to) != Some(to),
+            Step::SetVariable { variable, value } => {
+                self.variables.insert(variable, value);
+                false
+            }
+            Step::Branch {
+                variable,
+                equals,
+                negated,
+                default,
+                then,
+                otherwise,
+            } => {
+                let current = self.variables.get(&variable).or(default.as_ref());
+                let holds = (current == Some(&equals)) != negated;
+                let branch = if holds { then } else { otherwise };
+                let mut changed = false;
+                for step in branch {
+                    changed |= self.go(step);
+                }
+                changed
+            }
             _ => false,
         };
         if changed {
@@ -916,6 +1572,7 @@ impl Player {
         let moved = self.can_go_back() || !self.state.swaps.is_empty();
         self.history.truncate(1);
         self.state = State::default();
+        self.variables.clear();
         self.left_screen();
         self.since = self.now;
         moved
@@ -947,6 +1604,9 @@ impl Player {
     }
 
     fn left_screen(&mut self) {
+        self.running = None;
+        self.overlays.clear();
+        self.closing.clear();
         // A new screen starts scrolled to the top, as Figma's do by default.
         self.state.scrolls.clear();
         self.hovered.clear();
@@ -959,6 +1619,18 @@ impl Player {
     /// returns whether the screen or the state changed.
     pub fn pointer(&mut self, screen: &Screen, event: Pointer, now: f64) -> bool {
         self.now = now;
+        // `screen` is the newest overlay's while one is open: a click outside it closes it
+        // when its settings say so, and never reaches the screen below.
+        if let Pointer::Up(p) = event
+            && self.overlay() == Some(screen.frame)
+            && screen.close_outside
+            && !screen.bounds.contains(p)
+        {
+            self.close_top();
+            self.pressed = None;
+            self.since = now;
+            return true;
+        }
         let inside = |area: &Area, clips: &[Area], p: Point| {
             area.contains(p) && clips.iter().all(|c| c.contains(p))
         };
@@ -1109,9 +1781,8 @@ impl Player {
             .links
             .iter()
             .filter(|l| l.trigger == "AFTER_TIMEOUT" && l.step.is_some())
-            .find(|l| now - self.since >= l.delay)
-            .and_then(|l| l.step.clone());
-        due.is_some_and(|step| self.go(step))
+            .find(|l| now - self.since >= l.delay);
+        due.is_some_and(|link| self.go_link(link))
     }
 
     /// When the next "after delay" link of `screen` is due, if it has any.
@@ -1133,15 +1804,14 @@ impl Player {
         trigger: &'static str,
         temporary: bool,
     ) -> bool {
-        let steps: Vec<Step> = screen
+        let links: Vec<&Link> = screen
             .links
             .iter()
-            .filter(|l| l.trigger == trigger && &l.layer == layer)
-            .filter_map(|l| l.step.clone())
+            .filter(|l| l.trigger == trigger && &l.layer == layer && l.step.is_some())
             .collect();
         let mut changed = false;
-        for step in steps {
-            if temporary && let Step::Swap { target, .. } = &step {
+        for link in links {
+            if temporary && let Some(Step::Swap { target, .. }) = &link.step {
                 let key = target.key();
                 if !self
                     .reverts
@@ -1152,7 +1822,7 @@ impl Player {
                     self.reverts.push((key, trigger, before));
                 }
             }
-            changed |= self.go(step);
+            changed |= self.go_link(link);
         }
         changed
     }
@@ -1202,6 +1872,171 @@ pub const TRIGGERS: &[&str] = &[
     "AFTER_TIMEOUT",
     "DRAG",
 ];
+
+/// What a stored action is resolved against while its step is read.
+struct Scope<'a> {
+    doc: &'a Document,
+    state: &'a State,
+    definitions: &'a Arc<resolve::Definitions>,
+    variants: &'a mut HashMap<Vec<Guid>, Option<Guid>>,
+}
+
+/// The kind a stored action plays as, named as [`Link::action`] names it.
+fn kind_of(action: &Val, destination: Option<Guid>) -> &'static str {
+    let connection = name_of(action.get("connectionType")).unwrap_or(if destination.is_some() {
+        "INTERNAL_NODE"
+    } else {
+        "NONE"
+    });
+    if connection == "INTERNAL_NODE" {
+        name_of(action.get("navigationType")).unwrap_or("NAVIGATE")
+    } else {
+        connection
+    }
+}
+
+/// The step a stored action of `layer` plays on `trigger`; `None` when the player does not play
+/// it.
+fn step_of(
+    scope: &mut Scope,
+    layer: &Layer,
+    bounds: Rect,
+    trigger: &'static str,
+    action: &Val,
+    kind: &str,
+    destination: Option<Guid>,
+) -> Option<Step> {
+    let doc = scope.doc;
+    match kind {
+        "NAVIGATE" => destination.filter(|d| shown(doc, *d)).map(Step::Navigate),
+        "BACK" => Some(Step::Back),
+        "CLOSE" => Some(Step::Close),
+        // A hover overlay lasts only while the pointer is over the layer; that is not played,
+        // so it stays listed and counted.
+        "OVERLAY" | "SWAP" if !HOVER.contains(&trigger) => {
+            let at = action.get("overlayRelativePosition").and_then(|p| {
+                Some(Point::new(
+                    bounds.x0 + f64::from(p.num("x")?),
+                    bounds.y0 + f64::from(p.num("y")?),
+                ))
+            });
+            destination.filter(|d| shown(doc, *d)).map(|to| {
+                if kind == "SWAP" {
+                    Step::SwapOverlay { to, at }
+                } else {
+                    Step::Overlay { to, at }
+                }
+            })
+        }
+        "SWAP_STATE" => destination.and_then(|to| {
+            let (target, to) = swap_target(
+                doc,
+                scope.state,
+                scope.definitions,
+                scope.variants,
+                layer,
+                to,
+            )?;
+            Some(Step::Swap { target, to })
+        }),
+        "SET_VARIABLE" => set_variable_step(doc, action),
+        "CONDITIONAL" => conditional_step(scope, layer, bounds, trigger, action),
+        _ => None,
+    }
+}
+
+/// The step of a "Set variable" action: the variable and the literal it is set to.
+fn set_variable_step(doc: &Document, action: &Val) -> Option<Step> {
+    let variable = action.get("targetVariableID").and_then(Val::as_guid)?;
+    if doc.node(variable).is_none_or(|n| n.kind != "VARIABLE") {
+        return None;
+    }
+    let value = Tokens::new(doc).resolve(action.get("targetVariableData")?, None)?;
+    Some(Step::SetVariable { variable, value })
+}
+
+/// The step of a conditional action: its first branch runs when its condition holds, and a
+/// second branch without a condition runs otherwise. Any other shape is not played.
+fn conditional_step(
+    scope: &mut Scope,
+    layer: &Layer,
+    bounds: Rect,
+    trigger: &'static str,
+    action: &Val,
+) -> Option<Step> {
+    let (then, otherwise) = match action.get("conditionalActions")?.items() {
+        [then] => (then, None),
+        [then, otherwise] if otherwise.get("condition").is_none() => (then, Some(otherwise)),
+        _ => return None,
+    };
+    let tokens = Tokens::new(scope.doc);
+    let (variable, equals, negated) = comparison(scope.doc, &tokens, then.get("condition")?)?;
+    let default = variable_default(&tokens, variable);
+    let then = steps_of(scope, layer, bounds, trigger, then.get("actions")?.items())?;
+    let otherwise = match otherwise {
+        Some(branch) => steps_of(
+            scope,
+            layer,
+            bounds,
+            trigger,
+            branch.get("actions")?.items(),
+        )?,
+        None => Vec::new(),
+    };
+    Some(Step::Branch {
+        variable,
+        equals,
+        negated,
+        default,
+        then,
+        otherwise,
+    })
+}
+
+/// The steps of a branch's actions, in order; `None` when one of them is not played.
+fn steps_of(
+    scope: &mut Scope,
+    layer: &Layer,
+    bounds: Rect,
+    trigger: &'static str,
+    actions: &[Val],
+) -> Option<Vec<Step>> {
+    actions
+        .iter()
+        .map(|a| {
+            let destination = a.get("transitionNodeID").and_then(Val::as_guid);
+            let kind = kind_of(a, destination);
+            step_of(scope, layer, bounds, trigger, a, kind, destination)
+        })
+        .collect()
+}
+
+/// The variable, the literal it is compared with, and whether the test is negated: an `EQUALS`
+/// or `NOT_EQUAL` expression of a variable alias and a literal.
+fn comparison(doc: &Document, tokens: &Tokens, condition: &Val) -> Option<(Guid, Value, bool)> {
+    let expression = condition.path(&["value", "expressionValue"])?;
+    let negated = match expression.text("expressionFunction")? {
+        "EQUALS" => false,
+        "NOT_EQUAL" => true,
+        _ => return None,
+    };
+    let [lhs, rhs] = expression.get("expressionArguments")?.items() else {
+        return None;
+    };
+    let variable = lhs
+        .path(&["value", "alias", "guid"])
+        .and_then(Val::as_guid)?;
+    if doc.node(variable).is_none_or(|n| n.kind != "VARIABLE") {
+        return None;
+    }
+    Some((variable, tokens.resolve(rhs, None)?, negated))
+}
+
+/// A variable's value in the document, before the session sets it.
+fn variable_default(tokens: &Tokens, variable: Guid) -> Option<Value> {
+    let stored = tokens.variables().find(|v| v.id == variable)?;
+    tokens.resolve(&stored.values.first()?.data, None)
+}
 
 /// The instance a "change to `to`" on `layer` swaps, as in Figma: the layer or the nearest
 /// instance around it whose current variant is in the same component set as `to`.

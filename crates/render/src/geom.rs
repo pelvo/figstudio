@@ -142,6 +142,24 @@ pub fn geometry(
     out
 }
 
+/// Decodes stored paths and applies an inherited uniform instance scale without changing blobs.
+pub fn geometry_scaled(
+    data: &Val,
+    key: &str,
+    blobs: &[Vec<u8>],
+    unsupported: &mut usize,
+    scale: f64,
+) -> Vec<GeomPath> {
+    let mut paths = geometry(data, key, blobs, unsupported);
+    if scale.is_finite() && scale > 0.0 && scale != 1.0 {
+        let transform = Affine::scale(scale);
+        for path in &mut paths {
+            path.path.apply_affine(transform);
+        }
+    }
+    paths
+}
+
 pub fn corner_radii(data: &Val, w: f64, h: f64) -> RoundedRectRadii {
     let limit = (w.min(h) / 2.0).max(0.0);
     let clamp = |v: Option<f32>| v.map_or(0.0, |v| f64::from(v).clamp(0.0, limit));
