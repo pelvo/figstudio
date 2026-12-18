@@ -202,7 +202,7 @@ fn enter_edits_points_arrows_nudge_delete_removes_escape_leaves() {
     let id = triangle(&mut tab);
     press(&mut tab, Key::Enter, Modifiers::NONE);
     assert!(tab.vector_edit.as_ref().is_some_and(|v| v.node == id));
-    tab.vector_edit.as_mut().unwrap().selected = Some(1);
+    tab.vector_edit.as_mut().unwrap().selected = vec![1];
     press(&mut tab, Key::ArrowRight, Modifiers::SHIFT);
     // Relative to the first point: the box refits to the curves, which can move every point.
     let net = network_of(&tab, id);
@@ -216,4 +216,190 @@ fn enter_edits_points_arrows_nudge_delete_removes_escape_leaves() {
     press(&mut tab, Key::Escape, Modifiers::NONE);
     assert!(tab.vector_edit.is_none());
     assert_eq!(tab.selection, Some(id), "the vector stays selected");
+}
+
+/// A canvas rectangle for driving the gestures; screen points map through `tab.view`.
+fn canvas() -> Rect {
+    Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))
+}
+
+/// Screen position of point `index` of `node`, as the gestures see it.
+fn screen_of(tab: &Tab, node: Guid, index: usize) -> Pos2 {
+    let (net, tf) = network(tab, node).unwrap();
+    let v = net.vertices[index];
+    network_screen(tab, canvas(), tf)(v.x, v.y)
+}
+
+/// Drives the canvas pointer through `points`: pressed at the first, released at the last.
+fn stroke(tab: &mut Tab, points: &[Pos2], modifiers: Modifiers) {
+    for (i, &at) in points.iter().enumerate() {
+        let last = i + 1 == points.len();
+        let pointer = Pointer {
+            pos: Some(at),
+            pressed: i == 0,
+            down: !last,
+            released: last,
+            modifiers,
+        };
+        gestures(canvas(), tab, &pointer);
+    }
+}
+
+/// A square loop of half-width `half` screen points around `at`.
+fn loop_around(at: Pos2, half: f32) -> Vec<Pos2> {
+    vec![
+        at + vec2(-half, -half),
+        at + vec2(half, -half),
+        at + vec2(half, half),
+        at + vec2(-half, half),
+    ]
+}
+
+/// Lassos the top edge's two points of the triangle (0 and 1), not the apex (2).
+fn lasso_top_edge(tab: &mut Tab, id: Guid, modifiers: Modifiers) {
+    let (a, b) = (screen_of(tab, id, 0), screen_of(tab, id, 1));
+    let strip = [
+        a + vec2(-10.0, -10.0),
+        b + vec2(10.0, -10.0),
+        b + vec2(10.0, 10.0),
+        a + vec2(-10.0, 10.0),
+    ];
+    stroke(tab, &strip, modifiers);
+}
+
+fn selected_sorted(tab: &Tab) -> Vec<u32> {
+    let mut selected = tab.vector_edit.as_ref().unwrap().selected.clone();
+    selected.sort_unstable();
+    selected
+}
+
+#[test]
+fn the_lasso_loop_is_even_odd_so_a_concave_notch_stays_out() {
+    // A U shape open at the top: two arms and a bottom bar, with a notch between the arms.
+    let u = [
+        pos2(0.0, 0.0),
+        pos2(10.0, 0.0),
+        pos2(10.0, 30.0),
+        pos2(50.0, 30.0),
+        pos2(50.0, 0.0),
+        pos2(60.0, 0.0),
+        pos2(60.0, 60.0),
+        pos2(0.0, 60.0),
+    ];
+    assert!(inside_loop(&u, pos2(5.0, 10.0)), "left arm");
+    assert!(inside_loop(&u, pos2(55.0, 10.0)), "right arm");
+    assert!(inside_loop(&u, pos2(30.0, 45.0)), "bottom bar");
+    assert!(!inside_loop(&u, pos2(30.0, 10.0)), "the notch is outside");
+    assert!(!inside_loop(&u, pos2(-5.0, 45.0)), "left of the loop");
+    assert!(
+        !inside_loop(&[], pos2(0.0, 0.0)),
+        "an empty loop holds nothing"
+    );
+}
+
+#[test]
+fn q_toggles_the_lasso_and_leaving_edit_mode_drops_it() {
+    let mut tab = tab();
+    let _ = triangle(&mut tab);
+    press(&mut tab, Key::Enter, Modifiers::NONE);
+    press(&mut tab, Key::Q, Modifiers::NONE);
+    assert!(tab.vector_edit.as_ref().is_some_and(|v| v.lasso));
+    press(&mut tab, Key::Q, Modifiers::NONE);
+    assert!(tab.vector_edit.as_ref().is_some_and(|v| !v.lasso));
+    press(&mut tab, Key::Q, Modifiers::NONE);
+    press(&mut tab, Key::Escape, Modifiers::NONE);
+    assert!(tab.vector_edit.is_none());
+    press(&mut tab, Key::Enter, Modifiers::NONE);
+    assert!(tab.vector_edit.as_ref().is_some_and(|v| !v.lasso));
+}
+
+#[test]
+fn a_lasso_selects_only_the_points_inside_its_loop() {
+    let mut tab = tab();
+    let id = triangle(&mut tab);
+    press(&mut tab, Key::Enter, Modifiers::NONE);
+    press(&mut tab, Key::Q, Modifiers::NONE);
+    lasso_top_edge(&mut tab, id, Modifiers::NONE);
+    assert_eq!(selected_sorted(&tab), vec![0, 1]);
+    assert!(
+        tab.vector_edit.as_ref().unwrap().lasso_path.is_empty(),
+        "the loop is spent on release"
+    );
+}
+
+#[test]
+fn shift_adds_a_lasso_to_the_selection_and_a_plain_lasso_replaces_it() {
+    let mut tab = tab();
+    let id = triangle(&mut tab);
+    press(&mut tab, Key::Enter, Modifiers::NONE);
+    press(&mut tab, Key::Q, Modifiers::NONE);
+    let at = screen_of(&tab, id, 0);
+    stroke(&mut tab, &loop_around(at, 6.0), Modifiers::NONE);
+    assert_eq!(selected_sorted(&tab), vec![0]);
+    let at = screen_of(&tab, id, 2);
+    stroke(&mut tab, &loop_around(at, 6.0), Modifiers::SHIFT);
+    assert_eq!(selected_sorted(&tab), vec![0, 2], "Shift unions");
+    let at = screen_of(&tab, id, 1);
+    stroke(&mut tab, &loop_around(at, 6.0), Modifiers::NONE);
+    assert_eq!(selected_sorted(&tab), vec![1], "without Shift it replaces");
+}
+
+#[test]
+fn a_drag_after_a_lasso_moves_exactly_the_lassoed_points() {
+    let mut tab = tab();
+    let id = triangle(&mut tab);
+    press(&mut tab, Key::Enter, Modifiers::NONE);
+    press(&mut tab, Key::Q, Modifiers::NONE);
+    lasso_top_edge(&mut tab, id, Modifiers::NONE);
+    press(&mut tab, Key::Q, Modifiers::NONE);
+    let before: Vec<Pos2> = (0..3).map(|i| screen_of(&tab, id, i)).collect();
+    // Drag the selected point 1 by (30, 10); the lassoed point 0 moves with it, the apex stays.
+    let from = before[1];
+    let delta = vec2(30.0, 10.0);
+    stroke(
+        &mut tab,
+        &[from, from + delta * 0.5, from + delta],
+        Modifiers::NONE,
+    );
+    let after: Vec<Pos2> = (0..3).map(|i| screen_of(&tab, id, i)).collect();
+    for i in [0, 1] {
+        assert!((after[i] - before[i] - delta).length() < 0.01, "point {i}");
+    }
+    assert!((after[2] - before[2]).length() < 0.01, "the apex stays");
+}
+
+#[test]
+fn delete_removes_every_lassoed_point() {
+    let mut tab = tab();
+    let id = triangle(&mut tab);
+    press(&mut tab, Key::Enter, Modifiers::NONE);
+    press(&mut tab, Key::Q, Modifiers::NONE);
+    lasso_top_edge(&mut tab, id, Modifiers::NONE);
+    let apex = screen_of(&tab, id, 2);
+    press(&mut tab, Key::Delete, Modifiers::NONE);
+    assert_eq!(
+        network_of(&tab, id).vertices.len(),
+        1,
+        "only the apex is left"
+    );
+    assert!((screen_of(&tab, id, 0) - apex).length() < 0.01);
+}
+
+#[test]
+fn arrows_nudge_every_lassoed_point() {
+    let mut tab = tab();
+    let id = triangle(&mut tab);
+    press(&mut tab, Key::Enter, Modifiers::NONE);
+    press(&mut tab, Key::Q, Modifiers::NONE);
+    lasso_top_edge(&mut tab, id, Modifiers::NONE);
+    press(&mut tab, Key::Q, Modifiers::NONE);
+    let before: Vec<Pos2> = (0..3).map(|i| screen_of(&tab, id, i)).collect();
+    // Shift steps ten units; the screen moves by that much at the view's zoom.
+    press(&mut tab, Key::ArrowRight, Modifiers::SHIFT);
+    let step = vec2(10.0 * tab.view.zoom, 0.0);
+    for i in [0, 1] {
+        let moved = screen_of(&tab, id, i) - before[i];
+        assert!((moved - step).length() < 0.01, "point {i}: {moved:?}");
+    }
+    assert!((screen_of(&tab, id, 2) - before[2]).length() < 0.01);
 }

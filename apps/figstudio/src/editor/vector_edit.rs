@@ -1,5 +1,6 @@
 //! Vector edit mode (double-click a vector or press Enter: drag its points and their handles,
-//! Delete removes a point, arrows nudge it, Enter or Escape leaves) and the Pen tool (click
+//! Delete removes a point, arrows nudge it, Q toggles the lasso that selects the points inside a
+//! drawn loop, Enter or Escape leaves) and the Pen tool (click
 //! adds a point, dragging pulls out its handles, clicking the first point closes the path,
 //! Enter or Escape finishes it). Edits are `EditVectorNetwork` / `SetVectorNetwork` batches.
 
@@ -24,19 +25,27 @@ const HIT: f32 = 7.0;
 #[derive(Clone, Debug, PartialEq)]
 pub struct VectorEditing {
     pub node: Guid,
-    pub selected: Option<u32>,
+    /// The selected points; a lasso or Shift-lasso fills it with several.
+    pub selected: Vec<u32>,
+    /// Lasso mode (Q): a drag draws a loop, and its release selects the points inside it.
+    pub lasso: bool,
+    /// The loop being drawn, in screen points.
+    lasso_path: Vec<Pos2>,
     drag: Option<Drag>,
 }
 
 impl VectorEditing {
     pub(super) fn is_dragging(&self) -> bool {
-        self.drag.is_some()
+        self.drag.is_some() || !self.lasso_path.is_empty()
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Drag {
-    Vertex(u32),
+    /// The selected points move with the pointer; `last` is its screen position last frame.
+    Move {
+        last: Pos2,
+    },
     Bend {
         vertex: u32,
         press: Pos2,
@@ -69,7 +78,9 @@ pub(crate) fn enter(tab: &mut Tab, node: Guid) {
         tab.edit_drag = None;
         tab.vector_edit = Some(VectorEditing {
             node,
-            selected: None,
+            selected: Vec::new(),
+            lasso: false,
+            lasso_path: Vec::new(),
             drag: None,
         });
     }
@@ -166,16 +177,30 @@ fn network_screen(tab: &Tab, rect: Rect, tf: Affine) -> impl Fn(f32, f32) -> Pos
     }
 }
 
+/// Whether `p` lies inside the closed `polygon`, by the even-odd rule: a concave loop leaves its notches out.
+fn inside_loop(polygon: &[Pos2], p: Pos2) -> bool {
+    let mut inside = false;
+    for (a, b) in polygon.iter().zip(polygon.iter().cycle().skip(1)) {
+        if (a.y > p.y) != (b.y > p.y) && p.x < a.x + (p.y - a.y) * (b.x - a.x) / (b.y - a.y) {
+            inside = !inside;
+        }
+    }
+    inside
+}
+
 fn visible_handles(
     net: &VectorNetwork,
     state: &VectorEditing,
     screen: impl Fn(f32, f32) -> Pos2,
 ) -> Vec<(u32, bool, (f32, f32))> {
     // A straight point's handles sit on it: they are not shown, and the point stays draggable.
-    state
-        .selected
-        .and_then(|v| net.vertices.get(v as usize).map(|p| (v, *p)))
-        .map(|(v, p)| {
+    // Handles show for one selected point; a lasso selection of several shows none.
+    let &[v] = state.selected.as_slice() else {
+        return Vec::new();
+    };
+    net.vertices
+        .get(v as usize)
+        .map(|p| {
             handles(net, v)
                 .into_iter()
                 .filter(|(_, _, (x, y))| screen(*x, *y).distance(screen(p.x, p.y)) > HIT)
@@ -214,8 +239,16 @@ pub(super) fn paint(painter: &egui::Painter, rect: Rect, tab: &Tab) {
             stroke,
         ));
     }
+    // The lasso loop, while it is drawn.
+    if state.lasso_path.len() >= 2 {
+        painter.add(egui::Shape::closed_line(state.lasso_path.clone(), stroke));
+    }
     let hs = visible_handles(&net, state, &screen);
-    if let Some(v) = state.selected.and_then(|v| net.vertices.get(v as usize)) {
+    if let Some(v) = state
+        .selected
+        .first()
+        .and_then(|&i| net.vertices.get(i as usize))
+    {
         for (_, _, (x, y)) in &hs {
             painter.line_segment([screen(v.x, v.y), screen(*x, *y)], stroke);
             painter.circle(screen(*x, *y), 3.5, Color32::WHITE, stroke);
@@ -223,7 +256,7 @@ pub(super) fn paint(painter: &egui::Painter, rect: Rect, tab: &Tab) {
     }
     for (i, v) in net.vertices.iter().enumerate() {
         let r = Rect::from_center_size(screen(v.x, v.y), vec2(7.0, 7.0));
-        let on = state.selected == Some(i as u32);
+        let on = state.selected.contains(&(i as u32));
         painter.rect_filled(r, 1.0, if on { theme::ACCENT } else { Color32::WHITE });
         painter.rect_stroke(r, 1.0, stroke, egui::StrokeKind::Inside);
     }
@@ -242,9 +275,12 @@ pub(super) fn gestures(rect: Rect, tab: &mut Tab, p: &Pointer) -> Option<CursorI
     };
     if state
         .selected
-        .is_some_and(|v| v as usize >= net.vertices.len())
+        .iter()
+        .any(|&v| v as usize >= net.vertices.len())
     {
-        state.selected = None;
+        state
+            .selected
+            .retain(|&v| (v as usize) < net.vertices.len());
         tab.vector_edit = Some(state.clone());
     }
     let origin = rect.min;
@@ -255,6 +291,46 @@ pub(super) fn gestures(rect: Rect, tab: &mut Tab, p: &Pointer) -> Option<CursorI
         state.drag = None;
         tab.vector_edit = Some(state);
         return None;
+    }
+    // Lasso mode: a drag draws the loop, and its release selects the points inside it.
+    if state.lasso {
+        let Some(pos) = p.pos else {
+            state.lasso_path.clear();
+            tab.vector_edit = Some(state);
+            return None;
+        };
+        if p.pressed {
+            state.lasso_path = vec![pos];
+        } else if !state.lasso_path.is_empty() {
+            if state
+                .lasso_path
+                .last()
+                .is_some_and(|last| last.distance(pos) > 1.0)
+            {
+                state.lasso_path.push(pos);
+            }
+            if !p.down {
+                let polygon = std::mem::take(&mut state.lasso_path);
+                let inside: Vec<u32> = net
+                    .vertices
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, v)| inside_loop(&polygon, screen(v.x, v.y)))
+                    .map(|(i, _)| i as u32)
+                    .collect();
+                if p.modifiers.shift {
+                    for index in inside {
+                        if !state.selected.contains(&index) {
+                            state.selected.push(index);
+                        }
+                    }
+                } else {
+                    state.selected = inside;
+                }
+            }
+        }
+        tab.vector_edit = Some(state);
+        return Some(CursorIcon::Crosshair);
     }
     let pos = p.pos?;
     let inv = tf.inverse();
@@ -267,8 +343,23 @@ pub(super) fn gestures(rect: Rect, tab: &mut Tab, p: &Pointer) -> Option<CursorI
     if let Some(drag) = state.drag {
         if p.down || p.released {
             let (x, y) = local(pos);
-            let edits = match drag {
-                Drag::Vertex(index) => vec![Edit::MoveVertex { index, x, y }],
+            let edits: Vec<Edit> = match drag {
+                Drag::Move { last } => {
+                    state.drag = Some(Drag::Move { last: pos });
+                    let (x0, y0) = local(last);
+                    state
+                        .selected
+                        .iter()
+                        .filter_map(|&index| {
+                            let v = net.vertices.get(index as usize)?;
+                            Some(Edit::MoveVertex {
+                                index,
+                                x: v.x + x - x0,
+                                y: v.y + y - y0,
+                            })
+                        })
+                        .collect()
+                }
                 Drag::Bend { vertex, press } => {
                     let (px, py) = local(press);
                     let tangent = if pos.distance(press) > 2.0 {
@@ -300,6 +391,7 @@ pub(super) fn gestures(rect: Rect, tab: &mut Tab, p: &Pointer) -> Option<CursorI
                 apply(tab, state.node, edits, true);
             }
             if !p.released {
+                tab.vector_edit = Some(state);
                 return Some(CursorIcon::Grabbing);
             }
         }
@@ -341,7 +433,7 @@ pub(super) fn gestures(rect: Rect, tab: &mut Tab, p: &Pointer) -> Option<CursorI
                 vec![Edit::SplitSegment { segment, t }],
                 false,
             ) {
-                state.selected = Some(net.vertices.len() as u32);
+                state.selected = vec![net.vertices.len() as u32];
                 tab.vector_edit = Some(state);
             }
             return Some(CursorIcon::PointingHand);
@@ -351,12 +443,16 @@ pub(super) fn gestures(rect: Rect, tab: &mut Tab, p: &Pointer) -> Option<CursorI
         if let Some(d) = on_handle {
             state.drag = Some(d);
         } else if let Some(i) = on_vertex {
-            state.selected = Some(i);
-            state.drag = if p.modifiers.alt {
-                start_bend(&net, i, pos)
+            if p.modifiers.alt {
+                state.selected = vec![i];
+                state.drag = start_bend(&net, i, pos);
             } else {
-                Some(Drag::Vertex(i))
-            };
+                // A point already selected keeps the selection, so the drag moves all of it.
+                if !state.selected.contains(&i) {
+                    state.selected = vec![i];
+                }
+                state.drag = Some(Drag::Move { last: pos });
+            }
         } else {
             // Away from the path's box: leave edit mode, as Figma does.
             let b = figstudio_render::node_bounds(&tab.doc, state.node);
@@ -368,7 +464,7 @@ pub(super) fn gestures(rect: Rect, tab: &mut Tab, p: &Pointer) -> Option<CursorI
                 tab.vector_edit = None;
                 return None;
             }
-            state.selected = None;
+            state.selected.clear();
         }
         tab.vector_edit = Some(state);
         return Some(CursorIcon::Grabbing);
@@ -405,18 +501,30 @@ pub(crate) fn keys(ctx: &egui::Context, tab: &mut Tab, tool_pen: bool) -> bool {
         tab.vector_edit = None;
         return true;
     }
-    let Some(v) = state.selected else {
-        return false;
-    };
-    if pressed(Key::Backspace) || pressed(Key::Delete) {
-        apply(
-            tab,
-            state.node,
-            vec![Edit::RemoveVertex { index: v }],
-            false,
-        );
+    if pressed(Key::Q) {
+        // The lasso belongs to this edit session: leaving edit mode drops it.
         tab.vector_edit = Some(VectorEditing {
-            selected: None,
+            lasso: !state.lasso,
+            lasso_path: Vec::new(),
+            drag: None,
+            ..state
+        });
+        return true;
+    }
+    if state.selected.is_empty() {
+        return false;
+    }
+    if pressed(Key::Backspace) || pressed(Key::Delete) {
+        // Highest index first: each removal renumbers the points after it.
+        let mut removed = state.selected.clone();
+        removed.sort_unstable_by(|a, b| b.cmp(a));
+        let edits = removed
+            .into_iter()
+            .map(|index| Edit::RemoveVertex { index })
+            .collect();
+        apply(tab, state.node, edits, false);
+        tab.vector_edit = Some(VectorEditing {
+            selected: Vec::new(),
             ..state
         });
         return true;
@@ -440,16 +548,20 @@ pub(crate) fn keys(ctx: &egui::Context, tab: &mut Tab, tool_pen: bool) -> bool {
             let inv = tf.inverse();
             let o = inv * Point::ZERO;
             let s = inv * Point::new(f64::from(d.x), f64::from(d.y));
-            let Some(vx) = net.vertices.get(v as usize) else {
-                return true;
-            };
-            let (x, y) = (vx.x + (s.x - o.x) as f32, vx.y + (s.y - o.y) as f32);
-            apply(
-                tab,
-                state.node,
-                vec![Edit::MoveVertex { index: v, x, y }],
-                false,
-            );
+            let (dx, dy) = ((s.x - o.x) as f32, (s.y - o.y) as f32);
+            let edits = state
+                .selected
+                .iter()
+                .filter_map(|&index| {
+                    let vx = net.vertices.get(index as usize)?;
+                    Some(Edit::MoveVertex {
+                        index,
+                        x: vx.x + dx,
+                        y: vx.y + dy,
+                    })
+                })
+                .collect();
+            apply(tab, state.node, edits, false);
             return true;
         }
     }

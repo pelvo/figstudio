@@ -164,7 +164,7 @@ fn option_clicking_a_segment_in_vector_mode_splits_it_and_keeps_the_region() {
     );
     assert_eq!(
         h.state().tabs[0].vector_edit.as_ref().unwrap().selected,
-        Some(3)
+        vec![3]
     );
     assert_eq!(
         figstudio_render::node_bounds(&h.state().tabs[0].doc, id),
@@ -178,8 +178,8 @@ fn option_clicking_a_segment_in_vector_mode_splits_it_and_keeps_the_region() {
         h.state().tabs[0]
             .vector_edit
             .as_ref()
-            .and_then(|s| s.selected),
-        Some(3),
+            .map(|s| s.selected.clone()),
+        Some(vec![3]),
         "undo clears the inserted point's selection"
     );
 }
@@ -350,7 +350,7 @@ fn a_selected_point_drags_again_and_a_curve_handle_bends_its_segment() {
     click(&mut h, p1 + egui::vec2(4.0, -4.0));
     assert_eq!(
         h.state().tabs[0].vector_edit.as_ref().unwrap().selected,
-        Some(1)
+        vec![1]
     );
     // A selected straight point drags again (its handles sit on it and are not picked).
     let to = screen(&h, 210.0, 100.0);
