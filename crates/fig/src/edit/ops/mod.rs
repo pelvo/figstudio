@@ -702,6 +702,19 @@ pub enum EditOp {
         #[serde(default, with = "guid_wire::opt")]
         variable: Option<Guid>,
     },
+    /// Binds a `COLOR` variable to one gradient stop (`stopsVar`), or unbinds it.
+    BindStopVariable {
+        #[serde(with = "guid_wire")]
+        target: Guid,
+        #[serde(default = "default_fill_paints")]
+        field: String,
+        #[serde(default)]
+        paint_index: usize,
+        #[serde(default)]
+        stop_index: usize,
+        #[serde(default, with = "guid_wire::opt")]
+        variable: Option<Guid>,
+    },
     SetVariableMode {
         #[serde(with = "guid_wire")]
         container: Guid,

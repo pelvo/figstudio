@@ -28,7 +28,7 @@ pub fn describe_ops() -> Output {
             "set_instance_override", "reset_instance_override", "set_component_prop",
             "switch_variant", "swap_instance", "detach_instance", "create_component",
             "instantiate_component", "bind_style", "create_fill_style",
-            "bind_paint_variable", "set_variable_mode", "set_variable_color",
+            "bind_paint_variable", "bind_stop_variable", "set_variable_mode", "set_variable_color",
             "set_vector_network", "boolean_combine", "patch_raw"
         ]
     }))

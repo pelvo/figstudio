@@ -986,6 +986,7 @@ fn edit_help_documents_boolean_operation_field_and_text_restrictions() {
         BindStyle => "bind_style",
         CreateFillStyle => "create_fill_style",
         BindPaintVariable => "bind_paint_variable",
+        BindStopVariable => "bind_stop_variable",
         SetVariableMode => "set_variable_mode",
         SetVariableColor => "set_variable_color",
         SetVectorNetwork => "set_vector_network",

@@ -107,6 +107,10 @@ pub struct StopSpec {
     pub position: f64,
     /// `#RRGGBB` or `#RRGGBBAA`.
     pub hex: String,
+    /// In a paint update: the index this stop had before the change. Its variable binding moves
+    /// with it. `None` makes a new, unbound stop.
+    #[serde(default)]
+    pub from: Option<usize>,
 }
 
 /// How an image fills its layer.
@@ -249,6 +253,48 @@ fn radial_transform(paint: &Val, moved: HandleMove) -> Result<Val, FigError> {
         .inverse()
         .map(Xform::to_val)
         .ok_or_else(|| FigError::malformed("gradient handles must not be collinear"))
+}
+
+/// The `stopsVar` entries after a stop change. Each stop with a `from` takes the entry of the stop
+/// it came from, keeping its binding and other fields, with the new position and colour. A stop
+/// with no `from` is new and unbound. Each old stop may be named once.
+fn stop_bindings_after(
+    stops: &[StopSpec],
+    new_stops: &[Val],
+    old_count: usize,
+    old_vars: Option<&[Val]>,
+) -> Result<Vec<Val>, FigError> {
+    let mut used = vec![false; old_count];
+    let mut out = Vec::with_capacity(stops.len());
+    for (spec, stop) in stops.iter().zip(new_stops) {
+        let entry = match spec.from {
+            None => stop.clone(),
+            Some(old) => {
+                let Some(taken) = used.get_mut(old) else {
+                    return Err(FigError::malformed(format!(
+                        "stop from {old} is not one of the {old_count} stops"
+                    )));
+                };
+                if std::mem::replace(taken, true) {
+                    return Err(FigError::malformed(format!(
+                        "stop {old} is named by more than one stop"
+                    )));
+                }
+                let mut entry = old_vars
+                    .and_then(|vars| vars.get(old))
+                    .cloned()
+                    .unwrap_or_else(|| stop.clone());
+                for key in ["position", "color"] {
+                    if let Some(v) = stop.get(key) {
+                        entry.set(key, v.clone());
+                    }
+                }
+                entry
+            }
+        };
+        out.push(entry);
+    }
+    Ok(out)
 }
 
 fn stops_val(stops: &[StopSpec]) -> Result<Val, FigError> {
@@ -467,7 +513,17 @@ impl PaintPatch {
             if !gradient {
                 return wrong("stops");
             }
+            let old_count = paint.get("stops").map_or(0, |s| s.items().len());
+            let old_vars = paint.get("stopsVar").map(|v| v.items().to_vec());
             paint.set("stops", stops_val(stops)?);
+            let new_stops = paint
+                .get("stops")
+                .map(|v| v.items().to_vec())
+                .unwrap_or_default();
+            let vars = stop_bindings_after(stops, &new_stops, old_count, old_vars.as_deref())?;
+            if old_vars.is_some() {
+                paint.set("stopsVar", Val::Arr(vars));
+            }
         }
         let radial = matches!(kind.as_str(), "GRADIENT_RADIAL" | "GRADIENT_ANGULAR");
         if let Some([from, to]) = self.handles {

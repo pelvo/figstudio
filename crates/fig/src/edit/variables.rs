@@ -34,7 +34,7 @@ impl VarType {
         }
     }
 
-    fn of(node: &Node) -> Option<VarType> {
+    pub(crate) fn of(node: &Node) -> Option<VarType> {
         match node.data.text("variableResolvedType")? {
             "COLOR" => Some(VarType::Color),
             "FLOAT" => Some(VarType::Number),
@@ -662,11 +662,7 @@ pub fn delete_variable(doc: &Document, txn: &mut Txn, variable: Guid) -> Result<
             let Some(list) = n.data.get(field) else {
                 continue;
             };
-            if list
-                .items()
-                .iter()
-                .any(|p| p.get("colorVar").is_some_and(aliases))
-            {
+            if list.items().iter().any(|p| paint_binds(p, aliases)) {
                 let kept: Vec<Val> = list
                     .items()
                     .iter()
@@ -676,6 +672,15 @@ pub fn delete_variable(doc: &Document, txn: &mut Txn, variable: Guid) -> Result<
                             && let Val::Obj(o) = &mut p
                         {
                             o.remove("colorVar");
+                        }
+                        if let Some(Val::Arr(stops)) = p.get_mut("stopsVar") {
+                            for stop in stops {
+                                if stop.get("colorVar").is_some_and(aliases)
+                                    && let Val::Obj(o) = stop
+                                {
+                                    o.remove("colorVar");
+                                }
+                            }
                         }
                         p
                     })
@@ -1109,22 +1114,82 @@ pub(crate) fn refreshed_paints(
                 && let Val::Obj(o) = &mut p
             {
                 // The paint's own opacity carries alpha, as Figma stores it.
-                let mut color = Obj::new();
-                for ch in ["r", "g", "b"] {
-                    if let Some(v) = c.get(ch) {
-                        color.insert(ch, v.clone());
-                    }
-                }
                 let alpha = o.get("color").and_then(|x| x.get("a")).cloned();
-                color.insert("a", alpha.unwrap_or(Val::Float(1.0)));
-                let new = Val::Obj(color);
+                let new = with_colour_alpha(&c, alpha);
                 if o.get("color") != Some(&new) {
                     o.insert("color", new);
                     changed = true;
                 }
             }
+            changed |= refresh_stop_colours(doc, tokens, node.id, &mut p);
             p
         })
         .collect();
     changed.then(|| Val::Arr(paints))
+}
+
+/// Whether paint `p` binds a variable that `aliases` matches: its solid colour or one of its stops.
+fn paint_binds(p: &Val, aliases: impl Fn(&Val) -> bool + Copy) -> bool {
+    p.get("colorVar").is_some_and(aliases)
+        || p.get("stopsVar")
+            .map(Val::items)
+            .unwrap_or_default()
+            .iter()
+            .any(|stop| stop.get("colorVar").is_some_and(aliases))
+}
+
+/// The stored colour for a variable's resolved colour `c`: its channels with `alpha` (the stored
+/// one, or opaque), since Figma keeps alpha apart from the variable.
+fn with_colour_alpha(c: &Val, alpha: Option<Val>) -> Val {
+    let mut color = Obj::new();
+    for ch in ["r", "g", "b"] {
+        if let Some(v) = c.get(ch) {
+            color.insert(ch, v.clone());
+        }
+    }
+    color.insert("a", alpha.unwrap_or(Val::Float(1.0)));
+    Val::Obj(color)
+}
+
+/// Sets each stop of paint `p` that a variable binds (a `stopsVar` entry with a `colorVar`) to
+/// the colour that variable resolves to, in `stops` (what readers draw) and in `stopsVar`.
+/// Returns whether a stop changed.
+fn refresh_stop_colours(doc: &Document, tokens: &Tokens, node: Guid, p: &mut Val) -> bool {
+    let resolved: Vec<(usize, Val)> = p
+        .get("stopsVar")
+        .map(Val::items)
+        .unwrap_or_default()
+        .iter()
+        .enumerate()
+        .filter_map(|(k, entry)| {
+            let var = entry
+                .path(&["colorVar", "value", "alias", "guid"])
+                .and_then(Val::as_guid)?;
+            match value_at(doc, tokens, node, var) {
+                Some(Value::Color(c)) => Some((k, c)),
+                _ => None,
+            }
+        })
+        .collect();
+    let Val::Obj(o) = p else {
+        return false;
+    };
+    let mut changed = false;
+    for field in ["stops", "stopsVar"] {
+        let Some(Val::Arr(list)) = o.get_mut(field) else {
+            continue;
+        };
+        for (k, c) in &resolved {
+            let Some(entry) = list.get_mut(*k) else {
+                continue;
+            };
+            let alpha = entry.get("color").and_then(|x| x.get("a")).cloned();
+            let new = with_colour_alpha(c, alpha);
+            if entry.get("color") != Some(&new) {
+                entry.set("color", new);
+                changed = true;
+            }
+        }
+    }
+    changed
 }

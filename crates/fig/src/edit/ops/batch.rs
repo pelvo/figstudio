@@ -601,7 +601,7 @@ pub fn describe_edit_ops_markdown() -> &'static str {
         "- `detach_instance`: `{ instance }`\n",
         "- `create_component`: `{ frame }` / `instantiate_component`: `{ symbol, parent, x, y }`\n",
         "- `bind_style`: `{ target, slot: fill|stroke|text|effect|grid, style: \"1:2\" | null }` / `create_fill_style`: `{ name, hex }`\n",
-        "- `bind_paint_variable`: `{ target, field?: fillPaints|strokePaints, paint_index?, variable: \"1:2\" | null }`\n",
+        "- `bind_paint_variable`: `{ target, field?: fillPaints|strokePaints, paint_index?, variable: \"1:2\" | null }` / `bind_stop_variable`: `{ target, field?: fillPaints|strokePaints, paint_index?, stop_index, variable: \"1:2\" | null }` (one gradient stop; a COLOR variable only)\n",
         "- `set_variable_mode`: `{ container, collection, mode: \"1:2\" | null }`\n",
         "- `set_variable_color`: `{ variable, mode, hex }`\n",
         "- `set_vector_network`: `{ target, network }` / `edit_vector_network`: `{ target, edits: [{ edit: move_vertex, index, x, y } | { edit: add_vertex, x, y } | { edit: remove_vertex, index } | { edit: set_handles, segment, start: [dx,dy], end: [dx,dy] } | { edit: add_segment, start, end } | { edit: remove_segment, index } | { edit: add_region, loops: [[segment ids]], even_odd? } | { edit: remove_region, index }] }`\n",

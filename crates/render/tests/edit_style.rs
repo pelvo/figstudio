@@ -84,10 +84,12 @@ fn gradient(from: [f64; 2], to: [f64; 2]) -> PaintSpec {
             StopSpec {
                 position: 0.0,
                 hex: "#FF0000".into(),
+                from: None,
             },
             StopSpec {
                 position: 1.0,
                 hex: "#0000FF".into(),
+                from: None,
             },
         ],
         from: Some(from),

@@ -173,10 +173,12 @@ fn set_paints_writes_solid_gradient_and_image_paints_that_survive_a_save() {
                         StopSpec {
                             position: 0.0,
                             hex: "#FFFFFF".into(),
+                            from: None,
                         },
                         StopSpec {
                             position: 1.0,
                             hex: "#00000000".into(),
+                            from: None,
                         },
                     ],
                     from: None,
@@ -1880,10 +1882,12 @@ fn handle_edits_reject_the_wrong_kind_and_a_collapsed_frame_without_changing_the
                 StopSpec {
                     position: 0.0,
                     hex: "#FF0000".into(),
+                    from: None,
                 },
                 StopSpec {
                     position: 1.0,
                     hex: "#0000FF".into(),
+                    from: None,
                 },
             ],
             from: Some([0.0, 0.5]),

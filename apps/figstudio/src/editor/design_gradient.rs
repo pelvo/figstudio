@@ -38,6 +38,8 @@ const MAX_STOPS: usize = 16;
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Gradient {
     pub stops: Vec<(f64, [u8; 4])>,
+    /// The colour variable each stop is bound to, by stop index (`stopsVar`); `None` when unbound.
+    pub stop_vars: Vec<Option<Guid>>,
     pub handles: Handles,
 }
 
@@ -160,7 +162,21 @@ pub(super) fn read(paint: &Val) -> Option<Gradient> {
             )
         })
         .collect();
-    Some(Gradient { stops, handles })
+    let stop_vars = paint
+        .get("stopsVar")
+        .map(Val::items)
+        .unwrap_or_default()
+        .iter()
+        .map(|stop| {
+            stop.path(&["colorVar", "value", "alias", "guid"])
+                .and_then(Val::as_guid)
+        })
+        .collect();
+    Some(Gradient {
+        stops,
+        stop_vars,
+        handles,
+    })
 }
 
 /// The canvas only needs the handles, even for a gradient with many stops.
@@ -221,6 +237,7 @@ fn stop_specs(stops: &[(f64, [u8; 4])]) -> Vec<StopSpec> {
         .map(|(position, rgba)| StopSpec {
             position: *position,
             hex: hex8(*rgba),
+            from: None,
         })
         .collect()
 }
@@ -258,6 +275,7 @@ pub(super) fn spec_for(current: &Val, to: &str) -> PaintSpec {
         let c = rgba_of(current.get("color"), 1.0);
         Gradient {
             stops: vec![(0.0, c), (1.0, [c[0], c[1], c[2], 0])],
+            stop_vars: Vec::new(),
             handles: Handles::Endpoints {
                 start: [0.0, 0.5],
                 end: [1.0, 0.5],
@@ -343,16 +361,24 @@ fn preview(ui: &mut Ui, stops: &[(f64, [u8; 4])]) {
     );
 }
 
+/// Draws one gradient stop's variable control: the stop's index, its name and the colour variable
+/// it is bound to.
+pub(super) type StopBind<'a> = &'a mut dyn FnMut(&mut Ui, usize, &str, Option<Guid>);
+
 /// The gradient's stops, its add and remove buttons, and its handles. Returns the patch for the
-/// first edit made this frame and the undo key that coalesces its drags.
+/// first edit made this frame and the undo key that coalesces its drags. `stop_bind`, when given,
+/// draws each stop's variable control.
 pub(super) fn editor(
     ui: &mut Ui,
     label: &str,
     gradient: &Gradient,
     revision: u64,
+    mut stop_bind: Option<StopBind<'_>>,
 ) -> Option<(PaintPatch, String)> {
     preview(ui, &gradient.stops);
     let mut stops = gradient.stops.clone();
+    // The index each stop had in `gradient`, so the engine moves its binding with it.
+    let mut origins: Vec<Option<usize>> = (0..stops.len()).map(Some).collect();
     let mut stops_key: Option<String> = None;
     let mut remove = None;
     let mut add = false;
@@ -362,7 +388,7 @@ pub(super) fn editor(
         ui.horizontal(|ui| {
             // Tight spacing: hex, opacity, position and remove share one row.
             ui.spacing_mut().item_spacing.x = 4.0;
-            let colour_w = ui.available_width() - 44.0 - kit::SMALL_H - 4.0 - 4.0 * 2.0;
+            let colour_w = ui.available_width() - 44.0 - kit::FIELD_H - kit::SMALL_H - 4.0 * 4.0;
             let change = ui
                 .allocate_ui(vec2(colour_w.max(100.0), kit::FIELD_H), |ui| {
                     colour_row(ui, &name, rgba, revision)
@@ -396,6 +422,9 @@ pub(super) fn editor(
                 stops[i].0 = (v / 100.0).clamp(0.0, 1.0);
                 stops_key.get_or_insert(format!("design:{label}:stops"));
             }
+            if let Some(bind) = stop_bind.as_deref_mut() {
+                bind(ui, i, &name, gradient.stop_vars.get(i).copied().flatten());
+            }
             let enabled = stops.len() > 2;
             let r = ui
                 .add_enabled_ui(enabled, |ui| {
@@ -416,6 +445,7 @@ pub(super) fn editor(
     });
     if let Some(i) = remove {
         stops.remove(i);
+        origins.remove(i);
         stops_key.get_or_insert(format!("design:{label}:stops"));
     }
     if add {
@@ -425,9 +455,13 @@ pub(super) fn editor(
             .min_by(|a, b| (a.0 - 0.5).abs().total_cmp(&(b.0 - 0.5).abs()))
             .map_or([0, 0, 0, 255], |s| s.1);
         stops.push((0.5, nearest));
+        origins.push(None);
         stops_key.get_or_insert(format!("design:{label}:stops"));
     }
-    stops.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut order: Vec<usize> = (0..stops.len()).collect();
+    order.sort_by(|&a, &b| stops[a].0.total_cmp(&stops[b].0));
+    origins = order.iter().map(|&i| origins[i]).collect();
+    stops = order.iter().map(|&i| stops[i]).collect();
 
     let mut moved = None;
     for (point, at) in gradient.handles.points() {
@@ -476,7 +510,13 @@ pub(super) fn editor(
     let mut patch = PaintPatch::default();
     let mut key = None;
     if stops_key.is_some() {
-        patch.stops = Some(stop_specs(&stops));
+        patch.stops = Some(
+            stop_specs(&stops)
+                .into_iter()
+                .zip(origins)
+                .map(|(spec, from)| StopSpec { from, ..spec })
+                .collect(),
+        );
         key = stops_key;
     }
     if let Some(handle_patch) = moved {

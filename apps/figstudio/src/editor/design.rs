@@ -220,6 +220,37 @@ fn paint_bind_menu(
     }
 }
 
+/// The variable control on gradient stop `stop` (named `name`) of paint `index` of `slot` on
+/// `target`, binding it through `EditOp::BindStopVariable`.
+fn stop_bind_menu(
+    ui: &mut Ui,
+    tab: &mut Tab,
+    (target, slot, index): (Guid, PaintSlot, usize),
+    stop: usize,
+    name: &str,
+    current: Option<Guid>,
+) {
+    let Some(node) = tab.doc.node(target) else {
+        return;
+    };
+    let list = slot.field();
+    let options = crate::assets::index(ui.ctx(), tab).paint_binding_options(&tab.doc, node, list);
+    if let Some(variable) = variable_control(ui, name, current, &options) {
+        let _ = apply_tab_ops_ui(
+            tab,
+            &[EditOp::BindStopVariable {
+                target,
+                field: list.to_string(),
+                paint_index: index,
+                stop_index: stop,
+                variable,
+            }],
+            Some("Variable binding"),
+            None,
+        );
+    }
+}
+
 /// A toggle that opens a menu of `options` with `current` marked, and an unbind button when
 /// bound. Returns `Some(Some(v))` to bind `v`, `Some(None)` to unbind, and `None` when nothing
 /// was picked.
@@ -1520,7 +1551,22 @@ fn paint_row(
                     }
                 }
             }
-            if let Some((patch, key)) = design_gradient::editor(ui, &label, g, tab.doc.revision) {
+            let revision = tab.doc.revision;
+            // Stop bindings need one layer, as the on-canvas gradient does.
+            let single = match ids {
+                [target] => Some(*target),
+                _ => None,
+            };
+            let mut bind_stop = |ui: &mut Ui, stop: usize, name: &str, current: Option<Guid>| {
+                if let Some(target) = single {
+                    stop_bind_menu(ui, tab, (target, slot, index), stop, name, current);
+                }
+            };
+            let stop_bind = single
+                .is_some()
+                .then_some(&mut bind_stop as design_gradient::StopBind<'_>);
+            if let Some((patch, key)) = design_gradient::editor(ui, &label, g, revision, stop_bind)
+            {
                 update(tab, patch, Some(&key));
             }
         } else if kind == "IMAGE" {

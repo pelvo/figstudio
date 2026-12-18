@@ -899,3 +899,213 @@ fn a_number_property_is_added_and_overridden_on_an_instance_in_one_undo_step() {
         .value;
     assert_eq!(undone, PropViewValue::Number(0.0));
 }
+
+#[test]
+fn a_gradient_stop_binds_a_colour_variable_from_the_design_panel() {
+    use figstudio_fig::edit::variables::{VarScope, VarType, VarValue};
+    use figstudio_fig::edit::{GradientKind, PaintSlot, PaintSpec, StopSpec};
+
+    // corners.fig's schema defines a stop's variable (`stopsVar`); structure.fig's does not.
+    let mut h = crate::ui_tests::harness_fixture("corners.fig", 1.0 / 60.0);
+    let (target, _, _) = layout(&mut h);
+    ops(
+        &mut h,
+        &[
+            EditOp::RemovePaint {
+                target,
+                slot: PaintSlot::Fill,
+                index: 0,
+            },
+            EditOp::AddPaint {
+                target,
+                slot: PaintSlot::Fill,
+                paint: PaintSpec::Gradient {
+                    kind: GradientKind::Linear,
+                    stops: vec![
+                        StopSpec {
+                            position: 0.0,
+                            hex: "#FF0000FF".into(),
+                            from: None,
+                        },
+                        StopSpec {
+                            position: 1.0,
+                            hex: "#0000FFFF".into(),
+                            from: None,
+                        },
+                    ],
+                    from: None,
+                    to: None,
+                    opacity: None,
+                    visible: None,
+                    blend_mode: None,
+                },
+                index: Some(0),
+            },
+        ],
+    );
+    let collection = ops(
+        &mut h,
+        &[EditOp::CreateVariableCollection {
+            name: "Theme".into(),
+            modes: vec![],
+        }],
+    )[0];
+    let token = ops(
+        &mut h,
+        &[EditOp::CreateVariable {
+            collection,
+            name: "Stop token".into(),
+            kind: VarType::Color,
+            value: VarValue::Color("#00FF00".into()),
+        }],
+    )[0];
+    ops(
+        &mut h,
+        &[EditOp::SetVariableScopes {
+            variable: token,
+            scopes: vec![VarScope::AllFills],
+        }],
+    );
+    h.state_mut().tabs[0].select(Some(target));
+    h.run_steps(3);
+    click(&mut h, "Bind variable to Fill stop 2");
+    h.get_by_label("Theme / Stop token").click();
+    h.run_steps(3);
+
+    let bound = h.state().tabs[0]
+        .doc
+        .node(target)
+        .unwrap()
+        .data
+        .get("fillPaints")
+        .unwrap()
+        .items()[0]
+        .get("stopsVar")
+        .unwrap()
+        .items()[1]
+        .path(&["colorVar", "value", "alias", "guid"])
+        .and_then(Val::as_guid);
+    assert_eq!(bound, Some(token), "stop 2 binds the variable");
+}
+
+#[test]
+fn adding_and_removing_a_gradient_stop_in_the_panel_keeps_each_binding_on_its_stop() {
+    use figstudio_fig::edit::variables::{VarScope, VarType, VarValue};
+    use figstudio_fig::edit::{GradientKind, PaintSlot, PaintSpec, StopSpec};
+
+    fn bound_stop(h: &Harness<'_, App>, target: Guid, k: usize) -> Option<Guid> {
+        h.state().tabs[0]
+            .doc
+            .node(target)
+            .unwrap()
+            .data
+            .get("fillPaints")
+            .unwrap()
+            .items()[0]
+            .get("stopsVar")
+            .and_then(|v| v.items().get(k))
+            .and_then(|entry| entry.path(&["colorVar", "value", "alias", "guid"]))
+            .and_then(Val::as_guid)
+    }
+
+    let mut h = crate::ui_tests::harness_fixture("corners.fig", 1.0 / 60.0);
+    let (target, _, _) = layout(&mut h);
+    ops(
+        &mut h,
+        &[
+            EditOp::RemovePaint {
+                target,
+                slot: PaintSlot::Fill,
+                index: 0,
+            },
+            EditOp::AddPaint {
+                target,
+                slot: PaintSlot::Fill,
+                paint: PaintSpec::Gradient {
+                    kind: GradientKind::Linear,
+                    stops: vec![
+                        StopSpec {
+                            position: 0.0,
+                            hex: "#FF0000FF".into(),
+                            from: None,
+                        },
+                        StopSpec {
+                            position: 1.0,
+                            hex: "#0000FFFF".into(),
+                            from: None,
+                        },
+                    ],
+                    from: None,
+                    to: None,
+                    opacity: None,
+                    visible: None,
+                    blend_mode: None,
+                },
+                index: Some(0),
+            },
+        ],
+    );
+    let collection = ops(
+        &mut h,
+        &[EditOp::CreateVariableCollection {
+            name: "Theme".into(),
+            modes: vec![],
+        }],
+    )[0];
+    let token = ops(
+        &mut h,
+        &[EditOp::CreateVariable {
+            collection,
+            name: "Stop token".into(),
+            kind: VarType::Color,
+            value: VarValue::Color("#00FF00".into()),
+        }],
+    )[0];
+    ops(
+        &mut h,
+        &[
+            EditOp::SetVariableScopes {
+                variable: token,
+                scopes: vec![VarScope::AllFills],
+            },
+            EditOp::BindStopVariable {
+                target,
+                field: "fillPaints".into(),
+                paint_index: 0,
+                stop_index: 1,
+                variable: Some(token),
+            },
+        ],
+    );
+    h.state_mut().tabs[0].select(Some(target));
+    h.run_steps(3);
+
+    // A new stop at 50% sorts between the two: the blue stop moves from index 1 to index 2.
+    // The stop rows settle over a few frames; the add button moves until they do.
+    h.run_steps(20);
+    click_label(&mut h, &mut Vec::new(), "Add Fill stop");
+    assert_eq!(
+        bound_stop(&h, target, 2),
+        Some(token),
+        "the binding follows the blue stop"
+    );
+    assert_eq!(
+        bound_stop(&h, target, 0),
+        None,
+        "the red stop stays unbound"
+    );
+    assert_eq!(bound_stop(&h, target, 1), None, "the new stop is unbound");
+
+    // Removing the red stop (index 0) moves the blue stop back to index 1.
+    click(&mut h, "Remove Fill stop 1");
+    assert_eq!(
+        bound_stop(&h, target, 1),
+        Some(token),
+        "the binding is on the blue stop again"
+    );
+    assert_eq!(
+        bound_stop(&h, target, 0),
+        None,
+        "the new green stop stays unbound"
+    );
+}

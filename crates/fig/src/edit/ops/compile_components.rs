@@ -9,8 +9,8 @@ use crate::edit::instances::{
 };
 use crate::edit::schema_check::{coerce_json_node_field, require_finite_f32};
 use crate::edit::styles_vars::{
-    bind_paint_color_variable, bind_style, create_local_style, hex_color, hex_paint,
-    set_explicit_variable_mode, set_variable_mode_value,
+    bind_paint_color_variable, bind_stop_color_variable, bind_style, create_local_style, hex_color,
+    hex_paint, set_explicit_variable_mode, set_variable_mode_value,
 };
 use crate::edit::text_runs::replace_characters;
 use crate::edit::vector_net::{
@@ -209,6 +209,23 @@ pub(super) fn compile_component_or_vector_op(
             variable,
         } => {
             bind_paint_color_variable(doc, txn, *target, field, *paint_index, *variable)?;
+        }
+        EditOp::BindStopVariable {
+            target,
+            field,
+            paint_index,
+            stop_index,
+            variable,
+        } => {
+            bind_stop_color_variable(
+                doc,
+                txn,
+                *target,
+                field,
+                *paint_index,
+                *stop_index,
+                *variable,
+            )?;
         }
         EditOp::SetVariableMode {
             container,
