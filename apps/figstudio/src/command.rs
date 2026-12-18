@@ -692,6 +692,7 @@ fn command_icon(e: &Entry) -> Icon {
         Target::Action(Action::SelectTool(crate::canvas::Tool::Slice)) => Icon::Slice,
         Target::Action(Action::SelectTool(crate::canvas::Tool::Text)) => Icon::Text,
         Target::Action(Action::SelectTool(crate::canvas::Tool::Pen)) => Icon::Vector,
+        Target::Action(Action::SelectTool(crate::canvas::Tool::Pencil)) => Icon::Pencil,
         _ => Icon::More,
     }
 }

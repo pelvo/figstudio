@@ -134,6 +134,8 @@ pub struct Tab {
     pub shape_builder: Option<crate::editor::ShapeBuilder>,
     /// The Pen tool's path so far.
     pub pen: Option<crate::editor::PenPath>,
+    /// The Pencil tool's stroke while the pointer is down.
+    pub pencil: Option<crate::editor::PencilStroke>,
     /// A press finished a gesture (closing a pen path): the click its release makes is not a
     /// pick, or it would select the layer under the pointer instead of the new one.
     pub ignore_click: bool,
@@ -356,6 +358,7 @@ impl Tab {
             vector_edit: None,
             shape_builder: None,
             pen: None,
+            pencil: None,
             ignore_click: false,
             reset_tool_to_select: false,
             edit_session: None,

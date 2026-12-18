@@ -50,6 +50,7 @@ pub enum Binding {
     SliceTool,
     TextTool,
     PenTool,
+    PencilTool,
     HandTool,
     ZoomTool,
     NextSpace,
@@ -167,7 +168,7 @@ const SPACE_LABELS: [&str; 9] = [
 ];
 
 impl Binding {
-    pub const ALL: [Binding; 70] = [
+    pub const ALL: [Binding; 71] = [
         Binding::CommandBar,
         Binding::Undo,
         Binding::Redo,
@@ -206,6 +207,7 @@ impl Binding {
         Binding::SliceTool,
         Binding::TextTool,
         Binding::PenTool,
+        Binding::PencilTool,
         Binding::HandTool,
         Binding::ZoomTool,
         Binding::NextSpace,
@@ -288,6 +290,7 @@ impl Binding {
             Binding::SliceTool => "Slice tool",
             Binding::TextTool => "Text tool",
             Binding::PenTool => "Pen tool",
+            Binding::PencilTool => "Pencil tool",
             Binding::HandTool => "Hand tool",
             Binding::ZoomTool => "Zoom tool (Alt to zoom out)",
             Binding::NextSpace => "Next space",
@@ -341,6 +344,7 @@ impl Binding {
             | Binding::SliceTool
             | Binding::TextTool
             | Binding::PenTool
+            | Binding::PencilTool
             | Binding::HandTool
             | Binding::ZoomTool => "Tools",
             Binding::NextSpace | Binding::PreviousSpace | Binding::Space(_) => "Spaces",
@@ -391,6 +395,7 @@ impl Binding {
             Binding::SliceTool => k(Modifiers::NONE, Key::X),
             Binding::TextTool => k(Modifiers::NONE, Key::T),
             Binding::PenTool => k(Modifiers::NONE, Key::P),
+            Binding::PencilTool => k(Modifiers::SHIFT, Key::P),
             Binding::HandTool => k(Modifiers::NONE, Key::H),
             Binding::ZoomTool => k(Modifiers::NONE, Key::Z),
             Binding::NextSpace => k(Modifiers::CTRL, Key::Tab),
@@ -447,6 +452,7 @@ impl Binding {
             Binding::SliceTool => Action::SelectTool(Tool::Slice),
             Binding::TextTool => Action::SelectTool(Tool::Text),
             Binding::PenTool => Action::SelectTool(Tool::Pen),
+            Binding::PencilTool => Action::SelectTool(Tool::Pencil),
             Binding::HandTool => Action::SelectTool(Tool::Hand),
             Binding::ZoomTool => Action::SelectTool(Tool::Zoom),
             Binding::NextSpace => Action::NextSpace,

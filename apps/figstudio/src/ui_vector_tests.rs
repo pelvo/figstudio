@@ -456,3 +456,121 @@ fn closing_a_path_with_a_real_click_keeps_the_new_path_selected() {
         "the new path, not the frame"
     );
 }
+
+/// Creates an empty page and selects the Pencil with Shift+P.
+fn pencil_on_empty_page(h: &mut Harness<'_, App>) {
+    crate::editor::apply_tab_ops(
+        &mut h.state_mut().tabs[0],
+        &[figstudio_fig::edit::EditOp::CreatePage {
+            id: None,
+            name: "Strokes".into(),
+        }],
+        None,
+        None,
+    )
+    .map(|ids| h.state_mut().tabs[0].set_page(ids[0]))
+    .unwrap();
+    h.run_steps(3);
+    h.key_press_modifiers(Modifiers::SHIFT, Key::P);
+    h.run_steps(1);
+    assert_eq!(h.state().tool, crate::canvas::Tool::Pencil);
+}
+
+/// One drag: the press at the first point, a frame at each point after it, release at the last.
+fn pencil_drag(h: &mut Harness<'_, App>, points: &[Pos2]) {
+    let (first, last) = (
+        *points.first().expect("a stroke"),
+        *points.last().expect("a stroke"),
+    );
+    h.event(Event::PointerMoved(first));
+    h.run_steps(1);
+    button(h, first, true);
+    for &at in &points[1..] {
+        h.event(Event::PointerMoved(at));
+        h.run_steps(1);
+    }
+    button(h, last, false);
+    h.run_steps(2);
+}
+
+#[test]
+fn a_pencil_drag_makes_one_open_stroke_that_survives_saving_and_undoes_in_one_step() {
+    let mut h = harness_fixture(FIXTURE, 1.0 / 60.0);
+    pencil_on_empty_page(&mut h);
+    let undo_before = h.state().tabs[0].history.undo_len();
+    let stroke: Vec<Pos2> = [
+        (100.0, 100.0),
+        (150.0, 60.0),
+        (200.0, 100.0),
+        (250.0, 140.0),
+        (300.0, 100.0),
+    ]
+    .into_iter()
+    .map(|(x, y)| screen(&h, x, y))
+    .collect();
+    pencil_drag(&mut h, &stroke);
+
+    let tab = &h.state().tabs[0];
+    assert_eq!(tab.history.undo_len(), undo_before + 1, "one undo step");
+    assert_eq!(h.state().tool, crate::canvas::Tool::Select);
+    assert!(tab.pencil.is_none());
+    let id = tab.selection.expect("the new stroke is selected");
+    let node = tab.doc.node(id).unwrap();
+    assert_eq!(node.kind, "VECTOR");
+    assert_eq!(node.data.num("strokeWeight"), Some(1.0));
+    assert_eq!(
+        node.data.get("strokePaints").map(|p| p.items().len()),
+        Some(1)
+    );
+    assert!(
+        node.data
+            .get("fillPaints")
+            .is_none_or(|p| p.items().is_empty())
+    );
+    // The collinear middle point is simplified away: four vertices, three curves, open.
+    let net = network(&h, id);
+    assert_eq!(
+        (net.vertices.len(), net.segments.len(), net.regions.len()),
+        (4, 3, 0)
+    );
+    let b = figstudio_render::node_bounds(&tab.doc, id).unwrap();
+    assert!(
+        (b.x0 - 100.0).abs() < 1.0 && (b.x1 - 300.0).abs() < 1.0,
+        "{b:?}"
+    );
+    assert!(
+        (b.y0 - 60.0).abs() < 2.0 && (b.y1 - 140.0).abs() < 6.0,
+        "{b:?}"
+    );
+
+    // Save and reopen: the stroke comes back as the same open vector.
+    let saved = tab.doc.to_bytes().unwrap();
+    let reopened = figstudio_fig::Document::from_bytes(&saved).unwrap();
+    let back = reopened.node(id).expect("the stroke survives saving");
+    assert_eq!(back.kind, "VECTOR");
+    assert_eq!(back.data.num("strokeWeight"), Some(1.0));
+    let (reopened_net, _) = figstudio_fig::edit::outline::network(&reopened, &back.data).unwrap();
+    assert_eq!(reopened_net.vertices.len(), 4);
+    assert!(reopened_net.regions.is_empty());
+
+    // Undo removes the whole stroke.
+    crate::editor::undo_tab(&mut h.state_mut().tabs[0]).unwrap();
+    assert!(h.state().tabs[0].doc.node(id).is_none());
+}
+
+#[test]
+fn a_pencil_click_without_a_drag_makes_no_layer() {
+    let mut h = harness_fixture(FIXTURE, 1.0 / 60.0);
+    pencil_on_empty_page(&mut h);
+    let undo_before = h.state().tabs[0].history.undo_len();
+    let at = screen(&h, 120.0, 120.0);
+    pencil_drag(&mut h, &[at, at + egui::vec2(1.0, 1.0)]);
+    let tab = &h.state().tabs[0];
+    assert_eq!(
+        tab.history.undo_len(),
+        undo_before,
+        "no layer, no undo step"
+    );
+    assert!(tab.pencil.is_none());
+    assert_eq!(h.state().tool, crate::canvas::Tool::Select);
+}

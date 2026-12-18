@@ -578,7 +578,16 @@ pub(crate) fn finish_pen(tab: &mut Tab, closed: bool) {
     if path.points.len() < 2 {
         return;
     }
-    let mut network = pen_network(&path.points, closed, Pos2::ZERO);
+    add_stroke_layer(
+        tab,
+        pen_network(&path.points, closed, Pos2::ZERO),
+        "Draw path",
+    );
+}
+
+/// Adds `network` (page units) as a vector layer with a 1 pt black stroke and no fill, as one
+/// undo step, and selects it.
+pub(super) fn add_stroke_layer(tab: &mut Tab, mut network: VectorNetwork, label: &str) {
     let Some((x0, y0, x1, y1)) = network_bounds(&network) else {
         return;
     };
@@ -619,7 +628,7 @@ pub(crate) fn finish_pen(tab: &mut Tab, closed: bool) {
             align: Some("CENTER".into()),
         },
     ];
-    if apply_tab_ops_ui(tab, &ops, Some("Draw path"), None).is_some() {
+    if apply_tab_ops_ui(tab, &ops, Some(label), None).is_some() {
         tab.select(Some(id));
     }
 }

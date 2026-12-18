@@ -199,6 +199,10 @@ pub fn canvas_gizmos_input(
     if *tool != Tool::Pen && tab.pen.is_some() {
         super::vector_edit::finish_pen(tab, false);
     }
+    // Another tool picked mid-drag: the stroke is dropped.
+    if *tool != Tool::Pencil {
+        tab.pencil = None;
+    }
     if tab.edit_drag.is_some() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
         cancel_edit_drag(tab);
         return GizmoFrame {
@@ -226,7 +230,8 @@ pub fn canvas_gizmos_input(
                 || ((canvas_owns_drag || primary_released)
                     && (tab.edit_drag.is_some()
                         || tab.vector_edit.as_ref().is_some_and(|s| s.is_dragging())
-                        || tab.pen.as_ref().is_some_and(|p| p.dragging)))
+                        || tab.pen.as_ref().is_some_and(|p| p.dragging)
+                        || tab.pencil.is_some()))
         }),
         pressed: primary_pressed && canvas_owns_press && canvas_hovered,
         down: primary_down && canvas_owns_drag,
@@ -241,6 +246,18 @@ pub fn canvas_gizmos_input(
             super::shape_builder::click(tab, rect.min, pos, pointer.modifiers.alt);
         }
         return GizmoFrame {
+            consumed_click: true,
+            blocks_marquee: true,
+            blocks_text: true,
+            pointer: pointer.pos,
+            ..Default::default()
+        };
+    }
+    if *tool == Tool::Pencil {
+        end_edit_drag(tab);
+        let cursor = super::pencil::gesture(rect, tab, tool, &pointer);
+        return GizmoFrame {
+            cursor,
             consumed_click: true,
             blocks_marquee: true,
             blocks_text: true,
@@ -408,6 +425,10 @@ pub fn canvas_gizmos_paint(
     }
     if tool == Tool::Pen {
         super::vector_edit::paint_pen(painter, rect, tab, frame.pointer);
+        return;
+    }
+    if tool == Tool::Pencil {
+        super::pencil::paint(painter, rect, tab);
         return;
     }
     if tool == Tool::Select && tab.vector_edit.is_some() {

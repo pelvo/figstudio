@@ -32,6 +32,7 @@ pub enum Icon {
     Rect,
     Ellipse,
     Vector,
+    Pencil,
     Line,
     Section,
     Slice,
@@ -338,6 +339,16 @@ pub fn paint(painter: &Painter, icon: Icon, rect: Rect, color: Color32) {
             painter.circle_filled(g.p(2.8, 12.5), 1.5 * g.scale, color);
             painter.circle_filled(g.p(13.2, 3.5), 1.5 * g.scale, color);
         }
+        Icon::Pencil => path(
+            &[
+                (3.0, 13.0),
+                (5.0, 11.0),
+                (11.5, 4.5),
+                (13.5, 6.5),
+                (7.0, 13.0),
+            ],
+            true,
+        ),
         Icon::Line => capsule((3.0, 13.0), (13.0, 3.0)),
         Icon::Section => path(
             &[

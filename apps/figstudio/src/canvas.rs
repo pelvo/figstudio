@@ -53,6 +53,8 @@ pub enum Tool {
     Text,
     /// Click points (drag for curves) to draw a path.
     Pen,
+    /// Drag freehand: the stroke becomes one open vector with a 1 pt stroke and no fill.
+    Pencil,
     Hand,
     Zoom,
 }
@@ -346,7 +348,8 @@ pub fn show(
                 | Tool::Polygon
                 | Tool::Slice
                 | Tool::Text
-                | Tool::Pen => {}
+                | Tool::Pen
+                | Tool::Pencil => {}
             }
         }
         // Right-click selects the node under the pointer, then opens its Copy menu. Over empty
@@ -505,7 +508,8 @@ pub fn show(
             | Tool::Polygon
             | Tool::Slice
             | Tool::Text
-            | Tool::Pen => egui::CursorIcon::Crosshair,
+            | Tool::Pen
+            | Tool::Pencil => egui::CursorIcon::Crosshair,
             Tool::Select
                 if tab.text_select.is_some()
                     && tab.selection == tab.hover
