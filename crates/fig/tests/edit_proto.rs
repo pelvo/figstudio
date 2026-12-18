@@ -461,6 +461,104 @@ fn reactions_hold_several_actions_and_set_variables_round_trip() {
 }
 
 #[test]
+fn set_variable_mode_actions_round_trip_save_reopen_and_undo() {
+    use figstudio_fig::edit::{Action, ReactionSpec, Trigger, reactions_of};
+    let mut f = Fx::new();
+    let (a, b) = (f.frame(0.0), f.frame(300.0));
+    let ids = f
+        .json(serde_json::json!({ "op": "create_variable_collection", "name": "Theme", "modes": ["Light", "Dark"] }))
+        .unwrap();
+    let (set, dark) = (ids[0], ids[2]);
+    let specs = vec![ReactionSpec {
+        trigger: Trigger::OnClick,
+        actions: vec![
+            Action::SetVariableMode {
+                collection: set,
+                mode: dark,
+            },
+            Action::Navigate { to: b },
+        ],
+        transition: Some("instant".into()),
+        duration: None,
+        easing: None,
+    }];
+    let before = f.doc.to_bytes().unwrap();
+    execute_edit_ops(
+        &mut f.doc,
+        &mut f.h,
+        &[EditOp::SetReactions {
+            target: a,
+            reactions: specs.clone(),
+        }],
+        None,
+        None,
+        false,
+    )
+    .unwrap();
+    assert_eq!(reactions_of(&f.doc, a), Some(specs.clone()));
+    let stored = f.data(a).get("prototypeInteractions").unwrap().items()[0]
+        .get("actions")
+        .unwrap()
+        .items();
+    assert_eq!(stored[0].text("connectionType"), Some("SET_VARIABLE_MODE"));
+    assert_eq!(
+        stored[0]
+            .path(&["targetVariableSetID", "guid"])
+            .and_then(Val::as_guid),
+        Some(set)
+    );
+    assert_eq!(
+        stored[0].get("targetVariableModeID").and_then(Val::as_guid),
+        Some(dark)
+    );
+    let saved = f.doc.to_bytes().unwrap();
+    let reopened = Document::from_bytes(&saved).unwrap();
+    assert_eq!(reactions_of(&reopened, a), Some(specs));
+    f.h.undo(&mut f.doc).unwrap();
+    assert_eq!(f.doc.to_bytes().unwrap(), before);
+}
+
+#[test]
+fn set_variable_mode_actions_refuse_a_mode_outside_its_collection() {
+    let mut f = Fx::new();
+    let (a, b) = (f.frame(0.0), f.frame(300.0));
+    let theme = f
+        .json(serde_json::json!({ "op": "create_variable_collection", "name": "Theme", "modes": ["Light"] }))
+        .unwrap()[0];
+    let other = f
+        .json(serde_json::json!({ "op": "create_variable_collection", "name": "Size", "modes": ["Small"] }))
+        .unwrap();
+    let (size_mode, size) = (other[1], other[0]);
+    let before = f.doc.to_bytes().unwrap();
+    let set_reaction = |action: serde_json::Value| {
+        serde_json::json!({ "op": "set_reactions", "target": a.to_string(), "reactions": [
+            { "trigger": { "type": "on_click" }, "actions": [action] }] })
+    };
+    let bad = [
+        // a frame is not a variable collection
+        set_reaction(
+            serde_json::json!({ "type": "set_variable_mode", "collection": b.to_string(), "mode": size_mode.to_string() }),
+        ),
+        // no such collection
+        set_reaction(
+            serde_json::json!({ "type": "set_variable_mode", "collection": "999:999", "mode": size_mode.to_string() }),
+        ),
+        // a mode of another collection
+        set_reaction(
+            serde_json::json!({ "type": "set_variable_mode", "collection": theme.to_string(), "mode": size_mode.to_string() }),
+        ),
+        // the collection's own id is not one of its modes
+        set_reaction(
+            serde_json::json!({ "type": "set_variable_mode", "collection": size.to_string(), "mode": size.to_string() }),
+        ),
+    ];
+    for op in bad {
+        assert!(f.json(op).is_err());
+        assert_eq!(f.doc.to_bytes().unwrap(), before);
+    }
+}
+
+#[test]
 fn set_variable_actions_refuse_what_is_not_a_literal_of_a_variable() {
     let mut f = Fx::new();
     let (a, b) = (f.frame(0.0), f.frame(300.0));

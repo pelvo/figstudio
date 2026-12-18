@@ -144,6 +144,38 @@ fn set_variable_takes_a_variable_and_a_value_from_the_panel() {
 }
 
 #[test]
+fn set_variable_mode_takes_a_collection_and_a_mode_from_the_panel() {
+    use figstudio_fig::edit::EditOp;
+    let mut h = harness();
+    let (A, _, _) = layout(&mut h);
+    let tab = &mut h.state_mut().tabs[0];
+    let ids = crate::editor::apply_tab_ops(
+        tab,
+        &[EditOp::CreateVariableCollection {
+            name: "Theme".into(),
+            modes: vec!["Light".into(), "Dark".into()],
+        }],
+        None,
+        None,
+    )
+    .unwrap();
+    let (theme, dark) = (ids[0], ids[2]);
+    select(&mut h, &[A]);
+    click(&mut h, "Add interaction");
+    pick(&mut h, "Interaction 1 action", "Set variable mode");
+    pick(&mut h, "Interaction 1 collection", "Theme");
+    pick(&mut h, "Interaction 1 mode", "Dark");
+    let read = reactions_of(&h.state().tabs[0].doc, A).unwrap();
+    assert_eq!(
+        read[0].actions,
+        vec![Action::SetVariableMode {
+            collection: theme,
+            mode: dark,
+        }]
+    );
+}
+
+#[test]
 fn a_condition_is_added_and_saved_from_the_panel() {
     use figstudio_fig::edit::{EditOp, VarType, VarValue};
     let mut h = harness();

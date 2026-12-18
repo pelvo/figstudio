@@ -149,6 +149,14 @@ pub enum Action {
         variable: Guid,
         value: VarValue,
     },
+    /// Figma's "Set variable mode" (`SET_VARIABLE_MODE`): switches variable collection
+    /// `collection` to its mode `mode`.
+    SetVariableMode {
+        #[serde(with = "crate::edit::guid_wire")]
+        collection: Guid,
+        #[serde(with = "crate::edit::guid_wire")]
+        mode: Guid,
+    },
     /// Figma's "Conditional" (`CONDITIONAL`): runs `then` when `variable` compares to `value` as
     /// `comparison` says, else `otherwise`.
     Conditional {
@@ -582,6 +590,15 @@ fn action_val(doc: &Document, a: &Action, r: &ReactionSpec) -> Result<Val, FigEr
             );
             ("SET_VARIABLE", None)
         }
+        Action::SetVariableMode { collection, mode } => {
+            variables::check_mode_of(doc, *collection, *mode)?;
+            action.insert(
+                "targetVariableSetID",
+                Val::Obj(Obj::from([("guid", collection.to_val())])),
+            );
+            action.insert("targetVariableModeID", mode.to_val());
+            ("SET_VARIABLE_MODE", None)
+        }
         Action::Conditional {
             variable,
             comparison,
@@ -759,6 +776,12 @@ fn action_of(doc: &Document, a: &Val) -> Option<Action> {
                     variables::value_of_literal(doc, variable, a.get("targetVariableData")?)?;
                 Action::SetVariable { variable, value }
             }
+            ("SET_VARIABLE_MODE", _) => Action::SetVariableMode {
+                collection: a
+                    .path(&["targetVariableSetID", "guid"])
+                    .and_then(Val::as_guid)?,
+                mode: a.get("targetVariableModeID").and_then(Val::as_guid)?,
+            },
             ("CONDITIONAL", _) => conditional_of(doc, a)?,
             _ => return None,
         },

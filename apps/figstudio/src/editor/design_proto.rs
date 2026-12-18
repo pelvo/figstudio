@@ -6,7 +6,7 @@ use figstudio_fig::edit::vector_net::BooleanOp;
 use figstudio_fig::edit::{
     Action, EditOp, MaskKind, ReactionSpec, Trigger, VarType, VarValue, reactions_of,
 };
-use figstudio_fig::tokens::Tokens;
+use figstudio_fig::tokens::{Collection, Tokens};
 use figstudio_fig::{Document, Guid};
 
 use crate::panels::design_section;
@@ -168,6 +168,7 @@ fn action_key(a: &Action) -> String {
         Action::Close => "close",
         Action::Url { .. } => "url",
         Action::SetVariable { .. } => "set_variable",
+        Action::SetVariableMode { .. } => "set_variable_mode",
         Action::Conditional { .. } => "conditional",
     }
     .into()
@@ -196,8 +197,8 @@ fn default_navigation(tab: &Tab, id: Guid) -> Action {
 
 /// The variables a "Set variable" action can set (id, type, name), by name. Only colour, number,
 /// string and bool variables have a literal value to set.
-fn settable_variables(tab: &Tab) -> Vec<(Guid, VarType, String)> {
-    let mut out: Vec<_> = Tokens::new(&tab.doc)
+fn settable_variables(tokens: &Tokens) -> Vec<(Guid, VarType, String)> {
+    let mut out: Vec<_> = tokens
         .variables()
         .filter_map(|v| {
             let t = match v.resolved_type.as_deref()? {
@@ -500,10 +501,13 @@ fn action_rows(
     tab: &Tab,
     id: Guid,
     rows: &[Action],
-    settable: &[(Guid, VarType, String)],
+    tokens: &Tokens,
     prefix: &str,
     interaction: Option<usize>,
 ) -> Option<(Vec<Action>, &'static str)> {
+    let settable = settable_variables(tokens);
+    let mut collections: Vec<&Collection> = tokens.collections().collect();
+    collections.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
     let branch = interaction.is_none();
     for (j, a) in rows.iter().enumerate() {
         let tag = match interaction {
@@ -541,6 +545,9 @@ fn action_rows(
         if !settable.is_empty() || matches!(a, Action::SetVariable { .. }) {
             actions.push(("set_variable".into(), "Set variable".into()));
         }
+        if !collections.is_empty() || matches!(a, Action::SetVariableMode { .. }) {
+            actions.push(("set_variable_mode".into(), "Set variable mode".into()));
+        }
         if !settable.is_empty() || matches!(a, Action::Conditional { .. }) {
             actions.push(("conditional".into(), "Add condition".into()));
         }
@@ -575,6 +582,13 @@ fn action_rows(
                             variable: *variable,
                             value: default_value(*t),
                         },
+                        None => Action::Back,
+                    },
+                    ("set_variable_mode", _) => match collections
+                        .first()
+                        .and_then(|c| Some((c.id, c.modes.first()?.id)))
+                    {
+                        Some((collection, mode)) => Action::SetVariableMode { collection, mode },
                         None => Action::Back,
                     },
                     ("conditional", _) => match settable.first() {
@@ -678,7 +692,7 @@ fn action_rows(
                 for (label, children) in [("Then", then), ("Else", otherwise)] {
                     ui.label(label);
                     let path = format!("{tag} {label}");
-                    let mut change = action_rows(ui, tab, id, children, settable, &path, None);
+                    let mut change = action_rows(ui, tab, id, children, tokens, &path, None);
                     if button(
                         ui,
                         &format!("Add {label} action"),
@@ -703,6 +717,37 @@ fn action_rows(
                             }
                         }
                         write_action(next, description);
+                    }
+                }
+            }
+            Action::SetVariableMode { collection, mode } => {
+                let names: Vec<(Guid, String)> =
+                    collections.iter().map(|c| (c.id, c.name.clone())).collect();
+                if let Some(c) = pick(ui, &format!("{tag} collection"), Some(collection), &names)
+                    && let Some(first) = collections
+                        .iter()
+                        .find(|x| x.id == c)
+                        .and_then(|x| x.modes.first())
+                {
+                    write_action(
+                        Action::SetVariableMode {
+                            collection: c,
+                            mode: first.id,
+                        },
+                        "Interaction variable mode",
+                    );
+                }
+                if let Some(c) = collections.iter().find(|c| c.id == *collection) {
+                    let modes: Vec<(Guid, String)> =
+                        c.modes.iter().map(|m| (m.id, m.name.clone())).collect();
+                    if let Some(m) = pick(ui, &format!("{tag} mode"), Some(mode), &modes) {
+                        write_action(
+                            Action::SetVariableMode {
+                                collection: *collection,
+                                mode: m,
+                            },
+                            "Interaction variable mode",
+                        );
                     }
                 }
             }
@@ -886,13 +931,13 @@ fn interaction(
         }
     });
     ui.vertical(|ui| {
-        let settable = settable_variables(tab);
+        let tokens = Tokens::new(&tab.doc);
         if let Some((actions, label)) = action_rows(
             ui,
             tab,
             id,
             &r.actions,
-            &settable,
+            &tokens,
             &format!("Interaction {n}"),
             Some(n),
         ) {

@@ -327,6 +327,21 @@ fn node_of<'a>(doc: &'a Document, id: Guid, kind: &str) -> Result<&'a Node, FigE
         .ok_or_else(|| FigError::malformed(format!("{id} is not a {kind}")))
 }
 
+/// Checks that `mode` is one of the modes of the variable collection `collection`.
+pub(crate) fn check_mode_of(doc: &Document, collection: Guid, mode: Guid) -> Result<(), FigError> {
+    let set = node_of(doc, collection, "VARIABLE_SET")?;
+    if modes(set)
+        .iter()
+        .any(|m| m.get("id").and_then(Val::as_guid) == Some(mode))
+    {
+        Ok(())
+    } else {
+        Err(FigError::malformed(format!(
+            "{mode} is not a mode of {collection}"
+        )))
+    }
+}
+
 fn modes(set: &Node) -> Vec<Val> {
     set.data
         .get("variableSetModes")

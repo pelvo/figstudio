@@ -491,7 +491,9 @@ pub(crate) fn select_badged<T: Clone + PartialEq>(
             }
             let needle = filter.trim().to_lowercase();
             egui::ScrollArea::vertical()
-                .max_height(300.0)
+                // Tall enough for the prototype action menu (ten or eleven rows) to show its
+                // last entry without scrolling.
+                .max_height(360.0)
                 .auto_shrink([true, true])
                 .show(ui, |ui| {
                     for (value, label) in options {

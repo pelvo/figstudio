@@ -190,6 +190,20 @@ fn a_conditional_it_cannot_read_is_listed_and_counted_not_played() {
 }
 
 #[test]
+fn a_set_variable_mode_is_listed_and_counted_not_played() {
+    // The preview does not switch a collection's mode yet, so the action is counted, not played.
+    let set_mode = obj(&[
+        ("connectionType", name("SET_VARIABLE_MODE")),
+        ("targetVariableSetID", obj(&[("guid", guid(SET))])),
+        ("targetVariableModeID", guid(MODE)),
+    ]);
+    let (player, screen) = click_button(&doc(vec![set_mode], false));
+    assert_eq!(screen.links.len(), 1, "the action is listed");
+    assert_eq!(screen.skipped(), 1, "and counted");
+    assert_eq!(player.screen(), common::id(START), "and not played");
+}
+
+#[test]
 fn a_set_variable_of_something_that_is_not_a_variable_is_counted_not_played() {
     let not_a_variable = obj(&[
         ("connectionType", name("SET_VARIABLE")),
