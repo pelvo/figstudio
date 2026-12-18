@@ -99,12 +99,25 @@ and an isotropic transform this avoids the silhouette approximation. It uses vel
 filter over the layer with the existing reach, so there is no
 new size cap and no alpha dilate/erode. Cost is not measured.
 
+Spread on a single drop shadow of a node with children, strokes or other silhouette reasons, and
+negative spread on any single drop shadow, now cast from the node's alpha silhouette
+(`effects::spreads_silhouette`, `Ctx::draw_spread_shadow`, `morphology::spread_alpha`). The node is
+drawn alone into an offscreen grid (its box grown by the effect's reach, at most the shader's
+2048 px side), its alpha is dilated (positive) or eroded (negative) by an ellipse of semi-axes
+|spread| device px per axis (lattice points with (x/rx)² + (y/ry)² ≤ 1: a disc when the axes match,
+so rounded corners keep their curve; one van Herk/Gil-Werman pass per row offset), then the mask is
+blurred, offset and tinted like any drop shadow. Not counted when drawn this way. Still counted
+(see below): `TEXT`, grids over 2048 px, and content cut at the grid edge.
+
 Still approximated (counted in "effects approximated"). Each line gives a test recipe; where a
 named test exists it is in `crates/render/tests/shadows.rs` unless noted, otherwise the recipe is a
 test still to be written:
-- Spread on a drop shadow of a node with children or other silhouette reasons: a frame with a
-  child and one drop shadow with `spread: 4` gives `approximated_effects == 1`.
-- Negative spread: a rectangle with a drop shadow of `spread: -2` gives 1 (`one_effect_with_multiple_limitations_is_counted_once` covers the inner form).
+- Spread on a `TEXT` node's drop shadow keeps the previous path (no new test; the count it gives is
+  unchanged from before this change).
+- Spread whose offscreen grid would exceed 2048 px a side, or that is cut at the grid edge by
+  content that reaches past it (an unclipped frame's child): `spread_past_the_shadow_grid_is_counted_as_approximate`
+  (a frame with an overflowing child and `spread: 8` gives `approximated_effects == 1`).
+- `one_effect_with_multiple_limitations_is_counted_once` still counts the inner form with negative spread.
 - Two or more drop shadows on a node with a fill and children or strokes: `two_shadows_on_a_child_layer_both_draw_and_stay_counted` (count 2 -> 2, both draw).
 - Node opacity below 1 with children: a frame with a child, `opacity: 0.5`, one drop shadow gives 1.
 - A visible blur on the node: a translucent rectangle with `[DROP_SHADOW, LAYER_BLUR]` gives 1 (the blur still applies, `a_blur_listed_after_a_drop_shadow_still_blurs_the_layer`).
@@ -118,8 +131,7 @@ a node with a child or a translucent fill (`child_shadow_follows_the_whole_layer
 `complex_fill_shadows_follow_the_whole_layer`); a centred stroke outside the fill
 (`stroke_outside_the_fill_casts_the_shadow`).
 
-Not done: spread as an alpha dilate/erode (spread stays on the silhouette), and inner shadows from
-the inverted layer alpha.
+Not done: inner shadows from the inverted layer alpha.
 
 ### C2. effects skipped (483)
 
@@ -465,7 +477,7 @@ seen failing first, a review by a different model family, and a re-measurement h
 
 | # | Fix | Clears | Size | Status |
 |---|---|---|---|---|
-| 1 | Shadows from an offscreen layer of the whole node | C1, C2 (~5800) | large, measure speed | partly done: single drop shadow, no spread/blur/opacity; spread, inner, multiple and no-fill cases open (see C1, C2) |
+| 1 | Shadows from an offscreen layer of the whole node | C1, C2 (~5800) | large, measure speed | partly done: single drop shadow, spread on a silhouette or no-fill node (elliptical kernel), no blur/opacity; inner, multiple and TEXT spread cases open (see C1, C2) |
 | 2 | Scale inherited radius, dash, outlines and glyphs | C3 (436) | medium | partly done: radius and dash lengths; stored outlines, effects and stale or missing glyphs open (see C3) |
 | 3 | Clip inside/outside strokes on open vectors (A14) | C4 (245) | medium | done for vectors with a fill region; no-area open paths stay counted |
 | 4 | Vertex/segment styles in rebuilt network fills | C5 (189) | small | open |
@@ -482,6 +494,11 @@ sigma), and anything whose exact form costs too much time on large pages.
 - 2026-12-16 — Single drop shadows cast from the whole drawn layer (`effects::casts_from_layer`)
   and no longer count as approximate. Spread, inner shadows from the inverted alpha, and
   several shadows on one node stay open. Synthetic tests only; not re-measured.
+- 2026-12-18 — Drop-shadow spread on a node with children, strokes or no fill, and negative spread,
+  cast from the alpha silhouette (dilate/erode, offscreen grid) and no longer count as approximate
+  (`positive_spread_*`, `negative_spread_shrinks_a_drop_shadow_by_its_spread` and
+  `spread_past_the_shadow_grid_is_counted_as_approximate` in `crates/render/tests/shadows.rs`, and
+  `morphology` unit tests). The kernel is an ellipse (a disc for equal axes), so corners of rounded shapes are exact on the pixel grid. Cost is one row pass per row offset, O((2·ry+1)·px) per shadow; not re-measured on the large file.
 - 2026-12-16 — Corner radii and dash lengths scale with an outer uniform instance and no longer
   count as instance ink (`resolve::scale_inherited`, `layout::approximate_ink`). Synthetic test
   `scaled_instance_scales_corner_radius_and_dashes_like_unscaled_geometry` only; not re-measured.

@@ -4,18 +4,21 @@
 //! Figma composites every drop shadow behind the node in list order, and an inner shadow is
 //! the blurred, offset outside of the shape clipped to the shape and drawn over the fills.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
-use figstudio_fig::Val;
+use figstudio_fig::{Guid, Node, Val};
 use vello_cpu::color::{AlphaColor, Srgb};
 use vello_cpu::filter_effects::{EdgeMode, Filter, FilterPrimitive};
-use vello_cpu::kurbo::{Affine, BezPath, Shape, Stroke, StrokeOpts};
+use vello_cpu::kurbo::{Affine, BezPath, Rect, Shape, Stroke, StrokeOpts};
 use vello_cpu::peniko::{BlendMode, Extend, Fill, ImageAlphaType, ImageQuality, ImageSampler};
-use vello_cpu::{Image, ImageSource, PaintType, PixelMetadata, Pixmap};
+use vello_cpu::{
+    Image, ImageSource, PaintType, PixelMetadata, Pixmap, RenderContext, RenderSettings, Resources,
+};
 
 use crate::geom::GeomPath;
 use crate::record::Canvas;
-use crate::{Ctx, effect_reach, paint};
+use crate::{Ctx, affine, effect_reach, morphology, paint, shader};
 
 /// Whether the node's own fill shape can stand in for the node when casting shadows.
 pub(crate) fn casts_shadow(data: &Val, fill_paths: &[GeomPath]) -> bool {
@@ -84,6 +87,69 @@ pub(crate) fn casts_from_layer(data: &Val, opacity: f32) -> bool {
     opacity >= 1.0
         && !blurred
         && matches!((drops.next(), drops.next()), (Some(e), None) if e.num("spread").unwrap_or(0.0) == 0.0)
+}
+
+/// Whether a drop shadow with spread is cast from the node's whole alpha silhouette: drawn alone
+/// offscreen, dilated or eroded, then blurred and tinted (`Ctx::draw_spread_shadow`). A positive
+/// spread on a plain fill keeps the fill outline, which it already draws exactly.
+pub(crate) fn spreads_silhouette(
+    data: &Val,
+    effect: &Val,
+    casting: bool,
+    silhouette: bool,
+) -> bool {
+    let spread = f64::from(effect.num("spread").unwrap_or(0.0));
+    let effects = data.get("effects").map(Val::items).unwrap_or_default();
+    let visible = || effects.iter().filter(|e| e.flag("visible") != Some(false));
+    let drops = visible()
+        .filter(|e| e.text("type") == Some("DROP_SHADOW"))
+        .count();
+    let blurred =
+        visible().any(|e| matches!(e.text("type"), Some("FOREGROUND_BLUR" | "LAYER_BLUR")));
+    spread.is_finite()
+        && spread != 0.0
+        && (spread < 0.0 || !casting || silhouette)
+        && drops == 1
+        && !blurred
+        && f64::from(data.num("opacity").unwrap_or(1.0)) >= 1.0
+        && data.text("blendMode").is_none_or(|m| m == "NORMAL")
+        && effect.text("blendMode").is_none_or(|m| m == "NORMAL")
+}
+
+/// Where a spread shadow's offscreen layer sits: `region` in node-local units, drawn on
+/// `width`x`height` pixels through `to_pixels`.
+pub(crate) struct SpreadGrid {
+    region: Rect,
+    to_pixels: Affine,
+    world: Affine,
+    width: u16,
+    height: u16,
+}
+
+/// The grid for a spread shadow: the node's box grown by the effect's reach, so the spread, blur
+/// and offset fit. `None` when the grid would exceed the shader's pixel cap.
+pub(crate) fn spread_grid(effect: &Val, (w, h): (f64, f64), world: Affine) -> Option<SpreadGrid> {
+    let margin = effect_reach(effect) + 1.0;
+    let region = Rect::new(-margin, -margin, w + margin, h + margin);
+    let [a, b, c, d, _, _] = world.as_coeffs();
+    let width = (region.width() * a.hypot(b)).ceil();
+    let height = (region.height() * c.hypot(d)).ceil();
+    let fits = |side: f64| (1.0..=shader::MAX_SIDE).contains(&side);
+    if !(fits(width) && fits(height)) {
+        return None;
+    }
+    let (width, height) = (width as u16, height as u16);
+    let to_pixels = Affine::scale_non_uniform(
+        f64::from(width) / region.width(),
+        f64::from(height) / region.height(),
+    ) * Affine::translate((-region.x0, -region.y0));
+    Some(SpreadGrid {
+        region,
+        to_pixels,
+        world,
+        width,
+        height,
+    })
 }
 
 /// Combined path for the approximate inner mask; drop masks draw paths separately.
@@ -333,6 +399,102 @@ impl Ctx<'_> {
         for _ in 0..=layers + blend {
             self.rc.pop_layer();
         }
+    }
+
+    /// Draws a drop shadow with spread from the node's alpha silhouette: the node is drawn alone
+    /// offscreen, its alpha is dilated or eroded by the spread, then it is blurred and tinted as a
+    /// drop shadow. Returns whether content reached the grid's edge (the shadow is then cut).
+    // shortcut: content past the grid (children overflowing an unclipped frame) is cut from the
+    // shadow, and counted when it happens. Upgrade: grow the grid to the layer's real bounds.
+    // Kept out of line: its locals would otherwise widen every frame of the recursive node walk.
+    #[inline(never)]
+    pub(crate) fn draw_spread_shadow(
+        &mut self,
+        node: &Node,
+        data: &Val,
+        effect: &Val,
+        grid: &SpreadGrid,
+        path: Option<&[Guid]>,
+        (stale, ink): (bool, bool),
+    ) -> bool {
+        let mut without = data.clone();
+        if let Val::Obj(fields) = &mut without {
+            let rest: Vec<Val> = data
+                .get("effects")
+                .map(Val::items)
+                .unwrap_or_default()
+                .iter()
+                .filter(|e| e.text("type") != Some("DROP_SHADOW"))
+                .cloned()
+                .collect();
+            fields.insert("effects", Val::Arr(rest));
+        }
+        let parent = grid.to_pixels * affine(data.get("transform")).inverse();
+        let mut canvas =
+            RenderContext::new_with(grid.width, grid.height, RenderSettings::default());
+        let screen = Rect::new(0.0, 0.0, f64::from(grid.width), f64::from(grid.height));
+        let stats = self.stats.clone();
+        self.offscreen(&mut canvas, screen, |ctx| {
+            ctx.draw_with_data(node, parent, path, Some((Cow::Owned(without), stale, ink)));
+        });
+        // The main walk draws and counts the node and its children; this walk does not.
+        self.stats = stats;
+        canvas.flush();
+        let mut layer = Pixmap::new(grid.width, grid.height);
+        canvas.render(&mut layer, &mut Resources::new());
+
+        let (width, height) = (usize::from(grid.width), usize::from(grid.height));
+        let mut alpha: Vec<u8> = layer
+            .data_as_u8_slice()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|px| px[3])
+            .collect();
+        let cut = (0..width).any(|x| alpha[x] != 0 || alpha[(height - 1) * width + x] != 0)
+            || (0..height).any(|y| alpha[y * width] != 0 || alpha[y * width + width - 1] != 0);
+        let spread = f64::from(effect.num("spread").unwrap_or(0.0));
+        let px_per_unit_x = f64::from(grid.width) / grid.region.width();
+        let px_per_unit_y = f64::from(grid.height) / grid.region.height();
+        morphology::spread_alpha(
+            &mut alpha,
+            width,
+            height,
+            (spread.abs() * px_per_unit_x).round() as usize,
+            (spread.abs() * px_per_unit_y).round() as usize,
+            spread > 0.0,
+        );
+        let mut rgba = vec![0u8; width * height * 4];
+        for (px, a) in rgba.as_chunks_mut::<4>().0.iter_mut().zip(alpha) {
+            px[3] = a;
+        }
+        let meta = PixelMetadata {
+            may_have_transparency: true,
+            alpha_type: ImageAlphaType::Alpha,
+        };
+        let mask = Pixmap::from_parts(rgba, grid.width, grid.height, meta);
+
+        let s = self.shadow(effect);
+        self.stats.shadows += 1;
+        let layers = self.push_shadow_layer(&s, effect, grid.world);
+        self.rc.set_transform(grid.world);
+        self.rc.set_paint(PaintType::Image(Image {
+            image: ImageSource::Pixmap(Arc::new(mask)),
+            sampler: ImageSampler {
+                x_extend: Extend::Pad,
+                y_extend: Extend::Pad,
+                quality: ImageQuality::Medium,
+                alpha: 1.0,
+            },
+        }));
+        self.rc.set_paint_transform(grid.to_pixels.inverse());
+        self.rc.fill_path(&grid.region.to_path(0.1));
+        self.rc.set_paint_transform(Affine::IDENTITY);
+        self.rc.set_paint(PaintType::Solid(AlphaColor::BLACK));
+        for _ in 0..layers {
+            self.rc.pop_layer();
+        }
+        cut
     }
 
     /// Draws a `NOISE` or `GRAIN` effect over the fill, clipped to the fill shape.

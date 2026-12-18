@@ -39,6 +39,7 @@ mod image_adjust;
 pub mod images;
 mod ink;
 mod layout;
+mod morphology;
 pub mod motion;
 mod network;
 pub mod paint;
@@ -1923,6 +1924,7 @@ impl Ctx<'_> {
         self.stats.approximated_blends += usize::from(blend.is_none() && burn.is_none());
         let mut shadows = Vec::new();
         let mut noise = Vec::new();
+        let mut spread_shadows = Vec::new();
         let mut layers = 0;
         // Outermost, so the node's effects and opacity are blended with what is below too.
         if let Some(mode) = blend.filter(|m| *m != BlendMode::default()) {
@@ -1952,6 +1954,14 @@ impl Ctx<'_> {
                 continue;
             }
             if !self.admit_effect(effect, &mut shadow_layers) {
+                continue;
+            }
+            if effect.text("type") == Some("DROP_SHADOW")
+                && kind != "TEXT"
+                && effects::spreads_silhouette(data, effect, casts, silhouette)
+                && let Some(grid) = effects::spread_grid(effect, (w, h), world)
+            {
+                spread_shadows.push((effect, grid));
                 continue;
             }
             let radius = effect.num("radius").unwrap_or(0.0).max(0.0);
@@ -2031,6 +2041,17 @@ impl Ctx<'_> {
         }
 
         // Fills.
+        for (effect, grid) in spread_shadows {
+            let cut = self.draw_spread_shadow(
+                node,
+                data,
+                effect,
+                &grid,
+                path,
+                (stale_glyphs, approximate_ink),
+            );
+            self.stats.approximated_effects += usize::from(cut);
+        }
         let (behind, above): (Vec<_>, Vec<_>) = shadows
             .into_iter()
             .partition(|e| e.text("type") == Some("DROP_SHADOW"));

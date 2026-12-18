@@ -728,3 +728,73 @@ fn a_mask_clips_its_siblings_shadow_and_blur() {
         }
     }
 }
+
+fn spread_shadow(spread: f64) -> Val {
+    let mut effect = shadow("DROP_SHADOW", 0.0, 0.0, 0.0);
+    effect.set("spread", Val::Float(spread));
+    effect
+}
+
+/// The white frame at (20,20) with its black child moved inside it (local 5..35).
+fn frame_with_inner_child(filled: bool, effects: Vec<Val>) -> Document {
+    let mut doc = frame_with_child(effects);
+    let mut nodes = doc.nodes.clone();
+    if !filled {
+        nodes[1].data.set("fillPaints", Val::Arr(vec![]));
+    }
+    nodes[2].data.set(
+        "transform",
+        obj(&[("m02", Val::Float(5.0)), ("m12", Val::Float(5.0))]),
+    );
+    doc.set_nodes(nodes).unwrap();
+    doc
+}
+
+#[test]
+fn positive_spread_grows_a_frame_shadow_by_its_spread_past_its_children() {
+    // The filled frame covers 20..60, so an 8 px spread shadow covers 12..68 on each axis.
+    let (px, stats) = render(&frame_with_inner_child(true, vec![spread_shadow(8.0)]));
+    assert_eq!(pixel(&px, 11, 40)[3], 0, "outside the grown left edge");
+    assert_eq!(pixel(&px, 12, 40)[3], 255, "grown left edge");
+    assert_eq!(pixel(&px, 67, 40)[3], 255, "grown right edge");
+    assert_eq!(pixel(&px, 68, 40)[3], 0, "outside the grown right edge");
+    assert_eq!(pixel(&px, 40, 12)[3], 255, "grown top edge");
+    assert_eq!(pixel(&px, 40, 11)[3], 0, "outside the grown top edge");
+    assert_eq!((stats.shadows, stats.approximated_effects), (1, 0));
+    let (flat, _) = render(&frame_with_inner_child(true, vec![spread_shadow(0.0)]));
+    assert_eq!(
+        pixel(&flat, 12, 40)[3],
+        0,
+        "no spread: nothing past the frame"
+    );
+}
+
+#[test]
+fn positive_spread_on_a_frame_without_fill_grows_the_children_shadow() {
+    // Only the child (25..55) casts, so 8 px of spread covers 17..63.
+    let (px, stats) = render(&frame_with_inner_child(false, vec![spread_shadow(8.0)]));
+    assert_eq!(pixel(&px, 16, 40)[3], 0, "outside the grown left edge");
+    assert_eq!(pixel(&px, 17, 40)[3], 255, "grown left edge");
+    assert_eq!(pixel(&px, 62, 40)[3], 255, "grown right edge");
+    assert_eq!(pixel(&px, 63, 40)[3], 0, "outside the grown right edge");
+    assert_eq!((stats.shadows, stats.approximated_effects), (1, 0));
+}
+
+#[test]
+fn negative_spread_shrinks_a_drop_shadow_by_its_spread() {
+    // The 40x40 rectangle at 20..60 casts a shadow 20 px to the right. Eroded by 8 it covers
+    // 48..72, so the shadow ends at 72 instead of 80.
+    let mut shrink = shadow("DROP_SHADOW", 20.0, 0.0, 0.0);
+    shrink.set("spread", Val::Float(-8.0));
+    let (px, stats) = render(&with_effects(vec![shrink]));
+    assert_eq!(pixel(&px, 71, 40)[3], 255, "inside the eroded shadow");
+    assert_eq!(pixel(&px, 72, 40)[3], 0, "eroded edge");
+    assert_eq!((stats.shadows, stats.approximated_effects), (1, 0));
+}
+
+#[test]
+fn spread_past_the_shadow_grid_is_counted_as_approximate() {
+    // The unclipped child reaches local 50 while the grid stops at 49, so the shadow is cut.
+    let (_, stats) = render(&frame_with_child(vec![spread_shadow(8.0)]));
+    assert_eq!((stats.shadows, stats.approximated_effects), (1, 1));
+}
