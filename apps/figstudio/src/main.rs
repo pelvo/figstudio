@@ -1621,6 +1621,11 @@ impl App {
                 // Escape leaves image repositioning before clearing the layer selection.
             } else if let Some(tab) = self.tabs.get_mut(self.active)
                 && tab.preview.is_none()
+                && tab.image_edit.take().is_some()
+            {
+                // Escape leaves Edit image before clearing the layer selection.
+            } else if let Some(tab) = self.tabs.get_mut(self.active)
+                && tab.preview.is_none()
                 && tab.gradient.take().is_some()
             {
                 // Escape leaves gradient handles before clearing the layer selection.

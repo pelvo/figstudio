@@ -525,7 +525,10 @@ impl App {
                 }
             }
             Action::SelectChild | Action::SelectParent => {
-                if let Some(tab) = self.tabs.get_mut(self.active) {
+                // Enter on a layer with a top image fill edits the image; otherwise it selects a child.
+                if let Some(tab) = self.tabs.get_mut(self.active)
+                    && !(action == Action::SelectChild && tab.start_image_edit())
+                {
                     tab.select_relative(action == Action::SelectChild);
                 }
             }

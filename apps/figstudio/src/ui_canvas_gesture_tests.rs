@@ -472,3 +472,126 @@ fn an_edit_keeps_the_last_complete_picture_under_the_new_tiles() {
         "the last complete picture's tiles are drawn under the edited document's"
     );
 }
+
+/// Layer A (60 × 40) filled with a Crop image, selected, with its Fill row open: the Edit image
+/// button is shown. Returns layer A.
+fn crop_image_selected(h: &mut Harness<'_, App>) -> Guid {
+    use figstudio_fig::edit::{EditOp, PaintSlot, PaintSpec};
+    let (a, _, _) = layout(h);
+    crate::editor::apply_tab_ops(
+        &mut h.state_mut().tabs[0],
+        &[EditOp::SetPaints {
+            target: a,
+            slot: PaintSlot::Fill,
+            paints: vec![PaintSpec::Image {
+                hash: "0".repeat(40),
+                scale: figstudio_fig::edit::ImageScale::Crop,
+                rotation: None,
+                tile_scale: None,
+                filters: None,
+                opacity: None,
+                visible: None,
+                blend_mode: None,
+            }],
+        }],
+        None,
+        None,
+    )
+    .unwrap();
+    h.state_mut().tabs[0].select(Some(a));
+    h.run_steps(4);
+    fold(h, &["Position", "Layout", "Appearance", "Constraints"]);
+    a
+}
+
+fn fill_paint(h: &Harness<'_, App>, a: Guid) -> figstudio_fig::Val {
+    h.state().tabs[0]
+        .doc
+        .node(a)
+        .unwrap()
+        .data
+        .get("fillPaints")
+        .unwrap()
+        .items()[0]
+        .clone()
+        .into_owned()
+}
+
+fn stored(h: &Harness<'_, App>, a: Guid, key: &str) -> f64 {
+    fill_paint(h, a)
+        .get("transform")
+        .and_then(|t| t.num(key))
+        .map_or(f64::NAN, f64::from)
+}
+
+#[test]
+fn dragging_inside_edit_image_pans_the_image_in_one_undo_step_and_saves() {
+    let mut h = harness();
+    let a = crop_image_selected(&mut h);
+    let original = fill_paint(&h, a);
+    click_label(&mut h, &mut Vec::new(), "Edit image");
+    assert_eq!(
+        h.state().tabs[0].image_edit,
+        Some((a, figstudio_fig::edit::PaintSlot::Fill, 0))
+    );
+    let before = xy(&h, a);
+    let depth = h.state().tabs[0].history.undo_len();
+    gesture(&mut h, (30.0, 20.0), (42.0, 28.0), Modifiers::NONE);
+    // The image moves 12 × 8 px across a 60 × 40 layer: 0.2 of its size in each axis.
+    assert!((stored(&h, a, "m02") + 0.2).abs() < 1e-3);
+    assert!((stored(&h, a, "m12") + 0.2).abs() < 1e-3);
+    assert_eq!(xy(&h, a), before, "the layer did not move");
+    assert_eq!(h.state().tabs[0].history.undo_len(), depth + 1);
+    let reopened =
+        figstudio_fig::Document::from_bytes(&h.state().tabs[0].doc.to_bytes().unwrap()).unwrap();
+    let saved = reopened
+        .node(a)
+        .unwrap()
+        .data
+        .get("fillPaints")
+        .unwrap()
+        .items()[0]
+        .get("transform")
+        .and_then(|t| t.num("m02"))
+        .map(f64::from);
+    assert!(saved.is_some_and(|v| (v + 0.2).abs() < 1e-3), "{saved:?}");
+    undo(&mut h);
+    assert_eq!(fill_paint(&h, a), original);
+}
+
+#[test]
+fn dragging_an_edit_image_corner_scales_about_the_opposite_corner_in_one_step() {
+    let mut h = harness();
+    let a = crop_image_selected(&mut h);
+    click_label(&mut h, &mut Vec::new(), "Edit image");
+    let depth = h.state().tabs[0].history.undo_len();
+    // The bottom-right corner of the 60 × 40 image, dragged to twice its size.
+    gesture(&mut h, (60.0, 40.0), (120.0, 80.0), Modifiers::NONE);
+    // The image is 2× the layer: the layer shows half of the image in each axis, anchored at
+    // the top-left, which stays put.
+    assert!((stored(&h, a, "m00") - 0.5).abs() < 1e-3);
+    assert!((stored(&h, a, "m11") - 0.5).abs() < 1e-3);
+    assert!(stored(&h, a, "m02").abs() < 1e-3);
+    assert!(stored(&h, a, "m12").abs() < 1e-3);
+    assert_eq!(h.state().tabs[0].history.undo_len(), depth + 1);
+}
+
+#[test]
+fn enter_starts_edit_image_and_escape_leaves_it() {
+    let mut h = harness();
+    let a = crop_image_selected(&mut h);
+    h.key_press(Key::Enter);
+    h.run_steps(2);
+    assert_eq!(
+        h.state().tabs[0].image_edit,
+        Some((a, figstudio_fig::edit::PaintSlot::Fill, 0))
+    );
+    h.key_press(Key::Escape);
+    h.run_steps(2);
+    assert_eq!(h.state().tabs[0].image_edit, None);
+    assert_eq!(
+        h.state().tabs[0].selection,
+        Some(a),
+        "Escape keeps the layer"
+    );
+}

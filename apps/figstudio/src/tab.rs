@@ -127,6 +127,8 @@ pub struct Tab {
     pub gradient: Option<(Guid, figstudio_fig::edit::PaintSlot, usize)>,
     /// Image paint currently being repositioned inside its crop frame.
     pub image_crop: Option<(Guid, figstudio_fig::edit::PaintSlot, usize)>,
+    /// Crop image paint being edited on the canvas: its full extent, pan and corner scale (Edit image).
+    pub image_edit: Option<(Guid, figstudio_fig::edit::PaintSlot, usize)>,
     pub image_pick: Option<crate::editor::image_pick::ImagePick>,
     /// Editing a vector's points (double-click a vector, or Enter).
     pub vector_edit: Option<crate::editor::VectorEditing>,
@@ -360,6 +362,7 @@ impl Tab {
             edit_drag: None,
             gradient: None,
             image_crop: None,
+            image_edit: None,
             image_pick: None,
             vector_edit: None,
             shape_builder: None,

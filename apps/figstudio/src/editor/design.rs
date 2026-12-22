@@ -1316,6 +1316,7 @@ fn paint_row(
                     // Canvas handles refer to paint indices, which now identify different paints.
                     tab.gradient = None;
                     tab.image_crop = None;
+                    tab.image_edit = None;
                     each(
                         tab,
                         ids,
@@ -1548,6 +1549,7 @@ fn paint_row(
                     tab.gradient = on.then_some(paint);
                     if on {
                         tab.image_crop = None;
+                        tab.image_edit = None;
                     }
                 }
             }

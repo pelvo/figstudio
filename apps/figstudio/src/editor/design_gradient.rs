@@ -19,6 +19,7 @@ use crate::tab::Tab;
 use crate::theme;
 
 use super::apply_tab_ops_ui;
+use super::image_edit;
 use super::widgets::{ColourChange, colour_row, num_field, rgba_of};
 
 /// The paint types a fill or stroke can switch between, as `(stored type, label)`.
@@ -697,6 +698,7 @@ pub(super) fn image_editor(
     if let Some((scale, image_transform)) = scale_patch {
         if scale != ImageScale::Crop {
             tab.image_crop = None;
+            tab.image_edit = None;
         }
         out = Some((
             PaintPatch {
@@ -724,8 +726,22 @@ pub(super) fn image_editor(
             tab.image_crop = on.then_some(key);
             if on {
                 tab.gradient = None;
+                tab.image_edit = None;
             }
         }
+    }
+    if slot == PaintSlot::Fill
+        && let [id] = ids
+        && tab
+            .doc
+            .node(*id)
+            .and_then(|node| image_edit::editable_index(&node.data))
+            == Some(index)
+        && ui.button("Edit image").clicked()
+    {
+        tab.image_edit = Some((*id, slot, index));
+        tab.image_crop = None;
+        tab.gradient = None;
     }
 
     // Seven Figma image adjustments. Update only the touched filter key so unfamiliar fields

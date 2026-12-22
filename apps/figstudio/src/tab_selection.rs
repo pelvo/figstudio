@@ -122,6 +122,7 @@ impl Tab {
     pub fn toggle_selected(&mut self, id: Guid) {
         self.gradient = None;
         self.image_crop = None;
+        self.image_edit = None;
         let Some(primary) = self.selection else {
             self.select(Some(id));
             return;
@@ -153,10 +154,40 @@ impl Tab {
             .collect();
     }
 
+    /// Enter on a layer with no children starts Edit image on its top image fill. `false` when
+    /// the layer has no such fill, so Enter selects a child as before.
+    pub fn start_image_edit(&mut self) -> bool {
+        let Some(id) = self.selection else {
+            return false;
+        };
+        if !self.also.is_empty() || !self.doc.children(id).is_empty() {
+            return false;
+        }
+        let Some(index) = self
+            .doc
+            .node(id)
+            .and_then(|node| crate::editor::image_edit::editable_index(&node.data))
+        else {
+            return false;
+        };
+        self.gradient = None;
+        self.image_crop = None;
+        self.image_edit = Some((id, figstudio_fig::edit::PaintSlot::Fill, index));
+        true
+    }
+
     /// Repair layer and text selections after document edits, undo, or redo.
     pub fn prune_selection(&mut self) {
         let doc = &self.doc;
         self.also.retain(|g| doc.node(*g).is_some());
+        self.image_edit = self.image_edit.filter(|&(id, _, index)| {
+            self.selection == Some(id)
+                && self.also.is_empty()
+                && doc
+                    .node(id)
+                    .and_then(|node| crate::editor::image_edit::editable_index(&node.data))
+                    == Some(index)
+        });
         self.image_crop = self.image_crop.filter(|&(id, slot, index)| {
             self.selection == Some(id)
                 && self.also.is_empty()
@@ -204,6 +235,7 @@ impl Tab {
         if self.selection != id {
             self.gradient = None;
             self.image_crop = None;
+            self.image_edit = None;
             self.text_select = None;
             self.inner = None;
         }

@@ -15,6 +15,7 @@ use super::canvas_gizmos::{
     parent_abs_transform, vector_in_affine,
 };
 use super::design_gradient::{GradientPoint, Handles};
+use super::image_edit;
 use super::{apply_tab_ops_ui, local_xywh};
 use crate::tab::Tab;
 use crate::theme;
@@ -402,9 +403,64 @@ fn image_crop_frame(tab: &Tab, origin: Pos2) -> Option<CropFrame> {
     ))
 }
 
+/// The Edit image frame: the target paint, its placement in node units and the image's corners
+/// on screen (the image may extend past the layer's box).
+struct ImageEditFrame {
+    target: Guid,
+    slot: figstudio_fig::edit::PaintSlot,
+    index: usize,
+    placement: Affine,
+    corners: [Pos2; 4],
+}
+
+fn image_edit_frame(tab: &Tab, origin: Pos2) -> Option<ImageEditFrame> {
+    let (id, slot, index) = tab.image_edit?;
+    let node = tab.doc.node(id)?;
+    if tab.selection != Some(id)
+        || !tab.also.is_empty()
+        || image_edit::editable_index(&node.data) != Some(index)
+    {
+        return None;
+    }
+    let paint = node.data.get(slot.field())?.items().get(index)?;
+    let (w, h) = figstudio_render::geom::size(&node.data);
+    let abs = absolute_transform(&tab.doc, id);
+    if w <= 0.0 || h <= 0.0 || abs.determinant().abs() < 1e-12 {
+        return None;
+    }
+    let placement = image_edit::placement(paint, w, h);
+    let corners = image_edit::corners(paint, w, h, placement).map(|at| {
+        let p = abs * at;
+        tab.view.to_screen(origin, pos2(p.x as f32, p.y as f32))
+    });
+    corners
+        .iter()
+        .all(|p| p.is_finite())
+        .then_some(ImageEditFrame {
+            target: id,
+            slot,
+            index,
+            placement,
+            corners,
+        })
+}
+
 /// Selection gestures with the Select tool. Returns the cursor when one owns the pointer.
 pub(super) fn paint(painter: &egui::Painter, tab: &Tab, origin: Pos2, frame: &GizmoFrame) {
-    if let Some((_, _, _, _, points, _, _)) = image_crop_frame(tab, origin) {
+    if let Some(edit) = image_edit_frame(tab, origin) {
+        painter.add(egui::Shape::closed_line(
+            edit.corners.to_vec(),
+            Stroke::new(3.0, Color32::WHITE),
+        ));
+        painter.add(egui::Shape::closed_line(
+            edit.corners.to_vec(),
+            Stroke::new(1.5, theme::ACCENT),
+        ));
+        for corner in edit.corners {
+            painter.circle_filled(corner, 4.0, Color32::WHITE);
+            painter.circle_stroke(corner, 4.0, Stroke::new(1.5, theme::ACCENT));
+        }
+    } else if let Some((_, _, _, _, points, _, _)) = image_crop_frame(tab, origin) {
         painter.add(egui::Shape::closed_line(
             points.to_vec(),
             Stroke::new(3.0, Color32::WHITE),
@@ -540,6 +596,38 @@ pub(super) fn gestures(
         return frame;
     };
     let page = tab.view.to_page(origin, pos);
+    if let Some(edit) = image_edit_frame(tab, origin) {
+        // A corner within 9 px scales; anywhere else inside the image pans; outside leaves the mode.
+        let grab = edit
+            .corners
+            .iter()
+            .enumerate()
+            .map(|(corner, at)| (corner, pos.distance(*at)))
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .filter(|(_, distance)| *distance <= 9.)
+            .map(|(corner, _)| corner);
+        if grab.is_some() || inside(&edit.corners, pos) {
+            if p.pressed {
+                tab.history.seal_coalesce();
+                tab.edit_drag = Some(CanvasDrag::ImageEdit {
+                    start_pointer_page: page,
+                    target: edit.target,
+                    slot: edit.slot,
+                    index: edit.index,
+                    start: edit.placement,
+                    grab,
+                    state: None,
+                });
+            }
+            frame.cursor = Some(CursorIcon::Grab);
+            frame.consumed_click = true;
+            frame.blocks_marquee = true;
+            frame.blocks_text = true;
+        } else if p.pressed {
+            tab.image_edit = None;
+        }
+        return frame;
+    }
     if let Some((target, slot, index, transform, crop, _, _)) = image_crop_frame(tab, origin) {
         if p.pressed && inside(&crop, pos) {
             tab.history.seal_coalesce();
@@ -742,6 +830,9 @@ pub(super) fn drag_tick(
             start_pointer_page, ..
         }
         | CanvasDrag::ImageCrop {
+            start_pointer_page, ..
+        }
+        | CanvasDrag::ImageEdit {
             start_pointer_page, ..
         } => *start_pointer_page,
         CanvasDrag::Create { .. } => return false,
@@ -990,6 +1081,82 @@ pub(super) fn drag_tick(
                 vec![op],
                 "Reposition image crop",
                 format!("gui:image-crop:{target}:{slot:?}:{index}"),
+                state,
+            )
+        }
+        CanvasDrag::ImageEdit {
+            target,
+            slot,
+            index,
+            start,
+            grab,
+            state,
+            ..
+        } => {
+            frame.cursor = Some(CursorIcon::Grabbing);
+            if state.is_none() && distance <= click_dist {
+                return true;
+            }
+            if tab.image_edit != Some((*target, *slot, *index))
+                || state.is_some_and(|s| tab.history.state_id() != s)
+            {
+                return false;
+            }
+            let Some(node) = tab.doc.node(*target) else {
+                return false;
+            };
+            let Some(paint) = node
+                .data
+                .get(slot.field())
+                .and_then(|list| list.items().get(*index))
+            else {
+                return false;
+            };
+            if node.data.flag("locked") == Some(true) {
+                return false;
+            }
+            let (w, h) = figstudio_render::geom::size(&node.data);
+            let abs = absolute_transform(&tab.doc, *target);
+            if w <= 0.0 || h <= 0.0 || abs.determinant().abs() < 1e-12 {
+                return false;
+            }
+            let natural = image_edit::natural_size(paint, w, h);
+            let placement = match *grab {
+                Some(corner) => {
+                    let to = abs.inverse() * Point::new(f64::from(cur.x), f64::from(cur.y));
+                    let corners = image_edit::corners(paint, w, h, *start);
+                    match image_edit::scale_about_opposite(*start, corners, corner, to) {
+                        Some(placement) => placement,
+                        None => return true,
+                    }
+                }
+                None => {
+                    let (lx, ly) = vector_in_affine(abs, dx, dy);
+                    image_edit::pan(*start, Vec2::new(lx, ly))
+                }
+            };
+            let transform = image_edit::stored_matrix(placement, w, h, natural);
+            if transform == super::design_gradient::image_transform(paint) {
+                return true;
+            }
+            let op = EditOp::UpdatePaint {
+                target: *target,
+                slot: *slot,
+                index: *index,
+                patch: figstudio_fig::edit::PaintPatch {
+                    image_transform: Some(transform),
+                    ..Default::default()
+                },
+            };
+            let label = if grab.is_some() {
+                "Scale image"
+            } else {
+                "Reposition image"
+            };
+            (
+                vec![op],
+                label,
+                format!("gui:image-edit:{target}:{slot:?}:{index}"),
                 state,
             )
         }

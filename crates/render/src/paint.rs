@@ -331,15 +331,11 @@ fn image_layout(p: &Val, w: f64, h: f64, natural: (f64, f64)) -> (Affine, Extend
             Extend::Repeat,
             None,
         ),
-        _ => {
-            let unit_to_node = Affine::scale_non_uniform(w.max(1e-6), h.max(1e-6));
-            let paint_inverse = crate::geom::affine(p.get("transform")).inverse();
-            (
-                unit_to_node * paint_inverse * Affine::scale_non_uniform(1.0 / iw, 1.0 / ih),
-                Extend::Pad,
-                None,
-            )
-        }
+        _ => (
+            crate::geom::crop_placement(crate::geom::affine(p.get("transform")), w, h, natural),
+            Extend::Pad,
+            None,
+        ),
     }
 }
 

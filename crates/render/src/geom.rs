@@ -22,6 +22,24 @@ pub fn affine(value: Option<&Val>) -> Affine {
     ])
 }
 
+/// Where a Crop image (Figma's `STRETCH`) lands in a `w × h` node: the transform from image
+/// pixels to node space. `matrix` is the paint's transform, which maps node units to image units.
+pub fn crop_placement(matrix: Affine, w: f64, h: f64, natural: (f64, f64)) -> Affine {
+    let (iw, ih) = (natural.0.max(1e-6), natural.1.max(1e-6));
+    Affine::scale_non_uniform(w.max(1e-6), h.max(1e-6))
+        * matrix.inverse()
+        * Affine::scale_non_uniform(1.0 / iw, 1.0 / ih)
+}
+
+/// The inverse of [`crop_placement`]: the transform to store on a Crop paint so that its image
+/// lands at `placement`.
+pub fn crop_matrix(placement: Affine, w: f64, h: f64, natural: (f64, f64)) -> Affine {
+    let (iw, ih) = (natural.0.max(1e-6), natural.1.max(1e-6));
+    Affine::scale_non_uniform(1.0 / iw, 1.0 / ih)
+        * placement.inverse()
+        * Affine::scale_non_uniform(w.max(1e-6), h.max(1e-6))
+}
+
 pub fn size(data: &Val) -> (f64, f64) {
     let s = data.get("size");
     let get = |k: &str| {

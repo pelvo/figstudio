@@ -116,6 +116,17 @@ pub enum CanvasDrag {
         transform: [[f64; 3]; 2],
         state: Option<u64>,
     },
+    /// Edit image: a pan (`grab` is `None`) or a corner scale (`grab` is the corner index).
+    ImageEdit {
+        start_pointer_page: Pos2,
+        target: Guid,
+        slot: figstudio_fig::edit::PaintSlot,
+        index: usize,
+        /// The placement when the drag began, in node units.
+        start: Affine,
+        grab: Option<usize>,
+        state: Option<u64>,
+    },
     Gradient {
         start_pointer_page: Pos2,
         /// The handle grabbed, and its unit-square point when the drag began.
@@ -168,7 +179,8 @@ pub fn cancel_edit_drag(tab: &mut Tab) -> bool {
         | CanvasDrag::Resize { state, .. }
         | CanvasDrag::Rotate { state, .. }
         | CanvasDrag::Gradient { state, .. }
-        | CanvasDrag::ImageCrop { state, .. } => state,
+        | CanvasDrag::ImageCrop { state, .. }
+        | CanvasDrag::ImageEdit { state, .. } => state,
         CanvasDrag::Create { .. } => None,
     };
     if drag_state.is_some_and(|id| id == tab.history.state_id()) {
