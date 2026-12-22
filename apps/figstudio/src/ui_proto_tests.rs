@@ -588,3 +588,120 @@ fn a_group_offers_no_frame_settings() {
         );
     }
 }
+
+#[test]
+fn a_number_condition_offers_every_operator_and_a_switch_to_a_flag_resets_an_ordering_one() {
+    use figstudio_fig::edit::{Comparison, EditOp, VarType, VarValue};
+    let mut h = harness();
+    let (A, _, F) = layout(&mut h);
+    let tab = &mut h.state_mut().tabs[0];
+    let set = crate::editor::apply_tab_ops(
+        tab,
+        &[EditOp::CreateVariableCollection {
+            name: "Flow".into(),
+            modes: vec!["Default".into()],
+        }],
+        None,
+        None,
+    )
+    .unwrap()[0];
+    let count = crate::editor::apply_tab_ops(
+        tab,
+        &[EditOp::CreateVariable {
+            collection: set,
+            name: "count".into(),
+            kind: VarType::Number,
+            value: VarValue::Number(0.0),
+        }],
+        None,
+        None,
+    )
+    .unwrap()[0];
+    let show = crate::editor::apply_tab_ops(
+        tab,
+        &[EditOp::CreateVariable {
+            collection: set,
+            name: "show".into(),
+            kind: VarType::Bool,
+            value: VarValue::Bool(false),
+        }],
+        None,
+        None,
+    )
+    .unwrap()[0];
+    select(&mut h, &[A]);
+    click(&mut h, "Add interaction");
+    pick(&mut h, "Interaction 1 action", "Add condition");
+    click(&mut h, "Interaction 1 operator");
+    for label in [
+        "Equals",
+        "Does not equal",
+        "Is less than",
+        "Is less than or equal to",
+        "Is greater than",
+        "Is greater than or equal to",
+    ] {
+        assert!(
+            h.query_by_label(label).is_some(),
+            "{label} is offered for a number"
+        );
+    }
+    h.get_by_label("Is less than or equal to").click();
+    h.run_steps(3);
+    let read = reactions_of(&h.state().tabs[0].doc, A).unwrap();
+    assert!(
+        matches!(read[0].actions.as_slice(), [Action::Conditional { variable, comparison: Comparison::LessOrEqual, then, .. }] if *variable == count && *then == vec![Action::Navigate { to: F }])
+    );
+    pick(&mut h, "Interaction 1 variable", "show");
+    let read = reactions_of(&h.state().tabs[0].doc, A).unwrap();
+    assert!(
+        matches!(read[0].actions.as_slice(), [Action::Conditional { variable, comparison: Comparison::Equals, .. }] if *variable == show),
+        "a flag cannot be ordered, so the operator falls back to Equals"
+    );
+}
+
+#[test]
+fn a_flag_condition_offers_only_equality_operators() {
+    use figstudio_fig::edit::{Comparison, EditOp, VarType, VarValue};
+    let mut h = harness();
+    let (A, _, _) = layout(&mut h);
+    let tab = &mut h.state_mut().tabs[0];
+    let set = crate::editor::apply_tab_ops(
+        tab,
+        &[EditOp::CreateVariableCollection {
+            name: "Flow".into(),
+            modes: vec!["Default".into()],
+        }],
+        None,
+        None,
+    )
+    .unwrap()[0];
+    crate::editor::apply_tab_ops(
+        tab,
+        &[EditOp::CreateVariable {
+            collection: set,
+            name: "show".into(),
+            kind: VarType::Bool,
+            value: VarValue::Bool(false),
+        }],
+        None,
+        None,
+    )
+    .unwrap();
+    select(&mut h, &[A]);
+    click(&mut h, "Add interaction");
+    pick(&mut h, "Interaction 1 action", "Add condition");
+    click(&mut h, "Interaction 1 operator");
+    assert!(h.query_by_label("Is less than").is_none());
+    assert!(h.query_by_label("Is greater than or equal to").is_none());
+    h.get_by_label("Does not equal").click();
+    h.run_steps(3);
+    let read = reactions_of(&h.state().tabs[0].doc, A).unwrap();
+    assert!(matches!(
+        read[0].actions.as_slice(),
+        [Action::Conditional {
+            comparison: Comparison::NotEquals,
+            ..
+        }]
+    ));
+}

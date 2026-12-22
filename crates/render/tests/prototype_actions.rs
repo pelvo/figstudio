@@ -34,6 +34,15 @@ fn boolean(value: bool) -> Val {
     ])
 }
 
+/// A number variable's stored value, as Figma stores it.
+fn number(value: f64) -> Val {
+    obj(&[
+        ("value", obj(&[("floatValue", Val::Float(value))])),
+        ("dataType", name("FLOAT")),
+        ("resolvedDataType", name("FLOAT")),
+    ])
+}
+
 /// "Set variable": `SHOW` takes `value`.
 fn set_show(value: bool) -> Val {
     obj(&[
@@ -54,6 +63,11 @@ fn navigate(to: u32) -> Val {
 
 /// A condition comparing `SHOW` with `true` by `function` (`EQUALS` is the one played).
 fn show_is(function: &str) -> Val {
+    compare_show(function, boolean(true))
+}
+
+/// A condition comparing `SHOW` with `operand` by `function`.
+fn compare_show(function: &str, operand: Val) -> Val {
     let alias = obj(&[("value", obj(&[("alias", obj(&[("guid", guid(SHOW))]))]))]);
     obj(&[
         (
@@ -62,7 +76,7 @@ fn show_is(function: &str) -> Val {
                 "expressionValue",
                 obj(&[
                     ("expressionFunction", name(function)),
-                    ("expressionArguments", Val::Arr(vec![alias, boolean(true)])),
+                    ("expressionArguments", Val::Arr(vec![alias, operand])),
                 ]),
             )]),
         ),
@@ -100,6 +114,11 @@ fn on_click(actions: Vec<Val>) -> Val {
 /// Frame START with a button running `actions` on click, frames YES and NO, and the boolean
 /// variable SHOW stored as `stored` in its only mode.
 fn doc(actions: Vec<Val>, stored: bool) -> Document {
+    stored_doc(actions, "BOOLEAN", boolean(stored))
+}
+
+/// `doc` with SHOW typed `resolved` and holding `data`.
+fn stored_doc(actions: Vec<Val>, resolved: &str, data: Val) -> Document {
     let mut button = node(BUTTON, START, "RECTANGLE");
     button.data.set("prototypeInteractions", on_click(actions));
     let mut collection = node(SET, CANVAS, "VARIABLE_SET");
@@ -113,15 +132,12 @@ fn doc(actions: Vec<Val>, stored: bool) -> Document {
     );
     let mut variable = node(SHOW, CANVAS, "VARIABLE");
     variable.data.set("variableSetID", guid(SET));
-    variable.data.set("variableResolvedType", name("BOOLEAN"));
+    variable.data.set("variableResolvedType", name(resolved));
     variable.data.set(
         "variableDataValues",
         obj(&[(
             "entries",
-            Val::Arr(vec![obj(&[
-                ("modeID", guid(MODE)),
-                ("variableData", boolean(stored)),
-            ])]),
+            Val::Arr(vec![obj(&[("modeID", guid(MODE)), ("variableData", data)])]),
         )]),
     );
     document(vec![
@@ -225,4 +241,38 @@ fn a_set_variable_of_something_that_is_not_a_variable_is_counted_not_played() {
     let (player, screen) = click_button(&doc(vec![not_a_variable], false));
     assert_eq!(screen.skipped(), 1);
     assert_eq!(player.screen(), common::id(START));
+}
+
+#[test]
+fn every_number_comparison_plays_its_branch_only_when_it_holds() {
+    // SHOW stores 2; each comparison is tried against 1, 2 and 3 in turn.
+    let cases = [
+        ("EQUALS", [false, true, false]),
+        ("NOT_EQUAL", [true, false, true]),
+        ("LESS_THAN", [false, false, true]),
+        ("LESS_THAN_OR_EQUAL", [false, true, true]),
+        ("GREATER_THAN", [true, false, false]),
+        ("GREATER_THAN_OR_EQUAL", [true, true, false]),
+    ];
+    for (function, holds) in cases {
+        for (operand, holds) in [1.0, 2.0, 3.0].into_iter().zip(holds) {
+            let stored = stored_doc(
+                vec![branch(compare_show(function, number(operand)))],
+                "FLOAT",
+                number(2.0),
+            );
+            let (player, screen) = click_button(&stored);
+            assert_eq!(
+                screen.skipped(),
+                0,
+                "{function} against {operand} is played"
+            );
+            let expected = if holds { YES } else { NO };
+            assert_eq!(
+                player.screen(),
+                common::id(expected),
+                "{function}: 2 against {operand}"
+            );
+        }
+    }
 }

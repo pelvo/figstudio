@@ -849,3 +849,118 @@ fn a_reaction_written_with_the_old_single_action_field_still_reads() {
     .unwrap();
     assert_eq!(old, new);
 }
+
+#[test]
+fn every_number_comparison_round_trips_saves_reopens_and_undoes() {
+    use figstudio_fig::edit::{Action, Comparison, ReactionSpec, Trigger, VarValue, reactions_of};
+    let mut f = Fx::new();
+    let (a, b) = (f.frame(0.0), f.frame(300.0));
+    let set = f
+        .json(serde_json::json!({ "op": "create_variable_collection", "name": "Flow", "modes": ["Default"] }))
+        .unwrap()[0];
+    let count = f
+        .json(serde_json::json!({ "op": "create_variable", "collection": set.to_string(), "name": "count", "kind": "number", "value": { "number": 1.0 } }))
+        .unwrap()[0];
+    let before = f.doc.to_bytes().unwrap();
+    let operators = [
+        (Comparison::Equals, "EQUALS"),
+        (Comparison::NotEquals, "NOT_EQUAL"),
+        (Comparison::LessThan, "LESS_THAN"),
+        (Comparison::LessOrEqual, "LESS_THAN_OR_EQUAL"),
+        (Comparison::GreaterThan, "GREATER_THAN"),
+        (Comparison::GreaterOrEqual, "GREATER_THAN_OR_EQUAL"),
+    ];
+    for (comparison, function) in operators {
+        let spec = ReactionSpec {
+            trigger: Trigger::OnClick,
+            actions: vec![Action::Conditional {
+                variable: count,
+                comparison,
+                value: VarValue::Number(2.0),
+                then: vec![Action::Navigate { to: b }],
+                otherwise: Vec::new(),
+            }],
+            transition: Some("instant".into()),
+            duration: None,
+            easing: None,
+        };
+        execute_edit_ops(
+            &mut f.doc,
+            &mut f.h,
+            &[EditOp::SetReactions {
+                target: a,
+                reactions: vec![spec.clone()],
+            }],
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        let stored = f.data(a).get("prototypeInteractions").unwrap().items()[0]
+            .get("actions")
+            .unwrap()
+            .items()[0]
+            .clone()
+            .into_owned();
+        let branch = stored.get("conditionalActions").unwrap().items()[0].clone();
+        assert_eq!(
+            branch
+                .path(&["condition", "value", "expressionValue"])
+                .and_then(|e| e.text("expressionFunction")),
+            Some(function),
+            "{comparison:?} is stored as {function}"
+        );
+        assert_eq!(reactions_of(&f.doc, a), Some(vec![spec.clone()]));
+        let reopened = Document::from_bytes(&f.doc.to_bytes().unwrap()).unwrap();
+        assert_eq!(
+            reactions_of(&reopened, a),
+            Some(vec![spec]),
+            "{comparison:?} after reopen"
+        );
+        f.h.undo(&mut f.doc).unwrap();
+        assert_eq!(f.doc.to_bytes().unwrap(), before, "{comparison:?} undone");
+    }
+}
+
+#[test]
+fn an_ordering_comparison_is_refused_for_a_value_that_is_not_a_number() {
+    use figstudio_fig::edit::{Action, Comparison, ReactionSpec, Trigger, VarValue};
+    let mut f = Fx::new();
+    let (a, b) = (f.frame(0.0), f.frame(300.0));
+    let set = f
+        .json(serde_json::json!({ "op": "create_variable_collection", "name": "Flow", "modes": ["Default"] }))
+        .unwrap()[0];
+    let show = f
+        .json(serde_json::json!({ "op": "create_variable", "collection": set.to_string(), "name": "show", "kind": "bool", "value": { "bool": false } }))
+        .unwrap()[0];
+    let before = f.doc.to_bytes().unwrap();
+    let spec = ReactionSpec {
+        trigger: Trigger::OnClick,
+        actions: vec![Action::Conditional {
+            variable: show,
+            comparison: Comparison::GreaterThan,
+            value: VarValue::Bool(true),
+            then: vec![Action::Navigate { to: b }],
+            otherwise: Vec::new(),
+        }],
+        transition: None,
+        duration: None,
+        easing: None,
+    };
+    let refused = execute_edit_ops(
+        &mut f.doc,
+        &mut f.h,
+        &[EditOp::SetReactions {
+            target: a,
+            reactions: vec![spec],
+        }],
+        None,
+        None,
+        false,
+    );
+    assert!(
+        refused.is_err(),
+        "an ordering comparison of a bool is refused"
+    );
+    assert_eq!(f.doc.to_bytes().unwrap(), before);
+}

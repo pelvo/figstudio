@@ -4,7 +4,7 @@
 use egui::{Color32, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2};
 use figstudio_fig::edit::vector_net::BooleanOp;
 use figstudio_fig::edit::{
-    Action, EditOp, MaskKind, ReactionSpec, Trigger, VarType, VarValue, reactions_of,
+    Action, Comparison, EditOp, MaskKind, ReactionSpec, Trigger, VarType, VarValue, reactions_of,
 };
 use figstudio_fig::tokens::{Collection, Tokens};
 use figstudio_fig::{Document, Guid};
@@ -594,7 +594,7 @@ fn action_rows(
                     ("conditional", _) => match settable.first() {
                         Some((variable, t, _)) => Action::Conditional {
                             variable: *variable,
-                            comparison: figstudio_fig::edit::Comparison::Equals,
+                            comparison: Comparison::Equals,
                             value: default_value(*t),
                             then: vec![default_navigation(tab, id)],
                             otherwise: Vec::new(),
@@ -627,7 +627,13 @@ fn action_rows(
                     write_action(
                         Action::Conditional {
                             variable,
-                            comparison: *comparison,
+                            comparison: if comparison.orders_numbers()
+                                && !matches!(t, VarType::Number)
+                            {
+                                Comparison::Equals
+                            } else {
+                                *comparison
+                            },
                             value: default_value(*t),
                             then: then.clone(),
                             otherwise: otherwise.clone(),
@@ -635,18 +641,25 @@ fn action_rows(
                         "Condition variable",
                     );
                 }
-                if let Some(next) = pick(
-                    ui,
-                    &format!("{tag} operator"),
-                    Some(comparison),
-                    &[
-                        (figstudio_fig::edit::Comparison::Equals, "Equals".into()),
-                        (
-                            figstudio_fig::edit::Comparison::NotEquals,
-                            "Does not equal".into(),
-                        ),
-                    ],
-                ) {
+                // Ordering needs a number variable; the other operators compare any type.
+                let number = settable
+                    .iter()
+                    .any(|(g, t, _)| *g == *variable && matches!(t, VarType::Number));
+                let operators: Vec<(Comparison, String)> = [
+                    (Comparison::Equals, "Equals"),
+                    (Comparison::NotEquals, "Does not equal"),
+                    (Comparison::LessThan, "Is less than"),
+                    (Comparison::LessOrEqual, "Is less than or equal to"),
+                    (Comparison::GreaterThan, "Is greater than"),
+                    (Comparison::GreaterOrEqual, "Is greater than or equal to"),
+                ]
+                .into_iter()
+                .filter(|(c, _)| number || !c.orders_numbers())
+                .map(|(c, label)| (c, label.into()))
+                .collect();
+                if let Some(next) =
+                    pick(ui, &format!("{tag} operator"), Some(comparison), &operators)
+                {
                     write_action(
                         Action::Conditional {
                             variable: *variable,

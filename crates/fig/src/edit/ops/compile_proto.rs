@@ -103,12 +103,49 @@ pub enum Trigger {
     },
 }
 
-/// How a conditional compares its variable with its value.
+/// How a conditional compares its variable with its value. Equality works on any type; the
+/// ordering comparisons need a number variable and a number value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Comparison {
     Equals,
     NotEquals,
+    LessThan,
+    LessOrEqual,
+    GreaterThan,
+    GreaterOrEqual,
+}
+
+impl Comparison {
+    /// The `expressionFunction` Figma stores for this comparison.
+    pub fn expression_function(self) -> &'static str {
+        match self {
+            Self::Equals => "EQUALS",
+            Self::NotEquals => "NOT_EQUAL",
+            Self::LessThan => "LESS_THAN",
+            Self::LessOrEqual => "LESS_THAN_OR_EQUAL",
+            Self::GreaterThan => "GREATER_THAN",
+            Self::GreaterOrEqual => "GREATER_THAN_OR_EQUAL",
+        }
+    }
+
+    /// The comparison a stored `expressionFunction` names; `None` for any other function.
+    pub fn from_expression_function(function: &str) -> Option<Self> {
+        Some(match function {
+            "EQUALS" => Self::Equals,
+            "NOT_EQUAL" => Self::NotEquals,
+            "LESS_THAN" => Self::LessThan,
+            "LESS_THAN_OR_EQUAL" => Self::LessOrEqual,
+            "GREATER_THAN" => Self::GreaterThan,
+            "GREATER_THAN_OR_EQUAL" => Self::GreaterOrEqual,
+            _ => return None,
+        })
+    }
+
+    /// Whether this comparison orders numbers, so it needs a number variable and value.
+    pub fn orders_numbers(self) -> bool {
+        !matches!(self, Self::Equals | Self::NotEquals)
+    }
 }
 
 /// What a prototype reaction does.
@@ -606,11 +643,13 @@ fn action_val(doc: &Document, a: &Action, r: &ReactionSpec) -> Result<Val, FigEr
             then,
             otherwise,
         } => {
+            if comparison.orders_numbers() && !matches!(value, VarValue::Number(_)) {
+                return Err(FigError::malformed(
+                    "a conditional that orders values compares a number",
+                ));
+            }
             let literal = variables::literal_data(doc, *variable, value)?;
-            let function = match comparison {
-                Comparison::Equals => "EQUALS",
-                Comparison::NotEquals => "NOT_EQUAL",
-            };
+            let function = comparison.expression_function();
             let variable_arg = Val::Obj(Obj::from([(
                 "value",
                 Val::Obj(Obj::from([(
@@ -788,8 +827,8 @@ fn action_of(doc: &Document, a: &Val) -> Option<Action> {
     )
 }
 
-/// The spec of a conditional: its first branch holds an `EQUALS` or `NOT_EQUAL` of a variable
-/// and a literal, and a second branch, if any, has no condition.
+/// The spec of a conditional: its first branch holds a comparison of a variable and a literal
+/// (an ordering one only of numbers), and a second branch, if any, has no condition.
 fn conditional_of(doc: &Document, a: &Val) -> Option<Action> {
     let (then, otherwise) = match a.get("conditionalActions")?.items() {
         [then] => (then, None),
@@ -797,21 +836,21 @@ fn conditional_of(doc: &Document, a: &Val) -> Option<Action> {
         _ => return None,
     };
     let expression = then.path(&["condition", "value", "expressionValue"])?;
-    let comparison = match expression.text("expressionFunction")? {
-        "EQUALS" => Comparison::Equals,
-        "NOT_EQUAL" => Comparison::NotEquals,
-        _ => return None,
-    };
+    let comparison = Comparison::from_expression_function(expression.text("expressionFunction")?)?;
     let [lhs, rhs] = expression.get("expressionArguments")?.items() else {
         return None;
     };
     let variable = lhs
         .path(&["value", "alias", "guid"])
         .and_then(Val::as_guid)?;
+    let value = variables::value_of_literal(doc, variable, rhs)?;
+    if comparison.orders_numbers() && !matches!(value, VarValue::Number(_)) {
+        return None;
+    }
     Some(Action::Conditional {
         variable,
         comparison,
-        value: variables::value_of_literal(doc, variable, rhs)?,
+        value,
         then: actions_of(doc, then.get("actions")?.items())?,
         otherwise: match otherwise {
             Some(branch) => actions_of(doc, branch.get("actions")?.items())?,

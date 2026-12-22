@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::Arc;
 
+use figstudio_fig::edit::Comparison;
 use figstudio_fig::resolve::{self, InstancePath};
 use figstudio_fig::tokens::{Tokens, Value};
 use figstudio_fig::{Document, Guid, Node, Val};
@@ -608,13 +609,13 @@ pub enum Step {
         collection: Guid,
         mode: Guid,
     },
-    /// Figma's conditional actions: `then` when `variable` equals `equals` (differs from it when
-    /// `negated`), else `otherwise`. The variable is what the session set it to, else `default`,
-    /// its value in the document.
+    /// Figma's conditional actions: `then` when `variable` stands in `comparison` to `operand`,
+    /// else `otherwise`. The variable is what the session set it to, else `default`, its value in
+    /// the document.
     Branch {
         variable: Guid,
-        equals: Value,
-        negated: bool,
+        comparison: Comparison,
+        operand: Value,
         default: Option<Value>,
         then: Vec<Step>,
         otherwise: Vec<Step>,
@@ -1555,14 +1556,14 @@ impl Player {
             }
             Step::Branch {
                 variable,
-                equals,
-                negated,
+                comparison,
+                operand,
                 default,
                 then,
                 otherwise,
             } => {
                 let current = self.variables.get(&variable).or(default.as_ref());
-                let holds = (current == Some(&equals)) != negated;
+                let holds = comparison_holds(comparison, current, &operand);
                 let branch = if holds { then } else { otherwise };
                 let mut changed = false;
                 for step in branch {
@@ -2000,7 +2001,7 @@ fn conditional_step(
         _ => return None,
     };
     let tokens = Tokens::new(scope.doc);
-    let (variable, equals, negated) = comparison(scope.doc, &tokens, then.get("condition")?)?;
+    let (variable, comparison, operand) = comparison(scope.doc, &tokens, then.get("condition")?)?;
     let default = variable_default(&tokens, variable);
     let then = steps_of(scope, layer, bounds, trigger, then.get("actions")?.items())?;
     let otherwise = match otherwise {
@@ -2015,8 +2016,8 @@ fn conditional_step(
     };
     Some(Step::Branch {
         variable,
-        equals,
-        negated,
+        comparison,
+        operand,
         default,
         then,
         otherwise,
@@ -2041,15 +2042,29 @@ fn steps_of(
         .collect()
 }
 
-/// The variable, the literal it is compared with, and whether the test is negated: an `EQUALS`
-/// or `NOT_EQUAL` expression of a variable alias and a literal.
-fn comparison(doc: &Document, tokens: &Tokens, condition: &Val) -> Option<(Guid, Value, bool)> {
+/// Whether `current` (the variable's value, `None` when it has none) stands in `comparison` to
+/// `operand`. An ordering comparison holds only between two numbers.
+fn comparison_holds(comparison: Comparison, current: Option<&Value>, operand: &Value) -> bool {
+    match (comparison, current, operand) {
+        (Comparison::Equals, current, operand) => current == Some(operand),
+        (Comparison::NotEquals, current, operand) => current != Some(operand),
+        (Comparison::LessThan, Some(Value::Float(a)), Value::Float(b)) => a < b,
+        (Comparison::LessOrEqual, Some(Value::Float(a)), Value::Float(b)) => a <= b,
+        (Comparison::GreaterThan, Some(Value::Float(a)), Value::Float(b)) => a > b,
+        (Comparison::GreaterOrEqual, Some(Value::Float(a)), Value::Float(b)) => a >= b,
+        _ => false,
+    }
+}
+
+/// The variable, the literal it is compared with and the comparison: an `EQUALS`, `NOT_EQUAL` or
+/// ordering expression of a variable alias and a literal (an ordering one only with a number).
+fn comparison(
+    doc: &Document,
+    tokens: &Tokens,
+    condition: &Val,
+) -> Option<(Guid, Comparison, Value)> {
     let expression = condition.path(&["value", "expressionValue"])?;
-    let negated = match expression.text("expressionFunction")? {
-        "EQUALS" => false,
-        "NOT_EQUAL" => true,
-        _ => return None,
-    };
+    let comparison = Comparison::from_expression_function(expression.text("expressionFunction")?)?;
     let [lhs, rhs] = expression.get("expressionArguments")?.items() else {
         return None;
     };
@@ -2059,7 +2074,11 @@ fn comparison(doc: &Document, tokens: &Tokens, condition: &Val) -> Option<(Guid,
     if doc.node(variable).is_none_or(|n| n.kind != "VARIABLE") {
         return None;
     }
-    Some((variable, tokens.resolve(rhs, None)?, negated))
+    let operand = tokens.resolve(rhs, None)?;
+    if comparison.orders_numbers() && !matches!(operand, Value::Float(_)) {
+        return None;
+    }
+    Some((variable, comparison, operand))
 }
 
 /// A variable's value in the document, before the session sets it.
