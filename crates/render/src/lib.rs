@@ -982,7 +982,8 @@ impl Renderer {
                 .clone()
                 .or_else(|| self.images.shaders(doc.lineage)),
             delays: Vec::new(),
-            active_modes: std::collections::HashMap::new(),
+            // The session's own modes come first; a frame's explicit mode does not replace them.
+            active_modes: self.prototype.modes.clone(),
         }
     }
     /// Counts visible stored emoji on every page using the draw walk's overrides, truncation
@@ -2143,7 +2144,9 @@ impl Ctx<'_> {
                     .get("variableSetID")
                     .and_then(|v| v.as_guid().or_else(|| v.get("guid").and_then(Val::as_guid)));
                 let mode_id = entry.get("variableModeID").and_then(Val::as_guid);
-                if let (Some(set_id), Some(mode_id)) = (set_id, mode_id) {
+                if let (Some(set_id), Some(mode_id)) = (set_id, mode_id)
+                    && !self.prototype.modes.contains_key(&set_id)
+                {
                     let prev = self.active_modes.insert(set_id, mode_id);
                     pushed.push((set_id, prev));
                 }

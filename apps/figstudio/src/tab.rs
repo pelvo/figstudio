@@ -206,15 +206,21 @@ fn doc_has_valid_page(doc: &Document, page: Guid) -> bool {
 /// for no state, else one per state, so going back to a state reuses its tiles.
 fn state_doc(doc: u64, state: &prototype::State) -> u64 {
     use std::hash::{Hash, Hasher};
-    if state.swaps.is_empty() && state.scrolls.is_empty() && state.pass == prototype::Pass::Full {
+    if state.swaps.is_empty()
+        && state.scrolls.is_empty()
+        && state.modes.is_empty()
+        && state.pass == prototype::Pass::Full
+    {
         return doc;
     }
     let mut swaps: Vec<_> = state.swaps.iter().collect();
     swaps.sort();
     let mut scrolls: Vec<_> = state.scrolls.iter().collect();
     scrolls.sort();
+    let mut modes: Vec<_> = state.modes.iter().collect();
+    modes.sort();
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    (doc, swaps, scrolls, &state.pass).hash(&mut hasher);
+    (doc, swaps, scrolls, modes, &state.pass).hash(&mut hasher);
     hasher.finish() | 1 << 63
 }
 
@@ -983,3 +989,7 @@ impl Tab {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "tab_tests.rs"]
+mod tests;

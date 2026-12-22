@@ -205,6 +205,9 @@ pub struct State {
     /// Scrolled frames, by [`Layer::key`]: how far their content is scrolled, in whole
     /// units of the frame (whole units keep states comparable and their tiles reusable).
     pub scrolls: HashMap<Vec<Guid>, (i32, i32)>,
+    /// Variable modes switched by played "Set variable mode" actions, by collection: each wins
+    /// over the mode the frames set, for the rest of the session.
+    pub modes: HashMap<Guid, Guid>,
     /// Which part of the picture to draw (the app draws scrolling frames as layers).
     pub pass: Pass,
 }
@@ -598,6 +601,12 @@ pub enum Step {
     SetVariable {
         variable: Guid,
         value: Value,
+    },
+    /// Figma's "Set variable mode": the collection takes `mode` for the rest of the session (see
+    /// [`State::modes`]).
+    SetVariableMode {
+        collection: Guid,
+        mode: Guid,
     },
     /// Figma's conditional actions: `then` when `variable` equals `equals` (differs from it when
     /// `negated`), else `otherwise`. The variable is what the session set it to, else `default`,
@@ -1541,6 +1550,9 @@ impl Player {
                 self.variables.insert(variable, value);
                 false
             }
+            Step::SetVariableMode { collection, mode } => {
+                self.state.modes.insert(collection, mode) != Some(mode)
+            }
             Step::Branch {
                 variable,
                 equals,
@@ -1569,7 +1581,8 @@ impl Player {
     /// Back to the first screen and the document's own variants; returns whether anything
     /// changed.
     pub fn restart(&mut self) -> bool {
-        let moved = self.can_go_back() || !self.state.swaps.is_empty();
+        let moved =
+            self.can_go_back() || !self.state.swaps.is_empty() || !self.state.modes.is_empty();
         self.history.truncate(1);
         self.state = State::default();
         self.variables.clear();
@@ -1940,6 +1953,7 @@ fn step_of(
             Some(Step::Swap { target, to })
         }),
         "SET_VARIABLE" => set_variable_step(doc, action),
+        "SET_VARIABLE_MODE" => set_variable_mode_step(doc, action),
         "CONDITIONAL" => conditional_step(scope, layer, bounds, trigger, action),
         _ => None,
     }
@@ -1953,6 +1967,22 @@ fn set_variable_step(doc: &Document, action: &Val) -> Option<Step> {
     }
     let value = Tokens::new(doc).resolve(action.get("targetVariableData")?, None)?;
     Some(Step::SetVariable { variable, value })
+}
+
+/// The step of a "Set variable mode" action: the collection and the mode it switches to, when the
+/// file has the collection and the mode is one of its modes.
+fn set_variable_mode_step(doc: &Document, action: &Val) -> Option<Step> {
+    let collection = action
+        .path(&["targetVariableSetID", "guid"])
+        .and_then(Val::as_guid)?;
+    let mode = action.get("targetVariableModeID").and_then(Val::as_guid)?;
+    let set = doc.node(collection).filter(|n| n.kind == "VARIABLE_SET")?;
+    set.data
+        .get("variableSetModes")?
+        .items()
+        .iter()
+        .any(|m| m.get("id").and_then(Val::as_guid) == Some(mode))
+        .then_some(Step::SetVariableMode { collection, mode })
 }
 
 /// The step of a conditional action: its first branch runs when its condition holds, and a

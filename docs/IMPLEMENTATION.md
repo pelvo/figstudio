@@ -903,8 +903,10 @@ drawn. An instance without its own interactions uses its component's. Each `Link
 Figma's trigger, action and transition names; `Link::step` is the only place that decides
 what plays: navigate (to a visible frame), back and "change to" (`Step::Swap`, Figma's
 interactive components) on click, hover, press, mouse enter/leave/down/up, after delay and
-drag. Overlays, scroll to, URLs and variables stay in the list with `step: None` and are
-counted (`Screen::skipped`). `Player` holds the screen history and a `State` (variant
+drag. Overlays, scroll to, URLs and variable actions the player cannot read stay in the list with
+`step: None` and are counted (`Screen::skipped`). "Set variable mode" is played when its
+collection and mode are in the file: the mode goes into `State::modes`, ahead of the frames' own
+modes, until the preview restarts. `Player` holds the screen history and a `State` (variant
 swaps by layer path); it takes pointer events (`Player::pointer`: "while hovering" and
 "while pressing" are undone when the pointer leaves the layer's shape or is released) and
 time (`Player::tick` for "after delay"). The renderer draws a `State` (`Renderer::prototype`;

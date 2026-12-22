@@ -190,16 +190,28 @@ fn a_conditional_it_cannot_read_is_listed_and_counted_not_played() {
 }
 
 #[test]
-fn a_set_variable_mode_is_listed_and_counted_not_played() {
-    // The preview does not switch a collection's mode yet, so the action is counted, not played.
-    let set_mode = obj(&[
-        ("connectionType", name("SET_VARIABLE_MODE")),
-        ("targetVariableSetID", obj(&[("guid", guid(SET))])),
-        ("targetVariableModeID", guid(MODE)),
-    ]);
-    let (player, screen) = click_button(&doc(vec![set_mode], false));
+fn a_set_variable_mode_is_played_and_one_for_a_mode_the_collection_lacks_is_counted() {
+    let set_mode = |mode: u32| {
+        obj(&[
+            ("connectionType", name("SET_VARIABLE_MODE")),
+            ("targetVariableSetID", obj(&[("guid", guid(SET))])),
+            ("targetVariableModeID", guid(mode)),
+        ])
+    };
+    let (player, screen) = click_button(&doc(vec![set_mode(MODE)], false));
     assert_eq!(screen.links.len(), 1, "the action is listed");
-    assert_eq!(screen.skipped(), 1, "and counted");
+    assert_eq!(screen.skipped(), 0, "a mode the collection has is played");
+    assert_eq!(
+        player.screen(),
+        common::id(START),
+        "playing it does not navigate"
+    );
+    let (player, screen) = click_button(&doc(vec![set_mode(SHOW)], false));
+    assert_eq!(
+        screen.skipped(),
+        1,
+        "a mode the collection lacks is counted"
+    );
     assert_eq!(player.screen(), common::id(START), "and not played");
 }
 
