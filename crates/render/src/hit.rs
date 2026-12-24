@@ -253,7 +253,11 @@ impl<'a> Walk<'a> {
             let Some(node) = self.doc.node(id) else {
                 continue;
             };
-            if hit_skippable(&node.data, skip_locked) {
+            if hit_skippable(&node.data, skip_locked)
+                || (self.doc.node(parent).is_some_and(|n| n.kind == "CANVAS")
+                    && node.kind == "FRAME"
+                    && node.data.flag("isSlotContent") == Some(true))
+            {
                 continue;
             }
             let tf = parent_tf * affine(node.data.get("transform"));

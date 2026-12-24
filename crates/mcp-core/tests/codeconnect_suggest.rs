@@ -65,8 +65,21 @@ fn variants_are_suggested_as_their_set_and_the_list_is_capped() {
     let doc = open("shaders");
     let out = suggest(&doc, "0:1", &[], true);
     let components = out["components"].as_array().unwrap();
-    assert_eq!(out["total"], 96);
-    assert_eq!(components.len(), 96);
+    // The 96 direct and nested components also use three more through assigned slots.
+    assert_eq!(out["total"], 99);
+    assert_eq!(components.len(), 99);
+    for (id, kind, count) in [
+        ("1:143", "COMPONENT", 22),
+        ("1:1119", "COMPONENT_SET", 3),
+        ("1:1106", "COMPONENT_SET", 3),
+    ] {
+        let entry = components
+            .iter()
+            .find(|c| c["mainComponentNodeId"] == id)
+            .expect("a component reached through an assigned slot");
+        assert_eq!(entry["type"], kind);
+        assert_eq!(entry["instanceCount"], count);
+    }
     assert_eq!(out["truncated"], false);
     // No variant appears on its own: its set stands for it.
     for c in components {

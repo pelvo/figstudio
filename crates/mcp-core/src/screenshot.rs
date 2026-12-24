@@ -386,6 +386,10 @@ pub fn approximations(stats: &Stats) -> Vec<String> {
         (stats.culled, "off screen or subpixel layers omitted"),
         (stats.budget_exhausted, "layers skipped (work budget)"),
         (stats.depth_skipped, "layers skipped (depth)"),
+        (
+            stats.invalid_transforms,
+            "layers skipped (invalid transform)",
+        ),
         (stats.preparation_skipped, "bounds omitted (budget)"),
     ]
     .into_iter()

@@ -780,7 +780,9 @@ impl Screen {
         let mut screen = Screen {
             frame,
             links: Vec::new(),
-            truncated: ctx.exhausted || ctx.stats.depth_skipped > 0,
+            truncated: ctx.exhausted
+                || ctx.stats.depth_skipped > 0
+                || ctx.stats.invalid_transforms > 0,
             scrollers: std::mem::take(&mut ctx.scrollers),
             bounds: node_bounds(doc, frame).unwrap_or(Rect::ZERO),
             close_outside: doc

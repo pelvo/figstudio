@@ -113,12 +113,17 @@ impl Node {
         })
     }
 
-    /// Key used by instance overrides: `overrideKey` when present, otherwise the guid.
-    pub fn override_key(&self) -> Guid {
+    /// Figma uses the all-ones sentinel for unkeyed content inside a slot.
+    pub(crate) fn explicit_override_key(&self) -> Option<Guid> {
         self.data
             .get("overrideKey")
             .and_then(Val::as_guid)
-            .unwrap_or(self.id)
+            .filter(|key| *key != Guid(u32::MAX, u32::MAX))
+    }
+
+    /// The key used by instance overrides, falling back to the node's own guid.
+    pub fn override_key(&self) -> Guid {
+        self.explicit_override_key().unwrap_or(self.id)
     }
 }
 

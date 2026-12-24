@@ -47,7 +47,7 @@ fn collect_subtree_set(doc: &Document, root: Guid, set: &mut HashSet<Guid>) {
 }
 
 fn explicit_override_key(node: &Node) -> Option<Guid> {
-    node.data.get("overrideKey").and_then(Val::as_guid)
+    node.explicit_override_key()
 }
 
 fn enclosing_symbol_ancestor(doc: &Document, start: Guid) -> Option<&Node> {

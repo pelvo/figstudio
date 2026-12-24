@@ -43,6 +43,7 @@ mod morphology;
 pub mod motion;
 mod network;
 pub mod paint;
+mod pattern;
 pub mod prototype;
 mod record;
 #[cfg(feature = "parallel")]
@@ -141,6 +142,8 @@ pub struct Stats {
     /// Nodes or instance expansions skipped after exhausting the shared work budget.
     pub budget_exhausted: usize,
     pub depth_skipped: usize,
+    /// Layers skipped because the composed transform contains NaN or infinity.
+    pub invalid_transforms: usize,
     pub preparation_skipped: usize,
     pub attempted_work: usize,
     /// Tiles drawn by walking the page again because their page's recording was over its
@@ -190,6 +193,7 @@ impl Stats {
             culled,
             budget_exhausted,
             depth_skipped,
+            invalid_transforms,
             preparation_skipped,
             attempted_work,
             unrecorded_tiles,
@@ -229,6 +233,7 @@ impl Stats {
         self.culled = self.culled.max(*culled);
         self.budget_exhausted = self.budget_exhausted.max(*budget_exhausted);
         self.depth_skipped = self.depth_skipped.max(*depth_skipped);
+        self.invalid_transforms = self.invalid_transforms.max(*invalid_transforms);
         self.preparation_skipped = self.preparation_skipped.max(*preparation_skipped);
         self.attempted_work = self.attempted_work.max(*attempted_work);
         self.unrecorded_tiles = self.unrecorded_tiles.max(*unrecorded_tiles);
@@ -285,6 +290,10 @@ impl fmt::Display for Stats {
         note(self.culled, "off screen")?;
         note(self.budget_exhausted, "layers skipped (work budget)")?;
         note(self.depth_skipped, "layers skipped (depth)")?;
+        note(
+            self.invalid_transforms,
+            "layers skipped (invalid transform)",
+        )?;
         note(self.preparation_skipped, "bounds omitted (budget)")?;
         note(self.unrecorded_tiles, "tiles not recorded")?;
         note(
@@ -410,6 +419,7 @@ struct Ctx<'a> {
     inspection_work: &'a mut InspectionWork,
     work_left: usize,
     depth: usize,
+    patterns: pattern::PatternState,
     exhausted: bool,
     /// Output area in pixels, for culling.
     screen: Rect,
@@ -955,6 +965,7 @@ impl Renderer {
             inspection_work: &mut self.inspection_work,
             work_left: work,
             depth: 0,
+            patterns: pattern::PatternState::default(),
             exhausted: false,
             screen,
             inherited_reach: 0.0,
@@ -1445,7 +1456,15 @@ fn content_bounds_with_budget(
             continue;
         }
         let Some(child) = doc.node(id) else { continue };
-        if !visible(&child.data) {
+        if !visible(&child.data)
+            || (id != root
+                && child.kind == "FRAME"
+                && child.data.flag("isSlotContent") == Some(true)
+                && child
+                    .parent
+                    .and_then(|id| doc.node(id))
+                    .is_some_and(|p| p.kind == "CANVAS"))
+        {
             continue;
         }
         let world = parent * affine(child.data.get("transform"));
@@ -1592,7 +1611,7 @@ impl Ctx<'_> {
         w: f64,
         h: f64,
     ) -> bool {
-        let leaf = kind != "INSTANCE" && self.doc.children(node.id).is_empty();
+        let leaf = kind != "INSTANCE" && self.overrides.children(self.doc, node).is_empty();
         let bounded = leaf || clips_content(kind, data);
         if !bounded && kind != "BOOLEAN_OPERATION" {
             return false;
@@ -1765,6 +1784,7 @@ impl Ctx<'_> {
             return;
         }
         self.depth += 1;
+        self.stats.approximated_paints += usize::from(self.overrides.invalid_slot(self.doc, node));
         let (data, stale_glyphs, approximate_ink) =
             patched.unwrap_or_else(|| self.patched(node, path, None));
         let data = match self.swapped_variant(node, path, data.as_ref()) {
@@ -1787,6 +1807,12 @@ impl Ctx<'_> {
         }
         let kind = node.kind.as_str();
         let world = parent * affine(data.get("transform"));
+        if !world.is_finite() {
+            self.stats.invalid_transforms += 1;
+            self.pop_modes(pushed_modes);
+            self.depth -= 1;
+            return;
+        }
         if let Some(inspect) = self.inspect {
             // A scroll layer pass: at its frame, draw the children it keeps, unclipped and
             // unscrolled; nothing else.
@@ -1983,7 +2009,7 @@ impl Ctx<'_> {
                     && effects::has_text_paint_overrides(data, !text_decorations.is_empty()))
                 || effects::approximate_silhouette(
                     data,
-                    (!boolean_result && !self.doc.children(node.id).is_empty())
+                    (!boolean_result && !self.overrides.children(self.doc, node).is_empty())
                         || kind == "INSTANCE",
                 ));
         // Text keeps the silhouette: its run and decoration paints and its emoji rectangles are
@@ -2413,7 +2439,7 @@ impl Ctx<'_> {
                 .unwrap_or_default()
                 .iter()
                 .all(|e| e.flag("visible") == Some(false))
-            && self.doc.children(node.id).is_empty()
+            && self.overrides.children(self.doc, node).is_empty()
             && fill.text("type").unwrap_or("SOLID") == "SOLID"
             && matches!(
                 fill.text("blendMode"),
@@ -2582,16 +2608,20 @@ impl Ctx<'_> {
         h: f64,
     ) {
         for p in paints.items() {
-            let mut img = paint::ImageCtx {
-                images: self.images,
-                wanted: &mut self.wanted,
-                screen: paint::linear_scale(world),
-                full: self.rc.full_images(),
-                shaders: self.shaders.as_deref(),
-                time_ms: self.playhead.as_ref().map_or(0.0, |p| p.time_us / 1e3),
+            let resolved = if p.text("type") == Some("PATTERN") {
+                self.pattern_paint(p, w, h, world)
+            } else {
+                let mut img = paint::ImageCtx {
+                    images: self.images,
+                    wanted: &mut self.wanted,
+                    screen: paint::linear_scale(world),
+                    full: self.rc.full_images(),
+                    shaders: self.shaders.as_deref(),
+                    time_ms: self.playhead.as_ref().map_or(0.0, |p| p.time_us / 1e3),
+                };
+                paint::resolve(p, w, h, self.doc, &mut img, &mut self.stats)
             };
-            let Some(resolved) = paint::resolve(p, w, h, self.doc, &mut img, &mut self.stats)
-            else {
+            let Some(resolved) = resolved else {
                 continue;
             };
             if let PaintType::Solid(c) = resolved.paint
@@ -2749,6 +2779,7 @@ impl Ctx<'_> {
             inspection_work: &mut *self.inspection_work,
             work_left: self.work_left,
             depth: self.depth,
+            patterns: std::mem::take(&mut self.patterns),
             exhausted: self.exhausted,
             screen,
             inherited_reach: 0.0,
@@ -2774,6 +2805,7 @@ impl Ctx<'_> {
         };
         draw(&mut sub);
         self.overrides = sub.overrides;
+        self.patterns = sub.patterns;
         self.stats = sub.stats;
         self.wanted = sub.wanted;
         self.work_left = sub.work_left;
@@ -2788,13 +2820,19 @@ impl Ctx<'_> {
         let scroll = self.child_scroll.take();
         let filter = self.child_filter.take();
         let outer_clip = self.clip.clone();
-        for id in children_topmost_first(self.doc.children(node.id), data).rev() {
+        for id in children_topmost_first(self.overrides.children(self.doc, node), data).rev() {
             if self.exhausted || !self.charge_work() {
                 break;
             }
             let Some(child) = self.doc.node(id) else {
                 continue;
             };
+            if node.kind == "CANVAS"
+                && child.kind == "FRAME"
+                && child.data.flag("isSlotContent") == Some(true)
+            {
+                continue;
+            }
             let (child_path, (child_data, stale_glyphs, approximate_ink)) =
                 self.child_patch(node, data, child, path);
             if filter

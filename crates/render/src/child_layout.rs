@@ -139,7 +139,9 @@ impl Ctx<'_> {
             (focus.node, focus.data, base)
         };
         let mut layouts = Vec::new();
-        for id in crate::children_topmost_first(self.doc.children(node.id), &data).take(max_nodes) {
+        for id in crate::children_topmost_first(self.overrides.children(self.doc, node), &data)
+            .take(max_nodes)
+        {
             if !self.charge_work() {
                 break;
             }
@@ -153,6 +155,9 @@ impl Ctx<'_> {
                 continue;
             };
             let transform = world * affine(data.get("transform"));
+            if !transform.is_finite() {
+                continue;
+            }
             let (w, h) = size(&data);
             let bounds = transformed_bounds(transform, Rect::new(0.0, 0.0, w, h));
             let mut data = data.into_owned();
