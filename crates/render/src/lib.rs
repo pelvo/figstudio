@@ -88,6 +88,8 @@ pub use vello_cpu::{color, kurbo};
 pub const MAX_RENDER_WORK: usize = 2_000_000;
 /// Largest output side in pixels (Vello CPU uses 16-bit dimensions).
 pub const MAX_SIDE: u32 = 16_384;
+/// Fit previews have a zoom floor. A still export may need a smaller scale to hit its size.
+const MIN_FIT_SCALE: f64 = 0.01;
 
 /// What was drawn, approximated or skipped. Shown in the app and the CLI so gaps are visible.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1027,7 +1029,8 @@ impl Renderer {
         padding: f64,
         background: Option<AlphaColor<Srgb>>,
     ) -> Option<Frame> {
-        let (viewport, omitted, prep_work) = fit_viewport(doc, root, scale, padding, background)?;
+        let (viewport, omitted, prep_work) =
+            fit_viewport(doc, root, scale.max(MIN_FIT_SCALE), padding, background)?;
         let mut frame = self.render_budgeted(
             doc,
             Target::Node(root),
@@ -1050,7 +1053,8 @@ impl Renderer {
         background: Option<AlphaColor<Srgb>>,
         read: impl FnMut(&ImageRequest) -> Option<Vec<u8>>,
     ) -> Option<Frame> {
-        let (viewport, _, _) = fit_viewport(doc, root, scale, padding, background)?;
+        let (viewport, _, _) =
+            fit_viewport(doc, root, scale.max(MIN_FIT_SCALE), padding, background)?;
         Some(self.render_complete(doc, root, &viewport, read))
     }
 
@@ -1080,6 +1084,9 @@ impl Renderer {
         absolute_text_bounds: bool,
         read: impl FnMut(&ImageRequest) -> Option<Vec<u8>>,
     ) -> Option<Frame> {
+        if !scale.is_finite() || scale <= 0.0 {
+            return None;
+        }
         if let Some((content, viewport)) = slice_export(doc, root, scale, None) {
             let mut frame = self.render_complete(doc, content, &viewport, read);
             let full = Rect::new(
@@ -1131,6 +1138,9 @@ impl Renderer {
         absolute_text_bounds: bool,
         read: impl FnMut(&ImageRequest) -> Option<Vec<u8>>,
     ) -> Option<svg::Svg> {
+        if !scale.is_finite() || scale <= 0.0 {
+            return None;
+        }
         if let Some((content, viewport)) = slice_export(doc, root, scale, background) {
             let full = Rect::new(
                 0.0,
@@ -1220,7 +1230,8 @@ impl Renderer {
         limit: usize,
         read: impl FnMut(&ImageRequest) -> Option<Vec<u8>>,
     ) -> Option<svg::Svg> {
-        let (viewport, _, _) = fit_viewport(doc, root, scale, padding, background)?;
+        let (viewport, _, _) =
+            fit_viewport(doc, root, scale.max(MIN_FIT_SCALE), padding, background)?;
         Some(self.render_svg_complete(doc, root, &viewport, limit, read))
     }
 }
@@ -1255,9 +1266,13 @@ fn crop_rect(ink: Option<Rect>, keep: Option<Rect>, viewport: &Viewport) -> Opti
         f64::from(viewport.height.max(1)),
     );
     let area = area.intersect(full);
-    // Float noise (a side of 74.0001) must not add a whole pixel when rounding up.
-    let size = Size::new((area.width() - 2e-3).ceil(), (area.height() - 2e-3).ceil());
-    (size.width >= 1.0 && size.height >= 1.0).then(|| Rect::from_origin_size(area.origin(), size))
+    if !area.is_finite() || area.is_zero_area() {
+        return None;
+    }
+    // Ignore float noise near whole pixels without losing a subpixel short side.
+    let pixels = |side: f64| (side - 2e-3).ceil().max(1.0);
+    let size = Size::new(pixels(area.width()), pixels(area.height()));
+    Some(Rect::from_origin_size(area.origin(), size))
 }
 
 /// The pixels of `pixmap` inside `area` (whole pixels), over `background` when one is given.
@@ -1299,14 +1314,13 @@ fn crop_pixmap(pixmap: &Pixmap, area: Rect, background: Option<AlphaColor<Srgb>>
 fn fit_viewport(
     doc: &Document,
     root: Guid,
-    scale: f64,
+    mut scale: f64,
     padding: f64,
     background: Option<AlphaColor<Srgb>>,
 ) -> Option<(Viewport, usize, usize)> {
     {
         let (bounds, omitted, prep_work) = content_bounds_with_budget(doc, root, MAX_RENDER_WORK);
         let bounds = bounds?;
-        let mut scale = scale.max(0.01);
         let longest = bounds.width().max(bounds.height()) * scale + padding * 2.0;
         if longest > f64::from(MAX_SIDE) {
             scale *= (f64::from(MAX_SIDE) - padding * 2.0) / (longest - padding * 2.0);
@@ -1335,7 +1349,7 @@ fn fit_viewport(
 fn slice_export(
     doc: &Document,
     root: Guid,
-    scale: f64,
+    mut scale: f64,
     background: Option<AlphaColor<Srgb>>,
 ) -> Option<(Guid, Viewport)> {
     let node = doc.node(root)?;
@@ -1344,7 +1358,6 @@ fn slice_export(
     }
     let (w, h) = size(&node.data);
     let origin = absolute_transform(doc, root).translation();
-    let mut scale = scale.max(0.01);
     let longest = w.max(h) * scale;
     if longest > f64::from(MAX_SIDE) {
         scale *= f64::from(MAX_SIDE) / longest;

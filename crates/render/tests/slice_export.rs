@@ -127,3 +127,65 @@ fn a_slice_draws_nothing_on_the_canvas() {
         .count();
     assert_eq!(drawn, 0, "a slice is not paint");
 }
+
+#[test]
+fn still_exports_can_scale_below_one_percent_without_losing_the_short_side() {
+    let (mut doc, page, mut history) = empty_page_doc("Small exports");
+    let mut renderer = Renderer::new();
+    for (kind, height, expected) in [("FRAME", 500., 2), ("SLICE", 500., 2), ("FRAME", 0.25, 1)] {
+        let id = create_shape(
+            &mut doc,
+            &mut history,
+            kind,
+            page,
+            [0., 0., 1000., height],
+            None,
+        );
+        let frame = renderer
+            .render_export_complete(&doc, id, 0.004, None, |_| None)
+            .unwrap();
+        assert_eq!(
+            (frame.pixmap.width(), frame.pixmap.height()),
+            (4, expected),
+            "{kind}"
+        );
+        let svg = renderer
+            .render_export_svg_complete(&doc, id, 0.004, None, usize::MAX, |_| None)
+            .unwrap();
+        let dimensions = format!(r#"width="4" height="{expected}" viewBox="#);
+        assert!(svg.markup.contains(&dimensions), "{kind}: {}", svg.markup);
+    }
+}
+
+#[test]
+fn still_export_rejects_invalid_scales_and_keeps_the_side_cap() {
+    let (mut doc, page, mut history) = empty_page_doc("Scale limits");
+    let id = create_shape(
+        &mut doc,
+        &mut history,
+        "FRAME",
+        page,
+        [0., 0., 1000., 500.],
+        None,
+    );
+    let mut renderer = Renderer::new();
+    for scale in [0., -1., f64::NAN, f64::INFINITY] {
+        assert!(
+            renderer
+                .render_export_complete(&doc, id, scale, None, |_| None)
+                .is_none()
+        );
+        assert!(
+            renderer
+                .render_export_svg_complete(&doc, id, scale, None, usize::MAX, |_| None)
+                .is_none()
+        );
+    }
+    let svg = renderer
+        .render_export_svg_complete(&doc, id, 100., None, usize::MAX, |_| None)
+        .unwrap();
+    assert!(svg.width <= f64::from(figstudio_render::MAX_SIDE));
+    let preview = renderer.render_fit(&doc, id, 0.004, 0., None).unwrap();
+    // The fitted view rounds up the padded content at its 1% zoom floor.
+    assert_eq!((preview.pixmap.width(), preview.pixmap.height()), (11, 6));
+}

@@ -867,6 +867,44 @@ mod export_tests {
     }
 
     #[test]
+    fn saved_export_rows_size_the_png_and_pdf_pages_after_reopening() {
+        use figstudio_fig::edit::{EditOp, History, execute_edit_ops};
+        use serde_json::json;
+
+        let mut doc = structure();
+        let id = Guid(99, 1);
+        let ops: Vec<EditOp> = serde_json::from_value(json!([
+            {"op":"create_shape", "kind":"FRAME", "parent":doc.pages[0].to_string(),
+             "id":id.to_string(), "x":0, "y":0, "width":1000, "height":500, "fill_hex":"#FF0000"},
+            {"op":"set_export_settings", "target":id.to_string(), "settings":[
+                {"format":"png", "width":4},
+                {"format":"pdf", "scale":2},
+                {"format":"pdf", "height":125},
+                {"format":"pdf", "width":4}
+            ]}
+        ]))
+        .unwrap();
+        execute_edit_ops(&mut doc, &mut History::new(2), &ops, None, None, false).unwrap();
+        let doc = Document::from_bytes(&doc.to_bytes().unwrap()).unwrap();
+        let jobs = crate::export_settings::jobs(&doc, &[id]).unwrap();
+        assert_eq!(jobs.len(), 4);
+        let export = |i: usize| {
+            let (bytes, gaps) =
+                crate::export_bytes(Images::default(), &doc, None, id, jobs[i].format.clone())
+                    .unwrap();
+            assert!(gaps.is_empty(), "{gaps}");
+            bytes
+        };
+        let png = image::load_from_memory(&export(0)).unwrap().to_rgba8();
+        // At 72 dpi each scaled design unit is one PDF point.
+        assert_eq!(media_box(&export(1)), [0., 0., 2000., 1000.]);
+        assert_eq!(media_box(&export(2)), [0., 0., 250., 125.]);
+        assert_eq!(media_box(&export(3)), [0., 0., 4., 2.]);
+        assert_eq!(png.dimensions(), (4, 2));
+        assert!(png.pixels().all(|p| p.0 == [255, 0, 0, 255]));
+    }
+
+    #[test]
     fn a_pdf_export_of_a_missing_node_is_an_error_not_a_panic() {
         let doc = structure();
         let dir = tempfile::tempdir().unwrap();
