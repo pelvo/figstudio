@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::edit::space::Xform;
-use crate::{FigError, Obj, Val, intern};
+use crate::{FigError, Guid, Obj, Val, intern};
 
 /// `#RRGGBB` or `#RRGGBBAA` as Figma's `Color` (alpha in `a`).
 pub fn color_val(hex: &str) -> Result<Val, FigError> {
@@ -136,6 +136,95 @@ impl ImageScale {
     }
 }
 
+/// Pattern tile arrangement stored in the document.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PatternTileType {
+    #[default]
+    Rectangular,
+    HorizontalHexagonal,
+    VerticalHexagonal,
+}
+
+impl PatternTileType {
+    fn stored(self) -> &'static str {
+        match self {
+            Self::Rectangular => "RECTANGULAR",
+            Self::HorizontalHexagonal => "HORIZONTAL_HEXAGONAL",
+            Self::VerticalHexagonal => "VERTICAL_HEXAGONAL",
+        }
+    }
+}
+
+/// Pattern anchor on one axis.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PatternAlignment {
+    #[default]
+    Start,
+    Center,
+    End,
+}
+
+impl PatternAlignment {
+    fn stored(self) -> &'static str {
+        match self {
+            Self::Start => "START",
+            Self::Center => "CENTER",
+            Self::End => "END",
+        }
+    }
+}
+
+fn pattern_spacing(value: f64) -> Result<f64, FigError> {
+    if value.is_finite() && value >= 0.0 && (value as f32).is_finite() {
+        Ok(value)
+    } else {
+        Err(FigError::malformed(
+            "pattern spacing must be a non-negative finite 32-bit float",
+        ))
+    }
+}
+
+fn pattern_scale(value: f64) -> Result<f64, FigError> {
+    if value.is_finite() && (value as f32).is_finite() && (value as f32) > 0.0 {
+        Ok(value)
+    } else {
+        Err(FigError::malformed(
+            "pattern scale must be a positive 32-bit float",
+        ))
+    }
+}
+
+pub(crate) fn validate_pattern_source(
+    doc: &crate::Document,
+    source: Guid,
+    target: Option<Guid>,
+) -> Result<(), FigError> {
+    if Some(source) == target
+        || doc
+            .node(source)
+            .is_none_or(|n| matches!(n.kind.as_str(), "DOCUMENT" | "CANVAS"))
+    {
+        return Err(FigError::malformed(format!(
+            "pattern source {source} is not a valid layer"
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn reject_self_pattern(paints: &Val, target: Guid) -> Result<(), FigError> {
+    if paints.items().iter().any(|paint| {
+        paint.text("type") == Some("PATTERN")
+            && paint.get("sourceNodeId").and_then(Val::as_guid) == Some(target)
+    }) {
+        return Err(FigError::malformed(
+            "a pattern source cannot be the painted layer",
+        ));
+    }
+    Ok(())
+}
+
 /// A paint to put in a fill or stroke list.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -159,6 +248,24 @@ pub enum PaintSpec {
         /// End handle in the layer's unit square (default `[1, 0.5]`).
         #[serde(default)]
         to: Option<[f64; 2]>,
+        #[serde(default)]
+        opacity: Option<f64>,
+        #[serde(default)]
+        visible: Option<bool>,
+        #[serde(default)]
+        blend_mode: Option<String>,
+    },
+    /// A pattern using a live source layer.
+    Pattern {
+        #[serde(with = "crate::edit::guid_wire")]
+        source: Guid,
+        scale: f64,
+        #[serde(default)]
+        spacing: Option<[f64; 2]>,
+        #[serde(default)]
+        tile_type: Option<PatternTileType>,
+        #[serde(default)]
+        alignment: Option<[PatternAlignment; 2]>,
         #[serde(default)]
         opacity: Option<f64>,
         #[serde(default)]
@@ -357,6 +464,13 @@ fn image_hash(hash: &str) -> Result<Val, FigError> {
 }
 
 impl PaintSpec {
+    pub(crate) fn to_val_for_doc(&self, doc: &crate::Document) -> Result<Val, FigError> {
+        if let Self::Pattern { source, .. } = self {
+            validate_pattern_source(doc, *source, None)?;
+        }
+        self.to_val()
+    }
+
     /// The `Paint` value.
     pub fn to_val(&self) -> Result<Val, FigError> {
         let mut o = Obj::new();
@@ -395,6 +509,46 @@ impl PaintSpec {
                     "transform",
                     gradient_transform(from.unwrap_or([0.0, 0.5]), to.unwrap_or([1.0, 0.5]))?,
                 );
+                common(
+                    &mut o,
+                    Some(opacity.unwrap_or(1.0)),
+                    *visible,
+                    blend_mode.as_deref(),
+                )?;
+            }
+            PaintSpec::Pattern {
+                source,
+                scale,
+                spacing,
+                tile_type,
+                alignment,
+                opacity,
+                visible,
+                blend_mode,
+            } => {
+                let scale = pattern_scale(*scale)?;
+                let [x, y] = spacing.unwrap_or([0., 0.]);
+                let [horizontal, vertical] = alignment.unwrap_or_default();
+                o.insert("type", Val::Enum(intern("PATTERN")));
+                o.insert("sourceNodeId", source.to_val());
+                o.insert("scale", Val::Float(scale));
+                o.insert("spacing", Val::Float(0.0));
+                o.insert(
+                    "patternSpacing",
+                    Val::Obj(Obj::from([
+                        ("x", Val::Float(pattern_spacing(x)?)),
+                        ("y", Val::Float(pattern_spacing(y)?)),
+                    ])),
+                );
+                o.insert(
+                    "patternTileType",
+                    Val::Enum(intern(tile_type.unwrap_or_default().stored())),
+                );
+                o.insert(
+                    "horizontalAlignment",
+                    Val::Enum(intern(horizontal.stored())),
+                );
+                o.insert("verticalAlignment", Val::Enum(intern(vertical.stored())));
                 common(
                     &mut o,
                     Some(opacity.unwrap_or(1.0)),
@@ -471,6 +625,19 @@ pub struct PaintPatch {
     /// Images: the supported filter fields to replace (kept separate so newer unknown fields survive).
     #[serde(default)]
     pub filter_updates: Option<BTreeMap<String, Option<f64>>>,
+    /// Pattern source layer.
+    #[serde(default, with = "crate::edit::guid_wire::opt")]
+    pub source: Option<Guid>,
+    #[serde(default)]
+    pub spacing_x: Option<f64>,
+    #[serde(default)]
+    pub spacing_y: Option<f64>,
+    #[serde(default)]
+    pub tile_type: Option<PatternTileType>,
+    #[serde(default)]
+    pub horizontal_alignment: Option<PatternAlignment>,
+    #[serde(default)]
+    pub vertical_alignment: Option<PatternAlignment>,
     /// Images: the tile scale factor (`scale` in the paint value).
     #[serde(default)]
     pub tile_scale: Option<f64>,
@@ -577,10 +744,60 @@ impl PaintPatch {
             );
         }
         if let Some(scale) = self.tile_scale {
-            if !image {
+            if kind == "PATTERN" {
+                paint.set("scale", Val::Float(pattern_scale(scale)?));
+            } else if image {
+                paint.set("scale", Val::Float(finite(scale, "tile scale")?.max(0.01)));
+            } else {
                 return wrong("tile scale");
             }
-            paint.set("scale", Val::Float(finite(scale, "tile scale")?.max(0.01)));
+        }
+        if self.source.is_some()
+            || self.spacing_x.is_some()
+            || self.spacing_y.is_some()
+            || self.tile_type.is_some()
+            || self.horizontal_alignment.is_some()
+            || self.vertical_alignment.is_some()
+        {
+            if kind != "PATTERN" {
+                return wrong("pattern settings");
+            }
+            if let Some(source) = self.source {
+                paint.set("sourceNodeId", source.to_val());
+            }
+            if self.spacing_x.is_some() || self.spacing_y.is_some() {
+                let mut spacing = paint
+                    .get("patternSpacing")
+                    .cloned()
+                    .map(Val::into_owned)
+                    .unwrap_or_else(|| {
+                        Val::Obj(Obj::from([
+                            (
+                                "x",
+                                Val::Float(f64::from(paint.num("spacing").unwrap_or(0.))),
+                            ),
+                            (
+                                "y",
+                                Val::Float(f64::from(paint.num("spacing").unwrap_or(0.))),
+                            ),
+                        ]))
+                    });
+                for (key, value) in [("x", self.spacing_x), ("y", self.spacing_y)] {
+                    if let Some(value) = value {
+                        spacing.set(key, Val::Float(pattern_spacing(value)?));
+                    }
+                }
+                paint.set("patternSpacing", spacing);
+            }
+            if let Some(v) = self.tile_type {
+                paint.set("patternTileType", Val::Enum(intern(v.stored())));
+            }
+            if let Some(v) = self.horizontal_alignment {
+                paint.set("horizontalAlignment", Val::Enum(intern(v.stored())));
+            }
+            if let Some(v) = self.vertical_alignment {
+                paint.set("verticalAlignment", Val::Enum(intern(v.stored())));
+            }
         }
         if let Some(f) = &self.filter_updates {
             if !image {

@@ -516,3 +516,62 @@ fn unsupported_pattern_sources_are_counted_without_recursive_expansion() {
         assert!(frame.stats.attempted_work < 10);
     }
 }
+
+/// An 80 x 40 rectangle filled or stroked with a 10 x 10 tile, with one pattern field changed.
+fn placed(kind: &str, key: &str, value: Val) -> Document {
+    let mut list = pattern(3, 1., 0.5);
+    let Val::Arr(paints) = &mut list else {
+        unreachable!()
+    };
+    paints[0].set(key, value);
+    let mut target = node(2, 1, "RECTANGLE");
+    target.data.set("size", size(80., 40.));
+    target.data.set(kind, list);
+    target.data.set("strokeWeight", Val::Float(8.));
+    target.data.set("strokeAlign", Val::Str("INSIDE".into()));
+    let mut tile = node(3, 1, "RECTANGLE");
+    tile.data.set("size", size(10., 10.));
+    tile.data.set("fillPaints", paint(1., 0., 0.));
+    document(vec![node(1, 0, "CANVAS"), target, tile])
+}
+
+// Center, end and hexagonal placement is not confirmed against a Figma export.
+#[test]
+fn unconfirmed_placements_and_negative_spacing_draw_nothing_and_are_counted() {
+    let text = |v: &str| Val::Str(v.into());
+    for kind in ["fillPaints", "strokePaints"] {
+        for (key, value) in [
+            ("horizontalAlignment", text("CENTER")),
+            ("horizontalAlignment", text("END")),
+            ("verticalAlignment", text("CENTER")),
+            ("verticalAlignment", text("END")),
+            ("patternTileType", text("HORIZONTAL_HEXAGONAL")),
+            ("patternTileType", text("VERTICAL_HEXAGONAL")),
+            ("patternSpacing", size(-0.25, 0.)),
+            ("patternSpacing", size(0., -0.25)),
+        ] {
+            let frame = render(&placed(kind, key, value.clone()), 2);
+            let px = frame.pixmap.data_as_u8_slice();
+            assert!(px.iter().all(|&b| b == 0), "{kind} {key} {value:?}");
+            assert_eq!(frame.stats.unsupported_paints, 1, "{kind} {key} {value:?}");
+        }
+    }
+}
+
+#[test]
+fn a_pattern_of_an_ancestor_stops_at_the_cycle() {
+    let mut frame = node(2, 1, "FRAME");
+    frame.data.set("fillPaints", paint(0., 1., 0.));
+    let mut inner = node(3, 2, "RECTANGLE");
+    inner.data.set("size", size(20., 20.));
+    inner.data.set("fillPaints", pattern(2, 0.5, 0.));
+    let doc = document(vec![node(1, 0, "CANVAS"), frame, inner]);
+    let frame = render(&doc, 2);
+    assert_eq!(
+        pixel(frame.pixmap.data_as_u8_slice(), 30, 30),
+        &[0, 255, 0, 255]
+    );
+    // The outer pattern draws; the same pattern met again inside its tile is skipped.
+    assert_eq!(frame.stats.approximated_paints, 1);
+    assert_eq!(frame.stats.unsupported_paints, 1);
+}

@@ -1,7 +1,7 @@
 //! Paint, stroke and effect [`EditOp`]s: fill and stroke lists, stroke style, effect lists.
 
 use crate::edit::Txn;
-use crate::edit::specs::{EffectSpec, PaintSlot, PaintSpec};
+use crate::edit::specs::{EffectSpec, PaintSlot, PaintSpec, validate_pattern_source};
 use crate::{Document, FigError, Guid, Obj, Val, intern};
 
 use super::EditOp;
@@ -29,9 +29,14 @@ pub(super) fn compile_style_op(
             slot,
             paints,
         } => {
+            for paint in paints {
+                if let PaintSpec::Pattern { source, .. } = paint {
+                    validate_pattern_source(doc, *source, Some(*target))?;
+                }
+            }
             let list = paints
                 .iter()
-                .map(PaintSpec::to_val)
+                .map(|paint| paint.to_val_for_doc(doc))
                 .collect::<Result<Vec<_>, _>>()?;
             edit_paints(doc, txn, *target, *slot, |l| {
                 *l = list;
@@ -44,7 +49,10 @@ pub(super) fn compile_style_op(
             paint,
             index,
         } => {
-            let v = paint.to_val()?;
+            if let PaintSpec::Pattern { source, .. } = paint {
+                validate_pattern_source(doc, *source, Some(*target))?;
+            }
+            let v = paint.to_val_for_doc(doc)?;
             edit_paints(doc, txn, *target, *slot, |l| {
                 let at = index.unwrap_or(l.len());
                 check_insert(at, l.len())?;
@@ -57,7 +65,12 @@ pub(super) fn compile_style_op(
             slot,
             index,
             patch,
-        } => edit_paints(doc, txn, *target, *slot, |l| patch.apply(item(l, *index)?))?,
+        } => {
+            if let Some(source) = patch.source {
+                validate_pattern_source(doc, source, Some(*target))?;
+            }
+            edit_paints(doc, txn, *target, *slot, |l| patch.apply(item(l, *index)?))?
+        }
         EditOp::SetShaderFillColor {
             target,
             index,

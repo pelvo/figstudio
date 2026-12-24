@@ -23,13 +23,14 @@ use super::image_edit;
 use super::widgets::{ColourChange, colour_row, num_field, rgba_of};
 
 /// The paint types a fill or stroke can switch between, as `(stored type, label)`.
-pub(super) const TYPES: [(&str, &str); 6] = [
+pub(super) const TYPES: [(&str, &str); 7] = [
     ("SOLID", "Solid"),
     ("GRADIENT_LINEAR", "Linear gradient"),
     ("GRADIENT_RADIAL", "Radial gradient"),
     ("GRADIENT_ANGULAR", "Angular gradient"),
     ("GRADIENT_DIAMOND", "Diamond gradient"),
     ("IMAGE", "Image…"),
+    ("PATTERN", "Pattern…"),
 ];
 
 /// Most stops a gradient is given in the panel.

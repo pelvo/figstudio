@@ -1105,3 +1105,39 @@ fn edit_help_documents_boolean_operation_field_and_text_restrictions() {
         "text/typography help must document BOOLEAN_OPERATION and fillGeometry restriction: {typo_line}"
     );
 }
+
+#[test]
+fn edit_help_documents_pattern_paints_and_rendering_limits() {
+    let help = describe_edit_ops_markdown();
+    let paint = help.lines().find(|line| line.contains("type: pattern"));
+    let paint = paint.expect("pattern paint help");
+    for term in [
+        "source",
+        "scale",
+        "spacing?: [x,y]",
+        "tile_type",
+        "alignment",
+        "fraction of the tile",
+        "not drawn",
+        "center",
+        "end",
+        "hexagonal",
+    ] {
+        assert!(paint.contains(term), "pattern paint help missing {term:?}");
+    }
+    let patch = help
+        .lines()
+        .find(|line| line.contains("pattern `update_paint`"));
+    let patch = patch.expect("pattern patch help");
+    for term in [
+        "source",
+        "tile_scale",
+        "spacing_x",
+        "spacing_y",
+        "tile_type",
+        "horizontal_alignment",
+        "vertical_alignment",
+    ] {
+        assert!(patch.contains(term), "pattern patch help missing {term:?}");
+    }
+}

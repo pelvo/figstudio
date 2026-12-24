@@ -341,6 +341,9 @@ pub fn bind_style(
             if let Some((src_f, dst_f)) = cache_field
                 && let Some(cached) = style_node.data.get(src_f)
             {
+                if matches!(slot, "fill" | "stroke") {
+                    crate::edit::specs::reject_self_pattern(cached, node_id)?;
+                }
                 set.insert(dst_f, cached.clone());
             }
             if slot == "text" {

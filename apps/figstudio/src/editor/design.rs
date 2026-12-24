@@ -1169,7 +1169,11 @@ fn paint_row(
     let visible = paint.flag("visible") != Some(false);
     let opacity = paint.num("opacity").map_or(1.0, f64::from);
     let gradient = design_gradient::read(paint);
-    let switchable = matches!(kind, "SOLID" | "IMAGE") || gradient.is_some();
+    let switchable = matches!(kind, "SOLID" | "IMAGE" | "PATTERN") || gradient.is_some();
+    let pending_id = ui.id().with(("pattern_source", slot_name(slot), index));
+    let pending = ui
+        .ctx()
+        .data(|d| d.get_temp::<bool>(pending_id).unwrap_or(false));
     // The first row keeps the plain label so screen readers and tests find "Fill colour hex".
     let label = if index + 1 == count {
         slot_name(slot).to_string()
@@ -1220,9 +1224,11 @@ fn paint_row(
                         &options,
                         None,
                     ) {
+                        ui.ctx()
+                            .data_mut(|d| d.insert_temp(pending_id, to == "PATTERN"));
                         if to == "IMAGE" {
                             super::image_pick::choose(tab, ids, slot, index);
-                        } else {
+                        } else if to != "PATTERN" {
                             tab.gradient = None;
                             design_gradient::switch_type(tab, ids, slot, index, paint, &to);
                         }
@@ -1335,7 +1341,7 @@ fn paint_row(
             }
         });
         // The colour (solid) or the stops and handles (gradient).
-        if kind == "SOLID" {
+        if kind == "SOLID" && !pending {
             let rgba = rgba_of(paint.get("color"), opacity);
             let revision = tab.doc.revision;
             let change = match ids {
@@ -1530,7 +1536,9 @@ fn paint_row(
                     }
                 }
             }
-        } else if let Some(g) = &gradient {
+        } else if let Some(g) = &gradient
+            && !pending
+        {
             if let [id] = ids
                 && tab
                     .doc
@@ -1570,6 +1578,45 @@ fn paint_row(
             if let Some((patch, key)) = design_gradient::editor(ui, &label, g, revision, stop_bind)
             {
                 update(tab, patch, Some(&key));
+            }
+        } else if kind == "PATTERN" || pending {
+            if let Some((source, patch, key)) =
+                super::design_pattern::editor(ui, tab, ids, &label, paint, kind == "PATTERN")
+            {
+                if kind == "PATTERN" {
+                    update(tab, patch, Some(&key));
+                } else if let Some(source) = source {
+                    let ops: Vec<_> = ids
+                        .iter()
+                        .flat_map(|&target| {
+                            [
+                                EditOp::RemovePaint {
+                                    target,
+                                    slot,
+                                    index,
+                                },
+                                EditOp::AddPaint {
+                                    target,
+                                    slot,
+                                    index: Some(index),
+                                    paint: PaintSpec::Pattern {
+                                        source,
+                                        scale: 1.,
+                                        spacing: None,
+                                        tile_type: None,
+                                        alignment: None,
+                                        opacity: Some(opacity),
+                                        visible: Some(visible),
+                                        blend_mode: paint.text("blendMode").map(str::to_owned),
+                                    },
+                                },
+                            ]
+                        })
+                        .collect();
+                    if apply_tab_ops_ui(tab, &ops, Some("Change paint type"), None).is_some() {
+                        ui.ctx().data_mut(|d| d.insert_temp(pending_id, false));
+                    }
+                }
             }
         } else if kind == "IMAGE" {
             if let Some((patch, key)) =

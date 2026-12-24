@@ -260,3 +260,175 @@ fn a_vector_keeps_its_stroke_after_its_style_changes() {
         "stroke lost: {before} -> {after} pixels"
     );
 }
+
+#[test]
+fn authored_pattern_fill_and_stroke_render_after_reopen() {
+    let mut doc = open("shaders");
+    let mut history = History::new(20);
+    let page = run(
+        &mut doc,
+        &mut history,
+        vec![EditOp::CreatePage {
+            id: None,
+            name: "P".into(),
+        }],
+    )[0];
+    let shape = |x, y, w, h, fill: Option<&str>| EditOp::CreateShape {
+        id: None,
+        kind: "RECTANGLE".into(),
+        parent: page,
+        name: None,
+        x,
+        y,
+        width: w,
+        height: h,
+        corner_radius: 0.,
+        fill_hex: fill.map(str::to_owned),
+        count: None,
+        star_inner_scale: None,
+    };
+    let source = run(
+        &mut doc,
+        &mut history,
+        vec![shape(0., 0., 10., 10., Some("#FF0000"))],
+    )[0];
+    let fill = run(
+        &mut doc,
+        &mut history,
+        vec![shape(50., 50., 30., 30., None)],
+    )[0];
+    let stroke = run(
+        &mut doc,
+        &mut history,
+        vec![shape(100., 50., 30., 30., None)],
+    )[0];
+    let pattern = PaintSpec::Pattern {
+        source,
+        scale: 0.5,
+        spacing: None,
+        tile_type: None,
+        alignment: None,
+        opacity: None,
+        visible: None,
+        blend_mode: None,
+    };
+    run(
+        &mut doc,
+        &mut history,
+        vec![
+            EditOp::SetPaints {
+                target: fill,
+                slot: PaintSlot::Fill,
+                paints: vec![pattern.clone()],
+            },
+            EditOp::SetPaints {
+                target: stroke,
+                slot: PaintSlot::Stroke,
+                paints: vec![pattern],
+            },
+            EditOp::SetStrokeStyle {
+                target: stroke,
+                weight: Some(6.),
+                align: Some("CENTER".into()),
+                cap: None,
+                join: None,
+                miter_limit: None,
+                dashes: None,
+                sides: None,
+            },
+        ],
+    );
+    let doc = Document::from_bytes(&doc.to_bytes().unwrap()).unwrap();
+    let px = sampler(&doc, page);
+    let fill_pixel = px(60, 60);
+    let stroke_pixel = px(110, 50);
+    assert!(fill_pixel[0] > 200 && fill_pixel[3] > 200, "{fill_pixel:?}");
+    assert!(
+        stroke_pixel[0] > 200 && stroke_pixel[3] > 200,
+        "{stroke_pixel:?}"
+    );
+    let inside = px(110, 60);
+    assert!(inside[1] > 200, "{inside:?}");
+}
+
+#[test]
+fn authored_pattern_spacing_renders_in_png_and_svg_and_undoes() {
+    let mut doc = open("shaders");
+    let mut history = History::new(20);
+    let page = run(
+        &mut doc,
+        &mut history,
+        vec![EditOp::CreatePage {
+            id: None,
+            name: "P".into(),
+        }],
+    )[0];
+    let shape = |x, y, width, height, fill: Option<&str>| EditOp::CreateShape {
+        id: None,
+        kind: "RECTANGLE".into(),
+        parent: page,
+        name: None,
+        x,
+        y,
+        width,
+        height,
+        corner_radius: 0.,
+        fill_hex: fill.map(str::to_owned),
+        count: None,
+        star_inner_scale: None,
+    };
+    let source = run(
+        &mut doc,
+        &mut history,
+        vec![shape(0., 0., 10., 10., Some("#FF0000"))],
+    )[0];
+    let target = run(
+        &mut doc,
+        &mut history,
+        vec![shape(50., 50., 60., 40., None)],
+    )[0];
+    run(
+        &mut doc,
+        &mut history,
+        vec![EditOp::SetPaints {
+            target,
+            slot: PaintSlot::Fill,
+            paints: vec![PaintSpec::Pattern {
+                source,
+                scale: 1.,
+                spacing: Some([0.5, 1.]),
+                tile_type: None,
+                alignment: None,
+                opacity: None,
+                visible: None,
+                blend_mode: None,
+            }],
+        }],
+    );
+    // A 10 x 10 tile with gaps of half and of all of it: period 15 across and 20 down.
+    let check = |doc: &Document| {
+        let px = sampler(doc, page);
+        for (x, y) in [(52, 52), (67, 52), (97, 52), (52, 72), (67, 77)] {
+            assert_eq!(px(x, y), [255, 0, 0, 255], "tile at {x}, {y}");
+        }
+        for (x, y) in [(62, 52), (77, 52), (52, 62), (52, 67), (62, 77)] {
+            assert_eq!(px(x, y)[3], 0, "gap at {x}, {y}");
+        }
+        let svg = Renderer::new()
+            .render_export_svg_complete(doc, target, 1., None, usize::MAX, |_| None)
+            .unwrap();
+        assert!(
+            svg.markup.contains(r#"width="15" height="20""#),
+            "{}",
+            svg.markup
+        );
+        assert!(svg.markup.contains("<pattern "));
+    };
+    check(&doc);
+    check(&Document::from_bytes(&doc.to_bytes().unwrap()).unwrap());
+    history.undo(&mut doc).unwrap();
+    // Back to the default grey fill, with no gaps.
+    assert_eq!(sampler(&doc, page)(62, 52), [217, 217, 217, 255]);
+    history.redo(&mut doc).unwrap();
+    check(&doc);
+}

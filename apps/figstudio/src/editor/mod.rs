@@ -15,6 +15,7 @@ mod design_gradient;
 mod design_grids;
 mod design_more;
 pub(crate) mod design_motion;
+mod design_pattern;
 mod design_proto;
 mod design_styles;
 mod font_list;

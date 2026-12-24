@@ -28,9 +28,10 @@ pub use ops::{
     Action, AlignEdge, AlignTo, AnnotationColor, AnnotationSide, Axis, BindField, CodePlatform,
     Comparison, ComponentPropKind, Condition, EditBatchReport, EditOp, EffectPatch, EffectSpec,
     ExportSpec, GradientHandle, GradientKind, GridSpec, HandleMove, ImageScale,
-    MAX_CONDITION_DEPTH, MaskKind, PaintPatch, PaintSlot, PaintSpec, Pivot, ReactionSpec,
-    ShadowSpec, StopSpec, StripeSpec, StyleKind, TextLength, TransitionSpec, Trigger,
-    TypographyExtra, VarScope, VarType, VarValue, VectorEdit, ZOrder, describe_edit_ops_markdown,
-    execute_edit_ops, execute_import_image, execute_paste_html, reactions_of,
+    MAX_CONDITION_DEPTH, MaskKind, PaintPatch, PaintSlot, PaintSpec, PatternAlignment,
+    PatternTileType, Pivot, ReactionSpec, ShadowSpec, StopSpec, StripeSpec, StyleKind, TextLength,
+    TransitionSpec, Trigger, TypographyExtra, VarScope, VarType, VarValue, VectorEdit, ZOrder,
+    describe_edit_ops_markdown, execute_edit_ops, execute_import_image, execute_paste_html,
+    reactions_of,
 };
 pub use txn::{Dirty, History, NodePatch, Txn};

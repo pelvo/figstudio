@@ -158,7 +158,7 @@ fn payload(doc: &Document, kind: StyleKind, source: StyleSource<'_>) -> Result<O
             Some(p) => {
                 let list = p
                     .iter()
-                    .map(PaintSpec::to_val)
+                    .map(|paint| paint.to_val_for_doc(doc))
                     .collect::<Result<Vec<_>, _>>()?;
                 o.insert("fillPaints", Val::Arr(list));
             }
@@ -302,6 +302,11 @@ pub fn update(
             }
             for (sf, id_field, legacy, lf) in bindings(kind) {
                 if referenced(&n.data, id_field, legacy) == Some(style) {
+                    if kind == StyleKind::Paint
+                        && let Some(paints) = style_data.get(sf)
+                    {
+                        crate::edit::specs::reject_self_pattern(paints, n.id)?;
+                    }
                     let (fields, mut layer_unset) = if kind == StyleKind::Text {
                         text_patch(&style_data, &n.data, Some(&node.data))
                     } else {

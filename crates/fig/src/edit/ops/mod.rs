@@ -21,7 +21,7 @@ pub use crate::edit::component_props::PropKind as ComponentPropKind;
 pub use crate::edit::guid_wire;
 pub use crate::edit::specs::{
     EffectPatch, EffectSpec, GradientHandle, GradientKind, HandleMove, ImageScale, PaintPatch,
-    PaintSlot, PaintSpec, StopSpec, TextLength, TypographyExtra,
+    PaintSlot, PaintSpec, PatternAlignment, PatternTileType, StopSpec, TextLength, TypographyExtra,
 };
 pub use crate::edit::styles::StyleKind;
 pub use crate::edit::variables::{BindField, CodePlatform, VarScope, VarType, VarValue};

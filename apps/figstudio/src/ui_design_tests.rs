@@ -1814,3 +1814,145 @@ fn shader_fill_circle_point_edits_the_var_value_and_stops_at_its_radius_bounds()
     crate::editor::undo_tab(&mut h.state_mut().tabs[0]).unwrap();
     assert_eq!(assignment(&h.state().tabs[0].doc), original);
 }
+
+#[test]
+fn a_pattern_fill_is_chosen_and_edited_in_the_design_panel() {
+    // The fixture's schema has the pattern fields; structure.fig's is too old.
+    let mut h = harness_fixture("shaders.fig", 1.0 / 60.0);
+    let (a, b, _) = layout(&mut h);
+    crate::editor::apply_tab_ops(
+        &mut h.state_mut().tabs[0],
+        &[figstudio_fig::edit::EditOp::Rename {
+            target: b,
+            name: "Tile source".into(),
+        }],
+        None,
+        None,
+    )
+    .unwrap();
+    let internal = crate::editor::apply_tab_ops(
+        &mut h.state_mut().tabs[0],
+        &[figstudio_fig::edit::EditOp::CreateStyle {
+            kind: figstudio_fig::edit::StyleKind::Paint,
+            name: "Internal pattern candidate".into(),
+            from_node: Some(b),
+            paints: None,
+            effects: None,
+        }],
+        None,
+        None,
+    )
+    .unwrap()[0];
+    h.state_mut().tabs[0].select(Some(a));
+    h.run_steps(3);
+    let fill = |h: &Harness<'_, App>| data(h, a).get("fillPaints").unwrap().items()[0].clone();
+    let pick = |h: &mut Harness<'_, App>, select: &str, option: &str| {
+        click_label(h, &mut Vec::new(), select);
+        click_label(h, &mut Vec::new(), option);
+    };
+
+    pick(&mut h, "Fill type", "Pattern…");
+    assert_eq!(fill(&h).text("type"), Some("SOLID"), "no source yet");
+    click_label(&mut h, &mut Vec::new(), "Fill pattern source");
+    h.get_by_label("Fill pattern source search")
+        .type_text("Internal pattern candidate");
+    h.run_steps(3);
+    assert!(
+        h.query_by_label("Internal pattern candidate").is_none(),
+        "internal style must not be offered as a pattern source"
+    );
+    h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    h.get_by_label("Fill pattern source search")
+        .type_text("Tile source");
+    h.run_steps(3);
+    assert_eq!(
+        h.get_by_label("Fill pattern source search")
+            .value()
+            .as_deref(),
+        Some("Tile source")
+    );
+    {
+        use egui_kittest::kittest::{NodeT, Queryable};
+        let nodes: Vec<_> = h.query_all_by_label("Tile source").collect();
+        nodes
+            .iter()
+            .rfind(|node| node.accesskit_node().role() == egui::accesskit::Role::Button)
+            .unwrap()
+            .click();
+    }
+    h.run_steps(4);
+    let source = |h: &Harness<'_, App>| {
+        fill(h)
+            .get("sourceNodeId")
+            .and_then(figstudio_fig::Val::as_guid)
+    };
+    assert_eq!(
+        fill(&h).text("type"),
+        Some("PATTERN"),
+        "error={:?}",
+        h.state().tabs[0].pending_edit_error
+    );
+    assert_eq!(source(&h), Some(b));
+
+    type_into(&mut h, "Fill opacity", "40");
+    type_into(&mut h, "Fill pattern scale", "50");
+    type_into(&mut h, "Fill pattern spacing x", "25");
+    type_into(&mut h, "Fill pattern spacing y", "50");
+    pick(
+        &mut h,
+        "Fill pattern tile type",
+        "Horizontal hexagonal (not drawn yet)",
+    );
+    pick(
+        &mut h,
+        "Fill pattern horizontal alignment",
+        "Center (not drawn yet)",
+    );
+    pick(
+        &mut h,
+        "Fill pattern vertical alignment",
+        "End (not drawn yet)",
+    );
+    let p = fill(&h);
+    assert_eq!(source(&h), Some(b));
+    assert_eq!(p.num("opacity"), Some(0.4));
+    assert_eq!(p.num("scale"), Some(0.5));
+    let spacing = p.get("patternSpacing").unwrap();
+    assert_eq!(
+        (spacing.num("x"), spacing.num("y")),
+        (Some(0.25), Some(0.5))
+    );
+    assert_eq!(p.text("patternTileType"), Some("HORIZONTAL_HEXAGONAL"));
+    assert_eq!(p.text("horizontalAlignment"), Some("CENTER"));
+    assert_eq!(p.text("verticalAlignment"), Some("END"));
+
+    let tab = &mut h.state_mut().tabs[0];
+    tab.history
+        .undo(std::sync::Arc::make_mut(&mut tab.doc))
+        .unwrap();
+    h.run_steps(3);
+    assert_eq!(fill(&h).text("verticalAlignment"), Some("START"));
+    assert_eq!(fill(&h).text("horizontalAlignment"), Some("CENTER"));
+
+    // Existing patterns can refer to an internal source; keep its name visible.
+    crate::editor::apply_tab_ops(
+        &mut h.state_mut().tabs[0],
+        &[figstudio_fig::edit::EditOp::UpdatePaint {
+            target: a,
+            slot: figstudio_fig::edit::PaintSlot::Fill,
+            index: 0,
+            patch: figstudio_fig::edit::PaintPatch {
+                source: Some(internal),
+                ..Default::default()
+            },
+        }],
+        None,
+        None,
+    )
+    .unwrap();
+    h.run_steps(3);
+    assert_eq!(
+        h.get_by_label("Fill pattern source").value().as_deref(),
+        Some("Internal pattern candidate")
+    );
+}
