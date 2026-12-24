@@ -160,6 +160,29 @@ pub struct TransitionSpec {
     pub easing: Option<String>,
 }
 
+/// The most levels a condition may nest: an `and`, `or` or `not` inside another counts one more.
+pub const MAX_CONDITION_DEPTH: usize = 4;
+
+/// What a conditional tests: one comparison, or `and`, `or` and `not` of conditions (Figma's
+/// `AND`, `OR` and `NOT`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Condition {
+    /// A variable compared with a value as `comparison` says.
+    Compare {
+        #[serde(with = "crate::edit::guid_wire")]
+        variable: Guid,
+        comparison: Comparison,
+        value: VarValue,
+    },
+    /// Holds when every condition holds; needs at least two.
+    And { and: Vec<Condition> },
+    /// Holds when any condition holds; needs at least two.
+    Or { or: Vec<Condition> },
+    /// Holds when its condition does not.
+    Not { not: Box<Condition> },
+}
+
 /// What a prototype reaction does.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -221,13 +244,11 @@ pub enum Action {
         #[serde(with = "crate::edit::guid_wire")]
         mode: Guid,
     },
-    /// Figma's "Conditional" (`CONDITIONAL`): runs `then` when `variable` compares to `value` as
-    /// `comparison` says, else `otherwise`.
+    /// Figma's "Conditional" (`CONDITIONAL`): runs `then` when `condition` holds, else
+    /// `otherwise`. A single comparison keeps the flat `variable`, `comparison`, `value` fields.
     Conditional {
-        #[serde(with = "crate::edit::guid_wire")]
-        variable: Guid,
-        comparison: Comparison,
-        value: VarValue,
+        #[serde(flatten)]
+        condition: Condition,
         then: Vec<Action>,
         #[serde(default)]
         otherwise: Vec<Action>,
@@ -647,7 +668,22 @@ fn action_val(doc: &Document, a: &Action, r: &ReactionSpec) -> Result<Val, FigEr
             ("URL", None)
         }
         Action::SetVariable { variable, value } => {
-            action.insert("targetVariableID", variable.to_val());
+            if doc
+                .decoded_schema()?
+                .def("PrototypeAction")
+                .and_then(|def| def.field("targetVariable"))
+                .is_some()
+            {
+                action.insert(
+                    "targetVariable",
+                    Val::Obj(Obj::from([(
+                        "id",
+                        Val::Obj(Obj::from([("guid", variable.to_val())])),
+                    )])),
+                );
+            } else {
+                action.insert("targetVariableID", variable.to_val());
+            }
             action.insert(
                 "targetVariableData",
                 variables::literal_data(doc, *variable, value)?,
@@ -664,38 +700,12 @@ fn action_val(doc: &Document, a: &Action, r: &ReactionSpec) -> Result<Val, FigEr
             ("SET_VARIABLE_MODE", None)
         }
         Action::Conditional {
-            variable,
-            comparison,
-            value,
+            condition,
             then,
             otherwise,
         } => {
-            if comparison.orders_numbers() && !matches!(value, VarValue::Number(_)) {
-                return Err(FigError::malformed(
-                    "a conditional that orders values compares a number",
-                ));
-            }
-            let literal = variables::literal_data(doc, *variable, value)?;
-            let function = comparison.expression_function();
-            let variable_arg = Val::Obj(Obj::from([(
-                "value",
-                Val::Obj(Obj::from([(
-                    "alias",
-                    Val::Obj(Obj::from([("guid", variable.to_val())])),
-                )])),
-            )]));
-            let expression = Obj::from([
-                ("expressionFunction", Val::Enum(intern(function))),
-                ("expressionArguments", Val::Arr(vec![variable_arg, literal])),
-            ]);
-            let condition = Val::Obj(Obj::from([
-                (
-                    "value",
-                    Val::Obj(Obj::from([("expressionValue", Val::Obj(expression))])),
-                ),
-                ("dataType", Val::Enum(intern("EXPRESSION"))),
-                ("resolvedDataType", Val::Enum(intern("BOOLEAN"))),
-            ]));
+            let compound = !matches!(condition, Condition::Compare { .. });
+            let condition = condition_val(doc, condition, 1)?;
             let branch = |list: &[Action]| -> Result<Val, FigError> {
                 let list = list
                     .iter()
@@ -707,7 +717,7 @@ fn action_val(doc: &Document, a: &Action, r: &ReactionSpec) -> Result<Val, FigEr
                 ("condition", condition),
                 ("actions", branch(then)?),
             ]))];
-            if !otherwise.is_empty() {
+            if compound || !otherwise.is_empty() {
                 branches.push(Val::Obj(Obj::from([("actions", branch(otherwise)?)])));
             }
             action.insert("conditionalActions", Val::Arr(branches));
@@ -727,7 +737,13 @@ fn action_val(doc: &Document, a: &Action, r: &ReactionSpec) -> Result<Val, FigEr
         .transition()
         .cloned()
         .unwrap_or_else(|| reaction_transition(r));
-    write_transition(&mut action, &own)?;
+    if carries_transition(a)
+        || own.transition.is_some()
+        || own.duration.is_some()
+        || own.easing.is_some()
+    {
+        write_transition(&mut action, &own)?;
+    }
     Ok(Val::Obj(action))
 }
 
@@ -848,6 +864,121 @@ fn drop_shared_transitions(actions: &mut [Action], reaction: &TransitionSpec) {
     }
 }
 
+/// The expression node of a condition `depth` levels deep: a comparison, or `and`, `or` or `not`
+/// of conditions one level deeper. Past `MAX_CONDITION_DEPTH` it is refused, and an `and` or `or`
+/// needs two conditions.
+fn condition_val(doc: &Document, c: &Condition, depth: usize) -> Result<Val, FigError> {
+    if depth > MAX_CONDITION_DEPTH {
+        return Err(FigError::malformed(format!(
+            "a condition nests more than {MAX_CONDITION_DEPTH} levels"
+        )));
+    }
+    let (function, arguments) = match c {
+        Condition::Compare {
+            variable,
+            comparison,
+            value,
+        } => {
+            if comparison.orders_numbers() && !matches!(value, VarValue::Number(_)) {
+                return Err(FigError::malformed(
+                    "a conditional that orders values compares a number",
+                ));
+            }
+            let literal = variables::literal_data(doc, *variable, value)?;
+            let mut variable_arg = Val::Obj(Obj::from([(
+                "value",
+                Val::Obj(Obj::from([(
+                    "alias",
+                    Val::Obj(Obj::from([("guid", variable.to_val())])),
+                )])),
+            )]));
+            // Figma tags the alias operands of nested comparisons with their resolved type.
+            if depth > 1 {
+                variable_arg.set("dataType", Val::Enum(intern("ALIAS")));
+                if let Some(kind) = literal.get("resolvedDataType") {
+                    variable_arg.set("resolvedDataType", kind.clone());
+                }
+            }
+            (
+                comparison.expression_function(),
+                vec![variable_arg, literal],
+            )
+        }
+        Condition::And { and: list } | Condition::Or { or: list } => {
+            if list.len() < 2 {
+                return Err(FigError::malformed(
+                    "an and or an or needs at least two conditions",
+                ));
+            }
+            let function = if matches!(c, Condition::And { .. }) {
+                "AND"
+            } else {
+                "OR"
+            };
+            let nested = list
+                .iter()
+                .map(|x| condition_val(doc, x, depth + 1))
+                .collect::<Result<Vec<_>, _>>()?;
+            (function, nested)
+        }
+        Condition::Not { not } => ("NOT", vec![condition_val(doc, not, depth + 1)?]),
+    };
+    let expression = Obj::from([
+        ("expressionFunction", Val::Enum(intern(function))),
+        ("expressionArguments", Val::Arr(arguments)),
+    ]);
+    Ok(Val::Obj(Obj::from([
+        (
+            "value",
+            Val::Obj(Obj::from([("expressionValue", Val::Obj(expression))])),
+        ),
+        ("dataType", Val::Enum(intern("EXPRESSION"))),
+        ("resolvedDataType", Val::Enum(intern("BOOLEAN"))),
+    ])))
+}
+
+/// The condition a stored expression node `depth` levels deep says; `None` for one a condition
+/// cannot say (a function it does not name, an `and` or `or` of fewer than two, or nesting past
+/// `MAX_CONDITION_DEPTH`), so the conditional is left alone.
+fn condition_of(doc: &Document, node: &Val, depth: usize) -> Option<Condition> {
+    if depth > MAX_CONDITION_DEPTH {
+        return None;
+    }
+    let expression = node.path(&["value", "expressionValue"])?;
+    let function = expression.text("expressionFunction")?;
+    let arguments = expression.get("expressionArguments")?.items();
+    if let Some(comparison) = Comparison::from_expression_function(function) {
+        let [lhs, rhs] = arguments else {
+            return None;
+        };
+        let variable = lhs
+            .path(&["value", "alias", "guid"])
+            .and_then(Val::as_guid)?;
+        let value = variables::value_of_literal(doc, variable, rhs)?;
+        if comparison.orders_numbers() && !matches!(value, VarValue::Number(_)) {
+            return None;
+        }
+        return Some(Condition::Compare {
+            variable,
+            comparison,
+            value,
+        });
+    }
+    let nested = |list: &[Val]| -> Option<Vec<Condition>> {
+        list.iter()
+            .map(|x| condition_of(doc, x, depth + 1))
+            .collect()
+    };
+    Some(match (function, arguments) {
+        ("AND", list) if list.len() >= 2 => Condition::And { and: nested(list)? },
+        ("OR", list) if list.len() >= 2 => Condition::Or { or: nested(list)? },
+        ("NOT", [inner]) => Condition::Not {
+            not: Box::new(condition_of(doc, inner, depth + 1)?),
+        },
+        _ => return None,
+    })
+}
+
 /// The layer's prototype reactions as specs, for editing; `None` when one of them holds
 /// something a spec cannot say (an unknown trigger or action, or a conditional that writing its
 /// spec back would not reproduce), so an editor shows them without rewriting (and losing) any.
@@ -950,7 +1081,13 @@ fn action_of(doc: &Document, a: &Val) -> Option<Action> {
                 url: a.text("connectionURL").unwrap_or("").to_string(),
             },
             ("SET_VARIABLE", _) => {
-                let variable = a.get("targetVariableID").and_then(Val::as_guid)?;
+                if a.path(&["targetVariable", "nodeFieldAlias"]).is_some() {
+                    return None;
+                }
+                let variable = a
+                    .get("targetVariableID")
+                    .or_else(|| a.path(&["targetVariable", "id", "guid"]))
+                    .and_then(Val::as_guid)?;
                 let value =
                     variables::value_of_literal(doc, variable, a.get("targetVariableData")?)?;
                 Action::SetVariable { variable, value }
@@ -967,30 +1104,17 @@ fn action_of(doc: &Document, a: &Val) -> Option<Action> {
     )
 }
 
-/// The spec of a conditional: its first branch holds a comparison of a variable and a literal
-/// (an ordering one only of numbers), and a second branch, if any, has no condition.
+/// The spec of a conditional: its first branch holds a condition it can say (see `condition_of`),
+/// and a second branch, if any, has no condition.
 fn conditional_of(doc: &Document, a: &Val) -> Option<Action> {
     let (then, otherwise) = match a.get("conditionalActions")?.items() {
         [then] => (then, None),
         [then, otherwise] if otherwise.get("condition").is_none() => (then, Some(otherwise)),
         _ => return None,
     };
-    let expression = then.path(&["condition", "value", "expressionValue"])?;
-    let comparison = Comparison::from_expression_function(expression.text("expressionFunction")?)?;
-    let [lhs, rhs] = expression.get("expressionArguments")?.items() else {
-        return None;
-    };
-    let variable = lhs
-        .path(&["value", "alias", "guid"])
-        .and_then(Val::as_guid)?;
-    let value = variables::value_of_literal(doc, variable, rhs)?;
-    if comparison.orders_numbers() && !matches!(value, VarValue::Number(_)) {
-        return None;
-    }
+    let condition = condition_of(doc, then.get("condition")?, 1)?;
     Some(Action::Conditional {
-        variable,
-        comparison,
-        value,
+        condition,
         then: actions_of(doc, then.get("actions")?.items())?,
         otherwise: match otherwise {
             Some(branch) => actions_of(doc, branch.get("actions")?.items())?,

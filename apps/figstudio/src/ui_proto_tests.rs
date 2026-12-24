@@ -1,6 +1,6 @@
 //! Boolean and mask buttons and the Prototype section on the real app.
 #![expect(non_snake_case, reason = "A, B and F name the layers")]
-use figstudio_fig::edit::{Action, Trigger, reactions_of};
+use figstudio_fig::edit::{Action, Condition, Trigger, reactions_of};
 
 use super::design::type_into;
 use super::multi_select::layout;
@@ -241,7 +241,7 @@ fn a_condition_is_added_and_saved_from_the_panel() {
     pick(&mut h, "Interaction 1 action", "Add condition");
     let read = reactions_of(&h.state().tabs[0].doc, A).unwrap();
     assert!(
-        matches!(read[0].actions.as_slice(), [Action::Conditional { variable, then, .. }] if *variable == show && *then == vec![Action::Navigate { to: F, transition: None }])
+        matches!(read[0].actions.as_slice(), [Action::Conditional { condition: Condition::Compare { variable, .. }, then, .. }] if *variable == show && *then == vec![Action::Navigate { to: F, transition: None }])
     );
     pick(&mut h, "Interaction 1 Then 1 action", "Back");
     click(&mut h, "Interaction 1 add Else action");
@@ -710,12 +710,12 @@ fn a_number_condition_offers_every_operator_and_a_switch_to_a_flag_resets_an_ord
     h.run_steps(3);
     let read = reactions_of(&h.state().tabs[0].doc, A).unwrap();
     assert!(
-        matches!(read[0].actions.as_slice(), [Action::Conditional { variable, comparison: Comparison::LessOrEqual, then, .. }] if *variable == count && *then == vec![Action::Navigate { to: F, transition: None }])
+        matches!(read[0].actions.as_slice(), [Action::Conditional { condition: Condition::Compare { variable, comparison: Comparison::LessOrEqual, .. }, then, .. }] if *variable == count && *then == vec![Action::Navigate { to: F, transition: None }])
     );
     pick(&mut h, "Interaction 1 variable", "show");
     let read = reactions_of(&h.state().tabs[0].doc, A).unwrap();
     assert!(
-        matches!(read[0].actions.as_slice(), [Action::Conditional { variable, comparison: Comparison::Equals, .. }] if *variable == show),
+        matches!(read[0].actions.as_slice(), [Action::Conditional { condition: Condition::Compare { variable, comparison: Comparison::Equals, .. }, .. }] if *variable == show),
         "a flag cannot be ordered, so the operator falls back to Equals"
     );
 }
@@ -760,7 +760,10 @@ fn a_flag_condition_offers_only_equality_operators() {
     assert!(matches!(
         read[0].actions.as_slice(),
         [Action::Conditional {
-            comparison: Comparison::NotEquals,
+            condition: Condition::Compare {
+                comparison: Comparison::NotEquals,
+                ..
+            },
             ..
         }]
     ));
@@ -793,4 +796,85 @@ fn an_action_gets_its_own_transition_among_several_actions_from_the_panel() {
         "Same as interaction",
     );
     assert_eq!(read(&h)[0].actions[1].transition(), None);
+}
+
+#[test]
+fn a_condition_combines_comparisons_with_and_or_and_not_from_the_panel() {
+    use figstudio_fig::edit::{Comparison, Condition, EditOp, VarType, VarValue};
+    let mut h = harness();
+    let (A, _, _) = layout(&mut h);
+    let tab = &mut h.state_mut().tabs[0];
+    let set = crate::editor::apply_tab_ops(
+        tab,
+        &[EditOp::CreateVariableCollection {
+            name: "Flow".into(),
+            modes: vec!["Default".into()],
+        }],
+        None,
+        None,
+    )
+    .unwrap()[0];
+    let mut bool_variable = |name: &str| {
+        crate::editor::apply_tab_ops(
+            tab,
+            &[EditOp::CreateVariable {
+                collection: set,
+                name: name.into(),
+                kind: VarType::Bool,
+                value: VarValue::Bool(false),
+            }],
+            None,
+            None,
+        )
+        .unwrap()[0]
+    };
+    let show = bool_variable("show");
+    let other = bool_variable("other");
+    let condition = |h: &Harness<'_, App>| match &reactions_of(&h.state().tabs[0].doc, A).unwrap()
+        [0]
+    .actions[0]
+    {
+        Action::Conditional { condition, .. } => condition.clone(),
+        other => panic!("not a conditional: {other:?}"),
+    };
+    let is_false = |variable| Condition::Compare {
+        variable,
+        comparison: Comparison::Equals,
+        value: VarValue::Bool(false),
+    };
+    select(&mut h, &[A]);
+    click(&mut h, "Add interaction");
+    pick(&mut h, "Interaction 1 action", "Add condition");
+    let Condition::Compare {
+        variable: first, ..
+    } = condition(&h)
+    else {
+        panic!("a single comparison first");
+    };
+    let (second, second_name) = if first == show {
+        (other, "other")
+    } else {
+        (show, "show")
+    };
+    // Combine it with a comparison of the other variable: first AND second.
+    click(&mut h, "Interaction 1 add condition");
+    pick(&mut h, "Interaction 1 condition 2 variable", second_name);
+    let both = Condition::And {
+        and: vec![is_false(first), is_false(second)],
+    };
+    assert_eq!(condition(&h), both);
+    pick(&mut h, "Interaction 1 combinator", "Any of");
+    let either = Condition::Or {
+        or: vec![is_false(first), is_false(second)],
+    };
+    assert_eq!(condition(&h), either);
+    click(&mut h, "Interaction 1 not");
+    assert_eq!(
+        condition(&h),
+        Condition::Not {
+            not: Box::new(either.clone())
+        }
+    );
+    crate::editor::undo_tab(&mut h.state_mut().tabs[0]).unwrap();
+    assert_eq!(condition(&h), either, "undo takes back the not");
 }

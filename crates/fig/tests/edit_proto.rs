@@ -2,7 +2,9 @@
 
 use std::path::PathBuf;
 
-use figstudio_fig::edit::{EditOp, History, execute_edit_ops};
+use figstudio_fig::edit::{
+    Action, Condition, EditOp, History, ReactionSpec, Trigger, VarValue, execute_edit_ops,
+};
 use figstudio_fig::{Document, Guid, Val};
 
 struct Fx {
@@ -460,7 +462,9 @@ fn reactions_hold_several_actions_and_set_variables_round_trip() {
         .items();
     assert_eq!(stored[0].text("connectionType"), Some("SET_VARIABLE"));
     assert_eq!(
-        stored[0].get("targetVariableID").and_then(Val::as_guid),
+        stored[0]
+            .path(&["targetVariable", "id", "guid"])
+            .and_then(Val::as_guid),
         Some(show)
     );
     assert_eq!(
@@ -653,9 +657,11 @@ fn conditional_actions_round_trip_as_specs() {
     let conditional = |comparison: Comparison, otherwise: Vec<Action>| ReactionSpec {
         trigger: Trigger::OnClick,
         actions: vec![Action::Conditional {
-            variable: show,
-            comparison,
-            value: VarValue::Bool(true),
+            condition: Condition::Compare {
+                variable: show,
+                comparison,
+                value: VarValue::Bool(true),
+            },
             then: vec![Action::Navigate {
                 to: b,
                 transition: None,
@@ -757,9 +763,11 @@ fn a_conditional_is_written_back_unchanged_when_another_action_is_edited() {
             ReactionSpec {
                 trigger: Trigger::OnClick,
                 actions: vec![Action::Conditional {
-                    variable: show,
-                    comparison: Comparison::Equals,
-                    value: VarValue::Bool(true),
+                    condition: Condition::Compare {
+                        variable: show,
+                        comparison: Comparison::Equals,
+                        value: VarValue::Bool(true),
+                    },
                     then: vec![Action::Navigate {
                         to: b,
                         transition: None,
@@ -834,9 +842,11 @@ fn an_imported_conditional_the_writer_would_not_reproduce_stays_read_only() {
     let specs = vec![ReactionSpec {
         trigger: Trigger::OnClick,
         actions: vec![Action::Conditional {
-            variable: show,
-            comparison: Comparison::Equals,
-            value: VarValue::Bool(true),
+            condition: Condition::Compare {
+                variable: show,
+                comparison: Comparison::Equals,
+                value: VarValue::Bool(true),
+            },
             then: vec![Action::Navigate {
                 to: b,
                 transition: None,
@@ -916,9 +926,11 @@ fn every_number_comparison_round_trips_saves_reopens_and_undoes() {
         let spec = ReactionSpec {
             trigger: Trigger::OnClick,
             actions: vec![Action::Conditional {
-                variable: count,
-                comparison,
-                value: VarValue::Number(2.0),
+                condition: Condition::Compare {
+                    variable: count,
+                    comparison,
+                    value: VarValue::Number(2.0),
+                },
                 then: vec![Action::Navigate {
                     to: b,
                     transition: None,
@@ -982,9 +994,11 @@ fn an_ordering_comparison_is_refused_for_a_value_that_is_not_a_number() {
     let spec = ReactionSpec {
         trigger: Trigger::OnClick,
         actions: vec![Action::Conditional {
-            variable: show,
-            comparison: Comparison::GreaterThan,
-            value: VarValue::Bool(true),
+            condition: Condition::Compare {
+                variable: show,
+                comparison: Comparison::GreaterThan,
+                value: VarValue::Bool(true),
+            },
             then: vec![Action::Navigate {
                 to: b,
                 transition: None,
@@ -1135,4 +1149,304 @@ fn a_non_navigation_action_with_another_transition_is_read_only() {
     assert!(reactions_of(&f.doc, a).is_some());
     f.json(reaction("INSTANT_TRANSITION")).unwrap();
     assert!(reactions_of(&f.doc, a).is_none());
+}
+
+fn condition_reaction(to: Guid, condition: Condition) -> ReactionSpec {
+    ReactionSpec {
+        trigger: Trigger::OnClick,
+        actions: vec![Action::Conditional {
+            condition,
+            then: vec![Action::Navigate {
+                to,
+                transition: None,
+            }],
+            otherwise: Vec::new(),
+        }],
+        transition: Some("instant".into()),
+        duration: None,
+        easing: None,
+    }
+}
+
+fn set_reactions(f: &mut Fx, target: Guid, reactions: Vec<ReactionSpec>) -> Result<(), String> {
+    execute_edit_ops(
+        &mut f.doc,
+        &mut f.h,
+        &[EditOp::SetReactions { target, reactions }],
+        None,
+        None,
+        false,
+    )
+    .map(|_| ())
+    .map_err(|e| e.to_string())
+}
+
+#[test]
+fn and_or_not_conditions_round_trip_save_reopen_and_undo() {
+    use figstudio_fig::edit::{Comparison, reactions_of};
+    use serde_json::json;
+    let mut f = Fx::new();
+    let (a, b) = (f.frame(0.0), f.frame(300.0));
+    let set = f
+        .json(json!({ "op": "create_variable_collection", "name": "Flow", "modes": ["Default"] }))
+        .unwrap()[0];
+    let show = f
+        .json(json!({ "op": "create_variable", "collection": set.to_string(), "name": "show", "kind": "bool", "value": { "bool": false } }))
+        .unwrap()[0];
+    let count = f
+        .json(json!({ "op": "create_variable", "collection": set.to_string(), "name": "count", "kind": "number", "value": { "number": 1.0 } }))
+        .unwrap()[0];
+    let is_shown = Condition::Compare {
+        variable: show,
+        comparison: Comparison::Equals,
+        value: VarValue::Bool(true),
+    };
+    let few = Condition::Compare {
+        variable: count,
+        comparison: Comparison::LessThan,
+        value: VarValue::Number(2.0),
+    };
+    let many = Condition::Compare {
+        variable: count,
+        comparison: Comparison::GreaterOrEqual,
+        value: VarValue::Number(5.0),
+    };
+    // A nested mix, four levels deep: AND(show, OR(few, NOT(many))).
+    let nested = Condition::And {
+        and: vec![
+            is_shown.clone(),
+            Condition::Or {
+                or: vec![
+                    few,
+                    Condition::Not {
+                        not: Box::new(many),
+                    },
+                ],
+            },
+        ],
+    };
+    let before = f.doc.to_bytes().unwrap();
+    for (condition, function) in [
+        (
+            Condition::And {
+                and: vec![is_shown.clone(), is_shown.clone()],
+            },
+            "AND",
+        ),
+        (
+            Condition::Or {
+                or: vec![is_shown.clone(), is_shown.clone()],
+            },
+            "OR",
+        ),
+        (
+            Condition::Not {
+                not: Box::new(is_shown.clone()),
+            },
+            "NOT",
+        ),
+        (nested, "AND"),
+    ] {
+        let spec = condition_reaction(b, condition);
+        set_reactions(&mut f, a, vec![spec.clone()]).unwrap();
+        let stored = &f.data(a).get("prototypeInteractions").unwrap().items()[0]
+            .get("actions")
+            .unwrap()
+            .items()[0];
+        let branches = stored.get("conditionalActions").unwrap().items();
+        assert_eq!(branches.len(), 2, "Figma writes an explicit Else branch");
+        assert!(branches[1].get("actions").unwrap().items().is_empty());
+        let expression = branches[0]
+            .path(&["condition", "value", "expressionValue"])
+            .unwrap();
+        assert_eq!(expression.text("expressionFunction"), Some(function));
+        let lhs = expression.get("expressionArguments").unwrap().items()[0]
+            .path(&["value", "expressionValue", "expressionArguments"])
+            .unwrap()
+            .items()
+            .first()
+            .unwrap();
+        assert_eq!(lhs.text("dataType"), Some("ALIAS"));
+        assert_eq!(lhs.text("resolvedDataType"), Some("BOOLEAN"));
+        assert_eq!(reactions_of(&f.doc, a), Some(vec![spec.clone()]));
+        let reopened = Document::from_bytes(&f.doc.to_bytes().unwrap()).unwrap();
+        assert_eq!(reactions_of(&reopened, a), Some(vec![spec]));
+        f.h.undo(&mut f.doc).unwrap();
+        assert_eq!(f.doc.to_bytes().unwrap(), before, "{function} undoes");
+    }
+}
+
+#[test]
+fn a_floating_point_color_action_in_a_compound_condition_remains_editable_after_save() {
+    use figstudio_fig::edit::{Comparison, reactions_of};
+    use serde_json::json;
+
+    let mut f = Fx::new();
+    let (a, b) = (f.frame(0.0), f.frame(300.0));
+    let collection = f
+        .json(json!({"op":"create_variable_collection","name":"Flow","modes":["Default"]}))
+        .unwrap()[0];
+    let number = f
+        .json(json!({"op":"create_variable","collection":collection.to_string(),"name":"Count","kind":"number","value":{"number":1.0}}))
+        .unwrap()[0];
+    let color = f
+        .json(json!({"op":"create_variable","collection":collection.to_string(),"name":"Color","kind":"color","value":{"color":"#000000FF"}}))
+        .unwrap()[0];
+    let comparison = |comparison, value| Condition::Compare {
+        variable: number,
+        comparison,
+        value: VarValue::Number(value),
+    };
+    let spec = ReactionSpec {
+        actions: vec![Action::Conditional {
+            condition: Condition::And {
+                and: vec![
+                    comparison(Comparison::GreaterOrEqual, 0.0),
+                    comparison(Comparison::LessOrEqual, 2.0),
+                ],
+            },
+            then: vec![Action::SetVariable {
+                variable: color,
+                value: VarValue::Color("#FFAA00FF".into()),
+            }],
+            otherwise: Vec::new(),
+        }],
+        ..condition_reaction(b, comparison(Comparison::Equals, 1.0))
+    };
+    set_reactions(&mut f, a, vec![spec.clone()]).unwrap();
+    let reopened = Document::from_bytes(&f.doc.to_bytes().unwrap()).unwrap();
+    assert_eq!(reactions_of(&reopened, a), Some(vec![spec]));
+}
+
+#[test]
+fn a_combinator_with_too_few_conditions_or_nesting_too_deep_is_refused_and_writes_nothing() {
+    use figstudio_fig::edit::Comparison;
+    use serde_json::json;
+    let mut f = Fx::new();
+    let (a, b) = (f.frame(0.0), f.frame(300.0));
+    let set = f
+        .json(json!({ "op": "create_variable_collection", "name": "Flow", "modes": ["Default"] }))
+        .unwrap()[0];
+    let show = f
+        .json(json!({ "op": "create_variable", "collection": set.to_string(), "name": "show", "kind": "bool", "value": { "bool": false } }))
+        .unwrap()[0];
+    let leaf = Condition::Compare {
+        variable: show,
+        comparison: Comparison::Equals,
+        value: VarValue::Bool(true),
+    };
+    let before = f.doc.to_bytes().unwrap();
+    let refused = [
+        Condition::And {
+            and: vec![leaf.clone()],
+        },
+        Condition::Or { or: Vec::new() },
+        // Five levels: a `not` chain of four over the comparison.
+        Condition::Not {
+            not: Box::new(Condition::Not {
+                not: Box::new(Condition::Not {
+                    not: Box::new(Condition::Not {
+                        not: Box::new(leaf.clone()),
+                    }),
+                }),
+            }),
+        },
+    ];
+    for condition in refused {
+        assert!(set_reactions(&mut f, a, vec![condition_reaction(b, condition)]).is_err());
+        assert_eq!(f.doc.to_bytes().unwrap(), before);
+    }
+}
+
+#[test]
+fn a_stored_condition_nested_far_past_the_limit_is_read_only_on_a_small_stack() {
+    use figstudio_fig::edit::{Comparison, Txn, reactions_of};
+    use figstudio_fig::{Obj, intern};
+    let mut f = Fx::new();
+    let (a, b) = (f.frame(0.0), f.frame(300.0));
+    let set = f
+        .json(serde_json::json!({ "op": "create_variable_collection", "name": "Flow", "modes": ["Default"] }))
+        .unwrap()[0];
+    let show = f
+        .json(serde_json::json!({ "op": "create_variable", "collection": set.to_string(), "name": "show", "kind": "bool", "value": { "bool": false } }))
+        .unwrap()[0];
+    let leaf = Condition::Compare {
+        variable: show,
+        comparison: Comparison::Equals,
+        value: VarValue::Bool(true),
+    };
+    set_reactions(&mut f, a, vec![condition_reaction(b, leaf)]).unwrap();
+    // Wrap the stored comparison in 200 `not`s and store the result directly.
+    let reaction = f.data(a).get("prototypeInteractions").unwrap().items()[0]
+        .clone()
+        .into_owned();
+    let mut action = reaction.get("actions").unwrap().items()[0]
+        .clone()
+        .into_owned();
+    let mut branch = action.get("conditionalActions").unwrap().items()[0]
+        .clone()
+        .into_owned();
+    let mut condition = branch.get("condition").unwrap().clone().into_owned();
+    for _ in 0..200 {
+        let expression = Obj::from([
+            ("expressionFunction", Val::Enum(intern("NOT"))),
+            ("expressionArguments", Val::Arr(vec![condition])),
+        ]);
+        condition = Val::Obj(Obj::from([
+            (
+                "value",
+                Val::Obj(Obj::from([("expressionValue", Val::Obj(expression))])),
+            ),
+            ("dataType", Val::Enum(intern("EXPRESSION"))),
+            ("resolvedDataType", Val::Enum(intern("BOOLEAN"))),
+        ]));
+    }
+    branch.set("condition", condition);
+    action.set("conditionalActions", Val::Arr(vec![branch]));
+    let mut reaction = reaction;
+    reaction.set("actions", Val::Arr(vec![action]));
+    let mut txn = Txn::new("deep condition");
+    txn.set_field(a, "prototypeInteractions", Val::Arr(vec![reaction]));
+    f.h.execute(&mut f.doc, txn).unwrap();
+    // Read on a 128 KiB stack: the read stops at the nesting limit, not at the file's depth.
+    let doc = f.doc;
+    std::thread::Builder::new()
+        .stack_size(128 * 1024)
+        .spawn(move || assert!(reactions_of(&doc, a).is_none()))
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn a_combined_condition_is_written_from_json_as_well() {
+    use figstudio_fig::edit::reactions_of;
+    use serde_json::json;
+    let mut f = Fx::new();
+    let (a, b) = (f.frame(0.0), f.frame(300.0));
+    let set = f
+        .json(json!({ "op": "create_variable_collection", "name": "Flow", "modes": ["Default"] }))
+        .unwrap()[0];
+    let show = f
+        .json(json!({ "op": "create_variable", "collection": set.to_string(), "name": "show", "kind": "bool", "value": { "bool": false } }))
+        .unwrap()[0];
+    f.json(
+        json!({ "op": "set_reactions", "target": a.to_string(), "reactions": [{
+        "trigger": { "type": "on_click" },
+        "actions": [{ "type": "conditional",
+            "or": [
+                { "variable": show.to_string(), "comparison": "equals", "value": { "bool": true } },
+                { "not": { "variable": show.to_string(), "comparison": "equals", "value": { "bool": true } } }
+            ],
+            "then": [{ "type": "navigate", "to": b.to_string() }] }] }] }),
+    )
+    .unwrap();
+    let read = reactions_of(&f.doc, a).expect("readable");
+    assert!(matches!(
+        read[0].actions.as_slice(),
+        [Action::Conditional {
+            condition: Condition::Or { .. },
+            ..
+        }]
+    ));
 }

@@ -42,8 +42,8 @@ use crate::edit::text_runs::TextStyleRunPatch;
 use crate::edit::vector_net::{BooleanOp, VectorNetwork};
 pub use crate::edit::vector_ops::VectorEdit;
 pub use compile_proto::{
-    Action, Comparison, ExportSpec, GridSpec, MaskKind, ReactionSpec, StripeSpec, TransitionSpec,
-    Trigger, reactions_of,
+    Action, Comparison, Condition, ExportSpec, GridSpec, MAX_CONDITION_DEPTH, MaskKind,
+    ReactionSpec, StripeSpec, TransitionSpec, Trigger, reactions_of,
 };
 
 /// Complete, self-describing semantic edit operation across all Figma capabilities.

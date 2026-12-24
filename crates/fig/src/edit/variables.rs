@@ -759,7 +759,16 @@ pub(crate) fn literal_data(
             "a variable action sets a literal value",
         ));
     }
-    data_val(t, value, doc)
+    let mut data = data_val(t, value, doc)?;
+    if let Some(Val::Obj(color)) = data.get_mut("value").and_then(|v| v.get_mut("colorValue")) {
+        // Kiwi stores color channels as f32. Keep the values comparable after reopening.
+        for channel in ["r", "g", "b", "a"] {
+            if let Some(Val::Float(v)) = color.get_mut(channel) {
+                *v = f64::from(*v as f32);
+            }
+        }
+    }
+    Ok(data)
 }
 
 /// The literal a stored `VariableData` holds, read as a value of `variable`'s type; `None` for

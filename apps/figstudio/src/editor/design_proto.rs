@@ -4,8 +4,8 @@
 use egui::{Color32, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2};
 use figstudio_fig::edit::vector_net::BooleanOp;
 use figstudio_fig::edit::{
-    Action, Comparison, EditOp, MaskKind, ReactionSpec, TransitionSpec, Trigger, VarType, VarValue,
-    reactions_of,
+    Action, Comparison, Condition, EditOp, MAX_CONDITION_DEPTH, MaskKind, ReactionSpec,
+    TransitionSpec, Trigger, VarType, VarValue, reactions_of,
 };
 use figstudio_fig::tokens::{Collection, Tokens};
 use figstudio_fig::{Document, Guid};
@@ -499,6 +499,216 @@ pub(super) fn prototype(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
     }
 }
 
+/// One condition, `depth` levels deep (the top one is 1), at `path`: "" for the top, then "2",
+/// "2.1" and so on. A comparison shows its variable, operator and value; `and` and `or` show
+/// their combinator and conditions one level deeper; `not` wraps one. Returns the condition with
+/// the change the user made, if any.
+fn condition_node(
+    ui: &mut Ui,
+    settable: &[(Guid, VarType, String)],
+    node: &Condition,
+    tag: &str,
+    path: &str,
+    depth: usize,
+) -> Option<Condition> {
+    let label = |what: &str| {
+        if path.is_empty() {
+            format!("{tag} {what}")
+        } else {
+            format!("{tag} condition {path} {what}")
+        }
+    };
+    let child_path = |i: usize| {
+        if path.is_empty() {
+            (i + 1).to_string()
+        } else {
+            format!("{path}.{}", i + 1)
+        }
+    };
+    let nest = depth < MAX_CONDITION_DEPTH;
+    let mut next = None;
+    ui.horizontal(|ui| {
+        ui.add_space(14.0 * (depth - 1) as f32);
+        ui.vertical(|ui| {
+            match node {
+                Condition::Compare {
+                    variable,
+                    comparison,
+                    value,
+                } => {
+                    next = compare_row(ui, settable, *variable, *comparison, value, &label);
+                    if nest
+                        && button(ui, "Add condition", &label("add condition")).clicked()
+                        && let Some(other) = default_condition(settable)
+                    {
+                        next = Some(Condition::And {
+                            and: vec![node.clone(), other],
+                        });
+                    }
+                }
+                Condition::And { and: children } | Condition::Or { or: children } => {
+                    let is_and = matches!(node, Condition::And { .. });
+                    let options = [(true, "All of".to_owned()), (false, "Any of".to_owned())];
+                    if let Some(and) = pick(ui, &label("combinator"), Some(&is_and), &options) {
+                        next = Some(combinator(and, children.clone()));
+                    }
+                    for (i, child) in children.iter().enumerate() {
+                        if let Some(changed) =
+                            condition_node(ui, settable, child, tag, &child_path(i), depth + 1)
+                        {
+                            let mut all = children.clone();
+                            all[i] = changed;
+                            next = Some(combinator(is_and, all));
+                        }
+                        if children.len() > 2
+                            && button(
+                                ui,
+                                "Remove",
+                                &format!("Remove {tag} condition {}", child_path(i)),
+                            )
+                            .clicked()
+                        {
+                            let mut all = children.clone();
+                            all.remove(i);
+                            next = Some(combinator(is_and, all));
+                        }
+                    }
+                    if nest
+                        && button(ui, "Add condition", &label("add condition")).clicked()
+                        && let Some(other) = default_condition(settable)
+                    {
+                        let mut all = children.clone();
+                        all.push(other);
+                        next = Some(combinator(is_and, all));
+                    }
+                }
+                Condition::Not { not } => {
+                    if let Some(changed) =
+                        condition_node(ui, settable, not, tag, &child_path(0), depth + 1)
+                    {
+                        next = Some(Condition::Not {
+                            not: Box::new(changed),
+                        });
+                    }
+                }
+            }
+            let is_not = matches!(node, Condition::Not { .. });
+            if (is_not || nest)
+                && button(ui, if is_not { "Remove not" } else { "Not" }, &label("not")).clicked()
+            {
+                next = Some(match node {
+                    Condition::Not { not } => (**not).clone(),
+                    other => Condition::Not {
+                        not: Box::new(other.clone()),
+                    },
+                });
+            }
+        });
+    });
+    next
+}
+
+/// The variable, operator and value rows of one comparison; returns the comparison with the
+/// change the user made, if any.
+fn compare_row(
+    ui: &mut Ui,
+    settable: &[(Guid, VarType, String)],
+    variable: Guid,
+    comparison: Comparison,
+    value: &VarValue,
+    label: &dyn Fn(&str) -> String,
+) -> Option<Condition> {
+    let mut next = None;
+    let names: Vec<(Guid, String)> = settable
+        .iter()
+        .map(|(g, _, name)| (*g, name.clone()))
+        .collect();
+    if let Some(picked) = pick(ui, &label("variable"), Some(&variable), &names)
+        && let Some((_, t, _)) = settable.iter().find(|(g, _, _)| *g == picked)
+    {
+        next = Some(Condition::Compare {
+            variable: picked,
+            comparison: if comparison.orders_numbers() && !matches!(t, VarType::Number) {
+                Comparison::Equals
+            } else {
+                comparison
+            },
+            value: default_value(*t),
+        });
+    }
+    // Ordering needs a number variable; the other operators compare any type.
+    let number = settable
+        .iter()
+        .any(|(g, t, _)| *g == variable && matches!(t, VarType::Number));
+    let operators: Vec<(Comparison, String)> = [
+        (Comparison::Equals, "Equals"),
+        (Comparison::NotEquals, "Does not equal"),
+        (Comparison::LessThan, "Is less than"),
+        (Comparison::LessOrEqual, "Is less than or equal to"),
+        (Comparison::GreaterThan, "Is greater than"),
+        (Comparison::GreaterOrEqual, "Is greater than or equal to"),
+    ]
+    .into_iter()
+    .filter(|(c, _)| number || !c.orders_numbers())
+    .map(|(c, label)| (c, label.into()))
+    .collect();
+    if let Some(op) = pick(ui, &label("operator"), Some(&comparison), &operators) {
+        next = Some(Condition::Compare {
+            variable,
+            comparison: op,
+            value: value.clone(),
+        });
+    }
+    let value_name = label("value");
+    let new_value = match value {
+        VarValue::Bool(b) => pick(
+            ui,
+            &value_name,
+            Some(b),
+            &[(true, "True".into()), (false, "False".into())],
+        )
+        .map(VarValue::Bool),
+        VarValue::Number(x) => {
+            num_field(ui, "value", &value_name, Some(*x), 0.1, 72.0).map(VarValue::Number)
+        }
+        VarValue::String(s) => {
+            text_field(ui, &value_name, s, ui.available_width()).map(VarValue::String)
+        }
+        VarValue::Color(hex) => {
+            text_field(ui, &value_name, hex, ui.available_width()).map(VarValue::Color)
+        }
+        VarValue::Alias(_) | VarValue::UseResolved => None,
+    };
+    if let Some(new) = new_value {
+        next = Some(Condition::Compare {
+            variable,
+            comparison,
+            value: new,
+        });
+    }
+    next
+}
+
+/// `and` of `children` when `is_and`, else `or` of them.
+fn combinator(is_and: bool, children: Vec<Condition>) -> Condition {
+    if is_and {
+        Condition::And { and: children }
+    } else {
+        Condition::Or { or: children }
+    }
+}
+
+/// A comparison of the first variable the document has with its default value, for a new
+/// condition.
+fn default_condition(settable: &[(Guid, VarType, String)]) -> Option<Condition> {
+    let (variable, t, _) = settable.first()?;
+    Some(Condition::Compare {
+        variable: *variable,
+        comparison: Comparison::Equals,
+        value: default_value(*t),
+    })
+}
+
 /// Top-level and conditional actions share controls. Only clone the edited path.
 fn action_rows(
     ui: &mut Ui,
@@ -612,9 +822,11 @@ fn action_rows(
                     },
                     ("conditional", _) => match settable.first() {
                         Some((variable, t, _)) => Action::Conditional {
-                            variable: *variable,
-                            comparison: Comparison::Equals,
-                            value: default_value(*t),
+                            condition: Condition::Compare {
+                                variable: *variable,
+                                comparison: Comparison::Equals,
+                                value: default_value(*t),
+                            },
                             then: vec![default_navigation(tab, id)],
                             otherwise: Vec::new(),
                         },
@@ -630,96 +842,16 @@ fn action_rows(
         });
         match a {
             Action::Conditional {
-                variable,
-                comparison,
-                value,
+                condition,
                 then,
                 otherwise,
             } => {
-                let names: Vec<(Guid, String)> = settable
-                    .iter()
-                    .map(|(g, _, name)| (*g, name.clone()))
-                    .collect();
-                if let Some(variable) = pick(ui, &format!("{tag} variable"), Some(variable), &names)
-                    && let Some((_, t, _)) = settable.iter().find(|(g, _, _)| *g == variable)
-                {
-                    write_action(
-                        Action::Conditional {
-                            variable,
-                            comparison: if comparison.orders_numbers()
-                                && !matches!(t, VarType::Number)
-                            {
-                                Comparison::Equals
-                            } else {
-                                *comparison
-                            },
-                            value: default_value(*t),
-                            then: then.clone(),
-                            otherwise: otherwise.clone(),
-                        },
-                        "Condition variable",
-                    );
-                }
-                // Ordering needs a number variable; the other operators compare any type.
-                let number = settable
-                    .iter()
-                    .any(|(g, t, _)| *g == *variable && matches!(t, VarType::Number));
-                let operators: Vec<(Comparison, String)> = [
-                    (Comparison::Equals, "Equals"),
-                    (Comparison::NotEquals, "Does not equal"),
-                    (Comparison::LessThan, "Is less than"),
-                    (Comparison::LessOrEqual, "Is less than or equal to"),
-                    (Comparison::GreaterThan, "Is greater than"),
-                    (Comparison::GreaterOrEqual, "Is greater than or equal to"),
-                ]
-                .into_iter()
-                .filter(|(c, _)| number || !c.orders_numbers())
-                .map(|(c, label)| (c, label.into()))
-                .collect();
-                if let Some(next) =
-                    pick(ui, &format!("{tag} operator"), Some(comparison), &operators)
-                {
-                    write_action(
-                        Action::Conditional {
-                            variable: *variable,
-                            comparison: next,
-                            value: value.clone(),
-                            then: then.clone(),
-                            otherwise: otherwise.clone(),
-                        },
-                        "Condition operator",
-                    );
-                }
-                let value_name = format!("{tag} value");
-                let new_value = match value {
-                    VarValue::Bool(b) => pick(
-                        ui,
-                        &value_name,
-                        Some(b),
-                        &[(true, "True".into()), (false, "False".into())],
-                    )
-                    .map(VarValue::Bool),
-                    VarValue::Number(x) => num_field(ui, "value", &value_name, Some(*x), 0.1, 72.0)
-                        .map(VarValue::Number),
-                    VarValue::String(s) => {
-                        text_field(ui, &value_name, s, ui.available_width()).map(VarValue::String)
+                if let Some(next) = condition_node(ui, &settable, condition, &tag, "", 1) {
+                    let mut written = a.clone();
+                    if let Action::Conditional { condition, .. } = &mut written {
+                        *condition = next;
                     }
-                    VarValue::Color(hex) => {
-                        text_field(ui, &value_name, hex, ui.available_width()).map(VarValue::Color)
-                    }
-                    VarValue::Alias(_) | VarValue::UseResolved => None,
-                };
-                if let Some(value) = new_value {
-                    write_action(
-                        Action::Conditional {
-                            variable: *variable,
-                            comparison: *comparison,
-                            value,
-                            then: then.clone(),
-                            otherwise: otherwise.clone(),
-                        },
-                        "Condition value",
-                    );
+                    write_action(written, "Condition");
                 }
                 for (label, children) in [("Then", then), ("Else", otherwise)] {
                     ui.label(label);

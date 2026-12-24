@@ -16,6 +16,7 @@ const NO: u32 = 5;
 const SET: u32 = 10;
 const MODE: u32 = 11;
 const SHOW: u32 = 12;
+const OTHER: u32 = 13;
 
 fn name(value: &str) -> Val {
     Val::Enum(intern(value))
@@ -179,6 +180,34 @@ fn a_click_sets_a_variable_then_the_conditional_takes_the_branch_it_picks() {
 }
 
 #[test]
+fn a_structured_variable_target_is_played_inside_a_condition() {
+    let set = obj(&[
+        ("connectionType", name("SET_VARIABLE")),
+        (
+            "targetVariable",
+            obj(&[("id", obj(&[("guid", guid(SHOW))]))]),
+        ),
+        ("targetVariableData", boolean(true)),
+    ]);
+    let trigger = obj(&[
+        ("connectionType", name("CONDITIONAL")),
+        (
+            "conditionalActions",
+            Val::Arr(vec![
+                obj(&[
+                    ("condition", show_is("NOT_EQUAL")),
+                    ("actions", Val::Arr(vec![set])),
+                ]),
+                obj(&[("actions", Val::Arr(vec![]))]),
+            ]),
+        ),
+    ]);
+    let (player, screen) = click_button(&doc(vec![trigger, branch(show_is("EQUALS"))], false));
+    assert_eq!(screen.skipped(), 0);
+    assert_eq!(player.screen(), common::id(YES));
+}
+
+#[test]
 fn a_conditional_reads_the_variable_as_the_document_stores_it_until_a_set() {
     let (player, _) = click_button(&doc(vec![branch(show_is("EQUALS"))], false));
     assert_eq!(player.screen(), common::id(NO));
@@ -298,4 +327,149 @@ fn a_click_plays_the_transition_of_the_navigation_it_runs_not_the_first_actions(
     assert_eq!(player.screen(), common::id(YES));
     let transition = player.transition(0.2).expect("the navigation animates");
     assert_eq!(transition.kind, "PUSH_FROM_RIGHT");
+}
+
+/// A stored comparison of `variable` with a boolean operand, by `function`, as a condition holds it.
+fn compare(variable: u32, function: &str, operand: Val) -> Val {
+    let alias = obj(&[("value", obj(&[("alias", obj(&[("guid", guid(variable))]))]))]);
+    wrap(obj(&[
+        ("expressionFunction", name(function)),
+        ("expressionArguments", Val::Arr(vec![alias, operand])),
+    ]))
+}
+
+/// `variable` is true.
+fn is_true(variable: u32) -> Val {
+    compare(variable, "EQUALS", boolean(true))
+}
+
+/// `function` (`AND`, `OR` or `NOT`) of stored conditions.
+fn combine(function: &str, conditions: Vec<Val>) -> Val {
+    wrap(obj(&[
+        ("expressionFunction", name(function)),
+        ("expressionArguments", Val::Arr(conditions)),
+    ]))
+}
+
+/// The expression object of a stored condition: the node a condition's `value` holds.
+fn wrap(expression: Val) -> Val {
+    obj(&[
+        ("value", obj(&[("expressionValue", expression)])),
+        ("dataType", name("EXPRESSION")),
+        ("resolvedDataType", name("BOOLEAN")),
+    ])
+}
+
+/// `doc` with two boolean variables: SHOW stored as `show` and OTHER as `other`.
+fn two_booleans_doc(actions: Vec<Val>, show: bool, other: bool) -> Document {
+    let mut button = node(BUTTON, START, "RECTANGLE");
+    button.data.set("prototypeInteractions", on_click(actions));
+    let mut collection = node(SET, CANVAS, "VARIABLE_SET");
+    collection.data.set(
+        "variableSetModes",
+        Val::Arr(vec![obj(&[
+            ("id", guid(MODE)),
+            ("name", Val::Str("Default".into())),
+            ("sortPosition", Val::Str("a".into())),
+        ])]),
+    );
+    let variable = |id: u32, value: bool| {
+        let mut v = node(id, CANVAS, "VARIABLE");
+        v.data.set("variableSetID", guid(SET));
+        v.data.set("variableResolvedType", name("BOOLEAN"));
+        v.data.set(
+            "variableDataValues",
+            obj(&[(
+                "entries",
+                Val::Arr(vec![obj(&[
+                    ("modeID", guid(MODE)),
+                    ("variableData", boolean(value)),
+                ])]),
+            )]),
+        );
+        v
+    };
+    document(vec![
+        node(CANVAS, 0, "CANVAS"),
+        node(START, CANVAS, "FRAME"),
+        button,
+        node(YES, CANVAS, "FRAME"),
+        node(NO, CANVAS, "FRAME"),
+        collection,
+        variable(SHOW, show),
+        variable(OTHER, other),
+    ])
+}
+
+#[test]
+fn and_or_not_and_a_nested_mix_play_their_truth_tables() {
+    for show in [true, false] {
+        for other in [true, false] {
+            let checks = [
+                (
+                    "and",
+                    combine("AND", vec![is_true(SHOW), is_true(OTHER)]),
+                    show && other,
+                ),
+                (
+                    "or",
+                    combine("OR", vec![is_true(SHOW), is_true(OTHER)]),
+                    show || other,
+                ),
+                ("not", combine("NOT", vec![is_true(SHOW)]), !show),
+                (
+                    "nested",
+                    combine(
+                        "OR",
+                        vec![
+                            combine("AND", vec![is_true(SHOW), is_true(OTHER)]),
+                            combine("NOT", vec![is_true(SHOW)]),
+                        ],
+                    ),
+                    (show && other) || !show,
+                ),
+            ];
+            for (shape, condition, holds) in checks {
+                let (player, screen) =
+                    click_button(&two_booleans_doc(vec![branch(condition)], show, other));
+                assert_eq!(screen.skipped(), 0, "{shape} is read");
+                let expected = if holds { YES } else { NO };
+                assert_eq!(
+                    player.screen(),
+                    common::id(expected),
+                    "{shape} with show {show} and other {other}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_condition_nests_four_levels_and_no_deeper() {
+    // Four levels: not(not(not(show is true))) is "show is not true".
+    let mut four = is_true(SHOW);
+    for _ in 0..3 {
+        four = combine("NOT", vec![four]);
+    }
+    let (player, screen) = click_button(&doc(vec![branch(four)], true));
+    assert_eq!(screen.skipped(), 0, "four levels are played");
+    assert_eq!(player.screen(), common::id(NO));
+
+    let mut five = is_true(SHOW);
+    for _ in 0..4 {
+        five = combine("NOT", vec![five]);
+    }
+    let (player, screen) = click_button(&doc(vec![branch(five)], true));
+    assert_eq!(screen.skipped(), 1, "five levels are counted");
+    assert_eq!(player.screen(), common::id(START), "and not played");
+}
+
+#[test]
+fn an_and_or_of_fewer_than_two_conditions_is_counted_not_played() {
+    let (player, screen) = click_button(&doc(
+        vec![branch(combine("AND", vec![is_true(SHOW)]))],
+        true,
+    ));
+    assert_eq!(screen.skipped(), 1, "the unreadable conditional is counted");
+    assert_eq!(player.screen(), common::id(START), "and not played");
 }

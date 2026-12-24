@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::Arc;
 
-use figstudio_fig::edit::Comparison;
+use figstudio_fig::edit::{Comparison, MAX_CONDITION_DEPTH};
 use figstudio_fig::resolve::{self, InstancePath};
 use figstudio_fig::tokens::{Tokens, Value};
 use figstudio_fig::{Document, Guid, Node, Val};
@@ -609,17 +609,46 @@ pub enum Step {
         collection: Guid,
         mode: Guid,
     },
-    /// Figma's conditional actions: `then` when `variable` stands in `comparison` to `operand`,
-    /// else `otherwise`. The variable is what the session set it to, else `default`, its value in
-    /// the document.
+    /// Figma's conditional actions: `then` when `condition` holds, else `otherwise`.
     Branch {
-        variable: Guid,
-        comparison: Comparison,
-        operand: Value,
-        default: Option<Value>,
+        condition: Test,
         then: Vec<Step>,
         otherwise: Vec<Step>,
     },
+}
+
+/// A conditional's test as playback evaluates it: a comparison of a variable with a value, or
+/// `and`, `or` and `not` of tests.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Test {
+    Compare {
+        variable: Guid,
+        comparison: Comparison,
+        operand: Value,
+        /// The variable's value in the document, which holds until the session sets it.
+        default: Option<Value>,
+    },
+    And(Vec<Test>),
+    Or(Vec<Test>),
+    Not(Box<Test>),
+}
+
+impl Test {
+    /// Whether the test holds, given the variables the session has set. `and` and `or` stop at
+    /// the first child that decides them.
+    fn holds(&self, set: &HashMap<Guid, Value>) -> bool {
+        match self {
+            Self::Compare {
+                variable,
+                comparison,
+                operand,
+                default,
+            } => comparison_holds(*comparison, set.get(variable).or(default.as_ref()), operand),
+            Self::And(tests) => tests.iter().all(|t| t.holds(set)),
+            Self::Or(tests) => tests.iter().any(|t| t.holds(set)),
+            Self::Not(test) => !test.holds(set),
+        }
+    }
 }
 
 /// A layer's box placed on the page: `transform` maps `0..w × 0..h` to page space, so a
@@ -1555,16 +1584,15 @@ impl Player {
                 self.state.modes.insert(collection, mode) != Some(mode)
             }
             Step::Branch {
-                variable,
-                comparison,
-                operand,
-                default,
+                condition,
                 then,
                 otherwise,
             } => {
-                let current = self.variables.get(&variable).or(default.as_ref());
-                let holds = comparison_holds(comparison, current, &operand);
-                let branch = if holds { then } else { otherwise };
+                let branch = if condition.holds(&self.variables) {
+                    then
+                } else {
+                    otherwise
+                };
                 let mut changed = false;
                 for step in branch {
                     changed |= self.go(step);
@@ -1962,7 +1990,13 @@ fn step_of(
 
 /// The step of a "Set variable" action: the variable and the literal it is set to.
 fn set_variable_step(doc: &Document, action: &Val) -> Option<Step> {
-    let variable = action.get("targetVariableID").and_then(Val::as_guid)?;
+    if action.path(&["targetVariable", "nodeFieldAlias"]).is_some() {
+        return None;
+    }
+    let variable = action
+        .get("targetVariableID")
+        .or_else(|| action.path(&["targetVariable", "id", "guid"]))
+        .and_then(Val::as_guid)?;
     if doc.node(variable).is_none_or(|n| n.kind != "VARIABLE") {
         return None;
     }
@@ -2001,8 +2035,7 @@ fn conditional_step(
         _ => return None,
     };
     let tokens = Tokens::new(scope.doc);
-    let (variable, comparison, operand) = comparison(scope.doc, &tokens, then.get("condition")?)?;
-    let default = variable_default(&tokens, variable);
+    let condition = condition_test(scope.doc, &tokens, then.get("condition")?, 1)?;
     let then = steps_of(scope, layer, bounds, trigger, then.get("actions")?.items())?;
     let otherwise = match otherwise {
         Some(branch) => steps_of(
@@ -2015,10 +2048,7 @@ fn conditional_step(
         None => Vec::new(),
     };
     Some(Step::Branch {
-        variable,
-        comparison,
-        operand,
-        default,
+        condition,
         then,
         otherwise,
     })
@@ -2056,29 +2086,49 @@ fn comparison_holds(comparison: Comparison, current: Option<&Value>, operand: &V
     }
 }
 
-/// The variable, the literal it is compared with and the comparison: an `EQUALS`, `NOT_EQUAL` or
-/// ordering expression of a variable alias and a literal (an ordering one only with a number).
-fn comparison(
-    doc: &Document,
-    tokens: &Tokens,
-    condition: &Val,
-) -> Option<(Guid, Comparison, Value)> {
-    let expression = condition.path(&["value", "expressionValue"])?;
-    let comparison = Comparison::from_expression_function(expression.text("expressionFunction")?)?;
-    let [lhs, rhs] = expression.get("expressionArguments")?.items() else {
+/// The test a condition says, for playback: an `EQUALS`, `NOT_EQUAL` or ordering expression of a
+/// variable alias and a literal (an ordering one only with a number), or `AND` and `OR` of two or
+/// more tests and `NOT` of one. `depth` is this condition's level (the top one is 1); nesting past
+/// `MAX_CONDITION_DEPTH` is not played. `None` for a condition playback cannot evaluate.
+fn condition_test(doc: &Document, tokens: &Tokens, node: &Val, depth: usize) -> Option<Test> {
+    if depth > MAX_CONDITION_DEPTH {
         return None;
+    }
+    let expression = node.path(&["value", "expressionValue"])?;
+    let function = expression.text("expressionFunction")?;
+    let arguments = expression.get("expressionArguments")?.items();
+    if let Some(comparison) = Comparison::from_expression_function(function) {
+        let [lhs, rhs] = arguments else {
+            return None;
+        };
+        let variable = lhs
+            .path(&["value", "alias", "guid"])
+            .and_then(Val::as_guid)?;
+        if doc.node(variable).is_none_or(|n| n.kind != "VARIABLE") {
+            return None;
+        }
+        let operand = tokens.resolve(rhs, None)?;
+        if comparison.orders_numbers() && !matches!(operand, Value::Float(_)) {
+            return None;
+        }
+        return Some(Test::Compare {
+            variable,
+            comparison,
+            operand,
+            default: variable_default(tokens, variable),
+        });
+    }
+    let nested = |list: &[Val]| -> Option<Vec<Test>> {
+        list.iter()
+            .map(|x| condition_test(doc, tokens, x, depth + 1))
+            .collect()
     };
-    let variable = lhs
-        .path(&["value", "alias", "guid"])
-        .and_then(Val::as_guid)?;
-    if doc.node(variable).is_none_or(|n| n.kind != "VARIABLE") {
-        return None;
-    }
-    let operand = tokens.resolve(rhs, None)?;
-    if comparison.orders_numbers() && !matches!(operand, Value::Float(_)) {
-        return None;
-    }
-    Some((variable, comparison, operand))
+    Some(match (function, arguments) {
+        ("AND", list) if list.len() >= 2 => Test::And(nested(list)?),
+        ("OR", list) if list.len() >= 2 => Test::Or(nested(list)?),
+        ("NOT", [inner]) => Test::Not(Box::new(condition_test(doc, tokens, inner, depth + 1)?)),
+        _ => return None,
+    })
 }
 
 /// A variable's value in the document, before the session sets it.
