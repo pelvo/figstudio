@@ -7,6 +7,16 @@ use crate::{Document, FigError, Guid, Obj, Val, intern};
 use super::EditOp;
 use super::compile_tree::ensure_exists;
 
+/// Stored outlines of strokes bound to this brush were drawn with its old settings.
+fn unset_bound_outlines(doc: &Document, txn: &mut Txn, brush: Guid) {
+    for node in &doc.nodes {
+        let bound = node.data.get("strokeBrushGuid").and_then(Val::as_guid) == Some(brush);
+        if bound && node.data.get("strokeGeometry").is_some() {
+            txn.modify(node.id, Obj::new(), vec!["strokeGeometry".to_string()]);
+        }
+    }
+}
+
 pub(super) fn compile_style_op(
     doc: &Document,
     txn: &mut Txn,
@@ -299,6 +309,7 @@ pub(super) fn compile_style_op(
             let mut set = Obj::new();
             set.insert("brushType", Val::Enum(intern(&value)));
             txn.modify(*target, set, Vec::new());
+            unset_bound_outlines(doc, txn, *target);
         }
         EditOp::SetScatterStrokeSettings {
             target,
@@ -320,6 +331,7 @@ pub(super) fn compile_style_op(
                     "scatter settings must be finite numbers",
                 ));
             }
+            unset_bound_outlines(doc, txn, *target);
             let mut settings = node
                 .data
                 .get("scatterStrokeSettings")

@@ -233,7 +233,7 @@ fn rect_cmds(out: &mut Vec<u8>, x0: f32, y0: f32, x1: f32, y1: f32) {
 
 /// Component 3 holds frame 2 whose stored geometry is a 2-unit band on all four sides;
 /// instance 10 overrides the frame's border weights to a top-only border.
-fn overridden(extra: &[(&str, Val)]) -> Vec<u8> {
+fn overridden_doc(extra: &[(&str, Val)]) -> Document {
     let mut doc: Document = document(vec![]);
     let band = doc.blobs.len() as i64;
     let mut b = Vec::new();
@@ -256,7 +256,11 @@ fn overridden(extra: &[(&str, Val)]) -> Vec<u8> {
         inst,
     ])
     .unwrap();
-    pixels(&doc)
+    doc
+}
+
+fn overridden(extra: &[(&str, Val)]) -> Vec<u8> {
+    pixels(&overridden_doc(extra))
 }
 
 #[test]
@@ -265,4 +269,72 @@ fn a_border_weight_override_replaces_stale_stroke_geometry() {
 
     assert!(red(&px, 40, 20), "overridden top border");
     assert!(!red(&px, 20, 40), "stored left side is stale");
+}
+
+/// A 40-unit LINE bound to brush 3. With `stored`, it carries a 4-unit band at y 10..14 as
+/// its stored `strokeGeometry`, which is what Figma writes for a brush stroke.
+fn bound_line(stored: bool) -> Document {
+    let mut line = node(2, 1, "LINE");
+    line.data.set("size", size(40.0, 0.0));
+    line.data.set("strokePaints", paint(1.0, 0.0, 0.0));
+    line.data.set("strokeWeight", Val::Float(4.0));
+    line.data.set("strokeBrushGuid", id(3).to_val());
+    let mut doc = document(vec![node(1, 0, "CANVAS"), line]);
+    if stored {
+        let mut band = Vec::new();
+        rect_cmds(&mut band, 0.0, 10.0, 40.0, 14.0);
+        let index = doc.blobs.len() as i64;
+        doc.blobs.push(band);
+        doc.nodes[1].data.set(
+            "strokeGeometry",
+            Val::Arr(vec![obj(&[
+                ("commandsBlob", Val::Int(index)),
+                ("windingRule", text("NONZERO")),
+            ])]),
+        );
+    }
+    doc
+}
+
+fn approximations(doc: &Document) -> usize {
+    let mut renderer = figstudio_render::Renderer::new();
+    renderer.system_fonts = false;
+    renderer
+        .render(
+            doc,
+            id(1),
+            &figstudio_render::Viewport {
+                width: 80,
+                height: 80,
+                transform: vello_cpu::kurbo::Affine::IDENTITY,
+                background: None,
+            },
+        )
+        .stats
+        .approximated_strokes
+}
+
+#[test]
+fn a_stored_brush_outline_is_drawn_as_stored_and_not_counted() {
+    let doc = bound_line(true);
+    let px = pixels(&doc);
+
+    assert!(red(&px, 20, 12), "stored band drawn");
+    assert!(
+        !red(&px, 20, 30),
+        "no brush placement beside the stored band"
+    );
+    assert_eq!(approximations(&doc), 0);
+}
+
+#[test]
+fn a_bound_line_without_stored_outline_is_counted() {
+    assert_eq!(approximations(&bound_line(false)), 1);
+}
+
+#[test]
+fn a_brush_override_drops_the_stale_stored_outline_and_is_counted() {
+    let doc = overridden_doc(&[("strokeBrushGuid", id(9).to_val())]);
+
+    assert_eq!(approximations(&doc), 1);
 }

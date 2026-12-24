@@ -820,6 +820,7 @@ pub(crate) const SHAPE_GEOMETRY_INPUTS: &[&str] = &[
 /// Fields whose change invalidates pre-baked `strokeGeometry` (mirrors `crates/render/src/stroke.rs`).
 pub(crate) const STROKE_SHAPE_INPUTS: &[&str] = &[
     "strokeWeight",
+    "strokeBrushGuid",
     "strokeAlign",
     "strokeJoin",
     "strokeCap",

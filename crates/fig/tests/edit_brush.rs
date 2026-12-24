@@ -3,8 +3,8 @@
 mod common;
 
 use common::{assert_atomic_err, create_shape, open_doc, run_ops};
-use figstudio_fig::Guid;
 use figstudio_fig::edit::EditOp;
+use figstudio_fig::{Guid, Val};
 
 #[test]
 fn brush_binding_roundtrips_and_undoes() {
@@ -149,4 +149,49 @@ fn brush_type_and_scatter_settings_validate_and_roundtrip() {
     );
     assert!(err.to_string().contains("finite"));
     assert_eq!(doc.to_bytes().unwrap(), before);
+}
+
+#[test]
+fn brush_settings_change_drops_outlines_of_bound_strokes() {
+    let (mut doc, page, mut history) = open_doc("shaders.fig");
+    let bound = create_shape(&mut doc, &mut history, "LINE", page, [0.0, 0.0, 100.0, 0.0]);
+    let free = create_shape(
+        &mut doc,
+        &mut history,
+        "LINE",
+        page,
+        [0.0, 50.0, 100.0, 50.0],
+    );
+    let brush = doc.nodes.iter().find(|n| n.kind == "BRUSH").unwrap().id;
+    run_ops(
+        &mut doc,
+        &mut history,
+        &[EditOp::SetStrokeBrush {
+            target: bound,
+            brush_guid: Some(brush),
+        }],
+    );
+    let mut nodes = doc.nodes.clone();
+    for node in nodes.iter_mut().filter(|n| n.id == bound || n.id == free) {
+        node.data.set("strokeGeometry", Val::Arr(Vec::new()));
+    }
+    doc.set_nodes(nodes).unwrap();
+
+    run_ops(
+        &mut doc,
+        &mut history,
+        &[EditOp::SetBrushType {
+            target: brush,
+            brush_type: "SCATTER".to_string(),
+        }],
+    );
+
+    assert!(
+        doc.node(bound)
+            .unwrap()
+            .data
+            .get("strokeGeometry")
+            .is_none()
+    );
+    assert!(doc.node(free).unwrap().data.get("strokeGeometry").is_some());
 }

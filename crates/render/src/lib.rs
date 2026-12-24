@@ -2271,7 +2271,11 @@ impl Ctx<'_> {
             .is_some_and(|p| !p.items().is_empty())
         {
             if data.get("strokeBrushGuid").is_some() {
-                self.stats.approximated_strokes += 1;
+                // Whole stored outlines are Figma's brush result, drawn as stored; anything else
+                // (missing, partial or stale) is the approximation.
+                let stored = !outlines.is_empty()
+                    && matches!(data.get("strokeGeometry"), Some(Val::Arr(paths)) if paths.len() == outlines.len());
+                self.stats.approximated_strokes += usize::from(!stored);
                 if kind == "LINE"
                     && outlines.is_empty()
                     && let Some(paths) = stroke::line_brush(self.doc, data)

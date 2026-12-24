@@ -100,8 +100,9 @@ const MITER_LIMIT: f64 = 4.0;
 const MAX_DASHES: f64 = 10_000.0;
 
 /// Fields whose change makes stored `strokeGeometry` stale.
-pub(crate) const STROKE_SHAPE: [&str; 10] = [
+pub(crate) const STROKE_SHAPE: [&str; 11] = [
     "strokeWeight",
+    "strokeBrushGuid",
     "strokeAlign",
     "strokeJoin",
     "strokeCap",
