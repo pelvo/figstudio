@@ -66,7 +66,7 @@ fn a_partial_fill_hex_is_kept_while_its_field_has_focus() {
 
     // Delete four digits: the field keeps the partial text and the fill does not change.
     h.get_by_label("Fill colour hex").click();
-    h.run();
+    h.run_steps(3);
     h.key_press(egui::Key::End);
     for _ in 0..4 {
         h.key_press(egui::Key::Backspace);
