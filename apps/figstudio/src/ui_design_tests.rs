@@ -565,6 +565,16 @@ fn export_row_background_and_absolute_bounds_checkboxes_write_the_row() {
             Some((n.id, index))
         })
         .unwrap();
+    let node = std::sync::Arc::make_mut(&mut h.state_mut().tabs[0].doc)
+        .nodes
+        .iter_mut()
+        .find(|n| n.id == id)
+        .unwrap();
+    node.kind = "TEXT".into();
+    node.data.set(
+        "type",
+        figstudio_fig::Val::Enum(figstudio_fig::intern("TEXT")),
+    );
     h.state_mut().tabs[0].select(Some(id));
     h.run_steps(3);
     let label = format!("Export {}", index + 1);

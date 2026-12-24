@@ -76,10 +76,26 @@ pub(crate) fn jobs(doc: &Document, selected: &[Guid]) -> Result<Vec<Job>> {
                 _ => setting.scale.unwrap_or(1.0),
             };
             ensure!(scale.is_finite() && scale > 0., "Invalid export dimensions");
+            let absolute_bounds = setting.use_absolute_bounds == Some(true)
+                && node.kind == "TEXT"
+                && matches!(setting.format.as_str(), "png" | "jpg" | "svg");
             let format = match setting.format.as_str() {
+                "jpg" if absolute_bounds => ExportFormat::ConfiguredJpeg {
+                    scale,
+                    absolute_bounds,
+                },
                 "jpg" => ExportFormat::Jpeg(scale),
+                "png" if absolute_bounds => ExportFormat::ConfiguredPng {
+                    scale,
+                    background: setting.include_background == Some(true),
+                    absolute_bounds,
+                },
                 "png" if setting.include_background == Some(true) => ExportFormat::SolidPng(scale),
                 "png" => ExportFormat::Png(scale),
+                "svg" if absolute_bounds => ExportFormat::ConfiguredSvg {
+                    scale,
+                    absolute_bounds,
+                },
                 "svg" => ExportFormat::Svg(scale),
                 "pdf" if !cfg!(target_arch = "wasm32") => ExportFormat::Pdf(scale),
                 "mp4" => ExportFormat::Motion {
@@ -101,7 +117,7 @@ pub(crate) fn jobs(doc: &Document, selected: &[Guid]) -> Result<Vec<Job>> {
             if setting.include_background == Some(true) && setting.format != "png" {
                 gaps.push(SOLID_GAP);
             }
-            if setting.use_absolute_bounds == Some(true) {
+            if setting.use_absolute_bounds == Some(true) && !absolute_bounds {
                 gaps.push(ABSOLUTE_GAP);
             }
             let stem = format!(
@@ -290,6 +306,52 @@ mod tests {
     }
 
     #[test]
+    fn absolute_bounds_are_applied_only_to_text_png_jpg_and_svg_rows() {
+        let (mut doc, index, _) = fixture();
+        let mut row = row(&doc, index, "MP4");
+        row.set("useAbsoluteBounds", Val::Bool(true));
+        doc.nodes[index].kind = "TEXT".into();
+        doc.nodes[index].data.set("type", Val::Enum(intern("TEXT")));
+        let id = doc.nodes[index].id;
+        for (image_type, extension) in [("PNG", "png"), ("JPEG", "jpg"), ("SVG", "svg")] {
+            row.set("imageType", Val::Enum(intern(image_type)));
+            with_rows(&mut doc, index, vec![row.clone()]);
+            let job = jobs(&doc, &[id]).unwrap().remove(0);
+            assert_eq!(job.format.extension(), extension);
+            assert!(matches!(
+                job.format,
+                ExportFormat::ConfiguredPng {
+                    absolute_bounds: true,
+                    ..
+                } | ExportFormat::ConfiguredJpeg {
+                    absolute_bounds: true,
+                    ..
+                } | ExportFormat::ConfiguredSvg {
+                    absolute_bounds: true,
+                    ..
+                }
+            ));
+            assert!(job.gap.is_empty());
+        }
+
+        doc.nodes[index].kind = "FRAME".into();
+        doc.nodes[index]
+            .data
+            .set("type", Val::Enum(intern("FRAME")));
+        for (image_type, extension) in [("PNG", "png"), ("JPEG", "jpg"), ("SVG", "svg")] {
+            row.set("imageType", Val::Enum(intern(image_type)));
+            with_rows(&mut doc, index, vec![row.clone()]);
+            let job = jobs(&doc, &[id]).unwrap().remove(0);
+            assert_eq!(job.format.extension(), extension);
+            assert!(matches!(
+                job.format,
+                ExportFormat::Png(_) | ExportFormat::Jpeg(_) | ExportFormat::Svg(_)
+            ));
+            assert_eq!(job.gap, ABSOLUTE_GAP);
+        }
+    }
+
+    #[test]
     fn unknown_formats_stay_unsupported() {
         let (doc, motion, _) = fixture();
         let mut tiff = row(&doc, motion, "MP4");
@@ -355,6 +417,120 @@ mod tests {
             image::load_from_memory(&bytes).expect("a PNG").to_rgba8(),
             gaps,
         )
+    }
+
+    #[test]
+    fn text_absolute_bounds_set_png_jpg_and_svg_output_size() {
+        let (mut doc, index, _) = fixture();
+        let mut setting = row(&doc, index, "MP4");
+        setting.set("imageType", Val::Enum(intern("PNG")));
+        setting.set("useAbsoluteBounds", Val::Bool(true));
+        with_rows(&mut doc, index, vec![setting.clone()]);
+        doc.nodes[index].kind = "TEXT".into();
+        doc.nodes[index].data.set("type", Val::Enum(intern("TEXT")));
+        doc.nodes[index].data.set(
+            "size",
+            Val::Obj([("x", Val::Float(154.0)), ("y", Val::Float(29.0))].into()),
+        );
+        doc.nodes[index]
+            .data
+            .set("textAutoResize", Val::Enum(intern("HEIGHT")));
+        doc.nodes[index]
+            .data
+            .set("textTruncation", Val::Enum(intern("DISABLED")));
+        doc.nodes[index].data.set("fontSize", Val::Float(20.0));
+        doc.nodes[index].data.set(
+            "fontName",
+            Val::Obj(
+                [
+                    ("family", Val::Str("Hack".into())),
+                    ("style", Val::Str("Regular".into())),
+                ]
+                .into(),
+            ),
+        );
+        doc.nodes[index].data.set(
+            "textData",
+            Val::Obj(
+                [(
+                    "characters",
+                    Val::Str("Text overflowing beyond its configured layer bounds.".into()),
+                )]
+                .into(),
+            ),
+        );
+        doc.nodes[index].data.set(
+            "fillPaints",
+            Val::Arr(vec![Val::Obj(
+                [
+                    ("type", Val::Enum(intern("SOLID"))),
+                    (
+                        "color",
+                        Val::Obj(
+                            [
+                                ("r", Val::Float(1.0)),
+                                ("g", Val::Float(0.0)),
+                                ("b", Val::Float(0.0)),
+                                ("a", Val::Float(1.0)),
+                            ]
+                            .into(),
+                        ),
+                    ),
+                ]
+                .into(),
+            )]),
+        );
+        doc.nodes[index].data.set(
+            "lineHeight",
+            Val::Obj(
+                [
+                    ("units", Val::Enum(intern("PIXELS"))),
+                    ("value", Val::Float(40.0)),
+                ]
+                .into(),
+            ),
+        );
+        let id = doc.nodes[index].id;
+        for image_type in ["PNG", "JPEG", "SVG"] {
+            setting.set("imageType", Val::Enum(intern(image_type)));
+            with_rows(&mut doc, index, vec![setting.clone()]);
+            let jobs = jobs(&doc, &[id]).unwrap();
+            let (zip, gaps) = archive(Images::default(), &doc, None, jobs).unwrap();
+            assert!(gaps.is_empty(), "{image_type}: {gaps}");
+            let mut zip = zip::ZipArchive::new(std::io::Cursor::new(zip)).unwrap();
+            let mut bytes = Vec::new();
+            zip.by_index(0).unwrap().read_to_end(&mut bytes).unwrap();
+            if image_type == "SVG" {
+                let svg = String::from_utf8(bytes).unwrap();
+                assert!(svg.contains("width=\"154\""), "{svg}");
+                assert!(svg.contains("height=\"29\""), "{svg}");
+            } else {
+                let image = image::load_from_memory(&bytes).unwrap();
+                assert_eq!((image.width(), image.height()), (154, 29), "{image_type}");
+                if image_type == "PNG" {
+                    let rgba = image.to_rgba8();
+                    assert!(
+                        rgba.pixels().any(|pixel| pixel[3] == 0),
+                        "transparent margin"
+                    );
+                    assert!(rgba.pixels().any(|pixel| pixel[3] > 0), "visible text");
+                }
+            }
+        }
+        setting.set("imageType", Val::Enum(intern("PNG")));
+        setting.set("useAbsoluteBounds", Val::Bool(false));
+        with_rows(&mut doc, index, vec![setting]);
+        let jobs = jobs(&doc, &[id]).unwrap();
+        let (zip, _) = archive(Images::default(), &doc, None, jobs).unwrap();
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(zip)).unwrap();
+        let mut bytes = Vec::new();
+        zip.by_index(0).unwrap().read_to_end(&mut bytes).unwrap();
+        let default = image::load_from_memory(&bytes).unwrap();
+        assert!(
+            default.height() > 29,
+            "overflow was not clipped: {}",
+            default.height()
+        );
     }
 
     #[test]

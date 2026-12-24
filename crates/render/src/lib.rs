@@ -1056,6 +1056,19 @@ impl Renderer {
         background: Option<AlphaColor<Srgb>>,
         read: impl FnMut(&ImageRequest) -> Option<Vec<u8>>,
     ) -> Option<Frame> {
+        self.render_export_with_bounds(doc, root, scale, background, false, read)
+    }
+
+    /// [`Renderer::render_export_complete`] with the text layer box kept when requested.
+    pub fn render_export_with_bounds(
+        &mut self,
+        doc: &Document,
+        root: Guid,
+        scale: f64,
+        background: Option<AlphaColor<Srgb>>,
+        absolute_text_bounds: bool,
+        read: impl FnMut(&ImageRequest) -> Option<Vec<u8>>,
+    ) -> Option<Frame> {
         if let Some((content, viewport)) = slice_export(doc, root, scale, None) {
             let mut frame = self.render_complete(doc, content, &viewport, read);
             let full = Rect::new(
@@ -1068,7 +1081,7 @@ impl Renderer {
             return Some(frame);
         }
         let (mut viewport, _, _) = fit_viewport(doc, root, scale, 0.0, None)?;
-        let crop = self.export_crop(doc, root, &viewport)?;
+        let crop = self.export_crop(doc, root, &viewport, absolute_text_bounds)?;
         // The crop starts between pixels: move the drawing so its corner falls on one, and
         // leave room for the rounded-up size.
         let shift = Vec2::new(crop.x0 - crop.x0.floor(), crop.y0 - crop.y0.floor());
@@ -1092,6 +1105,21 @@ impl Renderer {
         limit: usize,
         read: impl FnMut(&ImageRequest) -> Option<Vec<u8>>,
     ) -> Option<svg::Svg> {
+        self.render_export_svg_with_bounds(doc, root, scale, background, limit, false, read)
+    }
+
+    /// [`Renderer::render_export_svg_complete`] with the text layer box kept when requested.
+    #[expect(clippy::too_many_arguments, reason = "export SVG plus text bounds")]
+    pub fn render_export_svg_with_bounds(
+        &mut self,
+        doc: &Document,
+        root: Guid,
+        scale: f64,
+        background: Option<AlphaColor<Srgb>>,
+        limit: usize,
+        absolute_text_bounds: bool,
+        read: impl FnMut(&ImageRequest) -> Option<Vec<u8>>,
+    ) -> Option<svg::Svg> {
         if let Some((content, viewport)) = slice_export(doc, root, scale, background) {
             let full = Rect::new(
                 0.0,
@@ -1111,7 +1139,7 @@ impl Renderer {
             }));
         }
         let (viewport, _, _) = fit_viewport(doc, root, scale, 0.0, background)?;
-        let crop = self.export_crop(doc, root, &viewport)?;
+        let crop = self.export_crop(doc, root, &viewport, absolute_text_bounds)?;
         Some(self.complete_svg(doc, read, |this, originals| {
             this.render_svg_view(
                 doc,
@@ -1127,7 +1155,13 @@ impl Renderer {
     /// The export crop of `root` in `viewport` (output pixels): the area its drawing covers
     /// ([`ink::InkCanvas`]), never less than a frame-like layer's box. `None` when it draws
     /// nothing.
-    fn export_crop(&mut self, doc: &Document, root: Guid, viewport: &Viewport) -> Option<Rect> {
+    fn export_crop(
+        &mut self,
+        doc: &Document,
+        root: Guid,
+        viewport: &Viewport,
+        absolute_text_bounds: bool,
+    ) -> Option<Rect> {
         let full = Rect::new(
             0.0,
             0.0,
@@ -1148,6 +1182,12 @@ impl Renderer {
         // to ask again.
         for want in &wanted {
             self.images.abandon(&want.key, want.level);
+        }
+        if absolute_text_bounds && doc.node(root).is_some_and(|node| node.kind == "TEXT") {
+            let bounds = viewport
+                .transform
+                .transform_rect_bbox(node_bounds(doc, root)?);
+            return crop_rect(None, Some(bounds), viewport);
         }
         crop_rect(canvas.ink(), export_keep(doc, root, viewport), viewport)
     }

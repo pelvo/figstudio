@@ -1882,13 +1882,15 @@ pub(super) fn export(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
                             spec.include_background = Some(solid);
                         }
                     }
-                    let mut absolute = spec.use_absolute_bounds == Some(true);
-                    let r = ui.checkbox(&mut absolute, "Absolute bounds").on_hover_text(
-                        "Saved in the file. Exports do not apply it yet: they crop to the ink.",
-                    );
-                    crate::a11y::name_field(&r, &format!("{label} absolute bounds"));
-                    if r.changed() {
-                        spec.use_absolute_bounds = Some(absolute);
+                    if tab.doc.node(*id).is_some_and(|node| node.kind == "TEXT") {
+                        let mut absolute = spec.use_absolute_bounds == Some(true);
+                        let r = ui.checkbox(&mut absolute, "Absolute bounds").on_hover_text(
+                            "Keep and clip to the text layer box in PNG, JPG, and SVG exports.",
+                        );
+                        crate::a11y::name_field(&r, &format!("{label} absolute bounds"));
+                        if r.changed() {
+                            spec.use_absolute_bounds = Some(absolute);
+                        }
                     }
                 });
                 if cfg!(target_arch = "wasm32") && spec.format == "pdf" {

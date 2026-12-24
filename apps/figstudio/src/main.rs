@@ -264,9 +264,26 @@ fn export_frame(
     scale: f64,
     background: Option<figstudio_render::color::AlphaColor<figstudio_render::color::Srgb>>,
 ) -> Option<figstudio_render::Frame> {
-    renderer(images).render_export_complete(doc, root, scale, background, |want| {
-        source.and_then(|s| s.read(&want.entry).ok())
-    })
+    export_frame_with_bounds(images, doc, source, root, scale, background, false)
+}
+
+fn export_frame_with_bounds(
+    images: figstudio_render::images::Images,
+    doc: &figstudio_fig::Document,
+    source: Option<&source::Source>,
+    root: figstudio_fig::Guid,
+    scale: f64,
+    background: Option<figstudio_render::color::AlphaColor<figstudio_render::color::Srgb>>,
+    absolute_bounds: bool,
+) -> Option<figstudio_render::Frame> {
+    renderer(images).render_export_with_bounds(
+        doc,
+        root,
+        scale,
+        background,
+        absolute_bounds,
+        |want| source.and_then(|s| s.read(&want.entry).ok()),
+    )
 }
 
 /// Encodes `root` as a PNG at `scale`, over `background` when one is given.
@@ -297,11 +314,28 @@ fn export_svg(
     source: Option<&source::Source>,
     root: figstudio_fig::Guid,
 ) -> anyhow::Result<(String, String)> {
+    export_svg_with_bounds(scale, images, doc, source, root, false)
+}
+
+fn export_svg_with_bounds(
+    scale: f64,
+    images: figstudio_render::images::Images,
+    doc: &figstudio_fig::Document,
+    source: Option<&source::Source>,
+    root: figstudio_fig::Guid,
+    absolute_bounds: bool,
+) -> anyhow::Result<(String, String)> {
     use anyhow::Context;
     let svg = renderer(images)
-        .render_export_svg_complete(doc, root, scale, None, MAX_SVG_EXPORT_BYTES, |want| {
-            source.and_then(|s| s.read(&want.entry).ok())
-        })
+        .render_export_svg_with_bounds(
+            doc,
+            root,
+            scale,
+            None,
+            MAX_SVG_EXPORT_BYTES,
+            absolute_bounds,
+            |want| source.and_then(|s| s.read(&want.entry).ok()),
+        )
         .context("nothing to export")?;
     anyhow::ensure!(
         !svg.over_limit,
@@ -335,6 +369,46 @@ fn export_bytes(
             let page = doc.page_of(root).context("The layer is not on a page")?;
             let background = figstudio_render::page_background(doc, page);
             png_bytes(images, doc, source, root, scale, Some(background))
+        }
+        worker::ExportFormat::ConfiguredPng {
+            scale,
+            background,
+            absolute_bounds,
+        } => {
+            let color = if background {
+                let page = doc.page_of(root).context("The layer is not on a page")?;
+                Some(figstudio_render::page_background(doc, page))
+            } else {
+                None
+            };
+            let frame =
+                export_frame_with_bounds(images, doc, source, root, scale, color, absolute_bounds)
+                    .context("nothing to export")?;
+            let gaps = region_png::gaps(&frame.stats);
+            Ok((frame.pixmap.into_png().context("encode the PNG")?, gaps))
+        }
+        worker::ExportFormat::ConfiguredJpeg {
+            scale,
+            absolute_bounds,
+        } => {
+            let frame =
+                export_frame_with_bounds(images, doc, source, root, scale, None, absolute_bounds)
+                    .context("nothing to export")?;
+            let gaps = region_png::gaps(&frame.stats);
+            let (w, h) = (
+                u32::from(frame.pixmap.width()),
+                u32::from(frame.pixmap.height()),
+            );
+            let bytes = jpeg_export::encode_over_white(frame.pixmap.data_as_u8_slice(), w, h)?;
+            Ok((bytes, gaps))
+        }
+        worker::ExportFormat::ConfiguredSvg {
+            scale,
+            absolute_bounds,
+        } => {
+            let (markup, gaps) =
+                export_svg_with_bounds(scale, images, doc, source, root, absolute_bounds)?;
+            Ok((markup.into_bytes(), gaps))
         }
         worker::ExportFormat::Jpeg(scale) => {
             let frame = export_frame(images, doc, source, root, scale, None)

@@ -83,11 +83,14 @@ pub struct ExportSpec {
     pub height: Option<f64>,
     #[serde(default)]
     pub suffix: Option<String>,
-    /// `true` writes `SOLID` (the page background under the layer), `false` writes
-    /// `TRANSPARENT`. `None` leaves the row's value; a new row has none.
+    /// Figma's `contentsOnly` flag: ignore layers overlapping the selected layer. The local
+    /// exporter preserves the value, but does not include those overlapping layers when false.
     #[serde(default)]
-    pub include_background: Option<bool>,
-    /// Figma's `useAbsoluteBounds` flag. Stored only: the exporter crops to the ink either way.
+    pub contents_only: Option<bool>,
+    /// The stored Figma `backgroundType` enum. Retained on edit, but only recorded by local export.
+    #[serde(default)]
+    pub background_type: Option<String>,
+    /// Figma's `useAbsoluteBounds` flag keeps the text box for PNG, JPEG and SVG exports.
     /// `None` leaves the row's value.
     #[serde(default)]
     pub use_absolute_bounds: Option<bool>,
@@ -372,6 +375,11 @@ pub(super) fn compile_proto_op(
                             row.set(key, v.clone());
                         }
                     }
+                    if spec.contents_only.is_some()
+                        && let Some(v) = next.get("contentsOnly")
+                    {
+                        row.set("contentsOnly", v.clone());
+                    }
                     if spec.use_absolute_bounds.is_some()
                         && let Some(v) = next.get("useAbsoluteBounds")
                     {
@@ -592,9 +600,6 @@ fn export_val(e: &ExportSpec) -> Result<Val, FigError> {
     if !((value as f32).is_finite() && value as f32 > 0.0) {
         return Err(FigError::malformed("an export size must be positive"));
     }
-    let background = e
-        .include_background
-        .map(|on| if on { "SOLID" } else { "TRANSPARENT" });
     let mut row = Obj::from([
         ("suffix", Val::Str(e.suffix.clone().unwrap_or_default())),
         ("imageType", Val::Enum(intern(fmt))),
@@ -605,14 +610,22 @@ fn export_val(e: &ExportSpec) -> Result<Val, FigError> {
                 ("value", Val::Float(value)),
             ])),
         ),
-        ("contentsOnly", Val::Bool(true)),
+        ("contentsOnly", Val::Bool(e.contents_only.unwrap_or(true))),
         (
             "useAbsoluteBounds",
             Val::Bool(e.use_absolute_bounds.unwrap_or(false)),
         ),
     ]);
-    if let Some(background) = background {
-        row.insert("backgroundType", Val::Enum(intern(background)));
+    if let Some(background) = &e.background_type {
+        let value = match background.as_str() {
+            "SOLID" | "TRANSPARENT" | "GRID" => background.as_str(),
+            other => {
+                return Err(FigError::malformed(format!(
+                    "unknown export background type {other:?}"
+                )));
+            }
+        };
+        row.insert("backgroundType", Val::Enum(intern(value)));
     }
     Ok(Val::Obj(row))
 }

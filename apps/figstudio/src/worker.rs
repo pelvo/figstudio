@@ -678,8 +678,20 @@ pub enum ExportFormat {
     /// A PNG at a scale over the page background (a row with a `SOLID` background).
     SolidPng(f64),
     Svg(f64),
-    /// A JPEG at a scale (white behind transparent areas).
     Jpeg(f64),
+    ConfiguredPng {
+        scale: f64,
+        background: bool,
+        absolute_bounds: bool,
+    },
+    ConfiguredJpeg {
+        scale: f64,
+        absolute_bounds: bool,
+    },
+    ConfiguredSvg {
+        scale: f64,
+        absolute_bounds: bool,
+    },
     /// A vector PDF of the SVG: one point per design unit.
     Pdf(f64),
     /// An animation at `scale` pixels per layer unit and `fps` frames a second (`None`: the
@@ -695,9 +707,9 @@ impl ExportFormat {
     pub fn extension(&self) -> &'static str {
         match self {
             Self::Batch(_) => "zip",
-            Self::Png(_) | Self::SolidPng(_) => "png",
-            Self::Svg(_) => "svg",
-            Self::Jpeg(_) => "jpg",
+            Self::Png(_) | Self::SolidPng(_) | Self::ConfiguredPng { .. } => "png",
+            Self::Svg(_) | Self::ConfiguredSvg { .. } => "svg",
+            Self::Jpeg(_) | Self::ConfiguredJpeg { .. } => "jpg",
             Self::Pdf(_) => "pdf",
             Self::Motion { format, .. } => format.extension(),
         }
@@ -707,9 +719,9 @@ impl ExportFormat {
     pub fn label(&self) -> &'static str {
         match self {
             Self::Batch(_) => "ZIP archive",
-            Self::Png(_) | Self::SolidPng(_) => "PNG image",
-            Self::Svg(_) => "SVG image",
-            Self::Jpeg(_) => "JPEG image",
+            Self::Png(_) | Self::SolidPng(_) | Self::ConfiguredPng { .. } => "PNG image",
+            Self::Svg(_) | Self::ConfiguredSvg { .. } => "SVG image",
+            Self::Jpeg(_) | Self::ConfiguredJpeg { .. } => "JPEG image",
             Self::Pdf(_) => "PDF document",
             Self::Motion { format, .. } => format.label(),
         }
