@@ -75,6 +75,22 @@ Totals over all 42 pages, `figstudio-cli render --page N --scale 0.1`:
 | paints skipped | 189 | 2 |
 | text truncation ignored | 42 | 3 |
 
+## Pattern fills
+
+`PATTERN` paints with a rectangular tile and START alignment render the source through the
+ordinary node and instance walk, then repeat an offscreen tile. A gap is a fraction of the
+scaled tile size: Figma PNG measurements confirmed 50% and 100% gaps, including a 200%-scaled
+tile. Assigned slot content in a source instance uses the same component-property scope as an
+ordinary instance. PNG sampling near tile edges can differ from Figma's filtering, and SVG embeds a raster tile, so
+supported pattern paints increment `Stats::approximated_paints`.
+
+Unsupported tile arrangements, negative spacing, other alignments, missing sources, cycles,
+excessive source nesting and cells exceeding the image/work budget are skipped and counted in
+`Stats::unsupported_paints`. The actual pattern source is still drawn normally at its own location;
+slot-content helper frames at page level are not independently drawn or hit-tested. Invalid or
+cyclic slot assignments draw the default and increment `Stats::approximated_paints`. Video paints
+remain unsupported. See the public synthetic tests in `crates/render/tests/pattern.rs`.
+
 ## What is behind each counter
 
 ### C1. effects approximated (5324, measured before noise and texture joined this counter)
