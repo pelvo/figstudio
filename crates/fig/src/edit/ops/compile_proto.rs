@@ -83,6 +83,14 @@ pub struct ExportSpec {
     pub height: Option<f64>,
     #[serde(default)]
     pub suffix: Option<String>,
+    /// `true` writes `SOLID` (the page background under the layer), `false` writes
+    /// `TRANSPARENT`. `None` leaves the row's value; a new row has none.
+    #[serde(default)]
+    pub include_background: Option<bool>,
+    /// Figma's `useAbsoluteBounds` flag. Stored only: the exporter crops to the ink either way.
+    /// `None` leaves the row's value.
+    #[serde(default)]
+    pub use_absolute_bounds: Option<bool>,
 }
 
 /// What starts a prototype reaction.
@@ -359,10 +367,15 @@ pub(super) fn compile_proto_op(
                 Some(spec) => {
                     let row = &mut rows[*index];
                     let next = export_val(spec)?;
-                    for key in ["imageType", "suffix"] {
+                    for key in ["imageType", "suffix", "backgroundType"] {
                         if let Some(v) = next.get(key) {
                             row.set(key, v.clone());
                         }
+                    }
+                    if spec.use_absolute_bounds.is_some()
+                        && let Some(v) = next.get("useAbsoluteBounds")
+                    {
+                        row.set("useAbsoluteBounds", v.clone());
                     }
                     let mut constraint = row
                         .get("constraint")
@@ -579,7 +592,10 @@ fn export_val(e: &ExportSpec) -> Result<Val, FigError> {
     if !((value as f32).is_finite() && value as f32 > 0.0) {
         return Err(FigError::malformed("an export size must be positive"));
     }
-    Ok(Val::Obj(Obj::from([
+    let background = e
+        .include_background
+        .map(|on| if on { "SOLID" } else { "TRANSPARENT" });
+    let mut row = Obj::from([
         ("suffix", Val::Str(e.suffix.clone().unwrap_or_default())),
         ("imageType", Val::Enum(intern(fmt))),
         (
@@ -590,8 +606,15 @@ fn export_val(e: &ExportSpec) -> Result<Val, FigError> {
             ])),
         ),
         ("contentsOnly", Val::Bool(true)),
-        ("useAbsoluteBounds", Val::Bool(false)),
-    ])))
+        (
+            "useAbsoluteBounds",
+            Val::Bool(e.use_absolute_bounds.unwrap_or(false)),
+        ),
+    ]);
+    if let Some(background) = background {
+        row.insert("backgroundType", Val::Enum(intern(background)));
+    }
+    Ok(Val::Obj(row))
 }
 
 fn reaction_val(doc: &Document, alloc: &mut GuidAlloc, r: &ReactionSpec) -> Result<Val, FigError> {

@@ -97,6 +97,89 @@ fn editing_one_export_preserves_its_flags_and_removing_another_keeps_the_right_r
     assert_eq!(f.doc.to_bytes().unwrap(), before);
 }
 
+/// `Fx` on the motion fixture, whose schema stores a row's `backgroundType` (`structure.fig`'s does not).
+fn motion_fx() -> Fx {
+    let mut f = Fx::new();
+    f.doc = Document::open(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/motion.fig"),
+    )
+    .unwrap();
+    f.page = f.doc.pages[0];
+    f
+}
+
+fn export_row(doc: &Document, frame: Guid) -> Val {
+    doc.node(frame)
+        .unwrap()
+        .data
+        .get("exportSettings")
+        .unwrap()
+        .items()[0]
+        .clone()
+}
+
+#[test]
+fn export_background_and_absolute_bounds_round_trip_reopen_and_undo() {
+    use serde_json::json;
+    let mut f = motion_fx();
+    let frame = f.frame(0.);
+    let id = frame.to_string();
+    let edit = |setting: serde_json::Value| json!({"op":"edit_export_setting","target":id,"index":0,"setting":setting});
+    f.json(edit(json!({"format":"png","scale":1.0}))).unwrap();
+    let row = export_row(&f.doc, frame);
+    assert_eq!(row.text("backgroundType"), None);
+    assert_eq!(row.flag("useAbsoluteBounds"), Some(false));
+    let mut states = vec![f.doc.to_bytes().unwrap()];
+    f.json(edit(
+        json!({"format":"png","scale":1.0,"include_background":true}),
+    ))
+    .unwrap();
+    assert_eq!(
+        export_row(&f.doc, frame).text("backgroundType"),
+        Some("SOLID")
+    );
+    states.push(f.doc.to_bytes().unwrap());
+    f.json(edit(
+        json!({"format":"png","scale":1.0,"include_background":false}),
+    ))
+    .unwrap();
+    assert_eq!(
+        export_row(&f.doc, frame).text("backgroundType"),
+        Some("TRANSPARENT")
+    );
+    states.push(f.doc.to_bytes().unwrap());
+    // Without include_background the row keeps its background; only width and absolute bounds change.
+    f.json(edit(
+        json!({"format":"png","width":80.0,"use_absolute_bounds":true}),
+    ))
+    .unwrap();
+    let row = export_row(&f.doc, frame);
+    assert_eq!(row.text("backgroundType"), Some("TRANSPARENT"));
+    assert_eq!(row.flag("useAbsoluteBounds"), Some(true));
+    assert_eq!(row.get("constraint").unwrap().num("value"), Some(80.));
+    states.push(f.doc.to_bytes().unwrap());
+    let reopened = Document::from_bytes(&f.doc.to_bytes().unwrap()).unwrap();
+    let row = export_row(&reopened, frame);
+    assert_eq!(row.text("backgroundType"), Some("TRANSPARENT"));
+    assert_eq!(row.flag("useAbsoluteBounds"), Some(true));
+    for expected in states[..states.len() - 1].iter().rev() {
+        f.h.undo(&mut f.doc).unwrap();
+        assert_eq!(&f.doc.to_bytes().unwrap(), expected);
+    }
+}
+
+#[test]
+fn background_is_refused_when_the_file_schema_has_no_field_for_it() {
+    let mut f = Fx::new();
+    let frame = f.frame(0.);
+    let before = f.doc.to_bytes().unwrap();
+    let err = f
+        .json(serde_json::json!({"op":"edit_export_setting","target":frame.to_string(),"index":0,"setting":{"format":"png","scale":1.0,"include_background":true}}))
+        .unwrap_err();
+    assert!(err.contains("backgroundType"), "{err}");
+    assert_eq!(f.doc.to_bytes().unwrap(), before);
+}
+
 #[test]
 fn masks_grids_and_exports_are_written_and_checked() {
     let mut f = Fx::new();

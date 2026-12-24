@@ -262,10 +262,27 @@ fn export_frame(
     source: Option<&source::Source>,
     root: figstudio_fig::Guid,
     scale: f64,
+    background: Option<figstudio_render::color::AlphaColor<figstudio_render::color::Srgb>>,
 ) -> Option<figstudio_render::Frame> {
-    renderer(images).render_export_complete(doc, root, scale, None, |want| {
+    renderer(images).render_export_complete(doc, root, scale, background, |want| {
         source.and_then(|s| s.read(&want.entry).ok())
     })
+}
+
+/// Encodes `root` as a PNG at `scale`, over `background` when one is given.
+fn png_bytes(
+    images: figstudio_render::images::Images,
+    doc: &figstudio_fig::Document,
+    source: Option<&source::Source>,
+    root: figstudio_fig::Guid,
+    scale: f64,
+    background: Option<figstudio_render::color::AlphaColor<figstudio_render::color::Srgb>>,
+) -> anyhow::Result<(Vec<u8>, String)> {
+    use anyhow::Context;
+    let frame =
+        export_frame(images, doc, source, root, scale, background).context("nothing to export")?;
+    let gaps = region_png::gaps(&frame.stats);
+    Ok((frame.pixmap.into_png().context("encode the PNG")?, gaps))
 }
 
 /// Largest SVG export: the markup of a huge page is dropped past this (an error, not a cut file).
@@ -313,15 +330,15 @@ fn export_bytes(
     use anyhow::Context;
     match format {
         worker::ExportFormat::Batch(jobs) => export_settings::archive(images, doc, source, jobs),
-        worker::ExportFormat::Png(scale) => {
-            let frame =
-                export_frame(images, doc, source, root, scale).context("nothing to export")?;
-            let gaps = region_png::gaps(&frame.stats);
-            Ok((frame.pixmap.into_png().context("encode the PNG")?, gaps))
+        worker::ExportFormat::Png(scale) => png_bytes(images, doc, source, root, scale, None),
+        worker::ExportFormat::SolidPng(scale) => {
+            let page = doc.page_of(root).context("The layer is not on a page")?;
+            let background = figstudio_render::page_background(doc, page);
+            png_bytes(images, doc, source, root, scale, Some(background))
         }
         worker::ExportFormat::Jpeg(scale) => {
-            let frame =
-                export_frame(images, doc, source, root, scale).context("nothing to export")?;
+            let frame = export_frame(images, doc, source, root, scale, None)
+                .context("nothing to export")?;
             let gaps = region_png::gaps(&frame.stats);
             let (w, h) = (
                 u32::from(frame.pixmap.width()),
@@ -993,7 +1010,7 @@ impl App {
             return;
         };
         match export_settings::jobs(&tab.doc, &tab.selected()) {
-            Ok(mut jobs) if jobs.len() == 1 => {
+            Ok(mut jobs) if jobs.len() == 1 && jobs[0].gap.is_empty() => {
                 if let Some(job) = jobs.pop() {
                     self.export_named(ctx, job.root, job.format, job.name);
                 }

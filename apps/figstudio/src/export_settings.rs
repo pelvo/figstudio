@@ -14,7 +14,13 @@ pub(crate) struct Job {
     pub root: Guid,
     pub name: String,
     pub format: ExportFormat,
+    /// What the row asks for that this export does not draw; empty when all of it is drawn.
+    pub gap: String,
 }
+
+const GRID_GAP: &str = "grid background not drawn";
+const SOLID_GAP: &str = "background not drawn for this format";
+const ABSOLUTE_GAP: &str = "absolute bounds not applied";
 
 pub(crate) fn spec(row: &Val) -> Option<ExportSpec> {
     let format = match row.text("imageType")? {
@@ -43,6 +49,13 @@ pub(crate) fn spec(row: &Val) -> Option<ExportSpec> {
         width: (kind == "CONTENT_WIDTH").then_some(size),
         height: (kind == "CONTENT_HEIGHT").then_some(size),
         suffix: row.text("suffix").map(str::to_owned),
+        // A GRID background has no bool, so it reads as None and the row keeps it.
+        include_background: match row.text("backgroundType") {
+            Some("SOLID") => Some(true),
+            Some("TRANSPARENT") => Some(false),
+            _ => None,
+        },
+        use_absolute_bounds: row.flag("useAbsoluteBounds"),
     })
 }
 
@@ -65,6 +78,7 @@ pub(crate) fn jobs(doc: &Document, selected: &[Guid]) -> Result<Vec<Job>> {
             ensure!(scale.is_finite() && scale > 0., "Invalid export dimensions");
             let format = match setting.format.as_str() {
                 "jpg" => ExportFormat::Jpeg(scale),
+                "png" if setting.include_background == Some(true) => ExportFormat::SolidPng(scale),
                 "png" => ExportFormat::Png(scale),
                 "svg" => ExportFormat::Svg(scale),
                 "pdf" if !cfg!(target_arch = "wasm32") => ExportFormat::Pdf(scale),
@@ -80,6 +94,16 @@ pub(crate) fn jobs(doc: &Document, selected: &[Guid]) -> Result<Vec<Job>> {
                 },
                 _ => anyhow::bail!("This export format requires the desktop app"),
             };
+            let mut gaps = Vec::new();
+            if row.text("backgroundType") == Some("GRID") {
+                gaps.push(GRID_GAP);
+            }
+            if setting.include_background == Some(true) && setting.format != "png" {
+                gaps.push(SOLID_GAP);
+            }
+            if setting.use_absolute_bounds == Some(true) {
+                gaps.push(ABSOLUTE_GAP);
+            }
             let stem = format!(
                 "{}{}",
                 node.name,
@@ -94,7 +118,12 @@ pub(crate) fn jobs(doc: &Document, selected: &[Guid]) -> Result<Vec<Job>> {
                 n += 1;
                 name = format!("{stem}-{n}");
             }
-            jobs.push(Job { root, name, format });
+            jobs.push(Job {
+                root,
+                name,
+                format,
+                gap: gaps.join(", "),
+            });
         }
     }
     ensure!(!jobs.is_empty(), "No export settings on the selection");
@@ -136,6 +165,11 @@ pub(crate) fn archive(
         )?;
         archive.write_all(&data)?;
         written += 1;
+        let gaps = [gaps.as_str(), job.gap.as_str()]
+            .into_iter()
+            .filter(|gap| !gap.is_empty())
+            .collect::<Vec<_>>()
+            .join(", ");
         if !gaps.is_empty() {
             *notes.entry(gaps).or_insert(0usize) += 1;
         }
@@ -153,6 +187,7 @@ pub(crate) fn archive(
 mod tests {
     use std::io::Read;
 
+    use figstudio_fig::edit::{EditOp, History, execute_edit_ops};
     use figstudio_fig::{Node, intern};
 
     use super::*;
@@ -260,5 +295,118 @@ mod tests {
         let mut tiff = row(&doc, motion, "MP4");
         tiff.set("imageType", Val::Enum(intern("TIFF")));
         assert!(spec(&tiff).is_none());
+    }
+
+    /// Applies one edit op to `doc` and returns the ids it created.
+    fn apply(doc: &mut Document, history: &mut History, op: serde_json::Value) -> Vec<Guid> {
+        let op: EditOp = serde_json::from_value(op).expect("a valid op");
+        execute_edit_ops(doc, history, &[op], None, None, false)
+            .expect("the op applies")
+            .0
+            .created_ids
+    }
+
+    /// A 100 x 100 blue frame on the motion fixture's page, with a 60 x 60 child overflowing
+    /// its bottom-right corner and a drop shadow.
+    fn constructed_frame() -> (Document, Guid) {
+        use serde_json::json;
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/motion.fig"
+        );
+        let mut doc = Document::open(path).expect("open the motion fixture");
+        let page = doc.pages[0].to_string();
+        let mut history = History::new(20);
+        let frame = apply(
+            &mut doc,
+            &mut history,
+            json!({"op": "create_shape", "kind": "FRAME", "parent": page, "x": 0, "y": 0, "width": 100, "height": 100}),
+        )[0];
+        let id = frame.to_string();
+        apply(
+            &mut doc,
+            &mut history,
+            json!({"op": "set_solid_fill", "target": id, "hex": "#3366CC"}),
+        );
+        apply(
+            &mut doc,
+            &mut history,
+            json!({"op": "create_shape", "kind": "RECTANGLE", "parent": id, "x": 80, "y": 80, "width": 60, "height": 60}),
+        );
+        apply(
+            &mut doc,
+            &mut history,
+            json!({"op": "set_effects", "target": id, "drop_shadow": {"rgba": [0, 0, 0, 0.5], "offset": [10, 10], "radius": 4}}),
+        );
+        (doc, frame)
+    }
+
+    /// The first row of `frame` exported: the decoded PNG and the export's notes.
+    fn exported(doc: &Document, frame: Guid) -> (image::RgbaImage, String) {
+        let jobs = jobs(doc, &[frame]).expect("a PNG row");
+        let (zip, gaps) = archive(Images::default(), doc, None, jobs).expect("the row exports");
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(zip)).expect("a zip");
+        let mut bytes = Vec::new();
+        zip.by_index(0)
+            .expect("one entry")
+            .read_to_end(&mut bytes)
+            .expect("read the entry");
+        (
+            image::load_from_memory(&bytes).expect("a PNG").to_rgba8(),
+            gaps,
+        )
+    }
+
+    #[test]
+    fn png_background_and_absolute_bounds_change_the_exported_pixels() {
+        use serde_json::json;
+        let (mut doc, frame) = constructed_frame();
+        let id = frame.to_string();
+        let mut history = History::new(20);
+        let mut set = |doc: &mut Document, setting: serde_json::Value| {
+            apply(
+                doc,
+                &mut history,
+                json!({"op": "edit_export_setting", "target": id, "index": 0, "setting": setting}),
+            );
+        };
+        set(&mut doc, json!({"format": "png", "scale": 1.0}));
+        let (unset, _) = exported(&doc, frame);
+        set(
+            &mut doc,
+            json!({"format": "png", "scale": 1.0, "include_background": true}),
+        );
+        let (solid, _) = exported(&doc, frame);
+        set(
+            &mut doc,
+            json!({"format": "png", "scale": 1.0, "include_background": false}),
+        );
+        let (clear, _) = exported(&doc, frame);
+        set(
+            &mut doc,
+            json!({"format": "png", "scale": 1.0, "include_background": false, "use_absolute_bounds": true}),
+        );
+        let (absolute, gaps) = exported(&doc, frame);
+
+        let size = solid.dimensions();
+        // Measured: the frame clips its overflowing child, and its drop shadow does not widen the
+        // crop here, so the crop is the frame box (plus one pixel). Not a Figma-verified size.
+        assert_eq!(size, (101, 101));
+        assert_eq!(unset.dimensions(), size);
+        assert_eq!(clear.dimensions(), size);
+        assert_eq!(absolute.dimensions(), size);
+        // The fill covers the frame box, so the crop's last pixel (outside the frame) is the corner.
+        // There the drop shadow is the only ink without a background: partly transparent, not zero.
+        let corner = (size.0 - 1, size.1 - 1);
+        assert_eq!(solid.get_pixel(corner.0, corner.1)[3], 255);
+        let shadow = clear.get_pixel(corner.0, corner.1)[3];
+        assert!(shadow > 0 && shadow < 255, "shadow alpha {shadow}");
+        assert_eq!(unset.get_pixel(corner.0, corner.1)[3], shadow);
+        // The fill is drawn at the frame's own corner and under its middle, with or without a background.
+        assert_eq!(solid.get_pixel(0, 0)[3], 255);
+        assert_eq!(clear.get_pixel(0, 0)[3], 255);
+        assert_eq!(clear.get_pixel(50, 50)[3], 255);
+        // Absolute bounds are stored, not applied: the export says so.
+        assert!(gaps.contains("absolute bounds not applied"), "{gaps}");
     }
 }

@@ -131,7 +131,7 @@ pub fn render(
             let b = node_bounds(doc, id).context("Nothing to copy as an image")?;
             let p =
                 plan(b.width(), b.height(), NODE_SCALE).context("Nothing to copy as an image")?;
-            let frame = crate::export_frame(images, doc, source, id, p.scale)
+            let frame = crate::export_frame(images, doc, source, id, p.scale, None)
                 .context("Nothing to copy as an image")?;
             (
                 frame,

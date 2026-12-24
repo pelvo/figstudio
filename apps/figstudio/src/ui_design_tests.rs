@@ -551,6 +551,45 @@ fn motion_export_rows_keep_rate_and_format_after_reopening() {
 }
 
 #[test]
+fn export_row_background_and_absolute_bounds_checkboxes_write_the_row() {
+    let mut h = harness_fixture("motion.fig", 1.0 / 60.0);
+    let (id, index) = h.state().tabs[0]
+        .doc
+        .nodes
+        .iter()
+        .find_map(|n| {
+            let rows = n.data.get("exportSettings")?.items();
+            let index = rows
+                .iter()
+                .position(|r| r.text("imageType") == Some("MP4"))?;
+            Some((n.id, index))
+        })
+        .unwrap();
+    h.state_mut().tabs[0].select(Some(id));
+    h.run_steps(3);
+    let label = format!("Export {}", index + 1);
+    let mut copied = Vec::new();
+    click_label(&mut h, &mut copied, &format!("{label} background"));
+    click_label(&mut h, &mut copied, &format!("{label} absolute bounds"));
+    let saved = h.state().tabs[0].doc.to_bytes().unwrap();
+    let reopened = figstudio_fig::Document::from_bytes(&saved).unwrap();
+    let row = &reopened
+        .node(id)
+        .unwrap()
+        .data
+        .get("exportSettings")
+        .unwrap()
+        .items()[index];
+    assert_eq!(row.text("backgroundType"), Some("SOLID"));
+    assert_eq!(row.flag("useAbsoluteBounds"), Some(true));
+    // One undo takes back the last checkbox and keeps the background.
+    crate::editor::undo_tab(&mut h.state_mut().tabs[0]).unwrap();
+    let row = data(&h, id).get("exportSettings").unwrap().items()[index].clone();
+    assert_eq!(row.text("backgroundType"), Some("SOLID"));
+    assert_eq!(row.flag("useAbsoluteBounds"), Some(false));
+}
+
+#[test]
 fn batch_export_keeps_duplicate_names_distinct_and_confines_the_suffix() {
     let mut h = harness();
     let (a, _, _) = layout(&mut h);

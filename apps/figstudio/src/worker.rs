@@ -675,6 +675,8 @@ fn export_png(
 pub enum ExportFormat {
     Batch(Vec<crate::export_settings::Job>),
     Png(f64),
+    /// A PNG at a scale over the page background (a row with a `SOLID` background).
+    SolidPng(f64),
     Svg(f64),
     /// A JPEG at a scale (white behind transparent areas).
     Jpeg(f64),
@@ -693,7 +695,7 @@ impl ExportFormat {
     pub fn extension(&self) -> &'static str {
         match self {
             Self::Batch(_) => "zip",
-            Self::Png(_) => "png",
+            Self::Png(_) | Self::SolidPng(_) => "png",
             Self::Svg(_) => "svg",
             Self::Jpeg(_) => "jpg",
             Self::Pdf(_) => "pdf",
@@ -705,7 +707,7 @@ impl ExportFormat {
     pub fn label(&self) -> &'static str {
         match self {
             Self::Batch(_) => "ZIP archive",
-            Self::Png(_) => "PNG image",
+            Self::Png(_) | Self::SolidPng(_) => "PNG image",
             Self::Svg(_) => "SVG image",
             Self::Jpeg(_) => "JPEG image",
             Self::Pdf(_) => "PDF document",

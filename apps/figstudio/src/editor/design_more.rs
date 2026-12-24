@@ -1762,6 +1762,12 @@ pub(super) fn export(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
     }
     let mut edit = None;
     let mut export = false;
+    // Only a file whose schema has `backgroundType` gets the control; others refuse the field.
+    let has_background = tab.doc.decoded_schema().is_ok_and(|s| {
+        s.def("ExportSettings")
+            .and_then(|d| d.field("backgroundType"))
+            .is_some()
+    });
     let add = crate::kit::card(
         ui,
         "Export",
@@ -1865,6 +1871,26 @@ pub(super) fn export(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
                 spec.scale = (kind == "scale").then_some(size);
                 spec.width = (kind == "width").then_some(size);
                 spec.height = (kind == "height").then_some(size);
+                ui.horizontal(|ui| {
+                    if row.text("backgroundType") == Some("GRID") {
+                        ui.weak(format!("{label} grid background is kept, not drawn"));
+                    } else if has_background {
+                        let mut solid = spec.include_background == Some(true);
+                        let r = ui.checkbox(&mut solid, "Background");
+                        crate::a11y::name_field(&r, &format!("{label} background"));
+                        if r.changed() {
+                            spec.include_background = Some(solid);
+                        }
+                    }
+                    let mut absolute = spec.use_absolute_bounds == Some(true);
+                    let r = ui.checkbox(&mut absolute, "Absolute bounds").on_hover_text(
+                        "Saved in the file. Exports do not apply it yet: they crop to the ink.",
+                    );
+                    crate::a11y::name_field(&r, &format!("{label} absolute bounds"));
+                    if r.changed() {
+                        spec.use_absolute_bounds = Some(absolute);
+                    }
+                });
                 if cfg!(target_arch = "wasm32") && spec.format == "pdf" {
                     available = false;
                     ui.weak("PDF export requires the desktop app.");
@@ -1895,6 +1921,8 @@ pub(super) fn export(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
                 width: None,
                 height: None,
                 suffix: None,
+                include_background: None,
+                use_absolute_bounds: None,
             }),
         ));
     }
