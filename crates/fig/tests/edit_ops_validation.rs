@@ -1044,6 +1044,7 @@ fn edit_help_documents_boolean_operation_field_and_text_restrictions() {
         ShapeBuilder => "shape_builder",
         OutlineStroke => "outline_stroke",
         EditVectorNetwork => "edit_vector_network",
+        SetVectorRegionFill => "set_vector_region_fill",
         CreateStyle => "create_style",
         UpdateStyle => "update_style",
         DeleteStyle => "delete_style",

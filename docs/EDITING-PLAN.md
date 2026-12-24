@@ -91,7 +91,8 @@ the way the bindings say.
 
 | Capability | Op(s) | Notes |
 |---|---|---|
-| Vertex editing | `EditVectorNetwork { target, edits: [MoveVertex, AddVertex, RemoveVertex, SetHandles, AddSegment, RemoveSegment, SetRegionFill] }` | Rebuilds geometry from the network; keeps vertex/segment ids stable where possible. |
+| Vertex editing | `EditVectorNetwork { target, edits: [MoveVertex, AddVertex, RemoveVertex, SetHandles, AddSegment, RemoveSegment, AddRegion, RemoveRegion] }` | Rebuilds geometry from the network, keeping vertex and segment IDs stable where possible. |
+| Vector region fill | `SetVectorRegionFill { target, region, hex }` | Replaces an existing explicit, unlinked fill override with a solid colour. The region index is zero-based. |
 | Shape → vector, Flatten, Outline stroke | `ConvertToVector`, `Flatten { targets }`, `OutlineStroke { target }` | Flatten merges into one vector; outline stroke uses the stroker the renderer already has. |
 | Shape Builder | `ShapeBuilder { targets, regions }` | Up to eight siblings; click regions, Alt-click to remove, Enter commits, Escape cancels; inherits bottom layer appearance and is one undoable vector conversion. |
 | Booleans | `BooleanCombine { operation, targets }` (N operands) | Keeps a live `BOOLEAN_OPERATION` with the operands as children, as Figma does, and stores the computed result. Exact curves: pick a maintained crate (candidates `i_overlay`, `flo_curves`; decision recorded here) instead of today's 16-segment flattening. |

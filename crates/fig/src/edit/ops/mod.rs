@@ -785,6 +785,13 @@ pub enum EditOp {
         target: Guid,
         edits: Vec<VectorEdit>,
     },
+    /// Replaces the explicit, unlinked fill of one vector network region with a solid colour.
+    SetVectorRegionFill {
+        #[serde(with = "guid_wire")]
+        target: Guid,
+        region: u32,
+        hex: String,
+    },
     /// Creates a local style: `paint` (fills and strokes) from `paints` or `from_node`'s fills,
     /// `effect` from `effects` or `from_node`, `text` and `grid` from `from_node`. Its id is
     /// reported in `created_ids`.

@@ -392,6 +392,75 @@ pub fn edit_network(
     Ok(())
 }
 
+/// Replaces a region's independent fill override in place. Its paths still reference the same ID.
+pub(crate) fn set_region_fill(
+    doc: &Document,
+    txn: &mut Txn,
+    target: Guid,
+    region: u32,
+    hex: &str,
+) -> Result<(), FigError> {
+    let node = node(doc, target)?;
+    if node.kind != "VECTOR" {
+        return Err(FigError::malformed(format!("{target} is not a vector")));
+    }
+    let mut vector_data =
+        node.data.get("vectorData").cloned().ok_or_else(|| {
+            FigError::malformed(format!("{target} has no readable vector network"))
+        })?;
+    let (net, _) = network(doc, &node.data)
+        .ok_or_else(|| FigError::malformed(format!("{target} has no readable vector network")))?;
+    let style = net
+        .regions
+        .get(region as usize)
+        .ok_or_else(|| missing("region", region, net.regions.len()))?
+        .style_id;
+    if style == 0
+        || net.regions.iter().filter(|r| r.style_id == style).count() != 1
+        || net.segments.iter().any(|s| s.style == style)
+        || net.vertices.iter().any(|v| v.style == style)
+    {
+        return Err(FigError::malformed("region needs its own fill override"));
+    }
+    let mut styles = vector_data
+        .get("styleOverrideTable")
+        .map(Val::items)
+        .unwrap_or_default()
+        .to_vec();
+    let mut entries = styles
+        .iter_mut()
+        .filter(|entry| entry.get("styleID").and_then(Val::as_u32) == Some(style));
+    let entry = entries
+        .next()
+        .ok_or_else(|| FigError::malformed("region fill override is missing"))?;
+    if entries.next().is_some()
+        || !matches!(entry.get("fillPaints").map(Val::view), Some(Val::Arr(_)))
+    {
+        return Err(FigError::malformed("region needs a unique fill override"));
+    }
+    if ["styleIdForFill", "inheritFillStyleID"]
+        .into_iter()
+        .filter_map(|key| entry.get(key))
+        .any(|value| value.as_guid() != Some(Guid(u32::MAX, u32::MAX)))
+    {
+        return Err(FigError::malformed(
+            "region fill override is linked to a style",
+        ));
+    }
+    let paint = crate::edit::styles_vars::hex_paint(hex)?;
+    entry.set("fillPaints", Val::Arr(vec![paint]));
+    vector_data.set("styleOverrideTable", Val::Arr(styles));
+    let mut set = Obj::from([("vectorData", vector_data)]);
+    // A paint override keeps the cached path IDs and geometry valid.
+    for key in ["fillGeometry", "strokeGeometry"] {
+        if let Some(paths) = node.data.get(key) {
+            set.insert(key, paths.clone());
+        }
+    }
+    txn.modify(target, set, Vec::new());
+    Ok(())
+}
+
 /// When `net`'s curves (at `scale`, in layer units) no longer start at the box's top-left or
 /// fill its `size`, rewrites `net` in layer units from their top-left and returns that corner
 /// and the curves' size.

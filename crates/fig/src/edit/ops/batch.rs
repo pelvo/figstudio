@@ -604,6 +604,7 @@ pub fn describe_edit_ops_markdown() -> &'static str {
         "- `bind_paint_variable`: `{ target, field?: fillPaints|strokePaints, paint_index?, variable: \"1:2\" | null }` / `bind_stop_variable`: `{ target, field?: fillPaints|strokePaints, paint_index?, stop_index, variable: \"1:2\" | null }` (one gradient stop; a COLOR variable only)\n",
         "- `set_variable_mode`: `{ container, collection, mode: \"1:2\" | null }`\n",
         "- `set_variable_color`: `{ variable, mode, hex }`\n",
+        "- `set_vector_region_fill`: `{ target, region, hex }` replaces one vector network region's explicit, unlinked fill with a solid colour. `region` is the zero-based network region index. The region must have its own fill override.\n",
         "- `set_vector_network`: `{ target, network }` / `edit_vector_network`: `{ target, edits: [{ edit: move_vertex, index, x, y } | { edit: add_vertex, x, y } | { edit: remove_vertex, index } | { edit: set_handles, segment, start: [dx,dy], end: [dx,dy] } | { edit: add_segment, start, end } | { edit: remove_segment, index } | { edit: add_region, loops: [[segment ids]], even_odd? } | { edit: remove_region, index }] }`\n",
         "- `boolean_combine`: `{ operation: Union|Subtract|Intersect|Exclude, targets: [2+ sibling ids], name? }` (operand order follows sibling order)\n",
         "  - `boolean_combine`: `{ operation: Union|Subtract|Intersect|Exclude, a, b, name? }` (ordered pair)\n",

@@ -348,6 +348,13 @@ pub(super) fn compile_component_or_vector_op(
             vector_ops::edit_network(doc, txn, *target, edits)?;
             layout_touched.push(*target);
         }
+        EditOp::SetVectorRegionFill {
+            target,
+            region,
+            hex,
+        } => {
+            vector_ops::set_region_fill(doc, txn, *target, *region, hex)?;
+        }
         EditOp::AddComponentProp {
             component,
             name,

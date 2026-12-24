@@ -5,7 +5,7 @@ use std::f64::consts::PI;
 use std::path::PathBuf;
 
 use figstudio_fig::edit::geometry::decode_path_commands;
-use figstudio_fig::edit::outline::to_bez;
+use figstudio_fig::edit::outline::{network, to_bez};
 use figstudio_fig::edit::space::layer_bounds;
 use figstudio_fig::edit::vector_net::BooleanOp;
 use figstudio_fig::edit::{EditOp, History, VectorEdit, execute_edit_ops};
@@ -259,6 +259,85 @@ fn convert_flatten_and_vertex_edits_produce_editable_vectors() {
     assert!(near(f.area(v), 15_000.0, 1e-4), "{}", f.area(v));
     let reopened = Document::from_bytes(&f.doc.to_bytes().unwrap()).unwrap();
     assert_eq!(reopened.node(v).unwrap().kind, "VECTOR");
+}
+
+#[test]
+fn setting_one_vector_region_fill_leaves_the_other_styles_and_paths_intact() {
+    let mut doc = Document::open(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/vector.fig"),
+    )
+    .unwrap();
+    let vector = doc.nodes.iter().find(|node| node.kind == "VECTOR").unwrap();
+    let target = vector.id;
+    let before = vector.data.clone();
+    let before_blobs = doc.blobs.len();
+    let (mut net, _) = network(&doc, &before).unwrap();
+    let region = 0;
+    let style_id = net.regions[region as usize].style_id;
+    let path = ["vectorData", "styleOverrideTable"];
+    let mut expected_table = before.path(&path).unwrap().items().to_vec();
+    let entry = expected_table
+        .iter_mut()
+        .find(|entry| entry.get("styleID").and_then(Val::as_u32) == Some(style_id))
+        .unwrap();
+    let paint = figstudio_fig::edit::styles_vars::hex_paint("#00FFFF").unwrap();
+    entry.set("fillPaints", Val::Arr(vec![paint]));
+    let mut expected = before.clone();
+    expected
+        .get_mut("vectorData")
+        .unwrap()
+        .set("styleOverrideTable", Val::Arr(expected_table));
+    assert_ne!(before.path(&path), expected.path(&path));
+
+    let op = |region: u32, hex: &str| {
+        serde_json::from_value::<EditOp>(serde_json::json!({
+            "op": "set_vector_region_fill", "target": target.to_string(), "region": region, "hex": hex
+        }))
+        .unwrap()
+    };
+    let run = |doc: &mut Document, history: &mut History, op| {
+        execute_edit_ops(doc, history, &[op], None, None, false)
+    };
+    let mut history = History::new(10);
+    let revision = doc.revision;
+    let inherited = net.regions.iter().position(|r| r.style_id == 0).unwrap() as u32;
+    for invalid in [
+        op(net.regions.len() as u32, "#00FFFF"),
+        op(inherited, "#00FFFF"),
+        op(region, "bad colour"),
+    ] {
+        assert!(run(&mut doc, &mut history, invalid).is_err());
+    }
+    assert_eq!(doc.revision, revision);
+    assert_eq!(history.undo_len(), 0);
+    run(&mut doc, &mut history, op(region, "#00FFFF")).unwrap();
+    assert_eq!(doc.blobs.len(), before_blobs);
+    assert_eq!(doc.node(target).unwrap().data, expected);
+
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("regions.fig");
+    doc.save(&file).unwrap();
+    let reopened = Document::open(&file).unwrap();
+    assert_eq!(reopened.node(target).unwrap().data, expected);
+
+    history.undo(&mut doc).unwrap().unwrap();
+    assert_eq!(doc.node(target).unwrap().data, before);
+    history.redo(&mut doc).unwrap().unwrap();
+    assert_eq!(doc.node(target).unwrap().data, expected);
+
+    net.regions[1].style_id = style_id;
+    run(
+        &mut doc,
+        &mut history,
+        EditOp::SetVectorNetwork {
+            target,
+            network: net,
+        },
+    )
+    .unwrap();
+    let revision = doc.revision;
+    assert!(run(&mut doc, &mut history, op(region, "#FF00FF")).is_err());
+    assert_eq!(doc.revision, revision);
 }
 
 #[test]
