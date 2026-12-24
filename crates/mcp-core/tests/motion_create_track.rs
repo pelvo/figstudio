@@ -67,3 +67,45 @@ fn a_created_opacity_track_eases_between_its_keys_in_playback() {
         assert!((opacity_at(doc, layer, 500.0) - 0.75).abs() < 1e-3);
     }
 }
+
+#[test]
+fn first_track_in_a_document_without_motion_plays_after_reopen() {
+    let mut doc = Document::open(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/shaders.fig"),
+    )
+    .unwrap();
+    assert!(!doc.nodes.iter().any(|n| n.kind == "KEYFRAME_TRACK"));
+    let layer = doc.nodes.iter().find(|n| n.kind == "FRAME").unwrap().id;
+    let mut history = History::new(8);
+    let (report, _) = execute_edit_ops(
+        &mut doc,
+        &mut history,
+        &[EditOp::CreateMotionTrack {
+            layer,
+            property: "OPACITY".to_owned(),
+        }],
+        None,
+        None,
+        false,
+    )
+    .unwrap();
+    execute_edit_ops(
+        &mut doc,
+        &mut history,
+        &[EditOp::SetKeyframe {
+            track: report.created_ids[0],
+            time_us: 1_000_000,
+            value: 50.0,
+            easing: Some([0.0, 0.0, 1.0, 1.0]),
+        }],
+        None,
+        None,
+        false,
+    )
+    .unwrap();
+    let reopened = Document::from_bytes(&doc.to_bytes().unwrap()).unwrap();
+    for doc in [&doc, &reopened] {
+        assert_eq!(Player::new(doc).timeline(doc, layer).0, 1_000_000.0);
+        assert!((opacity_at(doc, layer, 500.0) - 0.75).abs() < 1e-3);
+    }
+}

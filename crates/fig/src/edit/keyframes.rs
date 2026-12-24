@@ -271,7 +271,7 @@ pub fn delete(doc: &Document, txn: &mut Txn, track: Guid, time_us: i64) -> Resul
 /// current value. The track sits last on the canvas that holds the file's tracks, and the layer
 /// binds it under its `parameterConsumptionMap`. Returns the track's id and its keyframe's id.
 /// Refuses a property outside [`MOTION_TRACK_PROPERTIES`], a property the layer already binds,
-/// and a file with no track to say where tracks go.
+/// and a file without an unambiguous track canvas.
 pub fn create_track(
     doc: &Document,
     txn: &mut Txn,
@@ -361,7 +361,7 @@ pub fn create_track(
 }
 
 /// The [`MOTION_TRACK_PROPERTIES`] that `layer` does not bind yet, for the Motion panel's picker.
-/// Empty when the file has no track to place a new one by.
+/// Empty when the file has no unambiguous canvas to place a track on.
 pub fn addable_motion_properties(doc: &Document, layer: Guid) -> Vec<&'static str> {
     let Some(node) = doc.node(layer) else {
         return Vec::new();
@@ -397,8 +397,8 @@ fn starting_value(node: &Node, property: &str) -> Option<f64> {
     })
 }
 
-/// The first ancestor canvas of the file's keyframe tracks (the fixtures keep manual and preset
-/// tracks on the internal canvas), or `None` when the file has no track.
+/// The tracks' ancestor canvas, or the sole internal canvas when there are no tracks.
+/// The motion fixtures keep manual and preset tracks on the internal canvas.
 fn track_canvas(doc: &Document) -> Option<Guid> {
     doc.nodes
         .iter()
@@ -413,6 +413,12 @@ fn track_canvas(doc: &Document) -> Option<Guid> {
                 current = node.parent?;
             }
             None
+        })
+        .or_else(|| {
+            let schema = &doc.source.decoder.as_ref()?.schema;
+            schema.def("NodeType")?.field("KEYFRAME_TRACK")?;
+            (!doc.nodes.iter().any(|n| n.kind == "KEYFRAME_TRACK") && doc.internal_pages.len() == 1)
+                .then(|| doc.internal_pages[0])
         })
 }
 

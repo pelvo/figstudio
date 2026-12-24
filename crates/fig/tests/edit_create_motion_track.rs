@@ -172,3 +172,78 @@ fn the_picker_lists_only_unbound_properties() {
         ]
     );
 }
+
+#[test]
+fn first_track_on_a_document_without_motion_survives_reopen_and_undo() {
+    let mut doc = Document::open(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/shaders.fig"),
+    )
+    .unwrap();
+    assert!(!doc.nodes.iter().any(|n| n.kind == "KEYFRAME_TRACK"));
+    let layer = doc.nodes.iter().find(|n| n.kind == "FRAME").unwrap().id;
+    let canvas = doc.internal_pages[0];
+    let before = bytes(&doc);
+    let mut h = History::new(16);
+    let created = run(
+        &mut doc,
+        &mut h,
+        &[EditOp::CreateMotionTrack {
+            layer,
+            property: "OPACITY".to_owned(),
+        }],
+    )
+    .unwrap();
+    let track = created[0];
+    assert_eq!(doc.node(track).unwrap().parent, Some(canvas));
+    assert_eq!(bound_track(&reopen(&doc), layer, "OPACITY"), Some(track));
+    h.undo(&mut doc).unwrap();
+    assert_eq!(bytes(&doc), before);
+}
+
+#[test]
+fn older_schema_rejects_a_first_track_without_changing_the_document() {
+    let mut doc = Document::open(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/structure.fig"),
+    )
+    .unwrap();
+    let layer = doc.nodes.iter().find(|n| n.kind == "FRAME").unwrap().id;
+    let before = bytes(&doc);
+    let mut h = History::new(16);
+    let error = run(
+        &mut doc,
+        &mut h,
+        &[EditOp::CreateMotionTrack {
+            layer,
+            property: "OPACITY".to_owned(),
+        }],
+    )
+    .unwrap_err();
+    assert!(keyframes::addable_motion_properties(&doc, layer).is_empty());
+    assert!(error.contains("no keyframe track"), "{error}");
+    assert_eq!(bytes(&doc), before);
+    assert_eq!(h.undo_len(), 0);
+}
+
+#[test]
+fn first_track_is_refused_when_the_internal_canvas_is_ambiguous() {
+    let mut doc = Document::open(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/shaders.fig"),
+    )
+    .unwrap();
+    let layer = doc.nodes.iter().find(|n| n.kind == "FRAME").unwrap().id;
+    doc.internal_pages.push(doc.pages[0]);
+    let mut h = History::new(16);
+    assert!(keyframes::addable_motion_properties(&doc, layer).is_empty());
+    assert!(
+        run(
+            &mut doc,
+            &mut h,
+            &[EditOp::CreateMotionTrack {
+                layer,
+                property: "OPACITY".to_owned(),
+            }],
+        )
+        .is_err()
+    );
+    assert_eq!(h.undo_len(), 0);
+}

@@ -498,7 +498,7 @@ fn properties_view(
                     .and_then(|id| id.parse().ok());
                 motion_click = root.map(|r| (r, click));
             }
-            if details.motion.is_some() && on_design {
+            if on_design {
                 crate::editor::design_motion::section(ui, tab, node);
             }
             for shader in &details.shaders {

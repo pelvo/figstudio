@@ -712,3 +712,35 @@ fn the_motion_panel_adds_a_track_for_a_property_the_layer_does_not_key() {
     crate::editor::undo_tab(&mut h.state_mut().tabs[0]).unwrap();
     assert_eq!(opacity_track(&h), None);
 }
+
+#[test]
+fn the_motion_panel_adds_the_first_track_to_an_unanimated_layer() {
+    use figstudio_fig::edit::keyframes;
+    let mut h = harness_fixture("shaders.fig", 1.0 / 60.0);
+    let layer = h.state().tabs[0]
+        .doc
+        .nodes
+        .iter()
+        .find(|n| n.kind == "FRAME")
+        .unwrap()
+        .id;
+    h.state_mut().tabs[0].select(Some(layer));
+    h.run_steps(4);
+    let mut copied = Vec::new();
+    click_label(&mut h, &mut copied, "Keyframes");
+    click_label(&mut h, &mut copied, "Add track");
+    {
+        use egui_kittest::kittest::Queryable;
+        h.query_all_by_label("Opacity").last().unwrap().click();
+    }
+    h.run_steps(4);
+    let doc = &h.state().tabs[0].doc;
+    assert!(
+        keyframes::numeric_tracks(&doc.node(layer).unwrap().data)
+            .iter()
+            .any(|(field, _)| *field == "OPACITY")
+    );
+    crate::editor::undo_tab(&mut h.state_mut().tabs[0]).unwrap();
+    let doc = &h.state().tabs[0].doc;
+    assert!(keyframes::numeric_tracks(&doc.node(layer).unwrap().data).is_empty());
+}

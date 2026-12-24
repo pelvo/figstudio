@@ -21,7 +21,8 @@ pub(crate) fn section(ui: &mut Ui, tab: &mut Tab, node: &Node) {
     }
     let tracks = keyframes::numeric_tracks(&node.data);
     let points = keyframes::tracks_of_type(&node.data, "VECTOR");
-    if tracks.is_empty() && points.is_empty() {
+    let addable = keyframes::addable_motion_properties(&tab.doc, node.id);
+    if tracks.is_empty() && points.is_empty() && addable.is_empty() {
         return;
     }
     let mut edit = None;
@@ -207,7 +208,6 @@ pub(crate) fn section(ui: &mut Ui, tab: &mut Tab, node: &Node) {
                 }
             });
         }
-        let addable = keyframes::addable_motion_properties(&tab.doc, node.id);
         if !addable.is_empty() {
             let options: Vec<(&'static str, String)> = addable
                 .into_iter()
