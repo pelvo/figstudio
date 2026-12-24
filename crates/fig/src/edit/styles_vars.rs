@@ -345,9 +345,11 @@ pub fn bind_style(
             }
             if slot == "text" {
                 // A layer stores the style's text settings itself, as Figma does.
-                for (k, v) in crate::edit::styles::text_fields(doc, sid)?.iter() {
+                let (text, text_unset) = crate::edit::styles::text_fields(doc, sid, &node.data)?;
+                for (k, v) in text.iter() {
                     set.insert(k, v.clone());
                 }
+                unset.extend(text_unset);
                 if doc
                     .node(node_id)
                     .is_some_and(|n| n.data.get("derivedTextData").is_some())

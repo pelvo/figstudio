@@ -171,14 +171,75 @@ fn deleting_a_bound_paint_style_detaches_its_layers_and_keeps_their_colour() {
 }
 
 #[test]
-fn a_mixed_selection_shows_a_blank_style_name_and_no_detach() {
+fn a_mixed_selection_shows_mixed_as_its_style_and_no_detach() {
     let mut h = harness();
     let (a, b, _) = bound_pair(&mut h);
     h.state_mut().tabs[0].select_all_of(&[a, b]);
     h.run_steps(3);
-    // a is unbound and b is bound: the style name row is there but blank, and offers no Detach.
-    assert!(h.query_by_label("Style name").is_some());
+    // a is unbound and b is bound: the style row reads Mixed and offers no Detach.
+    assert!(h.query_by_label("Style name Mixed").is_some());
     assert!(h.query_by_label("Brand").is_none());
+    assert!(h.query_by_label("Detach style").is_none());
+}
+
+#[test]
+fn a_mixed_text_selection_shows_mixed_for_its_text_style() {
+    let mut h = harness();
+    let (_, _, _) = layout(&mut h);
+    let page = h.state().tabs[0].page;
+    // Two identical texts on one spot, so only their text styles differ.
+    let text = || EditOp::CreateText {
+        id: None,
+        parent: page,
+        x: 0.0,
+        y: 0.0,
+        characters: "Sample".into(),
+        font_family: "Inter".into(),
+        font_style: "Regular".into(),
+        font_size: 24.0,
+        fill_hex: "#000000".into(),
+    };
+    let texts = ops(&mut h, &[text(), text()]);
+    let style = |name: &str, from: Guid| EditOp::CreateStyle {
+        kind: StyleKind::Text,
+        name: name.into(),
+        from_node: Some(from),
+        paints: None,
+        effects: None,
+    };
+    let styles = ops(
+        &mut h,
+        &[style("Heading", texts[0]), style("Caption", texts[1])],
+    );
+    ops(
+        &mut h,
+        &[
+            EditOp::BindStyle {
+                target: texts[0],
+                slot: "text".into(),
+                style: Some(styles[0]),
+            },
+            EditOp::BindStyle {
+                target: texts[1],
+                slot: "text".into(),
+                style: Some(styles[1]),
+            },
+        ],
+    );
+
+    select(&mut h, texts[0]);
+    assert!(
+        h.query_by_label("Style name Mixed").is_none(),
+        "one style is not mixed"
+    );
+    assert!(h.query_by_label("Detach style").is_some());
+
+    h.state_mut().tabs[0].select_all_of(&texts);
+    h.run_steps(3);
+    assert!(
+        h.query_by_label("Style name Mixed").is_some(),
+        "two styles read Mixed"
+    );
     assert!(h.query_by_label("Detach style").is_none());
 }
 

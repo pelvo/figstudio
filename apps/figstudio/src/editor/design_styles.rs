@@ -295,7 +295,7 @@ impl StyleCard {
     }
 
     /// The card's rows. A bound card names its style, offers Detach and dims `raw`, the
-    /// card's own fields. A mixed card shows a blank style name. Otherwise `raw` is the card.
+    /// card's own fields. A mixed card shows `Mixed` as its style name. Otherwise `raw` is the card.
     pub(super) fn body(&self, ui: &mut Ui, raw: impl FnOnce(&mut Ui)) {
         let p = theme::of(ui);
         match self.bound {
@@ -314,8 +314,10 @@ impl StyleCard {
             Bound::Mixed => {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Style").color(p.text_faint));
-                    let name = ui.label("");
-                    name.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, "Style name"));
+                    let mixed = ui.label(RichText::new("Mixed").color(p.text_faint));
+                    mixed.widget_info(|| {
+                        WidgetInfo::labeled(WidgetType::Label, true, "Style name Mixed")
+                    });
                 });
                 raw(ui);
             }

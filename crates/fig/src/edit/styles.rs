@@ -44,16 +44,34 @@ impl StyleKind {
     }
 }
 
-/// Text fields a text style sets on the layers using it.
-pub const TEXT_STYLE_FIELDS: [&str; 8] = [
+/// Text fields a text style sets on the layers using it: the typography a `TEXT` layer stores
+/// (fonts, spacing, lists, hanging flags, decorations, variable axes and OpenType features).
+/// The text box's own layout (size, alignment, truncation) is not part of a style.
+pub const TEXT_STYLE_FIELDS: [&str; 24] = [
     "fontName",
     "fontSize",
     "lineHeight",
     "letterSpacing",
     "paragraphSpacing",
     "paragraphIndent",
+    "listSpacing",
+    "hangingPunctuation",
+    "hangingList",
     "textCase",
     "textDecoration",
+    "textDecorationStyle",
+    "textDecorationSkipInk",
+    "textDecorationThickness",
+    "textUnderlineOffset",
+    "fontVariations",
+    "toggledOnOTFeatures",
+    "toggledOffOTFeatures",
+    "fontVariantCommonLigatures",
+    "fontVariantContextualLigatures",
+    "fontVariantSlashedZero",
+    "fontVariantNumericSpacing",
+    "fontVariantNumericFraction",
+    "fontVariantCaps",
 ];
 
 /// For a style kind: `(style field on the style node, layer style-id field, legacy layer
@@ -204,19 +222,34 @@ fn style_node(doc: &Document, style: Guid) -> Result<(&Node, StyleKind), FigErro
     Ok((node, kind))
 }
 
-/// The fields a layer using a style of `kind` gets from `style_data`, for `layer_field`.
-fn applied(kind: StyleKind, style_data: &Val, style_field: &str, layer_field: &str) -> Obj {
+/// The field a layer using a non-text style of `style_field` gets, for `layer_field`.
+fn applied(style_data: &Val, style_field: &str, layer_field: &str) -> Obj {
     let mut set = Obj::new();
-    if kind == StyleKind::Text {
-        for f in TEXT_STYLE_FIELDS {
-            if let Some(v) = style_data.get(f) {
-                set.insert(f, v.clone().into_owned());
-            }
-        }
-    } else if let Some(v) = style_data.get(style_field) {
+    if let Some(v) = style_data.get(style_field) {
         set.insert(layer_field, v.clone().into_owned());
     }
     set
+}
+
+/// Applies the incoming text style. During an update, an omitted property removes only the
+/// cached value inherited from the previous style. Per-run overrides remain in `textData`.
+fn text_patch(style_data: &Val, layer: &Val, previous: Option<&Val>) -> (Obj, Vec<String>) {
+    let mut set = Obj::new();
+    let mut unset = Vec::new();
+    for f in TEXT_STYLE_FIELDS {
+        match style_data.get(f) {
+            Some(v) => {
+                set.insert(f, v.clone().into_owned());
+            }
+            None if layer.get(f).is_some()
+                && previous.is_none_or(|style| style.get(f) == layer.get(f)) =>
+            {
+                unset.push(f.to_string());
+            }
+            None => {}
+        }
+    }
+    (set, unset)
 }
 
 /// Updates a style and every layer using it.
@@ -229,6 +262,7 @@ pub fn update(
 ) -> Result<Vec<Guid>, FigError> {
     let (node, kind) = style_node(doc, style)?;
     let mut set = Obj::new();
+    let mut unset = Vec::new();
     if let Some(n) = name {
         if n.trim().is_empty() {
             return Err(FigError::malformed("a style needs a name"));
@@ -242,12 +276,24 @@ pub fn update(
                 set.insert(k, v.clone());
             }
         }
+        if kind == StyleKind::Text {
+            unset = TEXT_STYLE_FIELDS
+                .iter()
+                .filter(|f| !set.contains_key(f) && node.data.get(f).is_some())
+                .map(|f| f.to_string())
+                .collect();
+        }
     }
     let mut style_data = node.data.clone().into_owned();
+    if let Val::Obj(o) = &mut style_data {
+        for f in &unset {
+            o.remove(f);
+        }
+    }
     for (k, v) in set.iter() {
         style_data.set(k, v.clone());
     }
-    txn.modify(style, set, Vec::new());
+    txn.modify(style, set, unset);
     let mut touched = Vec::new();
     if restyled {
         for n in &doc.nodes {
@@ -256,14 +302,15 @@ pub fn update(
             }
             for (sf, id_field, legacy, lf) in bindings(kind) {
                 if referenced(&n.data, id_field, legacy) == Some(style) {
-                    let fields = applied(kind, &style_data, sf, lf);
-                    let unset =
-                        if kind == StyleKind::Text && n.data.get("derivedTextData").is_some() {
-                            vec!["derivedTextData".to_string()]
-                        } else {
-                            Vec::new()
-                        };
-                    txn.modify(n.id, fields, unset);
+                    let (fields, mut layer_unset) = if kind == StyleKind::Text {
+                        text_patch(&style_data, &n.data, Some(&node.data))
+                    } else {
+                        (applied(&style_data, sf, lf), Vec::new())
+                    };
+                    if kind == StyleKind::Text && n.data.get("derivedTextData").is_some() {
+                        layer_unset.push("derivedTextData".to_string());
+                    }
+                    txn.modify(n.id, fields, layer_unset);
                     touched.push(n.id);
                 }
             }
@@ -338,11 +385,16 @@ pub fn check_bind(
     Ok(())
 }
 
-/// The text fields to copy onto a layer bound to text style `style` (for `bind_style`).
-pub fn text_fields(doc: &Document, style: Guid) -> Result<Obj, FigError> {
+/// The text fields to set on `layer` to bind text style `style`, and the ones to remove from it
+/// (for `bind_style`).
+pub fn text_fields(
+    doc: &Document,
+    style: Guid,
+    layer: &Val,
+) -> Result<(Obj, Vec<String>), FigError> {
     let (node, kind) = style_node(doc, style)?;
     if kind != StyleKind::Text {
         return Err(FigError::malformed(format!("{style} is not a text style")));
     }
-    Ok(applied(kind, &node.data, "", ""))
+    Ok(text_patch(&node.data, layer, None))
 }

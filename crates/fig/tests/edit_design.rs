@@ -3,10 +3,10 @@
 use std::path::PathBuf;
 
 use figstudio_fig::edit::{
-    BindField, EditOp, EffectSpec, History, PaintSpec, StyleKind, VarType, VarValue,
-    execute_edit_ops,
+    BindField, EditOp, EffectSpec, History, PaintSpec, StyleKind, Txn, TypographyExtra, VarType,
+    VarValue, execute_edit_ops,
 };
-use figstudio_fig::{Document, Guid, Val};
+use figstudio_fig::{Document, Guid, Obj, Val};
 
 struct Fx {
     doc: Document,
@@ -16,8 +16,14 @@ struct Fx {
 
 impl Fx {
     fn new() -> Fx {
+        Fx::from_fixture("structure.fig")
+    }
+
+    fn from_fixture(name: &str) -> Fx {
         let doc = Document::open(
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/structure.fig"),
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../tests/fixtures")
+                .join(name),
         )
         .unwrap();
         let page = doc.pages[0];
@@ -390,4 +396,314 @@ fn variables_bind_to_fields_follow_modes_and_survive_deletion() {
     assert_eq!(f.data(a).num("cornerRadius"), Some(8.0));
     let reopened = Document::from_bytes(&f.doc.to_bytes().unwrap()).unwrap();
     assert!(reopened.node(alias).is_some());
+}
+
+/// The text-style properties the schema of `shaders.fig` stores on a `TEXT` layer (`structure.fig`
+/// lacks four of them). A text style carries each one to the layers bound to it.
+const TEXT_STYLE_PROPERTIES: [&str; 24] = [
+    "fontName",
+    "fontSize",
+    "lineHeight",
+    "letterSpacing",
+    "paragraphSpacing",
+    "paragraphIndent",
+    "listSpacing",
+    "hangingPunctuation",
+    "hangingList",
+    "textCase",
+    "textDecoration",
+    "textDecorationStyle",
+    "textDecorationSkipInk",
+    "textDecorationThickness",
+    "textUnderlineOffset",
+    "fontVariations",
+    "toggledOnOTFeatures",
+    "toggledOffOTFeatures",
+    "fontVariantCommonLigatures",
+    "fontVariantContextualLigatures",
+    "fontVariantSlashedZero",
+    "fontVariantNumericSpacing",
+    "fontVariantNumericFraction",
+    "fontVariantCaps",
+];
+
+fn pick<T>(new: bool, old: T, next: T) -> T {
+    if new { next } else { old }
+}
+
+fn text_layer(f: &mut Fx, y: f64) -> Guid {
+    let page = f.page;
+    f.run(vec![EditOp::CreateText {
+        id: None,
+        parent: page,
+        x: 0.0,
+        y,
+        characters: "Body".into(),
+        font_family: "Inter".into(),
+        font_style: "Regular".into(),
+        font_size: 14.0,
+        fill_hex: "#000000".into(),
+    }])
+    .unwrap()[0]
+}
+
+/// Sets every property of [`TEXT_STYLE_PROPERTIES`] on text layer `id`: the first values
+/// when `new` is false, the second when it is true.
+fn set_text_style_values(f: &mut Fx, id: Guid, new: bool) {
+    let weight = pick(new, 700.0, 300.0);
+    let axes = [("wght", weight)]
+        .into_iter()
+        .map(|(t, v)| (t.to_owned(), v))
+        .collect();
+    let features = [
+        ("ss01", true),
+        ("liga", new),
+        ("tnum", !new),
+        ("zero", !new),
+        ("frac", true),
+        ("smcp", true),
+    ]
+    .into_iter()
+    .map(|(t, on)| (t.to_owned(), on))
+    .collect();
+    f.run(vec![EditOp::SetTypography {
+        target: id,
+        font_family: None,
+        font_style: None,
+        font_size: None,
+        align_horizontal: None,
+        auto_resize: None,
+        extra: TypographyExtra {
+            font_variations: Some(axes),
+            opentype_features: Some(features),
+            ..Default::default()
+        },
+    }])
+    .unwrap();
+    let length = |value: f64| {
+        Val::Obj(Obj::from([
+            ("value", Val::Float(value)),
+            ("units", Val::Enum("PIXELS")),
+        ]))
+    };
+    let mut txn = Txn::new("set text style values");
+    for (field, value) in [
+        ("fontSize", Val::Float(pick(new, 31.0, 20.0))),
+        ("lineHeight", length(pick(new, 40.0, 48.0))),
+        ("letterSpacing", length(pick(new, 1.0, 2.0))),
+        ("paragraphSpacing", Val::Float(pick(new, 9.0, 12.0))),
+        ("paragraphIndent", Val::Float(pick(new, 7.0, 8.0))),
+        ("listSpacing", Val::Float(pick(new, 3.0, 5.0))),
+        ("hangingPunctuation", Val::Bool(pick(new, true, false))),
+        ("hangingList", Val::Bool(pick(new, true, false))),
+        ("textCase", Val::Enum(pick(new, "UPPER", "TITLE"))),
+        (
+            "textDecoration",
+            Val::Enum(pick(new, "UNDERLINE", "STRIKETHROUGH")),
+        ),
+        ("textDecorationStyle", Val::Enum(pick(new, "WAVY", "SOLID"))),
+        ("textDecorationSkipInk", Val::Bool(pick(new, false, true))),
+        ("textDecorationThickness", length(pick(new, 2.0, 3.0))),
+        ("textUnderlineOffset", length(pick(new, 1.0, 2.0))),
+        (
+            "fontVariantContextualLigatures",
+            Val::Bool(pick(new, false, true)),
+        ),
+        (
+            "toggledOffOTFeatures",
+            Val::Arr(vec![Val::Enum(pick(new, "SS02", "SS03"))]),
+        ),
+    ] {
+        txn.set_field(id, field, value);
+    }
+    f.doc.apply_txn(&txn).unwrap();
+}
+
+/// The value of each [`TEXT_STYLE_PROPERTIES`] entry on node `id`, `None` when absent.
+fn text_style_values(doc: &Document, id: Guid) -> Vec<Option<Val>> {
+    let data = &doc.node(id).unwrap().data;
+    TEXT_STYLE_PROPERTIES
+        .iter()
+        .map(|field| data.get(field).map(|v| v.clone().into_owned()))
+        .collect()
+}
+
+#[test]
+fn every_text_style_property_is_a_field_of_the_file_schema() {
+    let f = Fx::from_fixture("shaders.fig");
+    let schema = f.doc.decoded_schema().unwrap();
+    let node = schema.def("NodeChange").unwrap();
+    let missing: Vec<&str> = TEXT_STYLE_PROPERTIES
+        .into_iter()
+        .filter(|field| node.field(field).is_none())
+        .collect();
+    assert!(missing.is_empty(), "not NodeChange fields: {missing:?}");
+}
+
+#[test]
+fn a_text_style_update_reaches_every_bound_text_property_after_reopen() {
+    let mut f = Fx::from_fixture("shaders.fig");
+    let source = text_layer(&mut f, 100.0);
+    set_text_style_values(&mut f, source, false);
+    let before = text_style_values(&f.doc, source);
+    assert!(
+        before.iter().all(|v| v.is_some()),
+        "the source sets every property"
+    );
+    let target = text_layer(&mut f, 200.0);
+    let style = f
+        .run(vec![EditOp::CreateStyle {
+            kind: StyleKind::Text,
+            name: "Body".into(),
+            from_node: Some(source),
+            paints: None,
+            effects: None,
+        }])
+        .unwrap()[0];
+    assert_eq!(
+        text_style_values(&f.doc, style),
+        before,
+        "the style copies every property"
+    );
+    f.json(serde_json::json!({ "op": "bind_style", "target": target.to_string(), "slot": "text", "style": style.to_string() }))
+        .unwrap();
+    assert_eq!(
+        text_style_values(&f.doc, target),
+        before,
+        "binding applies every property"
+    );
+
+    set_text_style_values(&mut f, source, true);
+    let mut cache = Txn::new("cached derived text of the bound layer");
+    cache.set_field(target, "derivedTextData", Val::Obj(Obj::new()));
+    f.doc.apply_txn(&cache).unwrap();
+    f.run(vec![EditOp::UpdateStyle {
+        style,
+        name: None,
+        from_node: Some(source),
+        paints: None,
+        effects: None,
+    }])
+    .unwrap();
+    assert!(
+        f.data(target).get("derivedTextData").is_none(),
+        "the bound layer's cached text layout is dropped"
+    );
+    let reopened = Document::from_bytes(&f.doc.to_bytes().unwrap()).unwrap();
+    assert_eq!(
+        text_style_values(&reopened, target),
+        text_style_values(&reopened, source),
+        "the bound layer follows the style after save and reopen"
+    );
+}
+
+#[test]
+fn a_style_update_from_a_layer_without_a_property_removes_it_from_bound_layers() {
+    let mut f = Fx::from_fixture("shaders.fig");
+    let source = text_layer(&mut f, 100.0);
+    set_text_style_values(&mut f, source, false);
+    let target = text_layer(&mut f, 200.0);
+    let style = f
+        .run(vec![EditOp::CreateStyle {
+            kind: StyleKind::Text,
+            name: "Body".into(),
+            from_node: Some(source),
+            paints: None,
+            effects: None,
+        }])
+        .unwrap()[0];
+    f.json(serde_json::json!({ "op": "bind_style", "target": target.to_string(), "slot": "text", "style": style.to_string() }))
+        .unwrap();
+
+    let bare = text_layer(&mut f, 300.0);
+    let absent: Vec<&str> = TEXT_STYLE_PROPERTIES
+        .into_iter()
+        .filter(|field| f.data(bare).get(field).is_none())
+        .collect();
+    assert!(!absent.is_empty(), "a plain layer lacks some properties");
+    assert!(absent.contains(&"hangingPunctuation"));
+    f.json(serde_json::json!({
+        "op": "set_typography", "target": target.to_string(),
+        "hanging_punctuation": !f.data(target).flag("hangingPunctuation").unwrap(),
+    }))
+    .unwrap();
+    let local = f.data(target).flag("hangingPunctuation").unwrap();
+    f.run(vec![EditOp::UpdateStyle {
+        style,
+        name: None,
+        from_node: Some(bare),
+        paints: None,
+        effects: None,
+    }])
+    .unwrap();
+    let reopened = Document::from_bytes(&f.doc.to_bytes().unwrap()).unwrap();
+    let target_data = &reopened.node(target).unwrap().data;
+    assert_eq!(target_data.flag("hangingPunctuation"), Some(local));
+    for field in absent.into_iter().filter(|f| *f != "hangingPunctuation") {
+        assert!(
+            target_data.get(field).is_none(),
+            "{field} is gone from the bound layer"
+        );
+    }
+}
+
+#[test]
+fn detaching_a_text_style_keeps_every_property_on_the_layer() {
+    let mut f = Fx::from_fixture("shaders.fig");
+    let source = text_layer(&mut f, 100.0);
+    set_text_style_values(&mut f, source, false);
+    let target = text_layer(&mut f, 200.0);
+    let style = f
+        .run(vec![EditOp::CreateStyle {
+            kind: StyleKind::Text,
+            name: "Body".into(),
+            from_node: Some(source),
+            paints: None,
+            effects: None,
+        }])
+        .unwrap()[0];
+    f.json(serde_json::json!({ "op": "bind_style", "target": target.to_string(), "slot": "text", "style": style.to_string() }))
+        .unwrap();
+    let bound = text_style_values(&f.doc, target);
+    f.json(serde_json::json!({ "op": "bind_style", "target": target.to_string(), "slot": "text", "style": null }))
+        .unwrap();
+    let reopened = Document::from_bytes(&f.doc.to_bytes().unwrap()).unwrap();
+    assert!(
+        reopened
+            .node(target)
+            .unwrap()
+            .data
+            .get("styleIdForText")
+            .is_none()
+    );
+    assert_eq!(text_style_values(&reopened, target), bound);
+}
+
+#[test]
+fn binding_a_text_style_removes_the_properties_it_lacks() {
+    let mut f = Fx::from_fixture("shaders.fig");
+    let source = text_layer(&mut f, 100.0);
+    set_text_style_values(&mut f, source, false);
+    let bare = text_layer(&mut f, 300.0);
+    let bare_style = f
+        .run(vec![EditOp::CreateStyle {
+            kind: StyleKind::Text,
+            name: "Plain".into(),
+            from_node: Some(bare),
+            paints: None,
+            effects: None,
+        }])
+        .unwrap()[0];
+    let target = text_layer(&mut f, 200.0);
+    set_text_style_values(&mut f, target, true);
+    f.json(serde_json::json!({ "op": "bind_style", "target": target.to_string(), "slot": "text", "style": bare_style.to_string() }))
+        .unwrap();
+    let reopened = Document::from_bytes(&f.doc.to_bytes().unwrap()).unwrap();
+    for field in TEXT_STYLE_PROPERTIES {
+        assert_eq!(
+            reopened.node(target).unwrap().data.get(field).is_some(),
+            f.data(bare).get(field).is_some(),
+            "{field} follows the style after save and reopen"
+        );
+    }
 }
