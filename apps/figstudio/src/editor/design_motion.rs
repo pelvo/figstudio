@@ -207,6 +207,23 @@ pub(crate) fn section(ui: &mut Ui, tab: &mut Tab, node: &Node) {
                 }
             });
         }
+        let addable = keyframes::addable_motion_properties(&tab.doc, node.id);
+        if !addable.is_empty() {
+            let options: Vec<(&'static str, String)> = addable
+                .into_iter()
+                .map(|property| (property, field_label(property)))
+                .collect();
+            if let Some(property) = kit::select(ui, "Add track", "Add track", None, &options, None)
+            {
+                edit = Some((
+                    EditOp::CreateMotionTrack {
+                        layer: node.id,
+                        property: property.to_owned(),
+                    },
+                    "Add track",
+                ));
+            }
+        }
     });
     if let Some((op, label)) = edit {
         let _ = apply_tab_ops_ui(tab, &[op], Some(label), None);

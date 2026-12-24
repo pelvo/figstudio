@@ -2,11 +2,24 @@
 //! addressed by track and time.
 //!
 //! A track's keyframes are `KEYFRAME` children, ordered by `parentIndex.position`, each with
-//! `timelinePosition` (µs; absent means 0), `keyframeValue` and `easingData`. Creating tracks is
-//! not supported: the fixtures do not show how a track and its parameter binding are made.
+//! `timelinePosition` (µs; absent means 0), `keyframeValue` and `easingData`. A new track is
+//! made by [`create_track`], which binds it to the layer the way the fixtures' manual tracks are
+//! bound.
 
 use crate::edit::{GuidAlloc, Txn, fractional};
 use crate::{Document, FigError, Guid, Node, Obj, Val, intern};
+
+/// The FLOAT properties a new track can drive: the ones `motion.fig` keys and the player plays.
+/// Rotation is left out because its base value is not the layer's transform (a frame with an
+/// identity transform keys from -2.76 rad), and no fixture keys height or shear.
+pub const MOTION_TRACK_PROPERTIES: [&str; 6] = [
+    "OPACITY",
+    "WIDTH",
+    "MOTION_TRANSLATION_X",
+    "MOTION_TRANSLATION_Y",
+    "MOTION_SCALE_X",
+    "MOTION_SCALE_Y",
+];
 
 /// Sets the keyframe of `track` at `time_us`: updates its value (and easing, when given), or
 /// inserts one there, which needs `easing`. Returns the new keyframe's id when one is inserted.
@@ -252,6 +265,216 @@ pub fn delete(doc: &Document, txn: &mut Txn, track: Guid, time_us: i64) -> Resul
     }
     txn.delete_node(keyframe.id);
     Ok(())
+}
+
+/// Adds a track that drives `property` of `layer`, with one keyframe at 0 µs holding the layer's
+/// current value. The track sits last on the canvas that holds the file's tracks, and the layer
+/// binds it under its `parameterConsumptionMap`. Returns the track's id and its keyframe's id.
+/// Refuses a property outside [`MOTION_TRACK_PROPERTIES`], a property the layer already binds,
+/// and a file with no track to say where tracks go.
+pub fn create_track(
+    doc: &Document,
+    txn: &mut Txn,
+    alloc: &mut GuidAlloc,
+    layer: Guid,
+    property: &str,
+) -> Result<[Guid; 2], FigError> {
+    let node = doc
+        .node(layer)
+        .ok_or_else(|| FigError::malformed(format!("{layer} is not in the document")))?;
+    if !MOTION_TRACK_PROPERTIES.contains(&property) {
+        return Err(FigError::malformed(format!(
+            "{property} is not a property a motion track can drive"
+        )));
+    }
+    if bound_fields(&node.data).any(|field| field == property) {
+        return Err(FigError::malformed(format!(
+            "{layer} already binds {property}"
+        )));
+    }
+    let start = starting_value(node, property).ok_or_else(|| {
+        FigError::malformed(format!(
+            "{layer} has no {property} value to start a track from"
+        ))
+    })?;
+    let canvas = track_canvas(doc).ok_or_else(|| {
+        FigError::malformed("the file has no keyframe track to place a new one by")
+    })?;
+    let last = doc
+        .children(canvas)
+        .iter()
+        .filter_map(|c| doc.node(*c))
+        .map(|c| c.position.as_str())
+        .max();
+    let position = fractional::between(last, None);
+
+    let track = alloc.next_guid();
+    let key = alloc.next_guid();
+    let mut track_obj = Obj::new();
+    track_obj.insert("phase", Val::Enum(intern("CREATED")));
+    track_obj.insert(
+        "parentIndex",
+        Val::Obj(Obj::from([
+            ("guid", canvas.to_val()),
+            ("position", Val::Str(position.clone())),
+        ])),
+    );
+    track_obj.insert("type", Val::Enum(intern("KEYFRAME_TRACK")));
+    track_obj.insert("name", Val::Str("Keyframe Track".into()));
+    track_obj.insert("visible", Val::Bool(true));
+    txn.create_node(track, Val::Obj(track_obj));
+
+    let mut key_obj = Obj::new();
+    key_obj.insert("type", Val::Enum(intern("KEYFRAME")));
+    key_obj.insert("name", Val::Str("Keyframe".into()));
+    key_obj.insert("phase", Val::Enum(intern("CREATED")));
+    key_obj.insert("visible", Val::Bool(true));
+    key_obj.insert(
+        "parentIndex",
+        Val::Obj(Obj::from([
+            ("guid", track.to_val()),
+            ("position", Val::Str(fractional::between(None, None))),
+        ])),
+    );
+    key_obj.insert("timelinePosition", Val::Int(0));
+    key_obj.insert("keyframeValue", float_value(start));
+    key_obj.insert("easingData", easing_data([0., 0., 1., 1.]));
+    txn.create_node(key, Val::Obj(key_obj));
+
+    let mut map = match node.data.get("parameterConsumptionMap") {
+        Some(map) => map.clone().into_owned(),
+        None => Val::Obj(Obj::new()),
+    };
+    if map.get("entries").is_none() {
+        map.set("entries", Val::Arr(Vec::new()));
+    }
+    match map.get_mut("entries") {
+        Some(Val::Arr(entries)) => entries.push(binding_entry(property, start, track)),
+        _ => {
+            return Err(FigError::malformed(format!(
+                "{layer} has a malformed binding map"
+            )));
+        }
+    }
+    txn.set_field(layer, "parameterConsumptionMap", map);
+    Ok([track, key])
+}
+
+/// The [`MOTION_TRACK_PROPERTIES`] that `layer` does not bind yet, for the Motion panel's picker.
+/// Empty when the file has no track to place a new one by.
+pub fn addable_motion_properties(doc: &Document, layer: Guid) -> Vec<&'static str> {
+    let Some(node) = doc.node(layer) else {
+        return Vec::new();
+    };
+    if track_canvas(doc).is_none() {
+        return Vec::new();
+    }
+    let bound: Vec<&str> = bound_fields(&node.data).collect();
+    MOTION_TRACK_PROPERTIES
+        .into_iter()
+        .filter(|property| !bound.contains(property))
+        .collect()
+}
+
+/// Every field `data` binds through its `parameterConsumptionMap`, animated or not.
+fn bound_fields(data: &Val) -> impl Iterator<Item = &str> {
+    data.path(&["parameterConsumptionMap", "entries"])
+        .map_or(&[][..], Val::items)
+        .iter()
+        .filter_map(|entry| entry.text("variableField"))
+}
+
+/// The value a new track of `property` starts at, in the units its keyframes store: opacity as
+/// a percentage, width in px, translation as an offset (0) and scale as a multiplier (1), the
+/// bases the fixtures' bindings use.
+fn starting_value(node: &Node, property: &str) -> Option<f64> {
+    Some(match property {
+        "OPACITY" => f64::from(node.data.num("opacity").unwrap_or(1.0)) * 100.0,
+        "WIDTH" => f64::from(node.data.get("size")?.num("x")?),
+        "MOTION_TRANSLATION_X" | "MOTION_TRANSLATION_Y" => 0.0,
+        "MOTION_SCALE_X" | "MOTION_SCALE_Y" => 1.0,
+        _ => return None,
+    })
+}
+
+/// The first ancestor canvas of the file's keyframe tracks (the fixtures keep manual and preset
+/// tracks on the internal canvas), or `None` when the file has no track.
+fn track_canvas(doc: &Document) -> Option<Guid> {
+    doc.nodes
+        .iter()
+        .filter(|n| n.kind == "KEYFRAME_TRACK")
+        .find_map(|track| {
+            let mut current = track.parent?;
+            for _ in 0..16 {
+                let node = doc.node(current)?;
+                if node.kind == "CANVAS" {
+                    return Some(current);
+                }
+                current = node.parent?;
+            }
+            None
+        })
+}
+
+/// One `parameterConsumptionMap` entry: `property` is the keyframe expression of `base`, driven
+/// by the manual track `track`.
+fn binding_entry(property: &str, base: f64, track: Guid) -> Val {
+    let base_arg = Val::Obj(Obj::from([
+        (
+            "value",
+            Val::Obj(Obj::from([("floatValue", Val::Float(base))])),
+        ),
+        ("dataType", Val::Enum(intern("FLOAT"))),
+        ("resolvedDataType", Val::Enum(intern("FLOAT"))),
+    ]));
+    let parameter = Val::Obj(Obj::from([
+        (
+            "value",
+            Val::Obj(Obj::from([(
+                "manual",
+                Val::Obj(Obj::from([(
+                    "keyframeTrackId",
+                    Val::Obj(Obj::from([("guid", track.to_val())])),
+                )])),
+            )])),
+        ),
+        ("type", Val::Enum(intern("MANUAL"))),
+    ]));
+    let track_arg = Val::Obj(Obj::from([
+        (
+            "value",
+            Val::Obj(Obj::from([(
+                "keyframeTrackParameterValue",
+                Val::Obj(Obj::from([("parameters", Val::Arr(vec![parameter]))])),
+            )])),
+        ),
+        (
+            "dataType",
+            Val::Enum(intern("KEYFRAME_TRACK_PARAMETER_DATA")),
+        ),
+        (
+            "resolvedDataType",
+            Val::Enum(intern("KEYFRAME_TRACK_PARAMETER_DATA")),
+        ),
+    ]));
+    let expression = Val::Obj(Obj::from([
+        ("expressionFunction", Val::Enum(intern("KEYFRAME"))),
+        ("expressionArguments", Val::Arr(vec![base_arg, track_arg])),
+    ]));
+    Val::Obj(Obj::from([
+        (
+            "variableData",
+            Val::Obj(Obj::from([
+                (
+                    "value",
+                    Val::Obj(Obj::from([("expressionValue", expression)])),
+                ),
+                ("dataType", Val::Enum(intern("EXPRESSION"))),
+                ("resolvedDataType", Val::Enum(intern("FLOAT"))),
+            ])),
+        ),
+        ("variableField", Val::Enum(intern(property))),
+    ]))
 }
 
 /// The keyframes of `track` with their times, in time order. Refuses a node that is not a track.

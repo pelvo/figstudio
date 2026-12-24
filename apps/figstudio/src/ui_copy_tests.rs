@@ -666,3 +666,49 @@ fn a_menu_row_lights_up_under_the_pointer() {
     h.run_steps(8);
     assert!(lit(&h), "the hovered row is lit");
 }
+
+#[test]
+fn the_motion_panel_adds_a_track_for_a_property_the_layer_does_not_key() {
+    use figstudio_fig::edit::keyframes;
+    let mut h = harness_fixture("motion.fig", 1.0 / 60.0);
+    let layer = {
+        let doc = &h.state().tabs[0].doc;
+        doc.nodes
+            .iter()
+            .find(|n| {
+                !keyframes::numeric_tracks(&n.data).is_empty()
+                    && keyframes::addable_motion_properties(doc, n.id).contains(&"OPACITY")
+            })
+            .map(|n| n.id)
+            .expect("motion.fig has an animated layer without an opacity track")
+    };
+    let opacity_track = |h: &Harness<'_, App>| {
+        let doc = &h.state().tabs[0].doc;
+        keyframes::numeric_tracks(&doc.node(layer).unwrap().data)
+            .into_iter()
+            .find(|(field, _)| *field == "OPACITY")
+            .map(|(_, track)| track)
+    };
+    h.state_mut().tabs[0].select(Some(layer));
+    h.run_steps(4);
+    let mut copied = Vec::new();
+    click_label(&mut h, &mut copied, "Keyframes");
+    click_label(&mut h, &mut copied, "Add track");
+    // The inspector also labels an "Opacity" field; the picker's row is the one drawn last.
+    {
+        use egui_kittest::kittest::Queryable;
+        let row = h
+            .query_all_by_label("Opacity")
+            .last()
+            .expect("the picker lists Opacity");
+        row.click();
+    }
+    h.run_steps(4);
+
+    let track = opacity_track(&h).expect("the picker added an opacity track");
+    let frames = keyframes::keyframes_by_time(&h.state().tabs[0].doc, track).unwrap();
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].0, 0);
+    crate::editor::undo_tab(&mut h.state_mut().tabs[0]).unwrap();
+    assert_eq!(opacity_track(&h), None);
+}

@@ -1049,6 +1049,15 @@ pub enum EditOp {
         x: f64,
         y: f64,
     },
+    /// Adds a motion track that drives `property` (one of `keyframes::MOTION_TRACK_PROPERTIES`,
+    /// such as `OPACITY` or `MOTION_SCALE_X`) of `layer`, with one keyframe at 0 µs holding the
+    /// layer's current value. Refuses a property the layer already binds. `created_ids` gets the
+    /// new track's id, then its keyframe's.
+    CreateMotionTrack {
+        #[serde(with = "guid_wire")]
+        layer: Guid,
+        property: String,
+    },
     /// Removes the keyframe of a `KEYFRAME_TRACK` at `time_us`; a track keeps at least one.
     DeleteKeyframe {
         #[serde(with = "guid_wire")]

@@ -1004,6 +1004,7 @@ fn edit_help_documents_boolean_operation_field_and_text_restrictions() {
         InsertKeyframeVector => "insert_keyframe_vector",
         DeleteKeyframe => "delete_keyframe",
         MoveKeyframe => "move_keyframe",
+        CreateMotionTrack => "create_motion_track",
         PatchRaw => "patch_raw",
         Group => "group",
         FrameSelection => "frame_selection",

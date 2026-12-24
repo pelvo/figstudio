@@ -1,4 +1,4 @@
-//! Motion keyframe [`EditOp`]s: set and delete keyframes of existing tracks.
+//! Motion [`EditOp`]s: create tracks, and set, move and delete their keyframes.
 
 use crate::edit::{GuidAlloc, Txn, keyframes};
 use crate::{Document, FigError, Guid};
@@ -35,6 +35,9 @@ pub(super) fn compile_motion_op(
         } => created_ids.push(keyframes::insert_vector(
             doc, txn, alloc, *track, *time_us, *x, *y,
         )?),
+        EditOp::CreateMotionTrack { layer, property } => {
+            created_ids.extend(keyframes::create_track(doc, txn, alloc, *layer, property)?)
+        }
         EditOp::DeleteKeyframe { track, time_us } => {
             keyframes::delete(doc, txn, *track, *time_us)?;
         }
