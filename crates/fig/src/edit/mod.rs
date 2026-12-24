@@ -29,8 +29,8 @@ pub use ops::{
     Comparison, ComponentPropKind, EditBatchReport, EditOp, EffectPatch, EffectSpec, ExportSpec,
     GradientHandle, GradientKind, GridSpec, HandleMove, ImageScale, MaskKind, PaintPatch,
     PaintSlot, PaintSpec, Pivot, ReactionSpec, ShadowSpec, StopSpec, StripeSpec, StyleKind,
-    TextLength, Trigger, TypographyExtra, VarScope, VarType, VarValue, VectorEdit, ZOrder,
-    describe_edit_ops_markdown, execute_edit_ops, execute_import_image, execute_paste_html,
+    TextLength, TransitionSpec, Trigger, TypographyExtra, VarScope, VarType, VarValue, VectorEdit,
+    ZOrder, describe_edit_ops_markdown, execute_edit_ops, execute_import_image, execute_paste_html,
     reactions_of,
 };
 pub use txn::{Dirty, History, NodePatch, Txn};

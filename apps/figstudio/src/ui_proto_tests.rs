@@ -56,7 +56,13 @@ fn interactions_are_added_and_edited_from_the_panel() {
     let read = |h: &Harness<'_, App>| reactions_of(&h.state().tabs[0].doc, A).unwrap();
     assert_eq!(read(&h).len(), 1);
     assert_eq!(read(&h)[0].trigger, Trigger::OnClick);
-    assert_eq!(read(&h)[0].actions, vec![Action::Navigate { to: F }]);
+    assert_eq!(
+        read(&h)[0].actions,
+        vec![Action::Navigate {
+            to: F,
+            transition: None
+        }]
+    );
     pick(&mut h, "Interaction 1 trigger", "While hovering");
     assert_eq!(read(&h)[0].trigger, Trigger::OnHover);
     pick(&mut h, "Interaction 1 animation", "Dissolve");
@@ -71,7 +77,13 @@ fn interactions_are_added_and_edited_from_the_panel() {
     assert_eq!(read(&h)[0].actions, vec![Action::Back]);
     click(&mut h, "Remove interaction 1");
     assert_eq!(read(&h).len(), 1);
-    assert_eq!(read(&h)[0].actions, vec![Action::Navigate { to: F }]);
+    assert_eq!(
+        read(&h)[0].actions,
+        vec![Action::Navigate {
+            to: F,
+            transition: None
+        }]
+    );
 }
 
 #[test]
@@ -89,15 +101,36 @@ fn a_second_action_is_added_changed_and_removed_within_one_interaction() {
     );
     assert_eq!(
         read(&h)[0].actions,
-        vec![Action::Navigate { to: F }, Action::Navigate { to: F }]
+        vec![
+            Action::Navigate {
+                to: F,
+                transition: None
+            },
+            Action::Navigate {
+                to: F,
+                transition: None
+            }
+        ]
     );
     pick(&mut h, "Interaction 1 action 2 action", "Back");
     assert_eq!(
         read(&h)[0].actions,
-        vec![Action::Navigate { to: F }, Action::Back]
+        vec![
+            Action::Navigate {
+                to: F,
+                transition: None
+            },
+            Action::Back
+        ]
     );
     click(&mut h, "Remove action 2 of interaction 1");
-    assert_eq!(read(&h)[0].actions, vec![Action::Navigate { to: F }]);
+    assert_eq!(
+        read(&h)[0].actions,
+        vec![Action::Navigate {
+            to: F,
+            transition: None
+        }]
+    );
 }
 
 #[test]
@@ -208,7 +241,7 @@ fn a_condition_is_added_and_saved_from_the_panel() {
     pick(&mut h, "Interaction 1 action", "Add condition");
     let read = reactions_of(&h.state().tabs[0].doc, A).unwrap();
     assert!(
-        matches!(read[0].actions.as_slice(), [Action::Conditional { variable, then, .. }] if *variable == show && *then == vec![Action::Navigate { to: F }])
+        matches!(read[0].actions.as_slice(), [Action::Conditional { variable, then, .. }] if *variable == show && *then == vec![Action::Navigate { to: F, transition: None }])
     );
     pick(&mut h, "Interaction 1 Then 1 action", "Back");
     click(&mut h, "Interaction 1 add Else action");
@@ -274,7 +307,13 @@ fn dragging_a_canvas_connection_creates_one_navigation_and_undoes() {
         "dragging the handle creates a navigation reaction"
     );
     assert_eq!(reactions[0].trigger, Trigger::OnClick);
-    assert_eq!(reactions[0].actions, vec![Action::Navigate { to: F }]);
+    assert_eq!(
+        reactions[0].actions,
+        vec![Action::Navigate {
+            to: F,
+            transition: None
+        }]
+    );
     assert_eq!(tab.history.undo_len(), depth + 1);
     h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
     h.run_steps(3);
@@ -363,7 +402,10 @@ fn the_selection_connects_to_its_destination_on_the_canvas() {
             target: A,
             reactions: vec![figstudio_fig::edit::ReactionSpec {
                 trigger: Trigger::OnClick,
-                actions: vec![Action::Navigate { to: F }],
+                actions: vec![Action::Navigate {
+                    to: F,
+                    transition: None,
+                }],
                 transition: None,
                 duration: None,
                 easing: None,
@@ -422,7 +464,13 @@ fn a_change_to_interaction_is_kept_and_swap_overlay_is_offered_by_name() {
     tab.history.execute(doc, txn).unwrap();
     h.run_steps(3);
     let read = |h: &Harness<'_, App>| reactions_of(&h.state().tabs[0].doc, A).unwrap();
-    assert_eq!(read(&h)[0].actions, vec![Action::ChangeTo { to: F }]);
+    assert_eq!(
+        read(&h)[0].actions,
+        vec![Action::ChangeTo {
+            to: F,
+            transition: None
+        }]
+    );
     assert!(
         crate::ui_tests::has_label(&mut h, "Add interaction"),
         "it can be edited"
@@ -431,12 +479,21 @@ fn a_change_to_interaction_is_kept_and_swap_overlay_is_offered_by_name() {
     assert_eq!(read(&h).len(), 2);
     assert_eq!(
         read(&h)[0].actions[0],
-        Action::ChangeTo { to: F },
+        Action::ChangeTo {
+            to: F,
+            transition: None
+        },
         "kept as it was"
     );
     click(&mut h, "Remove interaction 2");
     pick(&mut h, "Interaction 1 action", "Swap overlay");
-    assert_eq!(read(&h)[0].actions, vec![Action::Swap { to: F }]);
+    assert_eq!(
+        read(&h)[0].actions,
+        vec![Action::Swap {
+            to: F,
+            transition: None
+        }]
+    );
 }
 
 #[test]
@@ -508,7 +565,10 @@ fn a_connection_to_a_frame_on_the_left_runs_between_the_facing_sides() {
             target: F,
             reactions: vec![figstudio_fig::edit::ReactionSpec {
                 trigger: Trigger::OnClick,
-                actions: vec![Action::Navigate { to: B }],
+                actions: vec![Action::Navigate {
+                    to: B,
+                    transition: None,
+                }],
                 transition: None,
                 duration: None,
                 easing: None,
@@ -650,7 +710,7 @@ fn a_number_condition_offers_every_operator_and_a_switch_to_a_flag_resets_an_ord
     h.run_steps(3);
     let read = reactions_of(&h.state().tabs[0].doc, A).unwrap();
     assert!(
-        matches!(read[0].actions.as_slice(), [Action::Conditional { variable, comparison: Comparison::LessOrEqual, then, .. }] if *variable == count && *then == vec![Action::Navigate { to: F }])
+        matches!(read[0].actions.as_slice(), [Action::Conditional { variable, comparison: Comparison::LessOrEqual, then, .. }] if *variable == count && *then == vec![Action::Navigate { to: F, transition: None }])
     );
     pick(&mut h, "Interaction 1 variable", "show");
     let read = reactions_of(&h.state().tabs[0].doc, A).unwrap();
@@ -704,4 +764,33 @@ fn a_flag_condition_offers_only_equality_operators() {
             ..
         }]
     ));
+}
+
+#[test]
+fn an_action_gets_its_own_transition_among_several_actions_from_the_panel() {
+    let mut h = harness();
+    let (A, _, _) = layout(&mut h);
+    select(&mut h, &[A]);
+    click(&mut h, "Add interaction");
+    click(&mut h, "Add action to interaction 1");
+    let read = |h: &Harness<'_, App>| reactions_of(&h.state().tabs[0].doc, A).unwrap();
+    pick(&mut h, "Interaction 1 action 2 transition", "Dissolve");
+    let own = |h: &Harness<'_, App>| {
+        read(h)[0].actions[1]
+            .transition()
+            .and_then(|t| t.transition.clone())
+    };
+    assert_eq!(own(&h).as_deref(), Some("dissolve"));
+    assert_eq!(
+        read(&h)[0].transition.as_deref(),
+        Some("instant"),
+        "the interaction keeps its own transition"
+    );
+    assert_eq!(read(&h)[0].actions[0].transition(), None);
+    pick(
+        &mut h,
+        "Interaction 1 action 2 transition",
+        "Same as interaction",
+    );
+    assert_eq!(read(&h)[0].actions[1].transition(), None);
 }

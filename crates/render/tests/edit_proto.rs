@@ -49,7 +49,10 @@ fn the_player_reads_reactions_and_flow_starts_made_by_the_editor() {
             target: button,
             reactions: vec![ReactionSpec {
                 trigger: Trigger::OnClick,
-                actions: vec![Action::Navigate { to: b }],
+                actions: vec![Action::Navigate {
+                    to: b,
+                    transition: None,
+                }],
                 transition: Some("dissolve".into()),
                 duration: Some(0.2),
                 easing: None,

@@ -201,8 +201,14 @@ fn swap_overlay_and_change_to_are_separate_figma_actions() {
     assert_eq!(
         (read[0].actions[0].clone(), read[1].actions[0].clone()),
         (
-            figstudio_fig::edit::Action::Swap { to: b },
-            figstudio_fig::edit::Action::ChangeTo { to: b }
+            figstudio_fig::edit::Action::Swap {
+                to: b,
+                transition: None
+            },
+            figstudio_fig::edit::Action::ChangeTo {
+                to: b,
+                transition: None
+            }
         )
     );
 }
@@ -370,7 +376,10 @@ fn stored_reactions_read_back_as_the_specs_that_wrote_them() {
     let specs = vec![
         ReactionSpec {
             trigger: Trigger::OnClick,
-            actions: vec![Action::Navigate { to: b }],
+            actions: vec![Action::Navigate {
+                to: b,
+                transition: None,
+            }],
             transition: Some("smart_animate".into()),
             duration: Some(0.3),
             easing: Some("ease_out".into()),
@@ -423,7 +432,10 @@ fn reactions_hold_several_actions_and_set_variables_round_trip() {
                 variable: show,
                 value: VarValue::Bool(true),
             },
-            Action::Navigate { to: b },
+            Action::Navigate {
+                to: b,
+                transition: None,
+            },
         ],
         transition: Some("instant".into()),
         duration: None,
@@ -476,7 +488,10 @@ fn set_variable_mode_actions_round_trip_save_reopen_and_undo() {
                 collection: set,
                 mode: dark,
             },
-            Action::Navigate { to: b },
+            Action::Navigate {
+                to: b,
+                transition: None,
+            },
         ],
         transition: Some("instant".into()),
         duration: None,
@@ -641,7 +656,10 @@ fn conditional_actions_round_trip_as_specs() {
             variable: show,
             comparison,
             value: VarValue::Bool(true),
-            then: vec![Action::Navigate { to: b }],
+            then: vec![Action::Navigate {
+                to: b,
+                transition: None,
+            }],
             otherwise,
         }],
         transition: Some("instant".into()),
@@ -649,7 +667,13 @@ fn conditional_actions_round_trip_as_specs() {
         easing: None,
     };
     let specs = vec![
-        conditional(Comparison::Equals, vec![Action::Navigate { to: c }]),
+        conditional(
+            Comparison::Equals,
+            vec![Action::Navigate {
+                to: c,
+                transition: None,
+            }],
+        ),
         conditional(Comparison::NotEquals, Vec::new()),
     ];
     execute_edit_ops(
@@ -736,7 +760,10 @@ fn a_conditional_is_written_back_unchanged_when_another_action_is_edited() {
                     variable: show,
                     comparison: Comparison::Equals,
                     value: VarValue::Bool(true),
-                    then: vec![Action::Navigate { to: b }],
+                    then: vec![Action::Navigate {
+                        to: b,
+                        transition: None,
+                    }],
                     otherwise: Vec::new(),
                 }],
                 transition: None,
@@ -766,11 +793,23 @@ fn a_conditional_is_written_back_unchanged_when_another_action_is_edited() {
         )
         .unwrap();
     };
-    write(&mut f, reaction(Action::Navigate { to: b }));
+    write(
+        &mut f,
+        reaction(Action::Navigate {
+            to: b,
+            transition: None,
+        }),
+    );
     let before = f.data(a).get("prototypeInteractions").unwrap().items()[0]
         .clone()
         .into_owned();
-    write(&mut f, reaction(Action::Navigate { to: c }));
+    write(
+        &mut f,
+        reaction(Action::Navigate {
+            to: c,
+            transition: None,
+        }),
+    );
     assert!(reactions_of(&f.doc, a).is_some());
     let after = f.data(a).get("prototypeInteractions").unwrap().items()[0]
         .clone()
@@ -798,7 +837,10 @@ fn an_imported_conditional_the_writer_would_not_reproduce_stays_read_only() {
             variable: show,
             comparison: Comparison::Equals,
             value: VarValue::Bool(true),
-            then: vec![Action::Navigate { to: b }],
+            then: vec![Action::Navigate {
+                to: b,
+                transition: None,
+            }],
             otherwise: Vec::new(),
         }],
         transition: None,
@@ -877,7 +919,10 @@ fn every_number_comparison_round_trips_saves_reopens_and_undoes() {
                 variable: count,
                 comparison,
                 value: VarValue::Number(2.0),
-                then: vec![Action::Navigate { to: b }],
+                then: vec![Action::Navigate {
+                    to: b,
+                    transition: None,
+                }],
                 otherwise: Vec::new(),
             }],
             transition: Some("instant".into()),
@@ -940,7 +985,10 @@ fn an_ordering_comparison_is_refused_for_a_value_that_is_not_a_number() {
             variable: show,
             comparison: Comparison::GreaterThan,
             value: VarValue::Bool(true),
-            then: vec![Action::Navigate { to: b }],
+            then: vec![Action::Navigate {
+                to: b,
+                transition: None,
+            }],
             otherwise: Vec::new(),
         }],
         transition: None,
@@ -963,4 +1011,128 @@ fn an_ordering_comparison_is_refused_for_a_value_that_is_not_a_number() {
         "an ordering comparison of a bool is refused"
     );
     assert_eq!(f.doc.to_bytes().unwrap(), before);
+}
+
+#[test]
+fn an_action_with_its_own_transition_round_trips_saves_reopens_and_undoes() {
+    use figstudio_fig::edit::{Action, ReactionSpec, TransitionSpec, Trigger, reactions_of};
+    let mut f = Fx::new();
+    let (a, b, c) = (f.frame(0.0), f.frame(300.0), f.frame(600.0));
+    let own = TransitionSpec {
+        transition: Some("push_from_right".into()),
+        duration: Some(0.5),
+        easing: Some("ease_out".into()),
+    };
+    let specs = vec![ReactionSpec {
+        trigger: Trigger::OnClick,
+        actions: vec![
+            Action::Navigate {
+                to: b,
+                transition: None,
+            },
+            Action::Overlay {
+                to: c,
+                transition: Some(own),
+            },
+        ],
+        transition: Some("dissolve".into()),
+        duration: None,
+        easing: None,
+    }];
+    let before = f.doc.to_bytes().unwrap();
+    execute_edit_ops(
+        &mut f.doc,
+        &mut f.h,
+        &[EditOp::SetReactions {
+            target: a,
+            reactions: specs.clone(),
+        }],
+        None,
+        None,
+        false,
+    )
+    .unwrap();
+    let stored = f.data(a).get("prototypeInteractions").unwrap().items()[0]
+        .get("actions")
+        .unwrap()
+        .items();
+    assert_eq!(stored[0].text("transitionType"), Some("DISSOLVE"));
+    assert_eq!(stored[1].text("transitionType"), Some("PUSH_FROM_RIGHT"));
+    assert_eq!(stored[1].text("easingType"), Some("OUT_CUBIC"));
+    assert_eq!(reactions_of(&f.doc, a), Some(specs.clone()));
+    let saved = f.doc.to_bytes().unwrap();
+    let reopened = Document::from_bytes(&saved).unwrap();
+    assert_eq!(reactions_of(&reopened, a), Some(specs));
+    f.h.undo(&mut f.doc).unwrap();
+    assert_eq!(f.doc.to_bytes().unwrap(), before);
+}
+
+#[test]
+fn an_override_equal_to_the_reactions_reads_back_without_one() {
+    use figstudio_fig::edit::{Action, ReactionSpec, TransitionSpec, Trigger, reactions_of};
+    let mut f = Fx::new();
+    let (a, b) = (f.frame(0.0), f.frame(300.0));
+    let same = TransitionSpec {
+        transition: Some("dissolve".into()),
+        duration: None,
+        easing: None,
+    };
+    let written = vec![ReactionSpec {
+        trigger: Trigger::OnClick,
+        actions: vec![
+            Action::Navigate {
+                to: b,
+                transition: Some(same),
+            },
+            Action::Back,
+        ],
+        transition: Some("dissolve".into()),
+        duration: None,
+        easing: None,
+    }];
+    execute_edit_ops(
+        &mut f.doc,
+        &mut f.h,
+        &[EditOp::SetReactions {
+            target: a,
+            reactions: written,
+        }],
+        None,
+        None,
+        false,
+    )
+    .unwrap();
+    let read = reactions_of(&f.doc, a).expect("readable");
+    assert_eq!(
+        read[0].actions,
+        vec![
+            Action::Navigate {
+                to: b,
+                transition: None
+            },
+            Action::Back
+        ]
+    );
+}
+
+#[test]
+fn a_non_navigation_action_with_another_transition_is_read_only() {
+    use figstudio_fig::edit::reactions_of;
+    use serde_json::json;
+    let mut f = Fx::new();
+    let a = f.frame(0.0);
+    let reaction = |second: &str| {
+        json!({"op":"patch_raw", "target": a.to_string(), "set":{"prototypeInteractions":[{
+            "event":{"interactionType":"ON_CLICK"},
+            "actions":[
+                {"connectionType":"URL","connectionURL":"https://example.com/a","transitionType":"DISSOLVE"},
+                {"connectionType":"URL","connectionURL":"https://example.com/b","transitionType":second}
+            ],
+            "isDeleted":false,"stateManagementVersion":1
+        }]}})
+    };
+    f.json(reaction("DISSOLVE")).unwrap();
+    assert!(reactions_of(&f.doc, a).is_some());
+    f.json(reaction("INSTANT_TRANSITION")).unwrap();
+    assert!(reactions_of(&f.doc, a).is_none());
 }

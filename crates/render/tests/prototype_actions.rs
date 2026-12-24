@@ -276,3 +276,26 @@ fn every_number_comparison_plays_its_branch_only_when_it_holds() {
         }
     }
 }
+
+/// "Navigate" to `to` playing its own `transition` over `duration` seconds.
+fn navigate_with(to: u32, transition: &str, duration: f64) -> Val {
+    obj(&[
+        ("transitionNodeID", guid(to)),
+        ("connectionType", name("INTERNAL_NODE")),
+        ("navigationType", name("NAVIGATE")),
+        ("transitionType", name(transition)),
+        ("transitionDuration", Val::Float(duration)),
+    ])
+}
+
+#[test]
+fn a_click_plays_the_transition_of_the_navigation_it_runs_not_the_first_actions() {
+    // The variable set before it plays no transition; the navigation after it plays its own.
+    let (player, _) = click_button(&doc(
+        vec![set_show(true), navigate_with(YES, "PUSH_FROM_RIGHT", 0.5)],
+        false,
+    ));
+    assert_eq!(player.screen(), common::id(YES));
+    let transition = player.transition(0.2).expect("the navigation animates");
+    assert_eq!(transition.kind, "PUSH_FROM_RIGHT");
+}

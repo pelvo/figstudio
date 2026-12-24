@@ -148,6 +148,18 @@ impl Comparison {
     }
 }
 
+/// The transition an action plays: its type, duration and easing, as a reaction's transition is.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TransitionSpec {
+    /// Same names as [`ReactionSpec::transition`].
+    #[serde(default)]
+    pub transition: Option<String>,
+    #[serde(default)]
+    pub duration: Option<f64>,
+    #[serde(default)]
+    pub easing: Option<String>,
+}
+
 /// What a prototype reaction does.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -155,25 +167,40 @@ pub enum Action {
     Navigate {
         #[serde(with = "crate::edit::guid_wire")]
         to: Guid,
+        /// Plays this transition instead of the reaction's.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transition: Option<TransitionSpec>,
     },
     Overlay {
         #[serde(with = "crate::edit::guid_wire")]
         to: Guid,
+        /// Plays this transition instead of the reaction's.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transition: Option<TransitionSpec>,
     },
     /// Figma's "Swap overlay" (`SWAP`): replaces the open overlay with `to`.
     Swap {
         #[serde(with = "crate::edit::guid_wire")]
         to: Guid,
+        /// Plays this transition instead of the reaction's.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transition: Option<TransitionSpec>,
     },
     /// Figma's "Change to" (`SWAP_STATE`): shows variant `to` in place of the component
     /// variant the layer is in.
     ChangeTo {
         #[serde(with = "crate::edit::guid_wire")]
         to: Guid,
+        /// Plays this transition instead of the reaction's.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transition: Option<TransitionSpec>,
     },
     ScrollTo {
         #[serde(with = "crate::edit::guid_wire")]
         to: Guid,
+        /// Plays this transition instead of the reaction's.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transition: Option<TransitionSpec>,
     },
     Back,
     Close,
@@ -593,23 +620,23 @@ fn action_val(doc: &Document, a: &Action, r: &ReactionSpec) -> Result<Val, FigEr
             .ok_or_else(|| FigError::malformed(format!("destination {to} does not exist")))
     };
     let (connection, navigation) = match a {
-        Action::Navigate { to } => {
+        Action::Navigate { to, .. } => {
             action.insert("transitionNodeID", target(to)?);
             ("INTERNAL_NODE", Some("NAVIGATE"))
         }
-        Action::Overlay { to } => {
+        Action::Overlay { to, .. } => {
             action.insert("transitionNodeID", target(to)?);
             ("INTERNAL_NODE", Some("OVERLAY"))
         }
-        Action::Swap { to } => {
+        Action::Swap { to, .. } => {
             action.insert("transitionNodeID", target(to)?);
             ("INTERNAL_NODE", Some("SWAP"))
         }
-        Action::ChangeTo { to } => {
+        Action::ChangeTo { to, .. } => {
             action.insert("transitionNodeID", target(to)?);
             ("INTERNAL_NODE", Some("SWAP_STATE"))
         }
-        Action::ScrollTo { to } => {
+        Action::ScrollTo { to, .. } => {
             action.insert("transitionNodeID", target(to)?);
             ("INTERNAL_NODE", Some("SCROLL_TO"))
         }
@@ -696,7 +723,53 @@ fn action_val(doc: &Document, a: &Action, r: &ReactionSpec) -> Result<Val, FigEr
     if matches!(navigation, Some("NAVIGATE" | "OVERLAY")) {
         action.insert("transitionResetScrollPosition", Val::Bool(true));
     }
-    let transition = r
+    let own = a
+        .transition()
+        .cloned()
+        .unwrap_or_else(|| reaction_transition(r));
+    write_transition(&mut action, &own)?;
+    Ok(Val::Obj(action))
+}
+
+impl Action {
+    /// The transition this action plays itself; `None` when it plays its reaction's, or when it
+    /// cannot carry one.
+    pub fn transition(&self) -> Option<&TransitionSpec> {
+        match self {
+            Action::Navigate { transition, .. }
+            | Action::Overlay { transition, .. }
+            | Action::Swap { transition, .. }
+            | Action::ChangeTo { transition, .. }
+            | Action::ScrollTo { transition, .. } => transition.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// Sets the transition this action plays itself; does nothing to an action that cannot
+    /// carry one.
+    pub fn set_transition(&mut self, own: Option<TransitionSpec>) {
+        if let Action::Navigate { transition, .. }
+        | Action::Overlay { transition, .. }
+        | Action::Swap { transition, .. }
+        | Action::ChangeTo { transition, .. }
+        | Action::ScrollTo { transition, .. } = self
+        {
+            *transition = own;
+        }
+    }
+}
+
+fn reaction_transition(r: &ReactionSpec) -> TransitionSpec {
+    TransitionSpec {
+        transition: r.transition.clone(),
+        duration: r.duration,
+        easing: r.easing.clone(),
+    }
+}
+
+/// Writes a transition's type, duration and easing onto a stored action.
+fn write_transition(action: &mut Obj, t: &TransitionSpec) -> Result<(), FigError> {
+    let transition = t
         .transition
         .as_deref()
         .unwrap_or("instant")
@@ -706,10 +779,10 @@ fn action_val(doc: &Document, a: &Action, r: &ReactionSpec) -> Result<Val, FigEr
         other => other.to_string(),
     };
     action.insert("transitionType", Val::Enum(intern(&transition)));
-    if let Some(d) = r.duration {
+    if let Some(d) = t.duration {
         action.insert("transitionDuration", nonneg(d, "duration")?);
     }
-    if let Some(e) = &r.easing {
+    if let Some(e) = &t.easing {
         let easing = match e.to_ascii_lowercase().as_str() {
             "ease_in" => "IN_CUBIC".to_string(),
             "ease_out" => "OUT_CUBIC".to_string(),
@@ -718,7 +791,61 @@ fn action_val(doc: &Document, a: &Action, r: &ReactionSpec) -> Result<Val, FigEr
         };
         action.insert("easingType", Val::Enum(intern(&easing)));
     }
-    Ok(Val::Obj(action))
+    Ok(())
+}
+
+/// Whether an action can carry its own transition: the navigation-like ones.
+fn carries_transition(a: &Action) -> bool {
+    matches!(
+        a,
+        Action::Navigate { .. }
+            | Action::Overlay { .. }
+            | Action::Swap { .. }
+            | Action::ChangeTo { .. }
+            | Action::ScrollTo { .. }
+    )
+}
+
+/// The transition a stored action plays, in the spec's names.
+fn transition_of(a: &Val) -> TransitionSpec {
+    TransitionSpec {
+        transition: a.text("transitionType").map(|t| match t {
+            "INSTANT_TRANSITION" => "instant".to_string(),
+            other => other.to_ascii_lowercase(),
+        }),
+        duration: a.num("transitionDuration").map(f64::from),
+        easing: a.text("easingType").map(|e| match e {
+            "IN_CUBIC" => "ease_in".to_string(),
+            "OUT_CUBIC" => "ease_out".to_string(),
+            "INOUT_CUBIC" => "ease_in_and_out".to_string(),
+            other => other.to_ascii_lowercase(),
+        }),
+    }
+}
+
+/// Clears the overrides equal to the reaction's transition, in these actions and their
+/// conditional branches, so a reaction whose actions share one transition has none.
+fn drop_shared_transitions(actions: &mut [Action], reaction: &TransitionSpec) {
+    for action in actions {
+        match action {
+            Action::Navigate { transition, .. }
+            | Action::Overlay { transition, .. }
+            | Action::Swap { transition, .. }
+            | Action::ChangeTo { transition, .. }
+            | Action::ScrollTo { transition, .. } => {
+                if transition.as_ref() == Some(reaction) {
+                    *transition = None;
+                }
+            }
+            Action::Conditional {
+                then, otherwise, ..
+            } => {
+                drop_shared_transitions(then, reaction);
+                drop_shared_transitions(otherwise, reaction);
+            }
+            _ => {}
+        }
+    }
 }
 
 /// The layer's prototype reactions as specs, for editing; `None` when one of them holds
@@ -750,36 +877,34 @@ pub fn reactions_of(doc: &Document, node: Guid) -> Option<Vec<ReactionSpec>> {
             },
             _ => return None,
         };
-        // The reaction's transition and easing are the first action's (the writer gives each
-        // action the same ones).
+        // The reaction's transition is its first action's. An action that plays another one
+        // carries it as its own override (see `TransitionSpec`).
         let stored = r.get("actions")?.items();
-        let [a, ..] = stored else {
+        let [first, ..] = stored else {
             return None;
         };
         let actions = actions_of(doc, stored)?;
-        let transition = a.text("transitionType").map(|t| match t {
-            "INSTANT_TRANSITION" => "instant".to_string(),
-            other => other.to_ascii_lowercase(),
-        });
-        let easing = a.text("easingType").map(|e| match e {
-            "IN_CUBIC" => "ease_in".to_string(),
-            "OUT_CUBIC" => "ease_out".to_string(),
-            "INOUT_CUBIC" => "ease_in_and_out".to_string(),
-            other => other.to_ascii_lowercase(),
-        });
-        let spec = ReactionSpec {
+        let reaction = transition_of(first);
+        let mut spec = ReactionSpec {
             trigger,
             actions,
-            transition,
-            duration: a.num("transitionDuration").map(f64::from),
-            easing,
+            transition: reaction.transition.clone(),
+            duration: reaction.duration,
+            easing: reaction.easing.clone(),
         };
-        // A conditional is listed only when its spec writes back the stored value unchanged, so
-        // an edit of another action of the layer leaves it as it is.
+        drop_shared_transitions(&mut spec.actions, &reaction);
         for (s, action) in stored.iter().zip(&spec.actions) {
-            if matches!(action, Action::Conditional { .. })
-                && action_val(doc, action, &spec).ok()? != *s
+            // A conditional is listed only when its spec writes back the stored value unchanged,
+            // so an edit of another action of the layer leaves it as it is.
+            if matches!(action, Action::Conditional { .. }) {
+                if action_val(doc, action, &spec).ok()? != *s {
+                    return None;
+                }
+            } else if !carries_transition(action)
+                && s.text("transitionType").is_some()
+                && transition_of(s) != reaction
             {
+                // Writing the spec back would give this action the reaction's transition.
                 return None;
             }
         }
@@ -799,11 +924,26 @@ fn action_of(doc: &Document, a: &Val) -> Option<Action> {
     let to = || a.get("transitionNodeID").and_then(Val::as_guid);
     Some(
         match (a.text("connectionType")?, a.text("navigationType")) {
-            ("INTERNAL_NODE", Some("NAVIGATE")) => Action::Navigate { to: to()? },
-            ("INTERNAL_NODE", Some("OVERLAY")) => Action::Overlay { to: to()? },
-            ("INTERNAL_NODE", Some("SWAP")) => Action::Swap { to: to()? },
-            ("INTERNAL_NODE", Some("SWAP_STATE")) => Action::ChangeTo { to: to()? },
-            ("INTERNAL_NODE", Some("SCROLL_TO")) => Action::ScrollTo { to: to()? },
+            ("INTERNAL_NODE", Some("NAVIGATE")) => Action::Navigate {
+                to: to()?,
+                transition: Some(transition_of(a)),
+            },
+            ("INTERNAL_NODE", Some("OVERLAY")) => Action::Overlay {
+                to: to()?,
+                transition: Some(transition_of(a)),
+            },
+            ("INTERNAL_NODE", Some("SWAP")) => Action::Swap {
+                to: to()?,
+                transition: Some(transition_of(a)),
+            },
+            ("INTERNAL_NODE", Some("SWAP_STATE")) => Action::ChangeTo {
+                to: to()?,
+                transition: Some(transition_of(a)),
+            },
+            ("INTERNAL_NODE", Some("SCROLL_TO")) => Action::ScrollTo {
+                to: to()?,
+                transition: Some(transition_of(a)),
+            },
             ("BACK", _) => Action::Back,
             ("CLOSE", _) => Action::Close,
             ("URL", _) => Action::Url {

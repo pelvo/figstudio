@@ -4,7 +4,8 @@
 use egui::{Color32, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2};
 use figstudio_fig::edit::vector_net::BooleanOp;
 use figstudio_fig::edit::{
-    Action, Comparison, EditOp, MaskKind, ReactionSpec, Trigger, VarType, VarValue, reactions_of,
+    Action, Comparison, EditOp, MaskKind, ReactionSpec, TransitionSpec, Trigger, VarType, VarValue,
+    reactions_of,
 };
 use figstudio_fig::tokens::{Collection, Tokens};
 use figstudio_fig::{Document, Guid};
@@ -176,11 +177,11 @@ fn action_key(a: &Action) -> String {
 
 fn destination(a: &Action) -> Option<Guid> {
     match a {
-        Action::Navigate { to }
-        | Action::Overlay { to }
-        | Action::Swap { to }
-        | Action::ChangeTo { to }
-        | Action::ScrollTo { to } => Some(*to),
+        Action::Navigate { to, .. }
+        | Action::Overlay { to, .. }
+        | Action::Swap { to, .. }
+        | Action::ChangeTo { to, .. }
+        | Action::ScrollTo { to, .. } => Some(*to),
         _ => None,
     }
 }
@@ -192,7 +193,10 @@ fn default_navigation(tab: &Tab, id: Guid) -> Action {
         .into_iter()
         .map(|(g, _)| g)
         .find(|g| Some(*g) != top_frame(&tab.doc, id));
-    to.map_or(Action::Back, |to| Action::Navigate { to })
+    to.map_or(Action::Back, |to| Action::Navigate {
+        to,
+        transition: None,
+    })
 }
 
 /// The variables a "Set variable" action can set (id, type, name), by name. Only colour, number,
@@ -503,7 +507,7 @@ fn action_rows(
     rows: &[Action],
     tokens: &Tokens,
     prefix: &str,
-    interaction: Option<usize>,
+    interaction: Option<(usize, &ReactionSpec)>,
 ) -> Option<(Vec<Action>, &'static str)> {
     let settable = settable_variables(tokens);
     let mut collections: Vec<&Collection> = tokens.collections().collect();
@@ -516,7 +520,7 @@ fn action_rows(
             None => format!("{prefix} {}", j + 1),
         };
         let remove_label = match interaction {
-            Some(n) => format!("Remove action {} of interaction {n}", j + 1),
+            Some((n, _)) => format!("Remove action {} of interaction {n}", j + 1),
             None => format!("Remove {tag}"),
         };
         let mut remove = false;
@@ -568,11 +572,26 @@ fn action_rows(
                     .find(|g| Some(*g) != top_frame(&tab.doc, id));
                 let to = destination(a).or(first);
                 let action = match (k.as_str(), to) {
-                    ("navigate", Some(to)) => Action::Navigate { to },
-                    ("overlay", Some(to)) => Action::Overlay { to },
-                    ("swap", Some(to)) => Action::Swap { to },
-                    ("change_to", Some(to)) => Action::ChangeTo { to },
-                    ("scroll_to", Some(to)) => Action::ScrollTo { to },
+                    ("navigate", Some(to)) => Action::Navigate {
+                        to,
+                        transition: None,
+                    },
+                    ("overlay", Some(to)) => Action::Overlay {
+                        to,
+                        transition: None,
+                    },
+                    ("swap", Some(to)) => Action::Swap {
+                        to,
+                        transition: None,
+                    },
+                    ("change_to", Some(to)) => Action::ChangeTo {
+                        to,
+                        transition: None,
+                    },
+                    ("scroll_to", Some(to)) => Action::ScrollTo {
+                        to,
+                        transition: None,
+                    },
                     ("close", _) => Action::Close,
                     ("url", _) => Action::Url {
                         url: "https://".into(),
@@ -821,17 +840,69 @@ fn action_rows(
                         destinations(tab, id, matches!(a, Action::ScrollTo { .. }))
                     };
                     if let Some(g) = pick(ui, &format!("{tag} destination"), Some(&to), &opts) {
-                        let action = match a {
-                            Action::Navigate { .. } => Action::Navigate { to: g },
-                            Action::Overlay { .. } => Action::Overlay { to: g },
-                            Action::Swap { .. } => Action::Swap { to: g },
-                            Action::ChangeTo { .. } => Action::ChangeTo { to: g },
-                            _ => Action::ScrollTo { to: g },
+                        // Keeps the action's own transition, if it sets one.
+                        let action = match a.clone() {
+                            Action::Navigate { transition, .. } => {
+                                Action::Navigate { to: g, transition }
+                            }
+                            Action::Overlay { transition, .. } => {
+                                Action::Overlay { to: g, transition }
+                            }
+                            Action::Swap { transition, .. } => Action::Swap { to: g, transition },
+                            Action::ChangeTo { transition, .. } => {
+                                Action::ChangeTo { to: g, transition }
+                            }
+                            Action::ScrollTo { transition, .. } => {
+                                Action::ScrollTo { to: g, transition }
+                            }
+                            other => other,
                         };
                         write_action(action, "Interaction destination");
                     }
                 }
             }
+        }
+
+        // An action that goes somewhere can play its own transition; a lone action plays the
+        // interaction's, so the control is offered only among several.
+        if let Some((_, reaction)) = interaction
+            && rows.len() > 1
+            && destination(a).is_some()
+        {
+            ui.horizontal(|ui| {
+                ui.label("Transition");
+                let mut options =
+                    vec![("interaction".to_owned(), "Same as interaction".to_owned())];
+                options.extend(
+                    TRANSITIONS
+                        .iter()
+                        .map(|(k, l)| (k.to_string(), l.to_string())),
+                );
+                let current = a
+                    .transition()
+                    .map_or("interaction", |t| {
+                        t.transition.as_deref().unwrap_or("instant")
+                    })
+                    .to_owned();
+                let label = format!("{prefix} action {} transition", j + 1);
+                if let Some(choice) = pick(ui, &label, Some(&current), &options) {
+                    let own = match choice.as_str() {
+                        "interaction" => None,
+                        key => Some(TransitionSpec {
+                            transition: Some(key.to_owned()),
+                            duration: if key == "instant" {
+                                None
+                            } else {
+                                reaction.duration.or(Some(0.3))
+                            },
+                            easing: reaction.easing.clone(),
+                        }),
+                    };
+                    let mut next = a.clone();
+                    next.set_transition(own);
+                    write_action(next, "Interaction action transition");
+                }
+            });
         }
 
         if remove {
@@ -847,6 +918,16 @@ fn action_rows(
     }
     None
 }
+
+/// The animations the panel offers, by their spec names.
+const TRANSITIONS: [(&str, &str); 6] = [
+    ("instant", "Instant"),
+    ("dissolve", "Dissolve"),
+    ("smart_animate", "Smart animate"),
+    ("move_in", "Move in"),
+    ("push", "Push"),
+    ("slide_in", "Slide in"),
+];
 
 /// One interaction: trigger, action and destination, transition and duration, remove.
 fn interaction(
@@ -952,7 +1033,7 @@ fn interaction(
             &r.actions,
             &tokens,
             &format!("Interaction {n}"),
-            Some(n),
+            Some((n, r)),
         ) {
             let mut next = r.clone();
             next.actions = actions;
@@ -966,17 +1047,10 @@ fn interaction(
     });
     let current = r.transition.clone().unwrap_or_else(|| "instant".into());
     ui.horizontal(|ui| {
-        let transitions: Vec<(String, String)> = [
-            ("instant", "Instant"),
-            ("dissolve", "Dissolve"),
-            ("smart_animate", "Smart animate"),
-            ("move_in", "Move in"),
-            ("push", "Push"),
-            ("slide_in", "Slide in"),
-        ]
-        .iter()
-        .map(|(k, l)| (k.to_string(), l.to_string()))
-        .collect();
+        let transitions: Vec<(String, String)> = TRANSITIONS
+            .iter()
+            .map(|(k, l)| (k.to_string(), l.to_string()))
+            .collect();
         let gap = ui.spacing().item_spacing.x;
         let width = ui.available_width()
             - if current != "instant" {
@@ -1183,7 +1257,10 @@ pub(crate) fn connection_input(
         {
             reactions.push(ReactionSpec {
                 trigger: Trigger::OnClick,
-                actions: vec![Action::Navigate { to: target }],
+                actions: vec![Action::Navigate {
+                    to: target,
+                    transition: None,
+                }],
                 transition: None,
                 duration: None,
                 easing: None,
