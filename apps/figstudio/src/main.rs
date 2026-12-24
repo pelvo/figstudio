@@ -365,24 +365,12 @@ fn export_bytes(
     match format {
         worker::ExportFormat::Batch(jobs) => export_settings::archive(images, doc, source, jobs),
         worker::ExportFormat::Png(scale) => png_bytes(images, doc, source, root, scale, None),
-        worker::ExportFormat::SolidPng(scale) => {
-            let page = doc.page_of(root).context("The layer is not on a page")?;
-            let background = figstudio_render::page_background(doc, page);
-            png_bytes(images, doc, source, root, scale, Some(background))
-        }
         worker::ExportFormat::ConfiguredPng {
             scale,
-            background,
             absolute_bounds,
         } => {
-            let color = if background {
-                let page = doc.page_of(root).context("The layer is not on a page")?;
-                Some(figstudio_render::page_background(doc, page))
-            } else {
-                None
-            };
             let frame =
-                export_frame_with_bounds(images, doc, source, root, scale, color, absolute_bounds)
+                export_frame_with_bounds(images, doc, source, root, scale, None, absolute_bounds)
                     .context("nothing to export")?;
             let gaps = region_png::gaps(&frame.stats);
             Ok((frame.pixmap.into_png().context("encode the PNG")?, gaps))

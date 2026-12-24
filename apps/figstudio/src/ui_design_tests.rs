@@ -551,7 +551,7 @@ fn motion_export_rows_keep_rate_and_format_after_reopening() {
 }
 
 #[test]
-fn export_row_background_and_absolute_bounds_checkboxes_write_the_row() {
+fn export_row_uses_figmas_text_bounding_box_setting() {
     let mut h = harness_fixture("motion.fig", 1.0 / 60.0);
     let (id, index) = h.state().tabs[0]
         .doc
@@ -565,6 +565,8 @@ fn export_row_background_and_absolute_bounds_checkboxes_write_the_row() {
             Some((n.id, index))
         })
         .unwrap();
+    let before = data(&h, id).get("exportSettings").unwrap().items()[index].clone();
+    let before_background = before.text("backgroundType").map(str::to_owned);
     let node = std::sync::Arc::make_mut(&mut h.state_mut().tabs[0].doc)
         .nodes
         .iter_mut()
@@ -579,8 +581,18 @@ fn export_row_background_and_absolute_bounds_checkboxes_write_the_row() {
     h.run_steps(3);
     let label = format!("Export {}", index + 1);
     let mut copied = Vec::new();
-    click_label(&mut h, &mut copied, &format!("{label} background"));
-    click_label(&mut h, &mut copied, &format!("{label} absolute bounds"));
+    click_label(&mut h, &mut copied, &format!("{label} format"));
+    click_label(&mut h, &mut copied, "PNG");
+    click_label(
+        &mut h,
+        &mut copied,
+        &format!("{label} ignore overlapping layers"),
+    );
+    click_label(
+        &mut h,
+        &mut copied,
+        &format!("{label} include bounding box"),
+    );
     let saved = h.state().tabs[0].doc.to_bytes().unwrap();
     let reopened = figstudio_fig::Document::from_bytes(&saved).unwrap();
     let row = &reopened
@@ -590,13 +602,17 @@ fn export_row_background_and_absolute_bounds_checkboxes_write_the_row() {
         .get("exportSettings")
         .unwrap()
         .items()[index];
-    assert_eq!(row.text("backgroundType"), Some("SOLID"));
+    assert_eq!(row.flag("contentsOnly"), Some(false));
     assert_eq!(row.flag("useAbsoluteBounds"), Some(true));
-    // One undo takes back the last checkbox and keeps the background.
+    assert_eq!(row.text("backgroundType"), before_background.as_deref());
     crate::editor::undo_tab(&mut h.state_mut().tabs[0]).unwrap();
     let row = data(&h, id).get("exportSettings").unwrap().items()[index].clone();
-    assert_eq!(row.text("backgroundType"), Some("SOLID"));
+    assert_eq!(row.flag("contentsOnly"), Some(false));
     assert_eq!(row.flag("useAbsoluteBounds"), Some(false));
+    crate::editor::undo_tab(&mut h.state_mut().tabs[0]).unwrap();
+    let row = data(&h, id).get("exportSettings").unwrap().items()[index].clone();
+    assert_eq!(row.flag("contentsOnly"), before.flag("contentsOnly"));
+    assert_eq!(row.text("backgroundType"), before_background.as_deref());
 }
 
 #[test]

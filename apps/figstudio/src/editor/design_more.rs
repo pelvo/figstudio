@@ -1762,12 +1762,6 @@ pub(super) fn export(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
     }
     let mut edit = None;
     let mut export = false;
-    // Only a file whose schema has `backgroundType` gets the control; others refuse the field.
-    let has_background = tab.doc.decoded_schema().is_ok_and(|s| {
-        s.def("ExportSettings")
-            .and_then(|d| d.field("backgroundType"))
-            .is_some()
-    });
     let add = crate::kit::card(
         ui,
         "Export",
@@ -1872,22 +1866,30 @@ pub(super) fn export(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
                 spec.width = (kind == "width").then_some(size);
                 spec.height = (kind == "height").then_some(size);
                 ui.horizontal(|ui| {
-                    if row.text("backgroundType") == Some("GRID") {
-                        ui.weak(format!("{label} grid background is kept, not drawn"));
-                    } else if has_background {
-                        let mut solid = spec.include_background == Some(true);
-                        let r = ui.checkbox(&mut solid, "Background");
-                        crate::a11y::name_field(&r, &format!("{label} background"));
+                    if row
+                        .text("backgroundType")
+                        .is_some_and(|kind| kind != "TRANSPARENT")
+                    {
+                        ui.weak(format!(
+                            "{label} background mode is preserved but not applied locally"
+                        ));
+                    }
+                    if matches!(spec.format.as_str(), "png" | "jpg" | "svg") {
+                        let mut ignore = spec.contents_only.unwrap_or(true);
+                        let r = ui.checkbox(&mut ignore, "Ignore overlapping layers");
+                        crate::a11y::name_field(&r, &format!("{label} ignore overlapping layers"));
                         if r.changed() {
-                            spec.include_background = Some(solid);
+                            spec.contents_only = Some(ignore);
                         }
                     }
                     if tab.doc.node(*id).is_some_and(|node| node.kind == "TEXT") {
                         let mut absolute = spec.use_absolute_bounds == Some(true);
-                        let r = ui.checkbox(&mut absolute, "Absolute bounds").on_hover_text(
-                            "Keep and clip to the text layer box in PNG, JPG, and SVG exports.",
-                        );
-                        crate::a11y::name_field(&r, &format!("{label} absolute bounds"));
+                        let r = ui
+                            .checkbox(&mut absolute, "Include bounding box")
+                            .on_hover_text(
+                                "Keep and clip to the text layer box in PNG, JPG, and SVG exports.",
+                            );
+                        crate::a11y::name_field(&r, &format!("{label} include bounding box"));
                         if r.changed() {
                             spec.use_absolute_bounds = Some(absolute);
                         }
@@ -1923,7 +1925,8 @@ pub(super) fn export(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
                 width: None,
                 height: None,
                 suffix: None,
-                include_background: None,
+                contents_only: Some(true),
+                background_type: None,
                 use_absolute_bounds: None,
             }),
         ));

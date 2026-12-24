@@ -119,7 +119,7 @@ fn export_row(doc: &Document, frame: Guid) -> Val {
 }
 
 #[test]
-fn export_background_and_absolute_bounds_round_trip_reopen_and_undo() {
+fn export_row_background_type_is_preserved_and_absolute_bounds_round_trip() {
     use serde_json::json;
     let mut f = motion_fx();
     let frame = f.frame(0.);
@@ -131,7 +131,7 @@ fn export_background_and_absolute_bounds_round_trip_reopen_and_undo() {
     assert_eq!(row.flag("useAbsoluteBounds"), Some(false));
     let mut states = vec![f.doc.to_bytes().unwrap()];
     f.json(edit(
-        json!({"format":"png","scale":1.0,"include_background":true}),
+        json!({"format":"png","scale":1.0,"background_type":"SOLID"}),
     ))
     .unwrap();
     assert_eq!(
@@ -140,7 +140,7 @@ fn export_background_and_absolute_bounds_round_trip_reopen_and_undo() {
     );
     states.push(f.doc.to_bytes().unwrap());
     f.json(edit(
-        json!({"format":"png","scale":1.0,"include_background":false}),
+        json!({"format":"png","scale":1.0,"background_type":"TRANSPARENT"}),
     ))
     .unwrap();
     assert_eq!(
@@ -148,13 +148,16 @@ fn export_background_and_absolute_bounds_round_trip_reopen_and_undo() {
         Some("TRANSPARENT")
     );
     states.push(f.doc.to_bytes().unwrap());
-    // Without include_background the row keeps its background; only width and absolute bounds change.
     f.json(edit(
-        json!({"format":"png","width":80.0,"use_absolute_bounds":true}),
+        json!({"format":"png","scale":1.0,"contents_only":false}),
     ))
     .unwrap();
+    assert_eq!(export_row(&f.doc, frame).flag("contentsOnly"), Some(false));
+    states.push(f.doc.to_bytes().unwrap());
+    f.json(edit(json!({"format":"png","width":80.0,"contents_only":false,"background_type":"TRANSPARENT","use_absolute_bounds":true}))).unwrap();
     let row = export_row(&f.doc, frame);
     assert_eq!(row.text("backgroundType"), Some("TRANSPARENT"));
+    assert_eq!(row.flag("contentsOnly"), Some(false));
     assert_eq!(row.flag("useAbsoluteBounds"), Some(true));
     assert_eq!(row.get("constraint").unwrap().num("value"), Some(80.));
     states.push(f.doc.to_bytes().unwrap());
@@ -169,12 +172,12 @@ fn export_background_and_absolute_bounds_round_trip_reopen_and_undo() {
 }
 
 #[test]
-fn background_is_refused_when_the_file_schema_has_no_field_for_it() {
+fn background_type_edit_is_refused_when_the_file_schema_has_no_field() {
     let mut f = Fx::new();
     let frame = f.frame(0.);
     let before = f.doc.to_bytes().unwrap();
     let err = f
-        .json(serde_json::json!({"op":"edit_export_setting","target":frame.to_string(),"index":0,"setting":{"format":"png","scale":1.0,"include_background":true}}))
+        .json(serde_json::json!({"op":"edit_export_setting","target":frame.to_string(),"index":0,"setting":{"format":"png","scale":1.0,"background_type":"SOLID"}}))
         .unwrap_err();
     assert!(err.contains("backgroundType"), "{err}");
     assert_eq!(f.doc.to_bytes().unwrap(), before);

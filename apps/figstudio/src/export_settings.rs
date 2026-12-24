@@ -18,8 +18,8 @@ pub(crate) struct Job {
     pub gap: String,
 }
 
-const GRID_GAP: &str = "grid background not drawn";
-const SOLID_GAP: &str = "background not drawn for this format";
+const CONTENTS_GAP: &str = "overlapping layers not included by local export";
+const BACKGROUND_GAP: &str = "export backgroundType not applied locally";
 const ABSOLUTE_GAP: &str = "absolute bounds not applied";
 
 pub(crate) fn spec(row: &Val) -> Option<ExportSpec> {
@@ -49,12 +49,8 @@ pub(crate) fn spec(row: &Val) -> Option<ExportSpec> {
         width: (kind == "CONTENT_WIDTH").then_some(size),
         height: (kind == "CONTENT_HEIGHT").then_some(size),
         suffix: row.text("suffix").map(str::to_owned),
-        // A GRID background has no bool, so it reads as None and the row keeps it.
-        include_background: match row.text("backgroundType") {
-            Some("SOLID") => Some(true),
-            Some("TRANSPARENT") => Some(false),
-            _ => None,
-        },
+        contents_only: row.flag("contentsOnly"),
+        background_type: row.text("backgroundType").map(str::to_owned),
         use_absolute_bounds: row.flag("useAbsoluteBounds"),
     })
 }
@@ -87,10 +83,8 @@ pub(crate) fn jobs(doc: &Document, selected: &[Guid]) -> Result<Vec<Job>> {
                 "jpg" => ExportFormat::Jpeg(scale),
                 "png" if absolute_bounds => ExportFormat::ConfiguredPng {
                     scale,
-                    background: setting.include_background == Some(true),
                     absolute_bounds,
                 },
-                "png" if setting.include_background == Some(true) => ExportFormat::SolidPng(scale),
                 "png" => ExportFormat::Png(scale),
                 "svg" if absolute_bounds => ExportFormat::ConfiguredSvg {
                     scale,
@@ -111,11 +105,11 @@ pub(crate) fn jobs(doc: &Document, selected: &[Guid]) -> Result<Vec<Job>> {
                 _ => anyhow::bail!("This export format requires the desktop app"),
             };
             let mut gaps = Vec::new();
-            if row.text("backgroundType") == Some("GRID") {
-                gaps.push(GRID_GAP);
+            if setting.contents_only == Some(false) {
+                gaps.push(CONTENTS_GAP);
             }
-            if setting.include_background == Some(true) && setting.format != "png" {
-                gaps.push(SOLID_GAP);
+            if let Some("SOLID" | "GRID") = setting.background_type.as_deref() {
+                gaps.push(BACKGROUND_GAP);
             }
             if setting.use_absolute_bounds == Some(true) && !absolute_bounds {
                 gaps.push(ABSOLUTE_GAP);
@@ -534,7 +528,37 @@ mod tests {
     }
 
     #[test]
-    fn png_background_and_absolute_bounds_change_the_exported_pixels() {
+    fn contents_only_false_is_preserved_and_reported_when_siblings_are_not_drawn() {
+        use serde_json::json;
+        let (mut doc, frame) = constructed_frame();
+        let mut history = History::new(20);
+        apply(
+            &mut doc,
+            &mut history,
+            json!({
+                "op":"edit_export_setting", "target":frame.to_string(), "index":0,
+                "setting":{"format":"png", "scale":1.0, "contents_only":false}
+            }),
+        );
+        let row = doc
+            .node(frame)
+            .unwrap()
+            .data
+            .get("exportSettings")
+            .unwrap()
+            .items()[0]
+            .clone();
+        assert_eq!(row.flag("contentsOnly"), Some(false));
+        let (image, gaps) = exported(&doc, frame);
+        assert_eq!(image.dimensions(), (101, 101));
+        assert!(
+            gaps.contains("overlapping layers not included by local export"),
+            "{gaps}"
+        );
+    }
+
+    #[test]
+    fn default_png_export_keeps_frame_fill_and_preserves_row_background_type() {
         use serde_json::json;
         let (mut doc, frame) = constructed_frame();
         let id = frame.to_string();
@@ -547,42 +571,50 @@ mod tests {
             );
         };
         set(&mut doc, json!({"format": "png", "scale": 1.0}));
-        let (unset, _) = exported(&doc, frame);
-        set(
-            &mut doc,
-            json!({"format": "png", "scale": 1.0, "include_background": true}),
+        let (default, gaps) = exported(&doc, frame);
+        assert_eq!(default.dimensions(), (101, 101));
+        let corner = (100, 100);
+        let shadow = default.get_pixel(corner.0, corner.1)[3];
+        assert!(shadow < 255, "the page background is not added");
+        assert_eq!(
+            default.get_pixel(0, 0)[3],
+            255,
+            "visible frame fill is content"
         );
-        let (solid, _) = exported(&doc, frame);
-        set(
-            &mut doc,
-            json!({"format": "png", "scale": 1.0, "include_background": false}),
-        );
-        let (clear, _) = exported(&doc, frame);
-        set(
-            &mut doc,
-            json!({"format": "png", "scale": 1.0, "include_background": false, "use_absolute_bounds": true}),
-        );
-        let (absolute, gaps) = exported(&doc, frame);
+        assert!(gaps.is_empty());
 
-        let size = solid.dimensions();
-        // Measured: the frame clips its overflowing child, and its drop shadow does not widen the
-        // crop here, so the crop is the frame box (plus one pixel). Not a Figma-verified size.
-        assert_eq!(size, (101, 101));
-        assert_eq!(unset.dimensions(), size);
-        assert_eq!(clear.dimensions(), size);
-        assert_eq!(absolute.dimensions(), size);
-        // The fill covers the frame box, so the crop's last pixel (outside the frame) is the corner.
-        // There the drop shadow is the only ink without a background: partly transparent, not zero.
-        let corner = (size.0 - 1, size.1 - 1);
-        assert_eq!(solid.get_pixel(corner.0, corner.1)[3], 255);
-        let shadow = clear.get_pixel(corner.0, corner.1)[3];
-        assert!(shadow > 0 && shadow < 255, "shadow alpha {shadow}");
-        assert_eq!(unset.get_pixel(corner.0, corner.1)[3], shadow);
-        // The fill is drawn at the frame's own corner and under its middle, with or without a background.
-        assert_eq!(solid.get_pixel(0, 0)[3], 255);
-        assert_eq!(clear.get_pixel(0, 0)[3], 255);
-        assert_eq!(clear.get_pixel(50, 50)[3], 255);
-        // Absolute bounds are stored, not applied: the export says so.
-        assert!(gaps.contains("absolute bounds not applied"), "{gaps}");
+        for background_type in ["SOLID", "GRID"] {
+            set(
+                &mut doc,
+                json!({"format":"png", "scale":1.0, "background_type":background_type}),
+            );
+            let (image, gaps) = exported(&doc, frame);
+            assert_eq!(
+                image, default,
+                "unsupported backgrounds do not alter the PNG"
+            );
+            assert!(
+                gaps.contains("backgroundType not applied locally"),
+                "{gaps}"
+            );
+        }
+
+        doc.nodes
+            .iter_mut()
+            .find(|n| n.id == frame)
+            .unwrap()
+            .data
+            .set("fillPaints", Val::Arr(Vec::new()));
+        set(
+            &mut doc,
+            json!({"format":"png", "scale":1.0, "background_type":"TRANSPARENT"}),
+        );
+        let (transparent, gaps) = exported(&doc, frame);
+        assert_eq!(
+            transparent.get_pixel(0, 0)[3],
+            0,
+            "without a frame fill, page background remains transparent"
+        );
+        assert!(gaps.is_empty());
     }
 }
