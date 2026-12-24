@@ -67,7 +67,11 @@ pub fn induced_regions(outlines: &[BezPath]) -> Result<Vec<Region>, FigError> {
             )?
         };
         if !outline.elements().is_empty() {
-            regions.push(Region { mask, outline });
+            regions.extend(
+                crate::edit::outline::components(&outline)?
+                    .into_iter()
+                    .map(|outline| Region { mask, outline }),
+            );
         }
     }
     Ok(regions)

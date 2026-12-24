@@ -106,6 +106,28 @@ pub fn normalize(path: &BezPath, rule: FillRule) -> Result<BezPath, FigError> {
     Ok(out)
 }
 
+/// Splits a non-zero outline into filled components, keeping each hole with its parent.
+pub(super) fn components(path: &BezPath) -> Result<Vec<BezPath>, FigError> {
+    check_path(path)?;
+    let closed = close_open_subpaths(path);
+    let contours = binary_op(&closed, &BezPath::new(), FillRule::NonZero, BinaryOp::Union)
+        .map_err(op_error)?;
+    let mut components = Vec::new();
+    let mut outer_indices = vec![None; contours.len()];
+    for (i, contour) in contours.contours().enumerate() {
+        if contour.outer {
+            outer_indices[i] = Some(components.len());
+            components.push(contour.path.clone());
+        }
+    }
+    for contour in contours.contours().filter(|contour| !contour.outer) {
+        if let Some(index) = contour.parent.and_then(|parent| outer_indices[parent.0]) {
+            components[index].extend(contour.path.iter());
+        }
+    }
+    Ok(components)
+}
+
 /// Closes every subpath (a fill closes them implicitly; the sweep needs them closed).
 fn close_open_subpaths(p: &BezPath) -> BezPath {
     let mut out = BezPath::new();

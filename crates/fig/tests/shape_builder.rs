@@ -14,6 +14,69 @@ fn rect(x0: f64, y0: f64, x1: f64, y1: f64) -> BezPath {
 }
 
 #[test]
+fn shape_builder_keeps_a_single_curved_outline() {
+    let circle = kurbo::Circle::new(Point::new(10.0, 10.0), 6.0).to_path(0.1);
+    let regions = induced_regions(&[circle]).unwrap();
+    assert_eq!(regions.len(), 1);
+    assert!(regions[0].outline.contains(Point::new(10.0, 10.0)));
+    assert!(!regions[0].outline.contains(Point::new(14.0, 15.0)));
+}
+
+#[test]
+fn shape_builder_splits_disconnected_regions_with_the_same_membership() {
+    let islands = {
+        let mut path = rect(0.0, 0.0, 10.0, 10.0);
+        path.extend(rect(20.0, 0.0, 30.0, 10.0).elements().iter().copied());
+        path
+    };
+    let regions = induced_regions(&[islands, rect(-5.0, -5.0, 35.0, 15.0)]).unwrap();
+    let same_membership: Vec<_> = regions.iter().filter(|region| region.mask == 3).collect();
+    assert_eq!(same_membership.len(), 2);
+    assert!(
+        same_membership
+            .iter()
+            .any(|region| region.outline.contains(Point::new(5.0, 5.0)))
+    );
+    assert!(
+        same_membership
+            .iter()
+            .any(|region| region.outline.contains(Point::new(25.0, 5.0)))
+    );
+}
+
+#[test]
+fn shape_builder_splits_disconnected_regions_with_the_same_membership_and_keeps_holes() {
+    let mut ring_and_island = rect(0.0, 0.0, 20.0, 20.0);
+    let mut hole = BezPath::new();
+    hole.move_to((5.0, 5.0));
+    hole.line_to((5.0, 15.0));
+    hole.line_to((15.0, 15.0));
+    hole.line_to((15.0, 5.0));
+    hole.close_path();
+    ring_and_island.extend(hole.elements().iter().copied());
+    ring_and_island.extend(rect(30.0, 0.0, 40.0, 10.0).elements().iter().copied());
+
+    let regions = induced_regions(&[ring_and_island, rect(-5.0, -5.0, 45.0, 25.0)]).unwrap();
+    let same_membership: Vec<_> = regions
+        .iter()
+        .enumerate()
+        .filter(|(_, region)| region.mask == 3)
+        .collect();
+    assert_eq!(same_membership.len(), 2);
+    let (ring_index, ring) = same_membership
+        .into_iter()
+        .find(|(_, region)| region.outline.contains(Point::new(2.0, 2.0)))
+        .unwrap();
+    assert!(ring.outline.contains(Point::new(2.0, 2.0)));
+    assert!(!ring.outline.contains(Point::new(10.0, 10.0)));
+    let merged =
+        figstudio_fig::edit::shape_builder::merge_regions(&regions, &[ring_index]).unwrap();
+    assert!(merged.contains(Point::new(2.0, 2.0)));
+    assert!(!merged.contains(Point::new(10.0, 10.0)));
+    assert!(!merged.contains(Point::new(35.0, 5.0)));
+}
+
+#[test]
 fn shape_builder_splits_intersecting_rectangles() {
     let regions =
         induced_regions(&[rect(0.0, 0.0, 20.0, 20.0), rect(10.0, 0.0, 30.0, 20.0)]).unwrap();
