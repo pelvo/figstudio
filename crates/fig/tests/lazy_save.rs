@@ -409,6 +409,17 @@ fn browser_lazy_plan_rejects_bad_local_headers_and_truncated_source() {
     assert!(LazyArchiveMeta::from_directory(10, tail, 0, cd).is_err());
 }
 
+#[test]
+fn browser_lazy_plan_rejects_mismatched_archive_metadata() {
+    let bytes_a = named_synthetic_archive("DocA", 0x11, "custom/a.txt", b"only-in-a");
+    let bytes_b = named_synthetic_archive("DocB", 0x22, "custom/b.txt", b"only-in-b");
+    let doc_a = open_browser_lazy(&bytes_a);
+    // Directory metadata from archive B must not plan a rebuild of document A.
+    let meta_b = meta_from_bytes(&bytes_b).expect("valid directory");
+    assert!(meta_b.needed_local_headers(&doc_a).is_err());
+    assert!(meta_b.plan(&doc_a, &[]).is_err());
+}
+
 fn named_synthetic_archive(
     meta_name: &str,
     img_byte: u8,
