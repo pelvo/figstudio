@@ -2,7 +2,8 @@
 mod common;
 
 use common::{document, id, instance, node, obj, paint, pixel, size};
-use figstudio_fig::{Document, Guid, Val, resolve};
+use figstudio_fig::edit::{ComponentPropKind, EditOp, History, Txn, execute_edit_ops};
+use figstudio_fig::{Document, Guid, Val, intern, resolve};
 use figstudio_render::{Frame, Renderer, Viewport, kurbo::Affine};
 
 fn pattern(source: u32, scale: f64, spacing: f64) -> Val {
@@ -574,4 +575,147 @@ fn a_pattern_of_an_ancestor_stops_at_the_cycle() {
     // The outer pattern draws; the same pattern met again inside its tile is skipped.
     assert_eq!(frame.stats.approximated_paints, 1);
     assert_eq!(frame.stats.unsupported_paints, 1);
+}
+
+fn run_ops(doc: &mut Document, history: &mut History, ops: &[EditOp]) -> Vec<Guid> {
+    execute_edit_ops(doc, history, ops, Some("test"), None, false)
+        .unwrap()
+        .0
+        .created_ids
+}
+
+fn shape(
+    kind: &str,
+    parent: Guid,
+    name: &str,
+    [x, y, width, height]: [f64; 4],
+    fill: Option<&str>,
+) -> EditOp {
+    EditOp::CreateShape {
+        id: None,
+        kind: kind.into(),
+        parent,
+        name: Some(name.into()),
+        x,
+        y,
+        width,
+        height,
+        corner_radius: 0.0,
+        fill_hex: fill.map(str::to_owned),
+        count: None,
+        star_inner_scale: None,
+    }
+}
+
+#[test]
+fn a_slot_content_created_by_the_edit_op_is_drawn_in_the_instance() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/fixtures/motion.fig"
+    );
+    let mut doc = Document::open(path).unwrap();
+    let mut history = History::new(16);
+    let page = doc.pages[0];
+    let symbol = run_ops(
+        &mut doc,
+        &mut history,
+        &[shape("FRAME", page, "Slot Card", [0., 0., 40., 30.], None)],
+    )[0];
+    run_ops(
+        &mut doc,
+        &mut history,
+        &[EditOp::CreateComponent { frame: symbol }],
+    );
+    let prop = run_ops(
+        &mut doc,
+        &mut history,
+        &[EditOp::AddComponentProp {
+            component: symbol,
+            name: "Content".into(),
+            kind: ComponentPropKind::Slot,
+            default: None,
+        }],
+    )[0];
+    let placeholder = run_ops(
+        &mut doc,
+        &mut history,
+        &[shape("FRAME", symbol, "Content", [4., 4., 30., 20.], None)],
+    )[0];
+    let binding = obj(&[(
+        "entries",
+        Val::Arr(vec![obj(&[
+            ("variableField", Val::Enum(intern("SLOT_CONTENT_ID"))),
+            (
+                "variableData",
+                obj(&[
+                    ("dataType", Val::Enum(intern("PROP_REF"))),
+                    (
+                        "value",
+                        obj(&[("propRefValue", obj(&[("defId", prop.to_val())]))]),
+                    ),
+                ]),
+            ),
+        ])]),
+    )]);
+    let mut bind = Txn::new("bind slot placeholder");
+    bind.set_field(placeholder, "parameterConsumptionMap", binding);
+    doc.apply_txn(&bind).unwrap();
+    let instance = run_ops(
+        &mut doc,
+        &mut history,
+        &[EditOp::InstantiateComponent {
+            symbol,
+            parent: page,
+            x: 0.0,
+            y: 0.0,
+        }],
+    )[0];
+    let picked = run_ops(
+        &mut doc,
+        &mut history,
+        &[shape("FRAME", page, "Picked", [0., 100., 20., 20.], None)],
+    )[0];
+    run_ops(
+        &mut doc,
+        &mut history,
+        &[shape(
+            "RECTANGLE",
+            picked,
+            "Dot",
+            [0., 0., 12., 12.],
+            Some("#ff0000"),
+        )],
+    );
+    run_ops(
+        &mut doc,
+        &mut history,
+        &[EditOp::CreateComponent { frame: picked }],
+    );
+
+    let viewport = Viewport {
+        width: 80,
+        height: 80,
+        transform: Affine::IDENTITY,
+        background: None,
+    };
+    let before = Renderer::new().render(&doc, page, &viewport);
+    assert_ne!(
+        pixel(before.pixmap.data_as_u8_slice(), 8, 8),
+        &[255, 0, 0, 255]
+    );
+
+    run_ops(
+        &mut doc,
+        &mut history,
+        &[EditOp::CreateSlotContent {
+            instance,
+            prop: prop.to_string(),
+            component: Some(picked),
+        }],
+    );
+    let after = Renderer::new().render(&doc, page, &viewport);
+    assert_eq!(
+        pixel(after.pixmap.data_as_u8_slice(), 8, 8),
+        &[255, 0, 0, 255]
+    );
 }

@@ -3,9 +3,9 @@
 use crate::edit::component_props;
 use crate::edit::geometry::{encode_path_commands, make_styled_path_entry};
 use crate::edit::instances::{
-    convert_frame_to_component, detach_instance, existing_override_field, instantiate_component,
-    reset_instance_override, set_component_prop_assignment, set_instance_override,
-    swap_instance_symbol, switch_instance_variant,
+    convert_frame_to_component, create_slot_content, detach_instance, existing_override_field,
+    instantiate_component, reset_instance_override, set_component_prop_assignment,
+    set_instance_override, swap_instance_symbol, switch_instance_variant,
 };
 use crate::edit::schema_check::{coerce_json_node_field, require_finite_f32};
 use crate::edit::styles_vars::{
@@ -146,6 +146,15 @@ pub(super) fn compile_component_or_vector_op(
             val,
         } => {
             set_component_prop_assignment(doc, txn, *instance, prop, val.clone())?;
+            layout_touched.push(*instance);
+        }
+        EditOp::CreateSlotContent {
+            instance,
+            prop,
+            component,
+        } => {
+            let content = create_slot_content(doc, txn, alloc, *instance, prop, *component)?;
+            created_ids.push(content);
             layout_touched.push(*instance);
         }
         EditOp::SwitchVariant { instance, variants } => {

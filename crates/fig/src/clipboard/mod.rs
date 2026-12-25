@@ -41,6 +41,34 @@ fn collect_subtree_preorder(
     }
 }
 
+/// A frame holding the layers one instance's slot shows.
+fn is_slot_content(doc: &Document, id: Guid) -> bool {
+    doc.node(id).is_some_and(|n| {
+        n.data.flag("isSlotContent") == Some(true)
+            && n.parent
+                .and_then(|p| doc.node(p))
+                .is_some_and(|p| p.kind == "CANVAS")
+    })
+}
+
+/// Extends `sub` with the slot content its nodes assign, nested slots included. A copy needs
+/// its own: Figma never shares a content frame between a layer and its duplicate.
+fn append_slot_content(doc: &Document, seen: &mut HashSet<Guid>, sub: &mut Vec<Guid>) {
+    let mut next = 0;
+    while next < sub.len() {
+        let mut refs = Vec::new();
+        if let Some(node) = doc.node(sub[next]) {
+            export::collect_guid_references(&node.data, &mut refs);
+        }
+        for id in refs {
+            if is_slot_content(doc, id) {
+                collect_subtree_preorder(doc, id, seen, sub);
+            }
+        }
+        next += 1;
+    }
+}
+
 fn collect_subtree_set(doc: &Document, root: Guid, set: &mut HashSet<Guid>) {
     let mut dummy = Vec::new();
     collect_subtree_preorder(doc, root, set, &mut dummy);

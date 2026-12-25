@@ -978,6 +978,7 @@ fn edit_help_documents_boolean_operation_field_and_text_restrictions() {
         SetInstanceOverride => "set_instance_override",
         ResetInstanceOverride => "reset_instance_override",
         SetComponentProp => "set_component_prop",
+        CreateSlotContent => "create_slot_content",
         SwitchVariant => "switch_variant",
         SwapInstance => "swap_instance",
         DetachInstance => "detach_instance",

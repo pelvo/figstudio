@@ -631,13 +631,23 @@ pub enum EditOp {
         #[serde(default)]
         field: Option<String>,
     },
-    /// Sets a component property (`BOOL`, `TEXT`, `INSTANCE_SWAP`) on an `INSTANCE`.
+    /// Sets a component property (`BOOL`, `TEXT`, `NUMBER`, `INSTANCE_SWAP`, or `SLOT`) on an `INSTANCE`.
     SetComponentProp {
         #[serde(with = "guid_wire")]
         instance: Guid,
         prop: String,
         #[serde(flatten)]
         val: ComponentPropVal,
+    },
+    /// Creates the content frame of a `SLOT` property on an `INSTANCE` (on the internal-only canvas)
+    /// and fills the slot with it; `component` places an instance of that component in the frame.
+    /// One edit; the new frame is the created id.
+    CreateSlotContent {
+        #[serde(with = "guid_wire")]
+        instance: Guid,
+        prop: String,
+        #[serde(default, with = "guid_wire::opt")]
+        component: Option<Guid>,
     },
     /// Sets the preferred components of an `INSTANCE_SWAP` property (`values` empty clears them).
     /// Each must be a local component or set with a library key.

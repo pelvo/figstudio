@@ -101,10 +101,15 @@ pub(super) fn instance(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
                 }
             });
             for p in instance_props(&tab.doc, inst) {
-                value_row(ui, tab, &p, &components, |val| match val {
+                value_row(ui, tab, &p, &components, Some(inst), |val| match val {
                     Change::Variant(v) => EditOp::SwitchVariant {
                         instance: inst,
                         variants: vec![(p.name.clone(), v)],
+                    },
+                    Change::Slot(component) => EditOp::CreateSlotContent {
+                        instance: inst,
+                        prop: prop_key(&p),
+                        component: Some(component),
                     },
                     Change::Value(val) => EditOp::SetComponentProp {
                         instance: inst,
@@ -138,6 +143,7 @@ pub(super) fn instance(ui: &mut Ui, tab: &mut Tab, ids: &[Guid]) {
 enum Change {
     Variant(String),
     Value(ComponentPropVal),
+    Slot(Guid),
 }
 
 /// Whether `g` has a library key, the only way it can be a preferred value.
@@ -181,6 +187,7 @@ fn value_row(
     tab: &mut Tab,
     p: &PropView,
     components: &[(Guid, String)],
+    slot_instance: Option<Guid>,
     op: impl Fn(Change) -> EditOp,
 ) {
     let label = format!("{} value", p.name);
@@ -213,8 +220,13 @@ fn value_row(
                         .map(|n| Change::Value(ComponentPropVal::Number(n)))
                 }
                 PropViewValue::Slot => {
-                    ui.label("Set in Figma");
-                    None
+                    if slot_instance.is_some() {
+                        let options = swap_options(&tab.doc, &p.preferred, components);
+                        pick(ui, &label, None, &options).map(Change::Slot)
+                    } else {
+                        ui.label("Set in Figma");
+                        None
+                    }
                 }
             }
         })
@@ -341,14 +353,16 @@ pub(super) fn component(ui: &mut Ui, tab: &mut Tab, id: Guid) {
                     );
                 }
             });
-            value_row(ui, tab, &p, &components, |c| EditOp::EditComponentProp {
-                component: id,
-                prop: prop_key(&p),
-                name: None,
-                default: match c {
-                    Change::Value(v) => Some(v),
-                    Change::Variant(_) => None,
-                },
+            value_row(ui, tab, &p, &components, None, |c| {
+                EditOp::EditComponentProp {
+                    component: id,
+                    prop: prop_key(&p),
+                    name: None,
+                    default: match c {
+                        Change::Value(v) => Some(v),
+                        Change::Variant(_) | Change::Slot(_) => None,
+                    },
+                }
             });
             if matches!(p.value, PropViewValue::InstanceSwap(_)) {
                 preferred_row(ui, tab, id, &p, &components);

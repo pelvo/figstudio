@@ -10,6 +10,7 @@ use crate::edit::geometry::{
     SHAPE_GEOMETRY_INPUTS, STROKE_SHAPE_INPUTS, TEXT_LAYOUT_INPUTS, encode_path_commands,
     has_visible_paints, make_path_entry, matrix_2x3, rebuild_shape_geometry, vector_is_rescalable,
 };
+use crate::edit::styles_vars::ensure_internal_canvas;
 use crate::edit::{GuidAlloc, Txn, fractional};
 use crate::resolve::{
     MAX_RESOLVED_NODES, Overrides, SHAPE_GEOMETRY, STYLED_PAINTS, SWAP_INHERITED, definitions,
@@ -25,6 +26,7 @@ pub enum ComponentPropVal {
     Text(String),
     Number(f64),
     InstanceSwap(#[serde(with = "crate::edit::ops::guid_wire")] Guid),
+    Slot(#[serde(with = "crate::edit::ops::guid_wire")] Guid),
 }
 
 /// The `ComponentPropValue` of a NUMBER: a finite value that the file's 32-bit float holds.
@@ -232,8 +234,127 @@ pub fn reset_instance_override(
     Ok(())
 }
 
-/// Assigns a `ComponentPropAssignment` (`BOOL`, `TEXT`, or `INSTANCE_SWAP`) on `instance_id`
-/// by property `defID` string (`"12:34"`) or human property name.
+/// Whether `root`'s content reaches `target`: through its children, the components its
+/// instances show, and the slot or swap values it holds.
+fn depends_on(doc: &Document, root: Guid, target: Guid) -> bool {
+    let mut pending = vec![root];
+    let mut seen = HashSet::new();
+    while let Some(id) = pending.pop() {
+        if id == target {
+            return true;
+        }
+        if !seen.insert(id) {
+            continue;
+        }
+        let Some(node) = doc.node(id) else { continue };
+        pending.extend(doc.children(id).iter().copied());
+        pending.extend(referenced_ids(&node.data));
+    }
+    false
+}
+
+/// The nodes a node's data draws: the component of an instance and of its nested swaps, and the
+/// slot content or swapped component of its property assignments.
+fn referenced_ids(data: &Val) -> Vec<Guid> {
+    let mut ids: Vec<Guid> = symbol_id(data).into_iter().collect();
+    for entry in data
+        .path(&["symbolData", "symbolOverrides"])
+        .map(Val::items)
+        .unwrap_or_default()
+    {
+        ids.extend(referenced_ids(entry));
+    }
+    for assignment in data
+        .get("componentPropAssignments")
+        .map(Val::items)
+        .unwrap_or_default()
+    {
+        ids.extend(
+            assignment
+                .path(&["varValue", "value", "slotContentIdValue", "guid"])
+                .and_then(Val::as_guid)
+                .filter(|id| *id != Guid(u32::MAX, u32::MAX)),
+        );
+        ids.extend(
+            assignment
+                .path(&["value", "guidValue"])
+                .and_then(Val::as_guid),
+        );
+    }
+    ids
+}
+
+/// Checks that `content_id` may fill a slot of `instance_id`: a `FRAME` flagged `isSlotContent`
+/// on a canvas, whose content does not reach the instance (it would draw itself).
+fn check_slot_content(doc: &Document, instance_id: Guid, content_id: Guid) -> Result<(), FigError> {
+    let valid = doc.node(content_id).is_some_and(|content| {
+        content.kind == "FRAME"
+            && content.data.flag("isSlotContent") == Some(true)
+            && content
+                .parent
+                .and_then(|p| doc.node(p))
+                .is_some_and(|p| p.kind == "CANVAS")
+    });
+    if !valid {
+        return Err(FigError::malformed(format!(
+            "node {content_id} is not a slot content FRAME"
+        )));
+    }
+    if depends_on(doc, content_id, instance_id) {
+        return Err(FigError::malformed("slot assignment creates a cycle"));
+    }
+    Ok(())
+}
+
+/// A `ComponentPropAssignment` whose `value` holds `value` (`boolValue`, `textValue`, ...).
+fn prop_assignment(def_id: Guid, value: Obj) -> Val {
+    Val::Obj(Obj::from([
+        ("defID", def_id.to_val()),
+        ("value", Val::Obj(value)),
+    ]))
+}
+
+/// The `ComponentPropAssignment` that fills slot `def_id` with the content frame `content_id`,
+/// in the shape Figma stores: the content id sits in `varValue` and `value` is empty.
+pub(crate) fn slot_assignment(def_id: Guid, content_id: Guid) -> Val {
+    let slot_value = Obj::from([(
+        "slotContentIdValue",
+        Val::Obj(Obj::from([("guid", content_id.to_val())])),
+    )]);
+    let var_value = Obj::from([
+        ("value", Val::Obj(slot_value)),
+        ("dataType", Val::Enum(intern("SLOT_CONTENT_ID"))),
+        ("resolvedDataType", Val::Enum(intern("SLOT_CONTENT_ID"))),
+    ]);
+    Val::Obj(Obj::from([
+        ("defID", def_id.to_val()),
+        ("value", Val::Obj(Obj::new())),
+        ("varValue", Val::Obj(var_value)),
+    ]))
+}
+
+/// Replaces the assignment for `def_id` on `inst` with `assignment` (one edit, stale derived
+/// caches cleared).
+fn write_prop_assignment(inst: &Node, txn: &mut Txn, def_id: Guid, assignment: Val) {
+    let mut list: Vec<Val> = inst
+        .data
+        .get("componentPropAssignments")
+        .map(|v| v.items().to_vec())
+        .unwrap_or_default();
+    list.retain(|a| a.get("defID").and_then(Val::as_guid) != Some(def_id));
+    list.push(assignment);
+    let mut set = Obj::with_capacity(1);
+    set.insert("componentPropAssignments", Val::Arr(list));
+    let unset = if inst.data.get("derivedSymbolData").is_some() {
+        vec!["derivedSymbolData".to_string()]
+    } else {
+        Vec::new()
+    };
+    txn.modify(inst.id, set, unset);
+}
+
+/// Assigns a `ComponentPropAssignment` (`BOOL`, `TEXT`, `NUMBER`, `INSTANCE_SWAP`, or `SLOT`) on
+/// `instance_id` by property `defID` string (`"12:34"`) or human property name.
 pub fn set_component_prop_assignment(
     doc: &Document,
     txn: &mut Txn,
@@ -262,6 +383,7 @@ pub fn set_component_prop_assignment(
         ComponentPropVal::Text(_) => "TEXT",
         ComponentPropVal::Number(_) => "NUMBER",
         ComponentPropVal::InstanceSwap(_) => "INSTANCE_SWAP",
+        ComponentPropVal::Slot(_) => "SLOT",
     };
     let actual_type = resolve_prop_def_type(doc, def);
     if actual_type != Some(expected_type) {
@@ -271,41 +393,177 @@ pub fn set_component_prop_assignment(
         )));
     }
 
-    let mut list: Vec<Val> = inst
-        .data
-        .get("componentPropAssignments")
-        .map(|v| v.items().to_vec())
-        .unwrap_or_default();
-    list.retain(|a| a.get("defID").and_then(Val::as_guid) != Some(def_id));
-
-    let value_obj = match val {
-        ComponentPropVal::Bool(b) => Obj::from([("boolValue", Val::Bool(b))]),
-        ComponentPropVal::Text(s) => Obj::from([(
-            "textValue",
-            Val::Obj(Obj::from([("characters", Val::Str(s))])),
-        )]),
-        ComponentPropVal::Number(n) => number_value(n)?,
+    let assignment = match val {
+        ComponentPropVal::Bool(b) => {
+            prop_assignment(def_id, Obj::from([("boolValue", Val::Bool(b))]))
+        }
+        ComponentPropVal::Text(s) => prop_assignment(
+            def_id,
+            Obj::from([(
+                "textValue",
+                Val::Obj(Obj::from([("characters", Val::Str(s))])),
+            )]),
+        ),
+        ComponentPropVal::Number(n) => prop_assignment(def_id, number_value(n)?),
         ComponentPropVal::InstanceSwap(sym) => {
             if doc.node(sym).is_none_or(|n| n.kind != "SYMBOL") {
                 return Err(FigError::malformed(format!("node {sym} is not SYMBOL")));
             }
-            Obj::from([("guidValue", sym.to_val())])
+            prop_assignment(def_id, Obj::from([("guidValue", sym.to_val())]))
+        }
+        ComponentPropVal::Slot(content_id) => {
+            check_slot_content(doc, instance_id, content_id)?;
+            slot_assignment(def_id, content_id)
         }
     };
-
-    list.push(Val::Obj(Obj::from([
-        ("defID", def_id.to_val()),
-        ("value", Val::Obj(value_obj)),
-    ])));
-    let mut set = Obj::with_capacity(1);
-    set.insert("componentPropAssignments", Val::Arr(list));
-    let unset = if inst.data.get("derivedSymbolData").is_some() {
-        vec!["derivedSymbolData".to_string()]
-    } else {
-        Vec::new()
-    };
-    txn.modify(instance_id, set, unset);
+    write_prop_assignment(inst, txn, def_id, assignment);
     Ok(())
+}
+
+/// The node inside `symbol` whose slot content is bound to property `def_id`.
+fn slot_placeholder(doc: &Document, symbol: Guid, def_id: Guid) -> Option<&Node> {
+    let mut pending = vec![symbol];
+    let mut seen = HashSet::new();
+    while let Some(id) = pending.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        let Some(node) = doc.node(id) else { continue };
+        if binds_slot(&node.data, def_id) {
+            return Some(node);
+        }
+        pending.extend(doc.children(id).iter().copied());
+    }
+    None
+}
+
+/// Whether `data` (a placeholder) takes its slot content from property `def_id`.
+fn binds_slot(data: &Val, def_id: Guid) -> bool {
+    let by_ref = data
+        .get("componentPropRefs")
+        .map(Val::items)
+        .unwrap_or_default()
+        .iter()
+        .any(|r| {
+            r.text("componentPropNodeField") == Some("SLOT_CONTENT_ID")
+                && r.get("defID").and_then(Val::as_guid) == Some(def_id)
+        });
+    let by_consumption = data
+        .path(&["parameterConsumptionMap", "entries"])
+        .map(Val::items)
+        .unwrap_or_default()
+        .iter()
+        .any(|e| {
+            e.text("variableField") == Some("SLOT_CONTENT_ID")
+                && e.path(&["variableData", "value", "propRefValue", "defId"])
+                    .and_then(Val::as_guid)
+                    == Some(def_id)
+        });
+    by_ref || by_consumption
+}
+
+/// The content frame Figma adds for a slot: an `isSlotContent` `FRAME` on the internal canvas
+/// that takes the shape and fills of the placeholder it fills.
+fn content_frame(placeholder: &Node, content_id: Guid, canvas: Guid, position: &str) -> Obj {
+    let mut obj = Obj::new();
+    obj.insert("guid", content_id.to_val());
+    obj.insert("phase", Val::Enum(intern("CREATED")));
+    obj.insert("type", Val::Enum(intern("FRAME")));
+    obj.insert("name", Val::Str(placeholder.name.clone()));
+    obj.insert("visible", Val::Bool(true));
+    obj.insert("opacity", Val::Float(1.0));
+    obj.insert("isSlotContent", Val::Bool(true));
+    obj.insert("overrideKey", Guid(u32::MAX, u32::MAX).to_val());
+    for field in ["size", "transform"].into_iter().chain(
+        SWAP_INHERITED
+            .into_iter()
+            .filter(|field| *field != "opacity"),
+    ) {
+        if let Some(value) = placeholder.data.get(field).cloned() {
+            obj.insert(field, value);
+        }
+    }
+    obj.insert(
+        "parentIndex",
+        Val::Obj(Obj::from([
+            ("guid", canvas.to_val()),
+            ("position", Val::Str(position.into())),
+        ])),
+    );
+    obj
+}
+
+/// Creates the content frame for the slot `prop` of `instance_id` on the internal-only canvas,
+/// assigns it to the slot and, when `component` is given, places an instance of it inside. All
+/// of it is one edit. Returns the content frame.
+pub fn create_slot_content(
+    doc: &Document,
+    txn: &mut Txn,
+    alloc: &mut GuidAlloc,
+    instance_id: Guid,
+    prop: &str,
+    component: Option<Guid>,
+) -> Result<Guid, FigError> {
+    let Some(inst) = doc.node(instance_id).filter(|n| n.kind == "INSTANCE") else {
+        return Err(FigError::malformed(format!(
+            "node {instance_id} is not INSTANCE"
+        )));
+    };
+    let (def_id, def) = resolve_prop_def(doc, inst, prop).ok_or_else(|| {
+        FigError::malformed(format!(
+            "component property {prop:?} not found on instance {instance_id}"
+        ))
+    })?;
+    if resolve_prop_def_type(doc, def) != Some("SLOT") {
+        return Err(FigError::malformed(format!(
+            "component property {prop:?} is not a SLOT"
+        )));
+    }
+    let placeholder = symbol_id(&inst.data)
+        .and_then(|symbol| slot_placeholder(doc, symbol, def_id))
+        .ok_or_else(|| {
+            FigError::malformed(format!(
+                "component property {prop:?} has no slot placeholder"
+            ))
+        })?;
+    let component = match component {
+        Some(id) => {
+            let Some(sym) = doc.node(id).filter(|n| n.kind == "SYMBOL") else {
+                return Err(FigError::malformed(format!("node {id} is not SYMBOL")));
+            };
+            // Checked before anything is created, so a refusal leaves the document as it was.
+            if depends_on(doc, id, instance_id) {
+                return Err(FigError::malformed("slot assignment creates a cycle"));
+            }
+            Some(sym)
+        }
+        None => None,
+    };
+
+    let canvas = ensure_internal_canvas(doc, txn, alloc)?;
+    let content_id = alloc.next_guid();
+    let last_pos = doc
+        .children(canvas)
+        .last()
+        .and_then(|id| doc.node(*id))
+        .map(|n| n.position.as_str());
+    let pos = fractional::between(last_pos, None);
+    txn.create_node(
+        content_id,
+        Val::Obj(content_frame(placeholder, content_id, canvas, &pos)),
+    );
+    if let Some(sym) = component {
+        let child_id = alloc.next_guid();
+        let child_pos = fractional::between(None, None);
+        txn.create_node(
+            child_id,
+            Val::Obj(instance_fields(
+                sym, child_id, content_id, &child_pos, 0.0, 0.0,
+            )),
+        );
+    }
+    write_prop_assignment(inst, txn, def_id, slot_assignment(def_id, content_id));
+    Ok(content_id)
 }
 
 /// Switches `instance_id` to a sibling variant matching `variant_pairs` (`("Size", "Large")`)
@@ -593,7 +851,10 @@ fn walk_instance_for_detach(
         match step {
             DetachStep::Leave => overrides.leave(),
             DetachStep::Children(parent, base, level, index) => {
-                if let Some(&child) = doc.children(parent).get(index) {
+                // An assigned slot's children live in its content frame.
+                if let Some(node) = doc.node(parent)
+                    && let Some(&child) = overrides.children(doc, node).get(index)
+                {
                     stack.push(DetachStep::Children(parent, base.clone(), level, index + 1));
                     stack.push(DetachStep::Visit(child, base, level));
                 }
@@ -850,6 +1111,23 @@ pub fn instantiate_component(
         .and_then(|id| doc.node(*id))
         .map(|n| n.position.as_str());
     let pos = fractional::between(last_pos, None);
+    txn.create_node(
+        inst_id,
+        Val::Obj(instance_fields(sym, inst_id, parent_id, &pos, x, y)),
+    );
+    Ok(inst_id)
+}
+
+/// The fields of a new `INSTANCE` of `sym` (id `inst_id`) under `parent_id` at `(x, y)`, placed at
+/// the fractional `position` among its siblings.
+fn instance_fields(
+    sym: &Node,
+    inst_id: Guid,
+    parent_id: Guid,
+    position: &str,
+    x: f64,
+    y: f64,
+) -> Obj {
     let size = sym.data.get("size").cloned().unwrap_or_else(|| {
         Val::Obj(Obj::from([
             ("x", Val::Float(100.0)),
@@ -877,19 +1155,18 @@ pub fn instantiate_component(
         "parentIndex",
         Val::Obj(Obj::from([
             ("guid", parent_id.to_val()),
-            ("position", Val::Str(pos)),
+            ("position", Val::Str(position.into())),
         ])),
     );
     obj.insert(
         "symbolData",
         Val::Obj(Obj::from([
-            ("symbolID", symbol_id.to_val()),
+            ("symbolID", sym.id.to_val()),
             ("symbolOverrides", Val::Arr(Vec::new())),
             ("uniformScaleFactor", Val::Float(1.0)),
         ])),
     );
-    txn.create_node(inst_id, Val::Obj(obj));
-    Ok(inst_id)
+    obj
 }
 
 /// Auto-Layout container fields (not the child fields): a detached frame needs them, an

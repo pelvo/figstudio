@@ -17,8 +17,9 @@ use common::{
     create_component, create_named_shape as create_shape, create_named_text as create_text,
     instantiate, open_doc_with_new_page, override_entry, override_paths, resolved_text_at,
     resolved_texts, run_ops, set_chars, swap_prop_def, swap_prop_ref, symbol_data_scaled,
-    text_data, text_prop_def, text_prop_ref,
+    text_data, text_prop_def, text_prop_ref, try_run_ops,
 };
+use figstudio_fig::clipboard::{encode_subset_kiwi, paste_kiwi_into};
 use figstudio_fig::edit::geometry::{
     PathCmd, decode_path_commands, encode_path_commands, make_path_entry, rounded_rect_commands,
 };
@@ -26,7 +27,7 @@ use figstudio_fig::edit::instances::ComponentPropVal;
 use figstudio_fig::edit::vector_net::{
     VectorNetwork, VectorRegion, VectorSegment, VectorVertex, try_encode_vector_network,
 };
-use figstudio_fig::edit::{EditOp, History, Txn};
+use figstudio_fig::edit::{ComponentPropKind, EditOp, History, Txn};
 use figstudio_fig::resolve::{InstancePath, resolve_instance, resolve_path, tree_path};
 use figstudio_fig::{Document, Guid, Node, Obj, Val, intern};
 
@@ -236,6 +237,429 @@ impl PropCardFixture {
             def_swap,
         }
     }
+}
+
+#[test]
+fn slot_assignment_writes_round_trips_and_undoes() {
+    let (mut doc, page, mut history) = open_doc("motion.fig");
+    let symbol = create_component(
+        &mut doc,
+        &mut history,
+        page,
+        Some("Card"),
+        [0.0, 0.0, 40.0, 30.0],
+    );
+    let prop = run_ops(
+        &mut doc,
+        &mut history,
+        &[EditOp::AddComponentProp {
+            component: symbol,
+            name: "Content".into(),
+            kind: ComponentPropKind::Slot,
+            default: None,
+        }],
+    )[0];
+    let instance = instantiate(&mut doc, &mut history, symbol, page, [100.0, 0.0]);
+    let content = create_shape(
+        &mut doc,
+        &mut history,
+        "FRAME",
+        page,
+        Some("Content"),
+        [200.0, 0.0, 30.0, 20.0],
+    );
+    apply_field(&mut doc, content, "isSlotContent", Val::Bool(true));
+    let assign = EditOp::SetComponentProp {
+        instance,
+        prop: prop.to_string(),
+        val: ComponentPropVal::Slot(content),
+    };
+    run_ops(&mut doc, &mut history, std::slice::from_ref(&assign));
+    let assignment = doc
+        .node(instance)
+        .unwrap()
+        .data
+        .get("componentPropAssignments")
+        .unwrap()
+        .items()
+        .last()
+        .unwrap();
+    assert_eq!(
+        assignment
+            .path(&["varValue", "value", "slotContentIdValue", "guid"])
+            .and_then(Val::as_guid),
+        Some(content)
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("assigned-slot.fig");
+    doc.save(&path).unwrap();
+    let reopened = Document::open(&path).unwrap();
+    assert_eq!(
+        reopened
+            .node(instance)
+            .unwrap()
+            .data
+            .get("componentPropAssignments")
+            .unwrap(),
+        doc.node(instance)
+            .unwrap()
+            .data
+            .get("componentPropAssignments")
+            .unwrap()
+    );
+    history.undo(&mut doc).unwrap();
+    assert!(
+        doc.node(instance)
+            .unwrap()
+            .data
+            .get("componentPropAssignments")
+            .is_none()
+    );
+    history.redo(&mut doc).unwrap();
+    assert_eq!(
+        doc.node(instance)
+            .unwrap()
+            .data
+            .get("componentPropAssignments")
+            .unwrap()
+            .items()
+            .last()
+            .unwrap()
+            .path(&["varValue", "value", "slotContentIdValue", "guid"])
+            .and_then(Val::as_guid),
+        Some(content)
+    );
+}
+
+#[test]
+fn slot_assignment_rejects_non_slot_content_targets() {
+    let (mut doc, page, mut history) = open_doc("motion.fig");
+    let symbol = create_component(
+        &mut doc,
+        &mut history,
+        page,
+        Some("Card"),
+        [0.0, 0.0, 40.0, 30.0],
+    );
+    let prop = run_ops(
+        &mut doc,
+        &mut history,
+        &[EditOp::AddComponentProp {
+            component: symbol,
+            name: "Content".into(),
+            kind: ComponentPropKind::Slot,
+            default: None,
+        }],
+    )[0];
+    let instance = instantiate(&mut doc, &mut history, symbol, page, [100.0, 0.0]);
+    let target = create_shape(
+        &mut doc,
+        &mut history,
+        "FRAME",
+        page,
+        Some("Target"),
+        [200.0, 0.0, 30.0, 20.0],
+    );
+    let before = doc.to_bytes().unwrap();
+    let result = try_run_ops(
+        &mut doc,
+        &mut history,
+        &[EditOp::SetComponentProp {
+            instance,
+            prop: prop.to_string(),
+            val: ComponentPropVal::Slot(target),
+        }],
+    );
+    assert!(result.is_err());
+    assert_eq!(doc.to_bytes().unwrap(), before);
+}
+
+#[test]
+fn slot_assignment_rejects_cyclic_content() {
+    let (mut doc, page, mut history) = open_doc("motion.fig");
+    let symbol = create_component(
+        &mut doc,
+        &mut history,
+        page,
+        Some("Card"),
+        [0.0, 0.0, 40.0, 30.0],
+    );
+    let prop = run_ops(
+        &mut doc,
+        &mut history,
+        &[EditOp::AddComponentProp {
+            component: symbol,
+            name: "Content".into(),
+            kind: ComponentPropKind::Slot,
+            default: None,
+        }],
+    )[0];
+    let content = create_shape(
+        &mut doc,
+        &mut history,
+        "FRAME",
+        page,
+        Some("Content"),
+        [200.0, 0.0, 30.0, 20.0],
+    );
+    apply_field(&mut doc, content, "isSlotContent", Val::Bool(true));
+    let instance = instantiate(&mut doc, &mut history, symbol, content, [0.0, 0.0]);
+    let before = doc.to_bytes().unwrap();
+    let result = try_run_ops(
+        &mut doc,
+        &mut history,
+        &[EditOp::SetComponentProp {
+            instance,
+            prop: prop.to_string(),
+            val: ComponentPropVal::Slot(content),
+        }],
+    );
+    assert!(result.is_err());
+    assert_eq!(doc.to_bytes().unwrap(), before);
+}
+
+#[test]
+fn slot_assignment_rejects_content_that_reaches_the_instance_through_a_component() {
+    let (mut doc, page, mut history) = open_doc("motion.fig");
+    let slot_card = create_component(
+        &mut doc,
+        &mut history,
+        page,
+        Some("Slot Card"),
+        [0.0, 0.0, 40.0, 30.0],
+    );
+    let prop = run_ops(
+        &mut doc,
+        &mut history,
+        &[EditOp::AddComponentProp {
+            component: slot_card,
+            name: "Content".into(),
+            kind: ComponentPropKind::Slot,
+            default: None,
+        }],
+    )[0];
+    // Outer contains an instance `inner` of Slot Card; the content frame holds an instance of Outer.
+    let outer = create_component(
+        &mut doc,
+        &mut history,
+        page,
+        Some("Outer"),
+        [0.0, 100.0, 80.0, 60.0],
+    );
+    let inner = instantiate(&mut doc, &mut history, slot_card, outer, [0.0, 0.0]);
+    let content = create_shape(
+        &mut doc,
+        &mut history,
+        "FRAME",
+        page,
+        Some("Content"),
+        [200.0, 0.0, 30.0, 20.0],
+    );
+    apply_field(&mut doc, content, "isSlotContent", Val::Bool(true));
+    instantiate(&mut doc, &mut history, outer, content, [0.0, 0.0]);
+    let before = doc.to_bytes().unwrap();
+    let result = try_run_ops(
+        &mut doc,
+        &mut history,
+        &[EditOp::SetComponentProp {
+            instance: inner,
+            prop: prop.to_string(),
+            val: ComponentPropVal::Slot(content),
+        }],
+    );
+    assert!(result.is_err());
+    assert_eq!(doc.to_bytes().unwrap(), before);
+}
+
+/// A Slot Card component: a `SLOT` property `Content` and a placeholder bound to it.
+fn slot_card_with_placeholder(
+    doc: &mut Document,
+    history: &mut History,
+    page: Guid,
+) -> (Guid, Guid) {
+    let symbol = create_component(
+        doc,
+        history,
+        page,
+        Some("Slot Card"),
+        [0.0, 0.0, 40.0, 30.0],
+    );
+    let prop = run_ops(
+        doc,
+        history,
+        &[EditOp::AddComponentProp {
+            component: symbol,
+            name: "Content".into(),
+            kind: ComponentPropKind::Slot,
+            default: None,
+        }],
+    )[0];
+    let placeholder = create_shape(
+        doc,
+        history,
+        "FRAME",
+        symbol,
+        Some("Content"),
+        [4.0, 4.0, 30.0, 20.0],
+    );
+    let entry = Val::Obj(Obj::from([
+        ("variableField", Val::Enum(intern("SLOT_CONTENT_ID"))),
+        (
+            "variableData",
+            Val::Obj(Obj::from([
+                ("dataType", Val::Enum(intern("PROP_REF"))),
+                (
+                    "value",
+                    Val::Obj(Obj::from([(
+                        "propRefValue",
+                        Val::Obj(Obj::from([("defId", prop.to_val())])),
+                    )])),
+                ),
+            ])),
+        ),
+    ]));
+    apply_field(
+        doc,
+        placeholder,
+        "parameterConsumptionMap",
+        Val::Obj(Obj::from([("entries", Val::Arr(vec![entry]))])),
+    );
+    (symbol, prop)
+}
+
+fn slot_content_of(doc: &Document, instance: Guid) -> Option<Guid> {
+    doc.node(instance)?
+        .data
+        .path(&["componentPropAssignments"])?
+        .items()
+        .last()?
+        .path(&["varValue", "value", "slotContentIdValue", "guid"])
+        .and_then(Val::as_guid)
+}
+
+#[test]
+fn slot_content_is_created_and_filled_in_one_undo_step() {
+    let (mut doc, page, mut history) = open_doc("motion.fig");
+    let (slot_card, prop) = slot_card_with_placeholder(&mut doc, &mut history, page);
+    let instance = instantiate(&mut doc, &mut history, slot_card, page, [100.0, 0.0]);
+    let picked = create_component(
+        &mut doc,
+        &mut history,
+        page,
+        Some("Picked"),
+        [0.0, 200.0, 20.0, 20.0],
+    );
+    let before = doc.to_bytes().unwrap();
+
+    let created = run_ops(
+        &mut doc,
+        &mut history,
+        &[EditOp::CreateSlotContent {
+            instance,
+            prop: prop.to_string(),
+            component: Some(picked),
+        }],
+    );
+    let content = created[0];
+    let node = doc.node(content).unwrap();
+    assert_eq!(node.kind, "FRAME");
+    assert_eq!(node.data.flag("isSlotContent"), Some(true));
+    assert_eq!(
+        node.data.get("overrideKey").and_then(Val::as_guid),
+        Some(Guid(u32::MAX, u32::MAX))
+    );
+    assert_eq!(node.name, "Content");
+    assert!(doc.internal_pages.contains(&node.parent.unwrap()));
+    assert_eq!(slot_content_of(&doc, instance), Some(content));
+    let children = doc.children(content);
+    assert_eq!(children.len(), 1);
+    let placed = doc.node(children[0]).unwrap();
+    assert_eq!(placed.kind, "INSTANCE");
+    assert_eq!(
+        placed
+            .data
+            .path(&["symbolData", "symbolID"])
+            .and_then(Val::as_guid),
+        Some(picked)
+    );
+
+    // The content frame takes the placeholder's size and transform, so it is drawn where the slot is.
+    let placeholder = doc
+        .children(slot_card)
+        .iter()
+        .copied()
+        .find(|c| doc.node(*c).unwrap().name == "Content")
+        .unwrap();
+    let placeholder_data = &doc.node(placeholder).unwrap().data;
+    assert_eq!(
+        placeholder_data.path(&["transform", "m02"]),
+        Some(&Val::Float(4.0))
+    );
+    assert_eq!(node.data.get("size"), placeholder_data.get("size"));
+    assert_eq!(
+        node.data.get("transform"),
+        placeholder_data.get("transform")
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("slot-content.fig");
+    doc.save(&path).unwrap();
+    let reopened = Document::open(&path).unwrap();
+    assert_eq!(
+        reopened
+            .node(instance)
+            .unwrap()
+            .data
+            .get("componentPropAssignments")
+            .unwrap(),
+        doc.node(instance)
+            .unwrap()
+            .data
+            .get("componentPropAssignments")
+            .unwrap()
+    );
+    let reopened_content = reopened.node(content).unwrap();
+    assert_eq!(
+        reopened_content.data.get("size"),
+        placeholder_data.get("size")
+    );
+    assert_eq!(
+        reopened_content.data.get("transform"),
+        placeholder_data.get("transform")
+    );
+
+    history.undo(&mut doc).unwrap();
+    assert_eq!(doc.to_bytes().unwrap(), before);
+    history.redo(&mut doc).unwrap();
+    assert_eq!(slot_content_of(&doc, instance), Some(content));
+}
+
+#[test]
+fn slot_content_refuses_a_component_that_reaches_the_instance() {
+    let (mut doc, page, mut history) = open_doc("motion.fig");
+    let (slot_card, prop) = slot_card_with_placeholder(&mut doc, &mut history, page);
+    // `outer` holds the instance, so filling the instance's slot with `outer` would nest it in itself.
+    let outer = create_component(
+        &mut doc,
+        &mut history,
+        page,
+        Some("Outer"),
+        [0.0, 100.0, 80.0, 60.0],
+    );
+    let instance = instantiate(&mut doc, &mut history, slot_card, outer, [0.0, 0.0]);
+    let before = doc.to_bytes().unwrap();
+    let result = try_run_ops(
+        &mut doc,
+        &mut history,
+        &[EditOp::CreateSlotContent {
+            instance,
+            prop: prop.to_string(),
+            component: Some(outer),
+        }],
+    );
+    assert!(result.is_err());
+    assert_eq!(doc.to_bytes().unwrap(), before);
 }
 
 /// `set_component_prop_assignment` unsets stale `derivedSymbolData` so updated `TEXT`, `BOOL`,
@@ -1113,4 +1537,142 @@ fn set_component_prop_validates_prop_existence_types_and_swap_targets() {
         resolved_texts(&doc, fx.inst).contains(&"IconB".to_string()),
         "valid InstanceSwap did not resolve to IconB"
     );
+}
+
+/// Figma gives a duplicated or pasted instance its own slot content, nested slots included.
+#[test]
+fn a_duplicated_or_pasted_instance_gets_its_own_slot_content() {
+    let (mut doc, page, mut history) = open_doc("motion.fig");
+    let (outer, outer_prop) = slot_card_with_placeholder(&mut doc, &mut history, page);
+    let (inner, inner_prop) = slot_card_with_placeholder(&mut doc, &mut history, page);
+    let instance = instantiate(&mut doc, &mut history, outer, page, [100.0, 0.0]);
+    let content = run_ops(
+        &mut doc,
+        &mut history,
+        &[EditOp::CreateSlotContent {
+            instance,
+            prop: outer_prop.to_string(),
+            component: Some(inner),
+        }],
+    )[0];
+    let nested = doc.children(content)[0];
+    let nested_content = run_ops(
+        &mut doc,
+        &mut history,
+        &[EditOp::CreateSlotContent {
+            instance: nested,
+            prop: inner_prop.to_string(),
+            component: None,
+        }],
+    )[0];
+
+    let assert_own_content = |doc: &Document, copy: Guid| {
+        let copy_content = slot_content_of(doc, copy).expect("the copy keeps its assignment");
+        assert_ne!(
+            copy_content, content,
+            "the copy shares the original's content"
+        );
+        let node = doc.node(copy_content).unwrap();
+        assert_eq!(node.data.flag("isSlotContent"), Some(true));
+        assert_eq!(
+            node.data.get("overrideKey").and_then(Val::as_guid),
+            Some(Guid(u32::MAX, u32::MAX))
+        );
+        assert_eq!(node.parent, doc.node(content).unwrap().parent);
+        let copy_nested = doc.children(copy_content)[0];
+        assert_ne!(copy_nested, nested);
+        let copy_nested_content = slot_content_of(doc, copy_nested).unwrap();
+        assert_ne!(copy_nested_content, nested_content);
+        assert_eq!(
+            doc.node(copy_nested_content)
+                .unwrap()
+                .data
+                .flag("isSlotContent"),
+            Some(true)
+        );
+    };
+
+    let before = doc.to_bytes().unwrap();
+    let copy = run_ops(
+        &mut doc,
+        &mut history,
+        &[EditOp::DuplicateNode {
+            target: instance,
+            dx: 0.0,
+            dy: 50.0,
+        }],
+    )[0];
+    assert_own_content(&doc, copy);
+    assert_eq!(slot_content_of(&doc, instance), Some(content));
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("slot-copy.fig");
+    doc.save(&path).unwrap();
+    assert_own_content(&Document::open(&path).unwrap(), copy);
+    history.undo(&mut doc).unwrap().unwrap();
+    assert_eq!(doc.to_bytes().unwrap(), before);
+
+    let kiwi = encode_subset_kiwi(&doc, &[instance], 1, "").unwrap();
+    let (txn, pasted) = paste_kiwi_into(&doc, &kiwi, page, (0.0, 50.0)).unwrap();
+    history.execute(&mut doc, txn).unwrap();
+    assert_own_content(&doc, pasted[0]);
+
+    // Into another file, the content has to travel with the layer.
+    let (mut other, other_page, mut other_history) = open_doc("motion.fig");
+    let (txn, pasted) = paste_kiwi_into(&other, &kiwi, other_page, (0.0, 0.0)).unwrap();
+    other_history.execute(&mut other, txn).unwrap();
+    let travelled = slot_content_of(&other, pasted[0]).unwrap();
+    let frame = other.node(travelled).expect("the content frame was pasted");
+    assert_eq!(frame.data.flag("isSlotContent"), Some(true));
+    assert!(other.internal_pages.contains(&frame.parent.unwrap()));
+    let travelled_nested = other.children(travelled)[0];
+    let nested_frame = slot_content_of(&other, travelled_nested).unwrap();
+    assert!(other.node(nested_frame).is_some());
+}
+
+/// Detaching keeps what the slot showed, not the component's default content.
+#[test]
+fn detaching_an_instance_keeps_its_slot_content() {
+    let (mut doc, page, mut history) = open_doc("motion.fig");
+    let (slot_card, prop) = slot_card_with_placeholder(&mut doc, &mut history, page);
+    let instance = instantiate(&mut doc, &mut history, slot_card, page, [100.0, 0.0]);
+    let picked = create_component(
+        &mut doc,
+        &mut history,
+        page,
+        Some("Picked"),
+        [0.0, 200.0, 20.0, 20.0],
+    );
+    let content = run_ops(
+        &mut doc,
+        &mut history,
+        &[EditOp::CreateSlotContent {
+            instance,
+            prop: prop.to_string(),
+            component: Some(picked),
+        }],
+    )[0];
+    let before = doc.to_bytes().unwrap();
+    let frame = run_ops(
+        &mut doc,
+        &mut history,
+        &[EditOp::DetachInstance { instance }],
+    )[0];
+
+    let slot = doc.children(frame)[0];
+    let placed: Vec<Guid> = doc.children(slot).to_vec();
+    assert_eq!(placed.len(), 1, "the slot content is gone after detach");
+    let child = doc.node(placed[0]).unwrap();
+    assert_eq!(child.kind, "INSTANCE");
+    assert_eq!(
+        child
+            .data
+            .path(&["symbolData", "symbolID"])
+            .and_then(Val::as_guid),
+        Some(picked)
+    );
+    // The content frame stays, as it does when Figma deletes an instance.
+    assert!(doc.node(content).is_some());
+    history.undo(&mut doc).unwrap().unwrap();
+    assert_eq!(doc.to_bytes().unwrap(), before);
 }

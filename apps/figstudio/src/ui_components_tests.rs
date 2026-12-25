@@ -798,6 +798,130 @@ fn the_instance_section_switches_variants_and_sets_properties() {
 }
 
 #[test]
+fn the_instance_section_fills_a_slot_with_a_component_in_one_undo_step() {
+    let mut h = harness_fixture("motion.fig", 0.25);
+    let page = h.state().tabs[0].page;
+    let shape =
+        |kind: &str, parent: Guid, name: &str, width: f64, height: f64| EditOp::CreateShape {
+            id: None,
+            kind: kind.into(),
+            parent,
+            name: Some(name.into()),
+            x: 0.0,
+            y: 0.0,
+            width,
+            height,
+            corner_radius: 0.0,
+            fill_hex: None,
+            count: None,
+            star_inner_scale: None,
+        };
+    let card = ops(&mut h, &[shape("FRAME", page, "Slot Card", 40.0, 30.0)])[0];
+    ops(&mut h, &[EditOp::CreateComponent { frame: card }]);
+    let prop = ops(
+        &mut h,
+        &[EditOp::AddComponentProp {
+            component: card,
+            name: "Content".into(),
+            kind: ComponentPropKind::Slot,
+            default: None,
+        }],
+    )[0];
+    // The placeholder inside the component is the slot: bind it to the `Content` property.
+    let placeholder = ops(&mut h, &[shape("FRAME", card, "Content", 30.0, 20.0)])[0];
+    let entry = figstudio_fig::Val::Obj(figstudio_fig::Obj::from([
+        (
+            "variableField",
+            figstudio_fig::Val::Enum(figstudio_fig::intern("SLOT_CONTENT_ID")),
+        ),
+        (
+            "variableData",
+            figstudio_fig::Val::Obj(figstudio_fig::Obj::from([
+                (
+                    "dataType",
+                    figstudio_fig::Val::Enum(figstudio_fig::intern("PROP_REF")),
+                ),
+                (
+                    "value",
+                    figstudio_fig::Val::Obj(figstudio_fig::Obj::from([(
+                        "propRefValue",
+                        figstudio_fig::Val::Obj(figstudio_fig::Obj::from([(
+                            "defId",
+                            prop.to_val(),
+                        )])),
+                    )])),
+                ),
+            ])),
+        ),
+    ]));
+    let mut bind = Txn::new("bind slot placeholder");
+    bind.set_field(
+        placeholder,
+        "parameterConsumptionMap",
+        figstudio_fig::Val::Obj(figstudio_fig::Obj::from([(
+            "entries",
+            figstudio_fig::Val::Arr(vec![entry]),
+        )])),
+    );
+    std::sync::Arc::make_mut(&mut h.state_mut().tabs[0].doc)
+        .apply_txn(&bind)
+        .unwrap();
+    let internal = h.state().tabs[0].doc.internal_pages[0];
+    let picked = ops(
+        &mut h,
+        &[shape("FRAME", internal, "Slot Pick Option", 20.0, 20.0)],
+    )[0];
+    ops(&mut h, &[EditOp::CreateComponent { frame: picked }]);
+    let inst = ops(
+        &mut h,
+        &[EditOp::InstantiateComponent {
+            symbol: card,
+            parent: page,
+            x: 100.0,
+            y: 0.0,
+        }],
+    )[0];
+    h.state_mut().tabs[0].select(Some(inst));
+    h.run_steps(3);
+
+    let depth = h.state().tabs[0].history.undo_len();
+    click(&mut h, "Content value");
+    click(&mut h, "Slot Pick Option");
+    let assignment = h.state().tabs[0]
+        .doc
+        .node(inst)
+        .unwrap()
+        .data
+        .get("componentPropAssignments")
+        .unwrap()
+        .items()
+        .last()
+        .unwrap();
+    let content = assignment
+        .path(&["varValue", "value", "slotContentIdValue", "guid"])
+        .and_then(figstudio_fig::Val::as_guid)
+        .expect("the slot is filled");
+    let doc = &h.state().tabs[0].doc;
+    assert_eq!(
+        doc.node(content).unwrap().data.flag("isSlotContent"),
+        Some(true)
+    );
+    assert_eq!(doc.children(content).len(), 1);
+    assert_eq!(h.state().tabs[0].history.undo_len(), depth + 1);
+
+    crate::editor::undo_tab(&mut h.state_mut().tabs[0]).unwrap();
+    assert!(
+        h.state().tabs[0]
+            .doc
+            .node(inst)
+            .unwrap()
+            .data
+            .get("componentPropAssignments")
+            .is_none()
+    );
+}
+
+#[test]
 fn a_component_defines_a_property_and_a_layer_inside_binds_to_it() {
     let mut h = harness();
     let page = h.state().tabs[0].page;
