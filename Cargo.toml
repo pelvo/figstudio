@@ -21,6 +21,7 @@ figstudio-video = { path = "crates/video", default-features = false }
 kiwi-schema = "0.2.1"
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 ruzstd = "0.9"
+zstd = "0.14"
 zip = { version = "9.3", default-features = false, features = ["deflate-flate2"] }
 vello_cpu = { version = "0.3.0", default-features = false, features = ["std", "png", "u8_pipeline"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
