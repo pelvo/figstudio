@@ -88,7 +88,13 @@ fn gpu_tiles_draw_the_fixtures_like_the_cpu() {
                 for x in x0 - 1..=x0 + 2 {
                     match compare(&mut gpu, &rec, &tile(scale, x, y)) {
                         Ok(d) => (max, p999) = (max.max(d.max), p999.max(d.p999)),
-                        Err(GpuUnsupported::Image) if name == "structure" => refused += 1,
+                        // Images, and noise and grain effects (drawn as a seeded image overlay),
+                        // go back to the CPU renderer.
+                        Err(GpuUnsupported::Image)
+                            if matches!(name, "structure" | "noise_and_grain") =>
+                        {
+                            refused += 1
+                        }
                         Err(e) => panic!("{name} at {scale} tile ({x},{y}): {e}"),
                     }
                 }

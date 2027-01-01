@@ -120,7 +120,7 @@ fn inner_outline_uses_resolved_rotated_quad() {
 }
 
 #[test]
-fn overridden_text_with_stale_glyphs_enters_whole_text_fallback() {
+fn overridden_text_with_stale_glyphs_uses_fallback_carets() {
     use super::pick::object as obj;
     use figstudio_fig::Val;
     let (mut h, mut c) = (inner_fixture::harness(), Vec::new());
@@ -170,9 +170,19 @@ fn overridden_text_with_stale_glyphs_enters_whole_text_fallback() {
     h.state_mut().tabs[0].doc = std::sync::Arc::new(doc);
     let at = at(&h, &[103]);
     pick::click(&mut h, at, Modifiers::COMMAND);
-    text_select::double_click(&mut h, &mut c, at);
+    // Over a character of the resolved text, wherever the installed fonts put it: the middle of
+    // the node is past the end of a short line in a narrow font.
+    let on_text = {
+        let (to_page, data) = Renderer::new()
+            .path_layout(&h.state().tabs[0].doc, &path(&[103]))
+            .unwrap();
+        text_select::laid_out_char_at(&h, to_page, &data, 8)
+    };
+    text_select::double_click(&mut h, &mut c, on_text);
     let selection = h.state().tabs[0].text_select.unwrap();
-    assert_eq!((selection.anchor, selection.head), (0, 19));
+    assert_eq!(selection.anchor, selection.head);
+    assert!((1.."resolved characters".len()).contains(&selection.head));
+    text_select::key(&mut h, &mut c, Key::A, Modifiers::COMMAND);
     text_select::key(&mut h, &mut c, Key::C, Modifiers::COMMAND);
     assert_eq!(c, ["resolved characters"]);
 }

@@ -17,7 +17,7 @@ use vello_cpu::kurbo::{
 use vello_cpu::peniko::Fill;
 
 use crate::connector::{self, PartRef};
-use crate::geom::{GeomPath, affine, clips_content, closed_network, geometry, size};
+use crate::geom::{GeomPath, affine, clips_content, geometry_scaled, size};
 use crate::{children_topmost_first, clips_hits, network, stroke, visible};
 
 const MAX_HIT_DEPTH: usize = 128;
@@ -187,6 +187,31 @@ pub fn hits_node(
         .is_some_and(|q| q.hits_node(&styles, kind, data, opts, clips))
 }
 
+impl crate::ChildLayout {
+    /// Picks stored paths at their inherited scale while leaving resolved layout lengths intact.
+    pub fn hits(
+        &self,
+        doc: &Document,
+        point: Point,
+        options: HitOptions,
+        clips: &[HitClip],
+    ) -> bool {
+        let Some(node) = doc.node(self.node) else {
+            return false;
+        };
+        let Some(opts) = options.normalized() else {
+            return false;
+        };
+        let Some(mut query) = HitQuery::new(self.transform, &self.data, point, opts.tolerance)
+        else {
+            return false;
+        };
+        query.fill_scale = self.fill_scale;
+        query.stroke_scale = self.stroke_scale;
+        query.hits_node(&StyleLookup::new(doc), &node.kind, &self.data, opts, clips)
+    }
+}
+
 #[derive(Clone, Copy)]
 enum WalkMode<'a> {
     Box,
@@ -228,7 +253,11 @@ impl<'a> Walk<'a> {
             let Some(node) = self.doc.node(id) else {
                 continue;
             };
-            if hit_skippable(&node.data, skip_locked) {
+            if hit_skippable(&node.data, skip_locked)
+                || (self.doc.node(parent).is_some_and(|n| n.kind == "CANVAS")
+                    && node.kind == "FRAME"
+                    && node.data.flag("isSlotContent") == Some(true))
+            {
                 continue;
             }
             let tf = parent_tf * affine(node.data.get("transform"));
@@ -369,6 +398,8 @@ impl<'a> StyleLookup<'a> {
 
 #[derive(Clone, Copy)]
 struct HitQuery {
+    fill_scale: f64,
+    stroke_scale: f64,
     tf: Affine,
     local: Point,
     point: Point,
@@ -389,6 +420,8 @@ impl HitQuery {
         }
         let (w, h) = size(data);
         Some(Self {
+            fill_scale: 1.0,
+            stroke_scale: 1.0,
             tf,
             local,
             point,
@@ -510,6 +543,8 @@ impl HitQuery {
                 0 => {
                     let part_val = part.to_val();
                     let q_part = HitQuery {
+                        fill_scale: 1.0,
+                        stroke_scale: 1.0,
                         tf: part_tf,
                         local,
                         point: self.point,
@@ -552,7 +587,13 @@ impl HitQuery {
         }
         if has_enabled_paint(styles.paints(data, "strokePaints")) {
             let mut ignored = 0;
-            let stroke_paths = geometry(data, "strokeGeometry", &styles.doc.blobs, &mut ignored);
+            let stroke_paths = geometry_scaled(
+                data,
+                "strokeGeometry",
+                &styles.doc.blobs,
+                &mut ignored,
+                self.stroke_scale,
+            );
             if !stroke_paths.is_empty() {
                 let half = stroke::max_weight(data) * 0.5;
                 return stroke_paths
@@ -568,7 +609,8 @@ impl HitQuery {
 
     fn hits_line(self, styles: &StyleLookup<'_>, data: &Val, clips: &[HitClip]) -> bool {
         let weight = stroke_weight(data);
-        if (self.w > 0.0 || self.h > 0.0)
+        if self.stroke_scale == 1.0
+            && (self.w > 0.0 || self.h > 0.0)
             && !within_envelope(self.tf, self.local, self.w, self.h, weight, self.tol)
         {
             return false;
@@ -577,7 +619,13 @@ impl HitQuery {
             return false;
         }
         let mut ignored = 0;
-        let stroke_paths = geometry(data, "strokeGeometry", &styles.doc.blobs, &mut ignored);
+        let stroke_paths = geometry_scaled(
+            data,
+            "strokeGeometry",
+            &styles.doc.blobs,
+            &mut ignored,
+            self.stroke_scale,
+        );
         let half = weight * 0.5;
         if !stroke_paths.is_empty() {
             return stroke_paths
@@ -626,7 +674,10 @@ impl HitQuery {
 
     fn hits_vector(self, styles: &StyleLookup<'_>, data: &Val, clips: &[HitClip]) -> bool {
         let weight = stroke_weight(data);
-        if (self.w > 0.0 || self.h > 0.0)
+        // A size override can be smaller than the inherited stored outline.
+        if self.fill_scale == 1.0
+            && self.stroke_scale == 1.0
+            && (self.w > 0.0 || self.h > 0.0)
             && !within_envelope(self.tf, self.local, self.w, self.h, weight, self.tol)
         {
             return false;
@@ -647,7 +698,8 @@ impl HitQuery {
         let fills = || -> &[GeomPath] {
             cached_fills.get_or_init(|| {
                 let mut ignored = 0;
-                let mut paths = geometry(data, "fillGeometry", blobs, &mut ignored);
+                let mut paths =
+                    geometry_scaled(data, "fillGeometry", blobs, &mut ignored, self.fill_scale);
                 if paths.is_empty() && has_network {
                     paths = network::region_fills(data, blobs);
                 }
@@ -667,7 +719,13 @@ impl HitQuery {
 
         if styles.has_any_enabled_paint(data, "strokePaints") {
             let mut ignored = 0;
-            let stroke_paths = geometry(data, "strokeGeometry", blobs, &mut ignored);
+            let stroke_paths = geometry_scaled(
+                data,
+                "strokeGeometry",
+                blobs,
+                &mut ignored,
+                self.stroke_scale,
+            );
             let half = weight * 0.5;
             if !stroke_paths.is_empty() {
                 let align = data
@@ -675,7 +733,7 @@ impl HitQuery {
                     .filter(|a| *a == "INSIDE" || *a == "OUTSIDE");
                 let aligned = align.and_then(|a| {
                     let f = fills();
-                    (!f.is_empty() && closed_network(data, blobs)).then_some(a == "OUTSIDE")
+                    (!f.is_empty()).then_some(a == "OUTSIDE")
                 });
                 if let Some(outside) = aligned {
                     let fills = fills();

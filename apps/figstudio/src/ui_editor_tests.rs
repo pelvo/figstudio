@@ -117,6 +117,7 @@ fn rotated_layer_resize_drags_oriented_edge_handle_and_keeps_opposite_edge() {
             &[EditOp::Rotate {
                 target: rect_id,
                 degrees,
+                pivot: Default::default(),
             }],
             Some("Rotate"),
             None,
@@ -256,10 +257,19 @@ fn clicking_outer_half_of_resize_handle_keeps_layer_selected() {
 #[test]
 fn invalid_inspector_fill_hex_surfaces_an_error_toast() {
     let mut h = harness_fixture(FIXTURE, 1.0 / 60.0);
+    crate::editor::apply_tab_ops(
+        &mut h.state_mut().tabs[0],
+        &[EditOp::SetSolidFill {
+            target: NODE,
+            hex: Some("#336699".into()),
+        }],
+        None,
+        None,
+    )
+    .unwrap();
     h.state_mut().tabs[0].select(Some(NODE));
     h.run_steps(3);
-    h.get_by_label("Edit Layer").click();
-    h.run_steps(3);
+    crate::ui_tests::reveal(&mut h, "Fill colour hex");
     assert!(h.state().toasts.is_empty());
 
     h.get_by_label("Fill colour hex").click();
@@ -898,6 +908,7 @@ fn multi_tick_boolean_operand_move_and_resize_follow_pointer_in_page_space() {
                 &[EditOp::Rotate {
                     target: frame,
                     degrees: deg,
+                    pivot: Default::default(),
                 }],
                 Some("Rotate frame"),
                 None,
@@ -914,9 +925,9 @@ fn multi_tick_boolean_operand_move_and_resize_follow_pointer_in_page_space() {
             &mut h.state_mut().tabs[0],
             &[EditOp::BooleanCombine {
                 operation: BooleanOp::Union,
-                a: rect_a,
-                b: rect_b,
+                targets: vec![rect_a, rect_b],
                 name: None,
+                ordered: false,
             }],
             Some("Boolean union"),
             None,
@@ -929,6 +940,8 @@ fn multi_tick_boolean_operand_move_and_resize_follow_pointer_in_page_space() {
         h.state_mut().tabs[0].view.pan =
             canvas_rect.size() * 0.5 - vec2(center_page.x as f32, center_page.y as f32);
         h.state_mut().tabs[0].select(Some(rect_a));
+        // Exact page-space expectations: no snapping to neighbouring edges.
+        h.state_mut().prefs.snapping = false;
         h.run_steps(2);
 
         // Unit direction along rect_a's local -X axis in page/screen space (zoom == 1.0).

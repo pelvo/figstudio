@@ -930,6 +930,7 @@ fn duplicate_group_unrelated_override_does_not_reclassify_nested_swap() {
         &mut doc,
         &mut history,
         &[EditOp::SetInstanceOverride {
+            fields: None,
             instance: outer_inst_opacity,
             override_path: vec![fx.mid_inst],
             characters: None,

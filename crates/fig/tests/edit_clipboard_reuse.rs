@@ -164,6 +164,7 @@ fn duplicate_node_reuses_keyed_master_with_rotated_fractional_and_reordered_fiel
         &mut history,
         &[
             EditOp::Rotate {
+                pivot: Default::default(),
                 target: rotated,
                 degrees: 45.0,
             },

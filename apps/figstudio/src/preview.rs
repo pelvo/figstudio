@@ -5,6 +5,7 @@ use figstudio_render::kurbo::Point;
 use figstudio_render::prototype::Pointer;
 
 use crate::canvas::to_color32;
+use crate::smart_animate_preview::{Smart, scale_for};
 use crate::tab::{Tab, View};
 use crate::theme;
 use crate::tiles_view::Tiles;
@@ -124,18 +125,6 @@ pub fn show(
     if resized && tab.fit_node.is_none() {
         tab.fit_node = tab.preview.as_ref().map(|p| p.player.screen());
     }
-    if rect.width() > 10.0
-        && let Some(id) = tab.fit_node.take()
-        && let Some(b) = figstudio_render::node_bounds(&tab.doc, id)
-    {
-        let screen = egui::Rect::from_min_max(
-            Pos2::new(b.x0 as f32, b.y0 as f32),
-            Pos2::new(b.x1 as f32, b.y1 as f32),
-        );
-        tab.view = view_for(screen, rect.size(), scaling);
-    }
-    tab.fit_pending = false;
-
     // A screen taller or wider than the window scrolls; pinch and ⌘-scroll zoom.
     if response.dragged() {
         tab.view.pan += response.drag_delta();
@@ -221,6 +210,9 @@ pub fn show(
     }
     let page_point = |p: Pos2| Point::new(f64::from(p.x), f64::from(p.y));
     let now = ui.input(|i| i.time);
+    if let Some(preview) = tab.preview.as_mut() {
+        preview.now = now;
+    }
     // The player gets the pointer as Figma's prototypes do: hover, press, release (a click is
     // a press and a release on the same layer), and leaving the screen.
     let (pressed, released) =
@@ -244,6 +236,20 @@ pub fn show(
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_secs_f64((due - now).max(0.0)));
     }
+    // After the pointer: a link that fires on this frame fits its new screen now, so the
+    // transition starts from the view it draws in.
+    if rect.width() > 10.0
+        && let Some(id) = tab.fit_node.take()
+        && let Some(b) = figstudio_render::node_bounds(&tab.doc, id)
+    {
+        let screen = egui::Rect::from_min_max(
+            Pos2::new(b.x0 as f32, b.y0 as f32),
+            Pos2::new(b.x1 as f32, b.y1 as f32),
+        );
+        tab.view = view_for(screen, rect.size(), scaling);
+    }
+    tab.fit_pending = false;
+
     let hit = |tab: &Tab| {
         let p = cursor?;
         let screen = &tab.preview.as_ref()?.screen;
@@ -271,10 +277,76 @@ pub fn show(
                 view.to_screen(origin, Pos2::new(b.x1 as f32, b.y1 as f32)),
             )
         });
-    let tiles_painter = frame.map_or_else(
+    let mut tiles_painter = frame.map_or_else(
         || painter.clone(),
         |f| painter.with_clip_rect(f.intersect(rect)),
     );
+    // A running transition: the entering screen is held away from its place (or faded in) and
+    // the old one is drawn from the tiles it left behind.
+    let transition = tab
+        .preview
+        .as_ref()
+        .and_then(|p| p.player.transition(now))
+        .and_then(|t| {
+            let new = figstudio_render::node_bounds(&tab.doc, screen?)?;
+            let placement = t.placement();
+            Some((t, placement, new))
+        });
+    if let Some(preview) = tab.preview.as_mut() {
+        preview.slide = transition.as_ref().map(|(_, pl, b)| {
+            let (w, h) = (b.width() as f32, b.height() as f32);
+            crate::tab::Slide {
+                shift: egui::vec2(pl.new.dx as f32 * w, pl.new.dy as f32 * h),
+                clip: egui::Rect::from_min_max(
+                    Pos2::new(b.x0 as f32, b.y0 as f32),
+                    Pos2::new(b.x1 as f32, b.y1 as f32),
+                ),
+            }
+        });
+    }
+    // A Smart Animate draws both screens as one composite in place of their tiles, once its
+    // first frame is back (until then the tiles play it). The tiles are still requested.
+    let composite = smart_animate(
+        tab,
+        workers,
+        ui.ctx(),
+        transition.as_ref().map(|(t, _, new)| (t, *new)),
+        view.zoom * ui.pixels_per_point(),
+    )
+    .filter(|_| frame.is_some());
+    if let (Some((texture, _)), Some(frame)) = (composite, frame) {
+        tiles_painter = painter.with_clip_rect(egui::Rect::NOTHING);
+        painter.image(
+            texture,
+            frame,
+            egui::Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            egui::Color32::WHITE,
+        );
+    }
+    let transition = transition.filter(|_| composite.is_none());
+    let mut old_keys = Vec::new();
+    if let (Some((t, pl, new)), Some(frame)) = (&transition, frame) {
+        tiles_painter.set_opacity(pl.new.alpha as f32);
+        // Its tiles carry the preview background: cut them to where the screen is, or they
+        // would cover the screen it moves over.
+        let moved = egui::vec2(
+            pl.new.dx as f32 * frame.width(),
+            pl.new.dy as f32 * frame.height(),
+        );
+        tiles_painter = tiles_painter.with_clip_rect(frame.translate(moved));
+        if !pl.old_on_top {
+            old_keys = paint_old(
+                tiles,
+                &painter,
+                (rect, radius),
+                tab,
+                t,
+                (pl, new),
+                frame,
+                ui,
+            );
+        }
+    }
     tiles.show(
         &tiles_painter,
         (rect, radius),
@@ -283,6 +355,38 @@ pub fn show(
         workers,
         ui.pixels_per_point(),
     );
+    // The status bar lists the composite's estimated layers while it is drawn.
+    tab.stats.smart_animate_approximated = composite.map_or(0, |(_, approximated)| approximated);
+    if let Some((_, pl, _)) = &transition {
+        darken(&tiles_painter, pl.new.dim);
+    }
+    if let (Some((t, pl, new)), Some(frame)) = (&transition, frame)
+        && pl.old_on_top
+    {
+        old_keys = paint_old(
+            tiles,
+            &painter,
+            (rect, radius),
+            tab,
+            t,
+            (pl, new),
+            frame,
+            ui,
+        );
+    }
+    tiles.keep_drawn(&old_keys);
+    if let Some(end) = tab.preview.as_ref().and_then(|p| p.player.transition_end())
+        && now < end
+    {
+        ui.ctx().request_repaint();
+    }
+    if tab
+        .preview
+        .as_ref()
+        .is_some_and(|p| p.player.motion_end(now).is_some())
+    {
+        ui.ctx().request_repaint();
+    }
 
     // The layer's own shape, so a rotated link is outlined as it is drawn.
     let to_screen = |area: &figstudio_render::prototype::Area| {
@@ -322,4 +426,94 @@ pub fn show(
         });
     }
     cursor
+}
+
+/// Keeps the Smart Animate of a running SMART_ANIMATE transition: its worker is asked for the
+/// frame at the transition's progress, and the newest composite is returned. Any other
+/// transition drops it. `per_unit` is the canvas zoom times the pixels per point.
+fn smart_animate(
+    tab: &mut Tab,
+    workers: &Workers,
+    ctx: &egui::Context,
+    transition: Option<(
+        &figstudio_render::prototype::Transition,
+        figstudio_render::kurbo::Rect,
+    )>,
+    per_unit: f32,
+) -> Option<(egui::TextureId, usize)> {
+    let preview = tab.preview.as_mut()?;
+    let Some((t, new)) = transition.filter(|(t, _)| t.kind == "SMART_ANIMATE") else {
+        preview.smart = None;
+        return None;
+    };
+    let to = preview.player.screen();
+    if !preview.smart.as_ref().is_some_and(|s| s.is_for(t.from, to)) {
+        preview.smart = Some(Smart::new(
+            tab.doc.clone(),
+            t.from,
+            to,
+            tab.source.clone(),
+            workers.images(),
+        ));
+    }
+    let smart = preview.smart.as_mut()?;
+    smart.update(ctx, t.progress, scale_for(new, f64::from(per_unit)));
+    smart.drawn()
+}
+
+/// Draws the screen a transition leaves from the tiles already cached for it, placed as the
+/// transition has it and cut to the frames of both screens. Returns the tiles drawn.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one call site, all of it is geometry"
+)]
+fn paint_old(
+    tiles: &Tiles,
+    painter: &egui::Painter,
+    (rect, radius): (egui::Rect, f32),
+    tab: &Tab,
+    transition: &figstudio_render::prototype::Transition,
+    (placement, new): (
+        &figstudio_render::prototype::Placement,
+        &figstudio_render::kurbo::Rect,
+    ),
+    frame: egui::Rect,
+    ui: &egui::Ui,
+) -> Vec<crate::tiles::Key> {
+    let Some(old) = figstudio_render::node_bounds(&tab.doc, transition.from) else {
+        return Vec::new();
+    };
+    let view = tab.view;
+    let offset = egui::vec2(
+        (new.x0 - old.x0 + placement.old.dx * old.width()) as f32,
+        (new.y0 - old.y0 + placement.old.dy * old.height()) as f32,
+    );
+    let moved = View {
+        zoom: view.zoom,
+        pan: view.pan + offset * view.zoom,
+    };
+    let old_frame = egui::Rect::from_min_max(
+        moved.to_screen(rect.min, Pos2::new(old.x0 as f32, old.y0 as f32)),
+        moved.to_screen(rect.min, Pos2::new(old.x1 as f32, old.y1 as f32)),
+    );
+    let mut painter = painter.with_clip_rect(frame.intersect(old_frame).intersect(rect));
+    painter.set_opacity(placement.old.alpha as f32);
+    let drawn = tiles.paint_cached(
+        &painter,
+        (rect, radius),
+        // Preview keys a screen's tiles by the screen frame itself.
+        (tab.tile_doc(), transition.from),
+        moved,
+        ui.pixels_per_point(),
+    );
+    darken(&painter, placement.old.dim);
+    drawn
+}
+
+/// Lays black at `dim` opacity over what `painter` shows: the screen a slide passes over.
+fn darken(painter: &egui::Painter, dim: f64) {
+    if dim > 0.0 {
+        let black = egui::Color32::from_black_alpha((dim.min(1.0) * 255.0).round() as u8);
+        painter.rect_filled(painter.clip_rect(), 0.0, black);
+    }
 }

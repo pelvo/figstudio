@@ -144,6 +144,51 @@ fn truncation_ellipsis_and_hidden_glyphs_are_not_selectable() {
 }
 
 #[test]
+fn a_click_below_the_drawn_lines_of_truncated_text_lands_at_the_ellipsis() {
+    // Drawn: "ab" and an ellipsis on the first line. Cut: "cd" on a second line, not drawn.
+    let glyph = |first: Option<i64>, x: f64, y: f64| {
+        let mut fields = vec![
+            ("fontSize", Val::Float(10.0)),
+            ("advance", Val::Float(0.8)),
+            (
+                "position",
+                obj(&[("x", Val::Float(x)), ("y", Val::Float(y))]),
+            ),
+        ];
+        if let Some(first) = first {
+            fields.push(("firstCharacter", Val::Int(first)));
+        }
+        obj(&fields)
+    };
+    let data = obj(&[
+        ("textData", obj(&[("characters", Val::Str("abcd".into()))])),
+        (
+            "derivedTextData",
+            obj(&[
+                (
+                    "glyphs",
+                    Val::Arr(vec![
+                        glyph(Some(0), 0.0, 10.0),
+                        glyph(Some(1), 8.0, 10.0),
+                        glyph(None, 16.0, 10.0),
+                        glyph(Some(2), 0.0, 22.0),
+                        glyph(Some(3), 8.0, 22.0),
+                    ]),
+                ),
+                ("truncationStartIndex", Val::Int(3)),
+            ]),
+        ),
+    ]);
+    // Below the drawn line, where the cut line would be: the end of the drawn text.
+    assert_eq!(char_at(&data, 30.0, 30.0), Some((2, '\0')));
+    let caret = caret(&data, 2).unwrap();
+    assert!((caret.0 - 16.0).abs() < 1e-5, "at the ellipsis");
+    assert_eq!((caret.1, caret.2), (0.0, 12.0));
+    assert_eq!(copied(&data, 0.1, 100.0), "ab");
+    assert_eq!(range_rects(&data, 0, 4).unwrap().len(), 1, "no cut line");
+}
+
+#[test]
 fn stored_advances_define_the_last_glyph_and_trailing_space_edges() {
     let doc = super::tests::fixture("noise_and_grain.fig");
     let data = &doc.node(Guid(1, 5)).unwrap().data;

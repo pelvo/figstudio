@@ -170,6 +170,16 @@ jobs:
           # not under Sans/.
           curl -fsSL --retry 3 -o "$dir/LICENSE" "https://raw.githubusercontent.com/notofonts/noto-cjk/$CJK_COMMIT/LICENSE"
           echo "6a73f9541c2de74158c0e7cf6b0a58ef774f5a780bf191f2d7ec9cc53efe2bf2  $dir/LICENSE" | sha256sum -c
+      - name: binaryen (wasm-opt)
+        # Shrinks the bindgen output under Cloudflare's 25 MiB asset limit (web-build.sh runs
+        # it). Pinned release, checked by SHA-256 like wasm-bindgen above.
+        run: |
+          a=binaryen-version_133-x86_64-linux
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o "$a.tar.gz" "https://github.com/WebAssembly/binaryen/releases/download/version_133/$a.tar.gz"
+          echo "2dc9c7813f5375db93d96ead4b78222fcc3e2677bbb832297af4797782a37489  $a.tar.gz" | sha256sum -c
+          tar -xzf "$a.tar.gz"
+          echo "$RUNNER_TEMP/binaryen-version_133/bin" >> "$GITHUB_PATH"
       - name: Build
         run: scripts/web-build.sh
       - name: Check the bundle

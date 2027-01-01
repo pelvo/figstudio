@@ -115,7 +115,9 @@ fn run(
         match step {
             Step::Leave => overrides.leave(),
             Step::Children(parent, base, level, index) => {
-                if let Some(child) = doc.children(parent).get(index) {
+                if let Some(node) = doc.node(parent)
+                    && let Some(child) = overrides.children(doc, node).get(index)
+                {
                     stack.push(Step::Children(parent, base.clone(), level, index + 1));
                     stack.push(Step::Visit(*child, base, level));
                 }
@@ -346,8 +348,8 @@ fn descend<'d>(
             return Err(ResolveError::new(Kind::UnknownPath));
         }
         let symbol = enter_symbol(doc, overrides, &data, &path.keys()[..index])?;
-        let trail =
-            find_key(doc, symbol.id, *key).ok_or_else(|| ResolveError::new(Kind::UnknownPath))?;
+        let trail = find_key(doc, overrides, symbol.id, *key)
+            .ok_or_else(|| ResolveError::new(Kind::UnknownPath))?;
         node = trail
             .last()
             .and_then(|id| doc.node(*id))
@@ -384,7 +386,7 @@ pub(crate) fn find_override_child(doc: &Document, root: Guid, key: Guid) -> Opti
 
 /// The chain of descendants of `root` down to the one with override key (or raw guid) `key`, not
 /// looking inside instances. Prefers an exact `override_key()` match over a raw `id` fallback.
-fn find_key(doc: &Document, root: Guid, key: Guid) -> Option<Vec<Guid>> {
+fn find_key(doc: &Document, overrides: &Overrides, root: Guid, key: Guid) -> Option<Vec<Guid>> {
     let mut stack: Vec<(Guid, usize)> = doc.children(root).iter().map(|id| (*id, 0)).collect();
     let mut trail = Vec::new();
     let mut raw_fallback: Option<Vec<Guid>> = None;
@@ -402,7 +404,12 @@ fn find_key(doc: &Document, root: Guid, key: Guid) -> Option<Vec<Guid>> {
             raw_fallback = Some(trail.clone());
         }
         if node.kind != "INSTANCE" {
-            stack.extend(doc.children(id).iter().map(|id| (*id, depth + 1)));
+            stack.extend(
+                overrides
+                    .children(doc, node)
+                    .iter()
+                    .map(|id| (*id, depth + 1)),
+            );
         }
     }
     raw_fallback

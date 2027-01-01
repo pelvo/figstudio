@@ -71,6 +71,32 @@ fn the_cache_stays_under_its_byte_bound_across_many_documents() {
 }
 
 #[test]
+fn image_adjustments_are_counted_until_the_renderer_applies_them() {
+    let mut doc = structure();
+    let hash = format!("{:040x}", 7u32);
+    doc.images.insert(hash.clone(), png(16, 7));
+    with_image_fill(&mut doc, &hash);
+    let page = doc.pages[0];
+    let target = doc.children(page)[0];
+    let mut nodes = doc.nodes.clone();
+    let node = nodes.iter_mut().find(|n| n.id == target).unwrap();
+    let Some(Val::Arr(paints)) = node.data.get_mut("fillPaints") else {
+        panic!("expected paints")
+    };
+    let mut filter = Obj::new();
+    filter.insert("exposure", Val::Float(0.5));
+    paints[0].set("paintFilter", Val::Obj(filter));
+    doc.set_nodes(nodes).unwrap();
+    let mut r = Renderer::new();
+    r.system_fonts = false;
+    let frame = r.render_fit(&doc, page, 1.0, 0.0, None).unwrap();
+    assert!(
+        frame.stats.approximated_paints > 0,
+        "ignored image adjustments must be counted"
+    );
+}
+
+#[test]
 fn failed_decodes_are_not_retained() {
     let images = Images::new(1024 * 1024);
     for i in 0..500 {

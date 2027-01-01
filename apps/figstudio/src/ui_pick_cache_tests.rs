@@ -3,16 +3,10 @@ use super::inner_fixture::{document, id, path};
 use crate::{canvas_pick, tab::Tab};
 use figstudio_fig::{Document, Val};
 use figstudio_render::kurbo::Point;
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 
 fn tab(doc: Document) -> Tab {
-    let mut tab = Tab::new(
-        1,
-        "synthetic.fig".into(),
-        Arc::new(doc),
-        None,
-        Duration::ZERO,
-    );
+    let mut tab = Tab::new(1, "synthetic.fig".into(), Arc::new(doc), None);
     tab.hover = Some(id(200));
     tab.selection = tab.hover;
     tab.inner = Some(path(&[103]));

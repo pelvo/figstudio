@@ -4,8 +4,9 @@ use std::collections::HashSet;
 
 use crate::{Document, Guid, Val};
 
-/// Base session ID for newly allocated nodes (above normal Figma user session IDs).
-pub const EDIT_SESSION_BASE: u32 = 3_000_000_000;
+/// Base session ID for newly allocated nodes (far above normal Figma session IDs, which are
+/// small). Keep it at or below `i32::MAX`: Figma's importer rejects larger sessions.
+pub const EDIT_SESSION_BASE: u32 = 2_000_000_000;
 
 /// Allocates fresh [`Guid`]s guaranteed not to collide with any node in a [`Document`].
 #[derive(Clone, Debug)]

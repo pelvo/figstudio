@@ -82,6 +82,47 @@ fn one_focus_lays_out_all_siblings_with_nested_resize_rotation_and_scale() {
     assert!(renderer.child_layouts(&doc, id(99), None, 10).is_empty());
 }
 
+#[test]
+fn a_nonfinite_instance_child_is_skipped_without_losing_its_sibling() {
+    let mut invalid = node(4, 3, "RECTANGLE");
+    invalid
+        .data
+        .set("transform", obj(&[("m02", Val::Float(f64::NAN))]));
+    invalid.data.set("fillPaints", paint(1., 0., 0.));
+    let mut valid = node(5, 3, "RECTANGLE");
+    valid.data.set("fillPaints", paint(0., 1., 0.));
+    let doc = document(vec![
+        node(1, 0, "CANVAS"),
+        instance(2, 1, 3, vec![]),
+        node(3, 0, "SYMBOL"),
+        invalid,
+        valid,
+    ]);
+    let mut renderer = Renderer::new();
+    let children = renderer.child_layouts(&doc, id(2), None, 10);
+    assert_eq!(
+        children.iter().map(|child| child.node).collect::<Vec<_>>(),
+        [id(5)]
+    );
+    let path = InstancePath::new(vec![id(2), id(4)]).unwrap();
+    assert!(renderer.path_layout(&doc, &path).is_none());
+    let frame = renderer.render(
+        &doc,
+        id(1),
+        &figstudio_render::Viewport {
+            width: 80,
+            height: 80,
+            transform: figstudio_render::kurbo::Affine::IDENTITY,
+            background: None,
+        },
+    );
+    assert_eq!(frame.stats.invalid_transforms, 1);
+    assert_eq!(
+        pixel(frame.pixmap.data_as_u8_slice(), 8, 8),
+        &[0, 255, 0, 255]
+    );
+}
+
 /// Instances checked per file by default: spread evenly over the whole file.
 const SAMPLE: usize = 100;
 

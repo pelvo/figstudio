@@ -198,9 +198,8 @@ fn compress(data: &[u8], codec: Codec) -> Result<Vec<u8>, FigError> {
             enc.write_all(data).map_err(io)?;
             enc.finish().map_err(io)?
         }
-        Codec::Zstd => {
-            ruzstd::encoding::compress_to_vec(data, ruzstd::encoding::CompressionLevel::Fastest)
-        }
+        // One-shot frames record the decoded size; Figma's importer rejects frames without it.
+        Codec::Zstd => zstd::bulk::compress(data, 3).map_err(io)?,
     })
 }
 

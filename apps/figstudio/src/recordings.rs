@@ -148,14 +148,14 @@ fn area(job: &RenderJob, key: &Key) -> Rect {
 }
 
 /// Renders a tile by walking the document (the path without a usable recording).
-fn direct(renderer: &mut Renderer, job: &RenderJob, viewport: &Viewport) -> Frame {
+fn direct(renderer: &mut Renderer, job: &RenderJob, root: Guid, viewport: &Viewport) -> Frame {
     #[cfg(target_arch = "wasm32")]
     {
-        renderer.render_parallel(&job.doc, job.root, viewport)
+        renderer.render_parallel(&job.doc, root, viewport)
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        renderer.render(&job.doc, job.root, viewport)
+        renderer.render(&job.doc, root, viewport)
     }
 }
 
@@ -220,7 +220,7 @@ impl Recordings {
         let mut frame = match replayed {
             Some((frame, _)) => frame,
             None => {
-                let mut frame = direct(renderer, job, &viewport);
+                let mut frame = direct(renderer, job, key.page, &viewport);
                 frame.stats.unrecorded_tiles = 1;
                 frame
             }
@@ -241,7 +241,7 @@ impl Recordings {
         let area = area(job, key);
         let transform = Affine::scale(tiles::scale(key.level));
         self.walks += 1;
-        let (rec, wanted) = renderer.record(&job.doc, job.root, transform, area, self.limit);
+        let (rec, wanted) = renderer.record(&job.doc, key.page, transform, area, self.limit);
         // A truncated walk: tiles rendered directly show today's per-tile truncation.
         let rec = rec.filter(|r| r.stats().budget_exhausted == 0);
         // Replaces this level's old recording, drops other pages of this layer, and drops

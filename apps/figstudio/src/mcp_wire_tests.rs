@@ -1,13 +1,13 @@
 use super::*;
 use figstudio_fig::{Document, Guid};
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{path::PathBuf, sync::Arc};
 
 fn tabs() -> Vec<Tab> {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/structure.fig");
     let doc = Arc::new(Document::open(&path).unwrap());
     vec![
-        Tab::new(7, path.clone(), doc.clone(), None, Duration::ZERO),
-        Tab::new(9, path, doc, None, Duration::ZERO),
+        Tab::new(7, path.clone(), doc.clone(), None),
+        Tab::new(9, path, doc, None),
     ]
 }
 
@@ -839,7 +839,7 @@ fn lazy_edit_closes_bridge_tab_with_notice_and_never_reuploads_stale_file() {
 
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/structure.fig");
     let lazy_doc = Arc::new(Document::open_lazy(&path).unwrap());
-    let mut tabs = vec![Tab::new(7, path, lazy_doc, None, Duration::ZERO)];
+    let mut tabs = vec![Tab::new(7, path, lazy_doc, None)];
     let mut bridge = BridgeSync::default();
     let mut notices = Vec::new();
 

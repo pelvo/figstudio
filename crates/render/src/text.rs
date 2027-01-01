@@ -1,5 +1,6 @@
 //! Text: stored glyph outlines and decoration rectangles first, installed fonts as a fallback.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use figstudio_fig::{Val, tokens::Tokens};
@@ -17,6 +18,15 @@ pub(crate) struct TextPaths {
     /// contained unusable stored rectangles, used an unsupported `textDecorationStyle`
     /// (`DOTTED`/`WAVY`), or carried an unknown `textDecoration` variant.
     pub decoration_approximated: bool,
+    /// True when `textTruncation: ENDING` could not be drawn: `maxLines` on text that does not
+    /// wrap, or no font draws the ellipsis.
+    pub truncation_ignored: bool,
+    /// True when a variable-font axis (node or run `fontVariations`) is missing from the face that
+    /// drew the glyph, so that glyph uses the face's default for the axis.
+    pub axes_unsupported: bool,
+    /// True when the node or a run sets OpenType features that the fallback layout cannot apply:
+    /// it substitutes no glyphs (no GSUB/GPOS shaping), so the features are not drawn.
+    pub features_unapplied: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,23 +92,43 @@ fn decoration_style_approximated(data: &Val, ov: Option<&Val>, tokens: &Tokens) 
     field.and_then(Val::as_str).is_some_and(|s| s != "SOLID")
 }
 
+/// A list line's indent with hanging list: one first-level step comes off, so the text starts on
+/// the box edge and the marker hangs outside it. The step is the one `list_markers` gives level 1.
+fn hanging_list_indent(
+    hanging: bool,
+    font_size: f64,
+    (marker, indent): (String, f64),
+) -> (String, f64) {
+    if hanging && !marker.is_empty() {
+        (marker, (indent - font_size * 1.5).max(0.0))
+    } else {
+        (marker, indent)
+    }
+}
+
+/// Marks that hang outside the left edge with hanging punctuation: quotation marks and
+/// opening brackets.
+// shortcut: CJK brackets and dashes do not hang, add them when a CJK file needs it.
+fn hangs_at_line_start(ch: char) -> bool {
+    matches!(
+        ch,
+        '"' | '\'' | '“' | '‘' | '„' | '‚' | '«' | '‹' | '(' | '[' | '{' | '¿' | '¡'
+    )
+}
+
+/// Marks that hang outside the right edge with hanging punctuation: closing quotation marks and
+/// closing brackets.
+fn hangs_at_line_end(ch: char) -> bool {
+    matches!(ch, '"' | '\'' | '”' | '’' | '»' | '›' | ')' | ']' | '}')
+}
+
 fn style_override_table(data: &Val) -> &[Val] {
     data.path(&["textData", "styleOverrideTable"])
         .map(Val::items)
         .unwrap_or_default()
 }
 
-fn style_override_map(table: &[Val]) -> HashMap<u32, &Val> {
-    let mut map = HashMap::with_capacity(table.len());
-    for entry in table {
-        if let Some(sid) = entry.get("styleID").and_then(Val::as_u32)
-            && sid != 0
-        {
-            map.entry(sid).or_insert(entry);
-        }
-    }
-    map
-}
+use figstudio_fig::edit::text_runs::style_override_map;
 
 fn lookup_style_override<'a>(
     overrides: Option<&HashMap<u32, &'a Val>>,
@@ -377,6 +407,56 @@ fn has_run_fill_override(entry: &Val) -> bool {
         || entry.get("inheritFillStyleID").is_some()
 }
 
+/// `(tag, value)` variable-font axis values of a node or style-override entry, with `tag` as
+/// Figma stores it: the four ASCII bytes packed big-endian into a `uint`.
+fn axis_values(entry: &Val) -> Vec<(u32, f32)> {
+    entry
+        .get("fontVariations")
+        .map(Val::items)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|axis| {
+            let tag = axis.get("axisTag").and_then(Val::as_u32)?;
+            Some((tag, axis.num("value")?))
+        })
+        .collect()
+}
+
+/// The axis values for a run: its own value replaces the node's for each tag it sets.
+fn run_axes<'a>(node: &'a [(u32, f32)], run: Option<&Val>) -> Cow<'a, [(u32, f32)]> {
+    let Some(run) = run.map(axis_values).filter(|axes| !axes.is_empty()) else {
+        return Cow::Borrowed(node);
+    };
+    let mut merged: Vec<(u32, f32)> = node
+        .iter()
+        .copied()
+        .filter(|(tag, _)| run.iter().all(|(r, _)| r != tag))
+        .collect();
+    merged.extend(run);
+    Cow::Owned(merged)
+}
+
+/// OpenType feature settings of a node or style-override entry. Figma keeps `liga`, `tnum` and the
+/// rest as toggles or `fontVariant*` fields; any of them present counts as a setting.
+const FEATURE_KEYS: &[&str] = &[
+    "toggledOnOTFeatures",
+    "toggledOffOTFeatures",
+    "fontVariantCommonLigatures",
+    "fontVariantContextualLigatures",
+    "fontVariantSlashedZero",
+    "fontVariantNumericSpacing",
+    "fontVariantNumericFraction",
+    "fontVariantCaps",
+];
+
+fn has_feature_settings(entry: &Val) -> bool {
+    FEATURE_KEYS.iter().any(|key| {
+        entry
+            .get(key)
+            .is_some_and(|v| !matches!(v, Val::Arr(items) if items.is_empty()))
+    })
+}
+
 /// Stored glyph outlines (`derivedTextData.glyphs`) and authoritative stored decorations
 /// (`derivedTextData.decorations`) in node space. Does not synthesize heuristic bars when
 /// usable stored decorations are absent; instead flags `decoration_approximated` if any active
@@ -563,6 +643,8 @@ pub use system::SystemFonts;
 pub(crate) use system::{Builder, SYMBOL_FAMILIES};
 
 mod system {
+    #[cfg(test)]
+    mod axes_tests;
     #[cfg(all(test, feature = "system-fonts"))]
     mod cache_tests;
     #[cfg(test)]
@@ -574,14 +656,16 @@ mod system {
 
     use figstudio_fig::{Val, tokens::Tokens};
     use fontdb::{Database, Family, ID, Query, Stretch, Style, Weight};
-    use ttf_parser::{Face, OutlineBuilder};
+    use ttf_parser::{Face, OutlineBuilder, Tag};
     use vello_cpu::kurbo::{Affine, BezPath, Shape};
     use vello_cpu::peniko::Fill;
 
     use super::{
-        DecorationSpan, LineMetricsEm, TextDecoration, TextPaths, decoration_from_scope,
-        decoration_rect, decoration_style_approximated, effective_decoration,
-        has_run_fill_override, lookup_style_override, style_override_map, style_override_table,
+        DecorationSpan, LineMetricsEm, TextDecoration, TextPaths, axis_values,
+        decoration_from_scope, decoration_rect, decoration_style_approximated,
+        effective_decoration, hanging_list_indent, hangs_at_line_end, hangs_at_line_start,
+        has_feature_settings, has_run_fill_override, lookup_style_override, run_axes,
+        style_override_map, style_override_table,
     };
     use crate::geom::GeomPath;
 
@@ -635,6 +719,26 @@ mod system {
 
     pub(crate) struct Builder(pub(crate) BezPath);
 
+    /// Sets each `(tag, value)` axis on `face` and returns how many it does not have (a face
+    /// without `fvar` has none). Those axes are drawn at the face's default. `set_variation`
+    /// cannot tell a missing axis apart (it succeeds on any variable face), so `fvar` is checked.
+    fn apply_axes(face: &mut Face<'_>, axes: &[(u32, f32)]) -> usize {
+        let mut missing = 0;
+        for &(tag, value) in axes {
+            let tag = Tag(tag);
+            if face
+                .variation_axes()
+                .into_iter()
+                .any(|axis| axis.tag == tag)
+            {
+                face.set_variation(tag, value);
+            } else {
+                missing += 1;
+            }
+        }
+        missing
+    }
+
     impl OutlineBuilder for Builder {
         fn move_to(&mut self, x: f32, y: f32) {
             self.0.move_to((f64::from(x), f64::from(y)));
@@ -673,6 +777,21 @@ mod system {
         ch: char,
         style_id: u32,
         decoration: TextDecoration,
+        /// The character's position in `characters`, in Unicode scalars (Figma's
+        /// `firstCharacter`).
+        ordinal: usize,
+    }
+
+    /// Where one character sits, in node space.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct Caret {
+        /// In Unicode scalars, as `derivedTextData.glyphs[].firstCharacter`.
+        pub ordinal: usize,
+        pub x: f64,
+        pub baseline: f64,
+        pub font_size: f64,
+        /// In points (Figma stores it per unit of font size).
+        pub advance: f64,
     }
 
     impl SystemFonts {
@@ -801,18 +920,24 @@ mod system {
             list
         }
 
-        /// The first face in `faces` that draws `ch`: its outline (font units), units per em
-        /// and advance (em). Faces without outline tables (bitmap-only color emoji) are never
-        /// used. A face whose glyph for `ch` is empty is passed over for a later one that
-        /// outlines it; when none does, the first empty glyph is used, so a blank character
-        /// (a space, U+2800 braille blank) keeps its advance instead of being dropped.
-        pub(super) fn glyph_for(&mut self, faces: &[ID], ch: char) -> Option<(BezPath, f64, f64)> {
+        /// The first face in `faces` that draws `ch`: its outline (font units), units per em,
+        /// advance (em) and the number of `axes` that face lacks. `axes` are set on the drawing
+        /// face first, so the outline and advance follow them. Faces without outline tables
+        /// (bitmap-only color emoji) are never used. A face whose glyph for `ch` is empty is passed
+        /// over for a later one that outlines it; when none does, the first empty glyph is used, so
+        /// a blank character (a space, U+2800 braille blank) keeps its advance instead of being dropped.
+        pub(super) fn glyph_for(
+            &mut self,
+            faces: &[ID],
+            ch: char,
+            axes: &[(u32, f32)],
+        ) -> Option<(BezPath, f64, f64, usize)> {
             let mut blank = None;
             for &id in faces {
                 let Some((data, index)) = self.face_data(id) else {
                     continue;
                 };
-                let Ok(face) = Face::parse(&data, index) else {
+                let Ok(mut face) = Face::parse(&data, index) else {
                     continue;
                 };
                 let t = face.tables();
@@ -822,17 +947,18 @@ mod system {
                 let Some(g) = face.glyph_index(ch) else {
                     continue;
                 };
+                let missing = apply_axes(&mut face, axes);
                 let upem = f64::from(face.units_per_em());
                 let adv = face.glyph_hor_advance(g).map_or(0.0, f64::from) / upem;
                 let mut builder = Builder(BezPath::new());
                 if face.outline_glyph(g, &mut builder).is_some() {
-                    return Some((builder.0, upem, adv));
+                    return Some((builder.0, upem, adv, missing));
                 }
                 // Whitespace never has an outline: the first face's blank is the answer.
                 if ch.is_whitespace() {
-                    return Some((BezPath::new(), upem, adv));
+                    return Some((BezPath::new(), upem, adv, missing));
                 }
-                blank.get_or_insert((BezPath::new(), upem, adv));
+                blank.get_or_insert((BezPath::new(), upem, adv, missing));
             }
             blank
         }
@@ -879,10 +1005,27 @@ mod system {
         /// Lays out `textData.characters` with installed fonts. Returns styled glyph outlines and
         /// decoration bars in node space, or `None` when no usable font was found.
         pub(crate) fn layout(&mut self, data: &Val, tokens: &Tokens) -> Option<TextPaths> {
-            let text = super::characters(data);
-            if text.trim().is_empty() {
+            if super::characters(data).trim().is_empty() {
                 return Some(TextPaths::default());
             }
+            self.layout_placed(data, tokens, None)
+        }
+
+        /// Where each laid-out character sits (spaces too), for carets and hit testing of
+        /// text whose stored glyphs an edit dropped. `None` when no usable font was found.
+        pub fn carets(&mut self, data: &Val) -> Option<Vec<Caret>> {
+            let mut carets = Vec::new();
+            self.layout_placed(data, &Tokens::default(), Some(&mut carets))?;
+            Some(carets)
+        }
+
+        fn layout_placed(
+            &mut self,
+            data: &Val,
+            tokens: &Tokens,
+            mut carets: Option<&mut Vec<Caret>>,
+        ) -> Option<TextPaths> {
+            let text = super::characters(data);
             let font_size = f64::from(data.num("fontSize").unwrap_or(12.0)).max(1.0);
             let family = data
                 .path(&["fontName", "family"])
@@ -911,10 +1054,12 @@ mod system {
                 .unwrap_or_default();
             let override_map = style_override_map(style_override_table(data));
             let node_dec = decoration_from_scope(data, tokens).unwrap_or(TextDecoration::None);
-            let has_decorations = node_dec != TextDecoration::None
-                || override_map.values().any(|ov| {
-                    decoration_from_scope(ov, tokens).is_some_and(|d| d != TextDecoration::None)
-                });
+            // Caret placement never draws, so it skips decoration work.
+            let has_decorations = carets.is_none()
+                && (node_dec != TextDecoration::None
+                    || override_map.values().any(|ov| {
+                        decoration_from_scope(ov, tokens).is_some_and(|d| d != TextDecoration::None)
+                    }));
             let has_run_fills = override_map.values().copied().any(has_run_fill_override);
 
             let (data_bytes, index) = self.face_data(primary)?;
@@ -945,24 +1090,32 @@ mod system {
                 (Some("RAW"), Some(v)) if v > 0.0 => f64::from(v) * font_size,
                 _ => natural,
             };
-            let spacing = match (
-                data.path(&["letterSpacing", "units"]).and_then(Val::as_str),
-                data.path(&["letterSpacing", "value"]).and_then(Val::as_f32),
-            ) {
-                (Some("PERCENT"), Some(v)) => f64::from(v) / 100.0 * font_size,
-                (_, Some(v)) => f64::from(v),
-                _ => 0.0,
-            };
+            let spacing =
+                figstudio_fig::edit::text_runs::letter_spacing(data, font_size).unwrap_or_default();
+            let paragraph_indent = f64::from(data.num("paragraphIndent").unwrap_or(0.0)).max(0.0);
+            let paragraph_spacing = f64::from(data.num("paragraphSpacing").unwrap_or(0.0)).max(0.0);
+            let hanging_punctuation = data.flag("hangingPunctuation") == Some(true);
+            let hanging_list = data.flag("hangingList") == Some(true);
             let (w, h) = crate::geom::size(data);
             let wrap = data.text("textAutoResize") != Some("WIDTH_AND_HEIGHT") && w > 0.0;
 
             // Shape characters into lines (greedy wrap at spaces; CJK may break anywhere).
             let mut lines: Vec<Vec<Placed>> = vec![Vec::new()];
-            let mut x = 0.0;
+            let mut line_offsets = vec![0.0];
+            let mut list =
+                figstudio_fig::edit::text_runs::list_markers(data.get("textData"), font_size);
+            let (marker, mut margin) =
+                hanging_list_indent(hanging_list, font_size, list.next().unwrap_or_default());
+            let mut markers = vec![(marker, margin)];
+            let mut x = paragraph_indent + margin;
             let mut last_break: Option<usize> = None;
             let mut utf16_idx = 0usize;
             let mut decoration_approximated = false;
-            for ch in text.chars() {
+            let mut axes_unsupported = false;
+            let node_axes = axis_values(data);
+            let features_unapplied = has_feature_settings(data)
+                || override_map.values().any(|ov| has_feature_settings(ov));
+            for (ordinal, ch) in text.chars().enumerate() {
                 let ch_u16 = ch.len_utf16();
                 let style_id = char_style_ids
                     .get(utf16_idx)
@@ -971,8 +1124,23 @@ mod system {
                 utf16_idx += ch_u16;
 
                 if ch == '\n' || ch == '\u{2028}' {
+                    let mut next_offset = line_offsets.last().copied().unwrap_or(0.0) + line_height;
+                    if ch == '\n' {
+                        next_offset += paragraph_spacing;
+                        let (marker, indent) = hanging_list_indent(
+                            hanging_list,
+                            font_size,
+                            list.next().unwrap_or_default(),
+                        );
+                        margin = indent;
+                        markers.push((marker, margin));
+                        x = paragraph_indent + margin;
+                    } else {
+                        markers.push((String::new(), margin));
+                        x = margin;
+                    }
                     lines.push(Vec::new());
-                    x = 0.0;
+                    line_offsets.push(next_offset);
                     last_break = None;
                     continue;
                 }
@@ -989,14 +1157,9 @@ mod system {
                 let ch_font_size = ov
                     .and_then(|o| o.num("fontSize"))
                     .map_or(font_size, |s| f64::from(s).max(1.0));
-                let ch_spacing = match ov.and_then(|o| o.get("letterSpacing")) {
-                    Some(ls) => match (ls.text("units"), ls.num("value")) {
-                        (Some("PERCENT"), Some(v)) => f64::from(v) / 100.0 * ch_font_size,
-                        (_, Some(v)) => f64::from(v),
-                        _ => spacing,
-                    },
-                    None => spacing,
-                };
+                let ch_spacing = ov
+                    .and_then(|o| figstudio_fig::edit::text_runs::letter_spacing(o, ch_font_size))
+                    .unwrap_or(spacing);
                 let custom_faces = ov.and_then(|o| o.get("fontName")).map(|fn_val| {
                     let fam = fn_val.text("family").unwrap_or(family);
                     let sty_name = fn_val.text("style").unwrap_or(style_name);
@@ -1013,12 +1176,17 @@ mod system {
                     list
                 });
                 let use_faces = custom_faces.as_deref().unwrap_or(&faces);
-                let Some((path, units_per_em, adv)) = self.glyph_for(use_faces, ch) else {
+                let ch_axes = run_axes(&node_axes, ov);
+                let Some((path, units_per_em, adv, missing)) =
+                    self.glyph_for(use_faces, ch, &ch_axes)
+                else {
                     continue;
                 };
-                let advance = adv * ch_font_size + ch_spacing;
+                axes_unsupported |= missing > 0;
+                let glyph_width = adv * ch_font_size;
+                let advance = glyph_width + ch_spacing;
                 let line = lines.last_mut().unwrap();
-                if wrap && x + advance > w + 0.5 && !line.is_empty() && !ch.is_whitespace() {
+                if wrap && x + glyph_width > w + 0.5 && !line.is_empty() && !ch.is_whitespace() {
                     let cjk = ch > '\u{2e7f}';
                     let split = if cjk {
                         line.len()
@@ -1030,13 +1198,15 @@ mod system {
                     let mut next: Vec<Placed> = carried
                         .into_iter()
                         .map(|mut p| {
-                            p.x -= shift;
+                            p.x += margin - shift;
                             p
                         })
                         .collect();
-                    x = next.last().map_or(0.0, |p| p.x + p.advance);
-                    next.retain(|p| !(p.x == 0.0 && p.ch == ' '));
+                    x = next.last().map_or(margin, |p| p.x + p.advance);
+                    next.retain(|p| !(p.x == margin && p.ch == ' '));
                     lines.push(next);
+                    markers.push((String::new(), margin));
+                    line_offsets.push(line_offsets.last().copied().unwrap_or(0.0) + line_height);
                     last_break = None;
                 }
                 let line = lines.last_mut().unwrap();
@@ -1051,14 +1221,81 @@ mod system {
                     advance,
                     spacing: ch_spacing,
                     ch,
+                    ordinal,
                     style_id,
                     decoration,
                 });
                 x += advance;
             }
 
+            // `textTruncation: ENDING` keeps the first `limit` lines (`maxLines`, or the lines that
+            // fit a fixed height). Drawing and caret layout share the same ellipsis.
+            let mut truncation_ignored = false;
+            if data.text("textTruncation") == Some("ENDING") {
+                let auto_height = matches!(
+                    data.text("textAutoResize"),
+                    Some("HEIGHT" | "WIDTH_AND_HEIGHT")
+                );
+                let fixed_lines = (!auto_height && h > 0.0).then(|| {
+                    line_offsets
+                        .partition_point(|y| *y + line_height <= h + 1e-6)
+                        .max(1)
+                });
+                let max_lines = data.num("maxLines").map(|n| n.max(1.0) as usize);
+                let limit = match (max_lines, fixed_lines) {
+                    (Some(m), Some(f)) => Some(m.min(f)),
+                    (m, f) => m.or(f),
+                };
+                if let Some(limit) = limit.filter(|&limit| lines.len() > limit) {
+                    if wrap {
+                        lines.truncate(limit);
+                        line_offsets.truncate(limit);
+                        let line_end =
+                            |line: &Vec<Placed>| line.last().map_or(0.0, |p| p.x + p.advance);
+                        let ellipsis = self.glyph_for(&faces, '\u{2026}', &node_axes);
+                        let ell_advance = ellipsis
+                            .as_ref()
+                            .map_or(0.0, |(_, _, adv, _)| adv * font_size);
+                        let ell_drawn = ellipsis
+                            .as_ref()
+                            .is_some_and(|(path, _, _, _)| !path.elements().is_empty());
+                        if let Some(line) = lines.last_mut() {
+                            while line.last().is_some_and(|p| p.ch.is_whitespace()) {
+                                line.pop();
+                            }
+                            while !line.is_empty() && line_end(line) + ell_advance > w + 0.5 {
+                                line.pop();
+                            }
+                            match ellipsis {
+                                Some((path, units_per_em, _, _))
+                                    if ell_drawn && line_end(line) + ell_advance <= w + 0.5 =>
+                                {
+                                    let x = line_end(line);
+                                    let style_id = line.last().map_or(0, |p| p.style_id);
+                                    line.push(Placed {
+                                        path,
+                                        units_per_em,
+                                        font_size,
+                                        x,
+                                        advance: ell_advance,
+                                        spacing: 0.0,
+                                        ch: '\u{2026}',
+                                        ordinal: text.chars().count(),
+                                        style_id,
+                                        decoration: TextDecoration::None,
+                                    });
+                                }
+                                _ => truncation_ignored = true,
+                            }
+                        }
+                    } else {
+                        truncation_ignored = true;
+                    }
+                }
+            }
+
             let align = data.text("textAlignHorizontal").unwrap_or("LEFT");
-            let total = line_height * lines.len() as f64;
+            let total = line_offsets.last().copied().unwrap_or(0.0) + line_height;
             let top = match data.text("textAlignVertical").unwrap_or("TOP") {
                 "CENTER" => (h - total) / 2.0,
                 "BOTTOM" => h - total,
@@ -1066,23 +1303,53 @@ mod system {
             };
             let mut out = TextPaths {
                 decoration_approximated,
+                truncation_ignored,
+                axes_unsupported,
+                features_unapplied,
                 ..TextPaths::default()
             };
             for (row, line) in lines.into_iter().enumerate() {
                 let last_non_ws = line.iter().rposition(|p| !p.ch.is_whitespace());
                 let width = last_non_ws.map_or(0.0, |idx| {
                     let p = &line[idx];
-                    p.x + p.advance - p.spacing
+                    // A hanging closing mark stays outside the right edge: the line ends at its start.
+                    if hanging_punctuation && align == "RIGHT" && hangs_at_line_end(p.ch) {
+                        p.x
+                    } else {
+                        p.x + p.advance - p.spacing
+                    }
                 });
+                // A hanging opening mark moves out by its glyph width: the text after it starts on the edge.
+                let lead_hang = line
+                    .first()
+                    .filter(|p| hanging_punctuation && hangs_at_line_start(p.ch))
+                    .map_or(0.0, |p| p.advance - p.spacing);
                 let dx = match align {
                     "CENTER" => (w - width) / 2.0,
                     "RIGHT" => w - width,
-                    _ => 0.0,
+                    _ => -lead_hang,
                 };
-                let baseline = top
-                    + row as f64 * line_height
-                    + (line_height - (ascent + descent)) / 2.0
-                    + ascent;
+                let baseline =
+                    top + line_offsets[row] + (line_height - (ascent + descent)) / 2.0 + ascent;
+                let (marker, indent) = &markers[row];
+                if carets.is_none() && !marker.is_empty() {
+                    let mut right = dx + indent - font_size * 0.4;
+                    for ch in marker.chars().rev() {
+                        if let Some((mut path, upem, advance, _)) =
+                            self.glyph_for(&faces, ch, &node_axes)
+                        {
+                            right -= advance * font_size;
+                            let scale = font_size / upem;
+                            path.apply_affine(
+                                Affine::translate((right, baseline))
+                                    * Affine::scale_non_uniform(scale, -scale),
+                            );
+                            out.glyphs.push(GeomPath::plain(path));
+                        } else {
+                            out.decoration_approximated = true;
+                        }
+                    }
+                }
                 if has_decorations && let Some(end_idx) = last_non_ws {
                     let mut i = 0;
                     while i <= end_idx {
@@ -1144,6 +1411,16 @@ mod system {
                     }
                 }
                 for placed in line {
+                    if let Some(carets) = carets.as_deref_mut() {
+                        carets.push(Caret {
+                            ordinal: placed.ordinal,
+                            x: dx + placed.x,
+                            baseline,
+                            font_size: placed.font_size,
+                            advance: placed.advance,
+                        });
+                        continue;
+                    }
                     if placed.path.elements().is_empty() {
                         continue;
                     }
@@ -1176,7 +1453,7 @@ mod tests {
     use crate::text_test_font as test_font;
     use fontdb::{Database, ID};
 
-    use super::SystemFonts;
+    use super::{SystemFonts, TextPaths};
 
     /// A font set of exactly `fonts` (no installed fonts), and their face ids in that order.
     fn fonts(fonts: &[&[u8]]) -> (SystemFonts, Vec<ID>) {
@@ -1195,7 +1472,7 @@ mod tests {
         // emoji-icon-font maps U+FFFF to a glyph with no outline and Hack outlines it: the
         // same shape as a bitmap-only color emoji face ahead of an outline face.
         let (mut f, ids) = fonts(&[EMOJI_ICON, HACK_REGULAR]);
-        let (path, upem, advance) = f.glyph_for(&ids, '\u{FFFF}').unwrap();
+        let (path, upem, advance, _) = f.glyph_for(&ids, '\u{FFFF}', &[]).unwrap();
         assert!(!path.elements().is_empty(), "drawn by the second face");
         assert_eq!(upem, 2048.0, "Hack's units per em");
         assert!(advance > 0.0);
@@ -1206,7 +1483,7 @@ mod tests {
         // Hack maps U+FEFF (not `char::is_whitespace`) to a glyph with an advance and no
         // contours, the shape of U+2800 braille blank: it must take its width, not vanish.
         let (mut f, ids) = fonts(&[HACK_REGULAR]);
-        let (path, upem, advance) = f.glyph_for(&ids, '\u{FEFF}').unwrap();
+        let (path, upem, advance, _) = f.glyph_for(&ids, '\u{FEFF}', &[]).unwrap();
         assert!(path.elements().is_empty());
         assert_eq!(advance * upem, 1233.0, "Hack's advance for the glyph");
     }
@@ -1214,9 +1491,178 @@ mod tests {
     #[test]
     fn whitespace_has_no_outline_but_still_advances() {
         let (mut f, ids) = fonts(&[HACK_REGULAR]);
-        let (path, _, advance) = f.glyph_for(&ids, ' ').unwrap();
+        let (path, _, advance, _) = f.glyph_for(&ids, ' ', &[]).unwrap();
         assert!(path.elements().is_empty());
         assert!(advance > 0.0);
+    }
+
+    #[test]
+    fn styled_fallback_glyphs_and_carets_share_placement() {
+        use figstudio_fig::{Obj, Val, tokens::Tokens};
+        use vello_cpu::kurbo::Shape;
+
+        let mut fonts = SystemFonts::with_database(Database::new());
+        fonts.add_font_data(std::sync::Arc::new(HACK_REGULAR.to_vec()), 0);
+        let data = Val::Obj(Obj::from([(
+            "textData",
+            Val::Obj(Obj::from([
+                ("characters", Val::Str("A \nB".into())),
+                (
+                    "characterStyleIDs",
+                    Val::Arr(vec![Val::Int(0), Val::Int(0), Val::Int(0), Val::Int(1)]),
+                ),
+                (
+                    "styleOverrideTable",
+                    Val::Arr(vec![Val::Obj(Obj::from([
+                        ("styleID", Val::Int(1)),
+                        ("fontSize", Val::Float(20.0)),
+                        ("fillPaints", Val::Arr(Vec::new())),
+                        ("textDecoration", Val::Enum("UNDERLINE")),
+                    ]))]),
+                ),
+            ])),
+        )]));
+        let paths = fonts.layout(&data, &Tokens::default()).unwrap();
+        let carets = fonts.carets(&data).unwrap();
+        assert_eq!(paths.glyphs.len(), 2);
+        assert_eq!(paths.glyphs[1].style, 1);
+        assert_eq!(
+            carets.iter().map(|c| c.ordinal).collect::<Vec<_>>(),
+            [0, 1, 3]
+        );
+        assert!(carets[1].advance > 0.0);
+        assert!(carets[2].baseline > carets[1].baseline);
+        assert_eq!(carets[2].font_size, 20.0);
+        assert_eq!(paths.decorations.len(), 1);
+        let underline = &paths.decorations[0];
+        assert_eq!(underline.style, 1);
+        let bounds = underline.path.bounding_box();
+        assert_eq!(bounds.x0, carets[2].x);
+        assert_eq!(bounds.width(), carets[2].advance);
+        assert!(bounds.y0 > carets[2].baseline);
+    }
+
+    #[test]
+    fn paragraph_indent_and_spacing_move_fallback_glyphs_and_carets_together() {
+        use figstudio_fig::{Obj, Val, tokens::Tokens};
+        use vello_cpu::kurbo::Shape;
+
+        let mut fonts = SystemFonts::with_database(Database::new());
+        fonts.add_font_data(std::sync::Arc::new(HACK_REGULAR.to_vec()), 0);
+        let data = Val::Obj(Obj::from([
+            ("paragraphIndent", Val::Float(7.0)),
+            ("paragraphSpacing", Val::Float(9.0)),
+            (
+                "textData",
+                Val::Obj(Obj::from([("characters", Val::Str("A\nB".into()))])),
+            ),
+        ]));
+        let paths = fonts.layout(&data, &Tokens::default()).unwrap();
+        let carets = fonts.carets(&data).unwrap();
+
+        assert_eq!(carets.len(), 2);
+        assert!((carets[0].x - 7.0).abs() < 1e-6);
+        assert!((carets[1].x - 7.0).abs() < 1e-6);
+        assert!(
+            (carets[1].baseline - carets[0].baseline - (carets[0].font_size * 1.2 + 9.0)).abs()
+                < 1.0
+        );
+        let first = paths.glyphs[0].path.bounding_box();
+        let second = paths.glyphs[1].path.bounding_box();
+        assert!((first.x0 - carets[0].x).abs() < 1.0);
+        assert!((second.x0 - carets[1].x).abs() < 1.0);
+    }
+
+    #[test]
+    fn hanging_punctuation_moves_the_edge_quote_out_of_the_box() {
+        use figstudio_fig::{Obj, Val};
+
+        let mut fonts = SystemFonts::with_database(Database::new());
+        fonts.add_font_data(std::sync::Arc::new(HACK_REGULAR.to_vec()), 0);
+        let mut carets_of = |characters: &str, align: &'static str, hanging: bool| {
+            let data = Val::Obj(Obj::from([
+                ("fontSize", Val::Float(20.0)),
+                (
+                    "size",
+                    Val::Obj(Obj::from([
+                        ("x", Val::Float(100.0)),
+                        ("y", Val::Float(0.0)),
+                    ])),
+                ),
+                ("textAlignHorizontal", Val::Enum(align)),
+                ("hangingPunctuation", Val::Bool(hanging)),
+                (
+                    "textData",
+                    Val::Obj(Obj::from([("characters", Val::Str(characters.into()))])),
+                ),
+            ]));
+            fonts.carets(&data).unwrap()
+        };
+
+        // Left: the opening quote hangs out by its own advance, the letter starts on the edge.
+        let off = carets_of("\u{201c}A", "LEFT", false);
+        let on = carets_of("\u{201c}A", "LEFT", true);
+        let quote = off[0].advance;
+        assert!(quote > 0.0);
+        assert!((off[1].x - quote).abs() < 1e-6, "{off:?}");
+        assert!((on[0].x + quote).abs() < 1e-6, "{on:?}");
+        assert!(on[1].x.abs() < 1e-6, "{on:?}");
+
+        // Right: the closing quote hangs past the edge, the letter ends on it.
+        let off = carets_of("A\u{201d}", "RIGHT", false);
+        let on = carets_of("A\u{201d}", "RIGHT", true);
+        assert!((off[1].x + off[1].advance - 100.0).abs() < 1e-6, "{off:?}");
+        assert!((on[0].x + on[0].advance - 100.0).abs() < 1e-6, "{on:?}");
+        assert!((on[1].x - 100.0).abs() < 1e-6, "{on:?}");
+    }
+
+    #[test]
+    fn hanging_list_moves_the_marker_out_and_the_text_onto_the_edge() {
+        use figstudio_fig::{Obj, Val, tokens::Tokens};
+        use vello_cpu::kurbo::Shape;
+
+        let mut fonts = SystemFonts::with_database(Database::new());
+        fonts.add_font_data(std::sync::Arc::new(HACK_REGULAR.to_vec()), 0);
+        let data = |hanging: bool| {
+            Val::Obj(Obj::from([
+                ("fontSize", Val::Float(20.0)),
+                ("hangingList", Val::Bool(hanging)),
+                (
+                    "textData",
+                    Val::Obj(Obj::from([
+                        ("characters", Val::Str("A".into())),
+                        (
+                            "lines",
+                            Val::Arr(vec![Val::Obj(Obj::from([
+                                ("lineType", Val::Enum("ORDERED_LIST")),
+                                ("indentationLevel", Val::Float(1.0)),
+                            ]))]),
+                        ),
+                    ])),
+                ),
+            ]))
+        };
+        // The glyphs are the marker "1." (drawn first, right to left) and then "A".
+        let marker_right = |paths: &TextPaths| {
+            let marker = &paths.glyphs[..paths.glyphs.len() - 1];
+            marker
+                .iter()
+                .map(|g| g.path.bounding_box().x1)
+                .fold(f64::MIN, f64::max)
+        };
+        let off = fonts.layout(&data(false), &Tokens::default()).unwrap();
+        let on = fonts.layout(&data(true), &Tokens::default()).unwrap();
+        let off_carets = fonts.carets(&data(false)).unwrap();
+        let on_carets = fonts.carets(&data(true)).unwrap();
+        // One indent step (1.5 em at 20 px) is the default text start.
+        assert!((off_carets[0].x - 30.0).abs() < 1e-6, "{off_carets:?}");
+        assert!(on_carets[0].x.abs() < 1e-6, "{on_carets:?}");
+        assert!(marker_right(&off) > 0.0, "the marker sits inside the box");
+        assert!(
+            marker_right(&on) < 0.0,
+            "the marker hangs outside: {}",
+            marker_right(&on)
+        );
     }
 
     #[test]
@@ -1226,8 +1672,58 @@ mod tests {
         let bitmap = test_font::bitmap_only(2550);
         let (mut f, ids) = fonts(&[&bitmap, HACK_REGULAR]);
         assert_eq!(ids.len(), 2, "both faces load");
-        let (_, upem, advance) = f.glyph_for(&ids, ' ').unwrap();
+        let (_, upem, advance, _) = f.glyph_for(&ids, ' ', &[]).unwrap();
         assert_eq!(upem, 2048.0, "Hack's space, not the bitmap face's");
         assert!(advance < 1.0, "{advance} em");
+    }
+
+    #[test]
+    fn a_truncated_last_line_ends_with_an_ellipsis_inside_the_width() {
+        use figstudio_fig::{Obj, Val, tokens::Tokens};
+        use vello_cpu::kurbo::Shape;
+
+        let mut fonts = SystemFonts::with_database(Database::new());
+        fonts.add_font_data(std::sync::Arc::new(HACK_REGULAR.to_vec()), 0);
+        // A 100 px wide box that wraps; `maxLines` is the only limit.
+        let text = |characters: &str, max_lines: Option<i64>| {
+            let mut data = Val::Obj(Obj::from([
+                (
+                    "size",
+                    Val::Obj(Obj::from([
+                        ("x", Val::Float(100.0)),
+                        ("y", Val::Float(0.0)),
+                    ])),
+                ),
+                ("textAutoResize", Val::Enum("HEIGHT")),
+                ("textTruncation", Val::Enum("ENDING")),
+                (
+                    "textData",
+                    Val::Obj(Obj::from([("characters", Val::Str(characters.into()))])),
+                ),
+            ]));
+            if let Some(n) = max_lines {
+                data.set("maxLines", Val::Int(n));
+            }
+            data
+        };
+        let whole = "abcdefghij abcdefghij abcdefghij";
+        let ellipsis = fonts
+            .layout(&text("\u{2026}", None), &Tokens::default())
+            .unwrap();
+        let ellipsis_width = ellipsis.glyphs[0].path.bounding_box().width();
+        let full = fonts
+            .layout(&text(whole, None), &Tokens::default())
+            .unwrap();
+        let cut = fonts
+            .layout(&text(whole, Some(1)), &Tokens::default())
+            .unwrap();
+        let last = cut.glyphs.last().unwrap().path.bounding_box();
+        assert!(cut.glyphs.len() < full.glyphs.len(), "later lines are cut");
+        assert!(
+            (last.width() - ellipsis_width).abs() < 1e-6,
+            "the last glyph is the ellipsis"
+        );
+        assert!(last.x1 <= 100.5, "the ellipsis fits: {}", last.x1);
+        assert!(!cut.truncation_ignored);
     }
 }

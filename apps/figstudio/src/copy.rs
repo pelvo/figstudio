@@ -52,15 +52,6 @@ pub fn items(tab: &Tab, id: Guid) -> Vec<Item> {
     items_with_text(tab, node, text)
 }
 
-/// Properties copy the full preview, including resolved inner-layer overrides.
-pub fn layer_items(tab: &Tab, node: &Node) -> Vec<Item> {
-    items_with_text(
-        tab,
-        node,
-        text(node).filter(|t| !t.is_empty()).map(str::to_owned),
-    )
-}
-
 fn items_with_text(tab: &Tab, node: &Node, text: Option<String>) -> Vec<Item> {
     let id = node.id;
     let mut out = Vec::new();

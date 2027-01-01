@@ -39,6 +39,7 @@ pub(crate) enum PropertyOrigin {
 pub(crate) struct Properties {
     definitions: Arc<Definitions>,
     scopes: Vec<HashMap<Guid, (Val, bool)>>,
+    slots: Vec<HashMap<Guid, Option<Guid>>>,
 }
 
 impl Properties {
@@ -46,6 +47,7 @@ impl Properties {
         Self {
             definitions,
             scopes: Vec::new(),
+            slots: Vec::new(),
         }
     }
 
@@ -70,16 +72,25 @@ impl Properties {
 
     pub fn push(&mut self, symbol: &Node, data: &Val) {
         let mut scope = HashMap::new();
+        let mut slots = HashMap::new();
         for def in symbol
             .data
             .get("componentPropDefs")
             .map(Val::items)
             .unwrap_or_default()
         {
-            if let Some(id) = def.get("id").and_then(Val::as_guid)
-                && let Some(value) = self.default_value(id)
-            {
-                scope.insert(id, (value, false));
+            if let Some(id) = def.get("id").and_then(Val::as_guid) {
+                if let Some(value) = self.default_value(id) {
+                    scope.insert(id, (value, false));
+                }
+                if has_slot_value(def) {
+                    let content = slot_value(def);
+                    if content.is_some()
+                        || def.get("parentPropDefId").and_then(Val::as_guid).is_none()
+                    {
+                        slots.insert(id, content);
+                    }
+                }
             }
         }
         for assignment in data
@@ -87,17 +98,51 @@ impl Properties {
             .map(Val::items)
             .unwrap_or_default()
         {
-            if let Some(id) = assignment.get("defID").and_then(Val::as_guid)
-                && let Some(value) = property_value(assignment, "value")
-            {
+            let Some(id) = assignment.get("defID").and_then(Val::as_guid) else {
+                continue;
+            };
+            if self.definitions.get(&id).and_then(|d| d.text("type")) == Some("SLOT") {
+                slots.insert(id, slot_value(assignment));
+            } else if let Some(value) = property_value(assignment, "value") {
                 scope.insert(id, (value, true));
             }
         }
         self.scopes.push(scope);
+        self.slots.push(slots);
     }
 
     pub fn pop(&mut self) {
         self.scopes.pop();
+        self.slots.pop();
+    }
+
+    pub fn slot_content(&self, data: &Val) -> Option<Guid> {
+        let entry = data
+            .path(&["parameterConsumptionMap", "entries"])?
+            .items()
+            .iter()
+            .rev()
+            .find(|e| e.text("variableField") == Some("SLOT_CONTENT_ID"))?;
+        if entry
+            .path(&["variableData", "dataType"])
+            .and_then(Val::as_str)
+            != Some("PROP_REF")
+        {
+            return None;
+        }
+        let mut id = entry
+            .path(&["variableData", "value", "propRefValue", "defId"])?
+            .as_guid()?;
+        for _ in 0..24 {
+            for scope in self.slots.iter().rev() {
+                if let Some(content) = scope.get(&id) {
+                    return *content;
+                }
+            }
+            let definition = self.definitions.get(&id)?;
+            id = definition.get("parentPropDefId").and_then(Val::as_guid)?;
+        }
+        None
     }
 
     pub fn patch(&self, data: &Val) -> Val {
@@ -172,6 +217,17 @@ pub(crate) fn bindings(data: &Val) -> Vec<(&'static str, Guid)> {
         }
     }
     bindings
+}
+
+fn has_slot_value(data: &Val) -> bool {
+    data.path(&["varValue", "value", "slotContentIdValue", "guid"])
+        .is_some()
+}
+
+fn slot_value(data: &Val) -> Option<Guid> {
+    data.path(&["varValue", "value", "slotContentIdValue", "guid"])
+        .and_then(Val::as_guid)
+        .filter(|id| *id != Guid(u32::MAX, u32::MAX))
 }
 
 pub(crate) fn property_value(data: &Val, key: &str) -> Option<Val> {

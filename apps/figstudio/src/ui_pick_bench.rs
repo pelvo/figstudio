@@ -2,11 +2,7 @@
 use crate::{canvas_pick, instance_pick, tab::Tab};
 use figstudio_fig::Document;
 use figstudio_render::{kurbo::Point, node_bounds};
-use std::{
-    hint::black_box,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{hint::black_box, sync::Arc, time::Instant};
 
 fn measure(label: &str, batch: u32, mut f: impl FnMut()) {
     let mut samples = Vec::new();
@@ -39,7 +35,7 @@ fn instance_pick_release_benchmark() {
     let bounds = node_bounds(&doc, instance).unwrap();
     let point = Point::new((bounds.x0 + bounds.x1) / 2.0, (bounds.y0 + bounds.y1) / 2.0);
     let start = Instant::now();
-    let mut tab = Tab::new(1, "synthetic.fig".into(), doc, None, Duration::ZERO);
+    let mut tab = Tab::new(1, "synthetic.fig".into(), doc, None);
     println!(
         "nodes={} samples=10 tab_preparation_ms={:.6}",
         tab.doc.nodes.len(),

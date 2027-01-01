@@ -116,7 +116,7 @@ fn computed_boolean_uses_its_own_paints_without_operand_pixels() {
 }
 
 #[test]
-fn boolean_without_computed_geometry_draws_operands_and_reports_approximation() {
+fn boolean_without_computed_geometry_computes_supported_operands() {
     let mut doc = boolean_doc("UNION", None);
     // Only the outer boolean is missing its result; the inner operand is an ordinary shape.
     let inner = &mut doc.nodes[3];
@@ -125,22 +125,15 @@ fn boolean_without_computed_geometry_draws_operands_and_reports_approximation() 
     let frame = render(&doc);
     assert_eq!(
         pixel(frame.pixmap.data_as_u8_slice(), 20, 20),
-        [128, 128, 128, 255]
+        [255, 0, 0, 255]
     );
-    assert!(
-        frame
-            .stats
-            .to_string()
-            .contains("1 boolean operations approximated"),
-        "{}",
-        frame.stats
-    );
+    assert_eq!(frame.stats.approximated_booleans, 0);
     let mut summary = figstudio_render::Stats::default();
     summary.max_with(&frame.stats);
     assert!(
-        summary
+        !summary
             .to_string()
-            .contains("1 boolean operations approximated")
+            .contains("boolean operations approximated")
     );
 }
 
@@ -363,6 +356,39 @@ fn stroke_geometry_on_an_unstroked_node_is_not_decoded() {
         skipped(false) + 1,
         "counted only when stroked"
     );
+}
+
+#[test]
+fn subtract_of_two_rectangles_without_stored_geometry_draws_the_difference() {
+    let mut result = node(2, 1, "BOOLEAN_OPERATION");
+    result
+        .data
+        .set("booleanOperation", Val::Str("SUBTRACT".into()));
+    result.data.set("fillPaints", paint(1.0, 0.0, 0.0));
+    result.data.set("strokePaints", Val::Arr(vec![]));
+    let mut bottom = node(3, 2, "RECTANGLE");
+    bottom.data.set("size", size(40.0, 40.0));
+    bottom.data.set("fillPaints", paint(0.5, 0.5, 0.5));
+    let mut top = node(4, 2, "RECTANGLE");
+    top.data.set("size", size(40.0, 40.0));
+    top.data.set("fillPaints", paint(0.5, 0.5, 0.5));
+    top.data.set(
+        "transform",
+        obj(&[
+            ("m00", Val::Float(1.0)),
+            ("m01", Val::Float(0.0)),
+            ("m02", Val::Float(20.0)),
+            ("m10", Val::Float(0.0)),
+            ("m11", Val::Float(1.0)),
+            ("m12", Val::Float(0.0)),
+        ]),
+    );
+    let doc = document(vec![node(1, 0, "CANVAS"), result, bottom, top]);
+    let frame = render(&doc);
+    let px = frame.pixmap.data_as_u8_slice();
+    assert_eq!(pixel(px, 10, 20), [255, 0, 0, 255], "bottom minus top");
+    assert_eq!(pixel(px, 30, 20), [0, 0, 0, 0], "the cut-out is empty");
+    assert_eq!(frame.stats.approximated_booleans, 0);
 }
 
 #[test]

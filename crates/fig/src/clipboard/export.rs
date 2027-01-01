@@ -7,7 +7,7 @@ use crate::edit::{GuidAlloc, fractional};
 use crate::resolve::MAX_INSTANCE_DEPTH;
 use crate::{Codec, Document, FigError, Guid, Node, Obj, Val};
 
-use super::{collect_subtree_preorder, collect_subtree_set};
+use super::{collect_subtree_preorder, collect_subtree_set, is_slot_content};
 
 /// Encodes `roots` and all of their transitive local dependencies (`SYMBOL` masters, styles,
 /// variables, and referenced `blobs`) as a standalone `fig-kiwi` container.
@@ -291,6 +291,7 @@ pub(super) fn encode_subset(
             } else if target.data.get("styleType").is_some()
                 || target.kind == "VARIABLE"
                 || target.kind == "VARIABLE_SET"
+                || is_slot_content(doc, target_id)
             {
                 target.id
             } else {
@@ -522,7 +523,7 @@ pub(super) fn encode_subset(
     Ok((sub_doc.encode_canvas()?, out_nodes))
 }
 
-fn collect_guid_references(val: &Val, out: &mut Vec<Guid>) {
+pub(super) fn collect_guid_references(val: &Val, out: &mut Vec<Guid>) {
     collect_guid_references_inner(val, out, true);
 }
 

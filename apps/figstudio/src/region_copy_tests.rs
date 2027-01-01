@@ -2,7 +2,6 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
 
 use figstudio_fig::{Document, Guid};
 use figstudio_mcp_core::link::parse_link;
@@ -18,7 +17,6 @@ fn structure() -> Tab {
         PathBuf::from("/private/dir/structure.fig"),
         Arc::new(doc),
         None,
-        Duration::ZERO,
     )
 }
 

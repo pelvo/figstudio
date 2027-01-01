@@ -90,3 +90,80 @@ impl App {
         }
     }
 }
+
+/// Where the App leaves this frame's keymap for menus drawn outside it (the right-click menus).
+pub(crate) fn keymap_id() -> egui::Id {
+    egui::Id::new("menu-keymap")
+}
+
+/// Draws `items` in an open context menu: a row per command with its icon and shortcut chip,
+/// a hairline per separator, and a real submenu per group. Returns the action picked.
+pub(crate) fn context_items(ui: &mut egui::Ui, items: &[Item]) -> Option<crate::menu::Action> {
+    let keymap: Option<crate::keymap::Keymap> = ui.data(|d| d.get_temp(keymap_id()));
+    let mut picked = None;
+    for item in items {
+        if item.label.is_empty() {
+            crate::kit::menu_separator(ui);
+            continue;
+        }
+        let Some(action) = item.action else {
+            if let Some(inner) =
+                crate::kit::submenu_row(ui, row_icon(item.label), item.label, item.enabled, |ui| {
+                    context_items(ui, &item.children)
+                })
+            {
+                picked = picked.or(inner);
+            }
+            continue;
+        };
+        let shortcut = keymap
+            .as_ref()
+            .and_then(|k| k.for_action(action))
+            .map(|s| ui.ctx().format_shortcut(&s));
+        let response = ui
+            .add_enabled_ui(item.enabled, |ui| {
+                crate::kit::menu_row(
+                    ui,
+                    row_icon(item.label),
+                    item.label,
+                    shortcut.as_deref(),
+                    item.label.starts_with("Delete"),
+                )
+            })
+            .inner;
+        if response.clicked() {
+            ui.close();
+            picked = Some(action);
+        }
+    }
+    picked
+}
+
+/// The icon of a context-menu command or group, by its label.
+fn row_icon(label: &str) -> Option<crate::icons::Icon> {
+    use crate::icons::Icon;
+    Some(match label {
+        "Duplicate layer" => Icon::Duplicate,
+        "Delete layer" => Icon::Trash,
+        "Group selection" | "Ungroup" => Icon::Group,
+        "Frame selection" => Icon::Frame,
+        "Create component" | "Detach instance" => Icon::Component,
+        "Show/Hide" => Icon::Eye,
+        "Lock/Unlock" => Icon::Lock,
+        "Boolean" => Icon::Boolean,
+        "Arrange" => Icon::Layers,
+        "Align" => Icon::AlignLeft,
+        "Bring to front" | "Send to back" | "Bring forward" | "Send backward" => Icon::Layers,
+        "Flip horizontal" => Icon::FlipH,
+        "Flip vertical" => Icon::FlipV,
+        "Rotate 90\u{b0} right" | "Rotate 90\u{b0} left" => Icon::Restart,
+        l if l.starts_with("Align left") => Icon::AlignLeft,
+        l if l.starts_with("Align right") => Icon::AlignRight,
+        l if l.starts_with("Align top") => Icon::AlignTop,
+        l if l.starts_with("Align bottom") => Icon::AlignBottom,
+        l if l.contains("horizontal centers") => Icon::AlignHCenter,
+        l if l.contains("vertical centers") => Icon::AlignVCenter,
+        "Union" | "Subtract" | "Intersect" | "Exclude" | "Flatten" => Icon::Boolean,
+        _ => return None,
+    })
+}

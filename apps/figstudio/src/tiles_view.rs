@@ -174,7 +174,19 @@ impl Tiles {
         let mut elapsed = Duration::ZERO;
         let mut fallbacks = 0;
         let mut wanted = Vec::new();
+        let screen_root = page;
         for (i, layer) in layers.iter().enumerate() {
+            // An overlay layer draws its own frame.
+            let page = layer.root.unwrap_or(screen_root);
+            // An overlay's background dims the screen under it, over what is already drawn.
+            if let Some((area, colour)) = layer.dim {
+                let to = |p: egui::Pos2| tab.view.to_screen(rect.min, p);
+                painter.with_clip_rect(rect).rect_filled(
+                    Rect::from_min_max(to(area.min), to(area.max)),
+                    0.0,
+                    colour,
+                );
+            }
             // A layer drawn moved by `shift`: the view sees it at its page position + shift.
             let moved = |v: crate::tab::View| crate::tab::View {
                 zoom: v.zoom,
@@ -187,10 +199,11 @@ impl Tiles {
                     view.to_screen(rect.min, c.max),
                 )
             });
-            let painter = match clip {
+            let mut painter = match clip {
                 Some(c) => painter.with_clip_rect(c.intersect(painter.clip_rect())),
                 None => painter.clone(),
             };
+            painter.multiply_opacity(layer.alpha);
             // Only what can show: a layer's tiles inside its clip, as the layer sees it.
             let in_layer = |r: figstudio_render::kurbo::Rect| match layer.clip {
                 Some(c) => {
@@ -221,10 +234,10 @@ impl Tiles {
                 .cache
                 .plan_layer(i == 0, (layer.doc, page), level, planned);
             // The layer's last complete picture under the new one until its tiles arrive.
-            let before = tab
-                .preview
-                .as_ref()
-                .and_then(|p| p.complete.get(&layer.id).copied());
+            let before = match tab.preview.as_ref() {
+                Some(p) => p.complete.get(&layer.id).copied(),
+                None => tab.complete_doc,
+            };
             for doc in before
                 .filter(|d| *d != layer.doc)
                 .into_iter()
@@ -250,10 +263,13 @@ impl Tiles {
                 }
             }
             let missing = tiles::wanted(&self.cache, range, layer.doc, page, images);
-            if missing.is_empty()
-                && let Some(preview) = tab.preview.as_mut()
-            {
-                preview.complete.insert(layer.id.clone(), layer.doc);
+            if missing.is_empty() {
+                match tab.preview.as_mut() {
+                    Some(preview) => {
+                        preview.complete.insert(layer.id.clone(), layer.doc);
+                    }
+                    None => tab.complete_doc = Some(layer.doc),
+                }
             }
             wanted.extend(missing);
         }
@@ -277,7 +293,6 @@ impl Tiles {
             tab: tab.id,
             doc: tab.doc.clone(),
             source: tab.source.clone(),
-            root: page,
             background: Some(tab.background()),
             images,
             // An empty batch still goes out: it cancels the tiles of the previous one.

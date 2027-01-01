@@ -386,6 +386,73 @@ fn bound_paint(r: f64, g: f64, b: f64, var_id: u32) -> Val {
     paints
 }
 
+/// A 20 x 20 rectangle filled by a linear gradient whose stop `i` is bound to `variables[i]`. The
+/// stored stop colour is black, which no mode of the tokens uses.
+fn gradient_rectangle(n: u32, parent: u32, variables: [u32; 2]) -> Node {
+    let mut r = node(n, parent, "RECTANGLE");
+    r.data.set("size", size(20.0, 20.0));
+    let black = obj(&[
+        ("r", Val::Float(0.0)),
+        ("g", Val::Float(0.0)),
+        ("b", Val::Float(0.0)),
+        ("a", Val::Float(1.0)),
+    ]);
+    let positions = [0.0, 1.0];
+    let stops = positions
+        .map(|p| obj(&[("position", Val::Float(p)), ("color", black.clone())]))
+        .to_vec();
+    let stops_var = positions
+        .into_iter()
+        .zip(variables)
+        .map(|(p, var)| {
+            let alias = obj(&[("guid", id(var).to_val())]);
+            obj(&[
+                ("position", Val::Float(p)),
+                ("color", black.clone()),
+                ("colorVar", obj(&[("value", obj(&[("alias", alias)]))])),
+            ])
+        })
+        .collect();
+    let gradient = obj(&[
+        ("type", Val::Str("GRADIENT_LINEAR".into())),
+        ("stops", Val::Arr(stops)),
+        ("stopsVar", Val::Arr(stops_var)),
+    ]);
+    r.data.set("fillPaints", Val::Arr(vec![gradient]));
+    r
+}
+
+#[test]
+fn a_gradient_stop_bound_to_a_colour_variable_takes_the_colour_of_the_active_mode() {
+    // Both stops are bound to the variable, so the gradient is one colour: the variable's.
+    let page = |mode: Option<u32>| {
+        let canvas = node(1, 0, "CANVAS");
+        let canvas = mode.map_or(canvas.clone(), |m| in_mode(canvas, m));
+        build(vec![canvas, gradient_rectangle(2, 1, [VARIABLE, VARIABLE])])
+    };
+    assert_eq!(drawn(&page(None), 2), GREEN, "the default mode");
+    assert_eq!(drawn(&page(Some(302)), 2), BLUE, "the page's blue mode");
+    assert_eq!(drawn(&page(Some(303)), 2), RED, "the page's red mode");
+
+    // Stops bound to variables that do not exist keep the stored colour and count as unresolved.
+    let frame = render_frame(
+        &build(vec![
+            node(1, 0, "CANVAS"),
+            gradient_rectangle(2, 1, [998, 998]),
+        ]),
+        2,
+    );
+    assert_eq!(
+        px(&frame, 10, 10),
+        BLACK,
+        "unresolved stops keep the stored colour"
+    );
+    assert_eq!(
+        frame.stats.approximated_paints, 2,
+        "each unresolved stop counts"
+    );
+}
+
 fn push_square_blob(doc: &mut Document) -> i64 {
     let idx = doc.blobs.len() as i64;
     let mut cmds = Vec::new();

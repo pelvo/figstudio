@@ -23,7 +23,7 @@ fn size(data: &Val) -> (f64, f64) {
 /// Lengths the renderer does not scale in a uniformly scaled instance either (only position,
 /// size, strokes and stored glyphs are scaled): padding, gap, radii and text-style lengths.
 pub(super) fn keeps_stored_lengths(data: &Val) -> bool {
-    const LENGTHS: [&str; 13] = [
+    const LENGTHS: [&str; 8] = [
         "stackSpacing",
         "stackCounterSpacing",
         "stackPadding",
@@ -31,11 +31,6 @@ pub(super) fn keeps_stored_lengths(data: &Val) -> bool {
         "stackVerticalPadding",
         "stackPaddingRight",
         "stackPaddingBottom",
-        "cornerRadius",
-        "rectangleTopLeftCornerRadius",
-        "rectangleTopRightCornerRadius",
-        "rectangleBottomRightCornerRadius",
-        "rectangleBottomLeftCornerRadius",
         "fontSize",
     ];
     LENGTHS

@@ -22,6 +22,24 @@ pub fn affine(value: Option<&Val>) -> Affine {
     ])
 }
 
+/// Where a Crop image (Figma's `STRETCH`) lands in a `w × h` node: the transform from image
+/// pixels to node space. `matrix` is the paint's transform, which maps node units to image units.
+pub fn crop_placement(matrix: Affine, w: f64, h: f64, natural: (f64, f64)) -> Affine {
+    let (iw, ih) = (natural.0.max(1e-6), natural.1.max(1e-6));
+    Affine::scale_non_uniform(w.max(1e-6), h.max(1e-6))
+        * matrix.inverse()
+        * Affine::scale_non_uniform(1.0 / iw, 1.0 / ih)
+}
+
+/// The inverse of [`crop_placement`]: the transform to store on a Crop paint so that its image
+/// lands at `placement`.
+pub fn crop_matrix(placement: Affine, w: f64, h: f64, natural: (f64, f64)) -> Affine {
+    let (iw, ih) = (natural.0.max(1e-6), natural.1.max(1e-6));
+    Affine::scale_non_uniform(1.0 / iw, 1.0 / ih)
+        * placement.inverse()
+        * Affine::scale_non_uniform(w.max(1e-6), h.max(1e-6))
+}
+
 pub fn size(data: &Val) -> (f64, f64) {
     let s = data.get("size");
     let get = |k: &str| {
@@ -140,6 +158,24 @@ pub fn geometry(
         }
     }
     out
+}
+
+/// Decodes stored paths and applies an inherited uniform instance scale without changing blobs.
+pub fn geometry_scaled(
+    data: &Val,
+    key: &str,
+    blobs: &[Vec<u8>],
+    unsupported: &mut usize,
+    scale: f64,
+) -> Vec<GeomPath> {
+    let mut paths = geometry(data, key, blobs, unsupported);
+    if scale.is_finite() && scale > 0.0 && scale != 1.0 {
+        let transform = Affine::scale(scale);
+        for path in &mut paths {
+            path.path.apply_affine(transform);
+        }
+    }
+    paths
 }
 
 pub fn corner_radii(data: &Val, w: f64, h: f64) -> RoundedRectRadii {

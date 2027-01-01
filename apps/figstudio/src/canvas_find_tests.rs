@@ -14,7 +14,6 @@ fn a_hidden_name_label_find_hit_highlights_the_frame_outline() {
         std::path::PathBuf::from("synthetic.fig"),
         std::sync::Arc::new(doc),
         None,
-        std::time::Duration::ZERO,
     );
     tab.page = Guid(9, 1);
     tab.view = View {

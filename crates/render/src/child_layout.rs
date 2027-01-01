@@ -32,6 +32,8 @@ pub struct ChildLayout {
     pub transform: Affine,
     pub data: Val,
     pub bounds: Rect,
+    pub(crate) fill_scale: f64,
+    pub(crate) stroke_scale: f64,
 }
 
 impl Renderer {
@@ -137,7 +139,9 @@ impl Ctx<'_> {
             (focus.node, focus.data, base)
         };
         let mut layouts = Vec::new();
-        for id in crate::children_topmost_first(self.doc.children(node.id), &data).take(max_nodes) {
+        for id in crate::children_topmost_first(self.overrides.children(self.doc, node), &data)
+            .take(max_nodes)
+        {
             if !self.charge_work() {
                 break;
             }
@@ -151,6 +155,9 @@ impl Ctx<'_> {
                 continue;
             };
             let transform = world * affine(data.get("transform"));
+            if !transform.is_finite() {
+                continue;
+            }
             let (w, h) = size(&data);
             let bounds = transformed_bounds(transform, Rect::new(0.0, 0.0, w, h));
             let mut data = data.into_owned();
@@ -159,6 +166,8 @@ impl Ctx<'_> {
             }
             layouts.push(ChildLayout {
                 node: child.id,
+                fill_scale: self.geometry_scale(Some(path.keys()), "fillGeometry"),
+                stroke_scale: self.geometry_scale(Some(path.keys()), "strokeGeometry"),
                 path,
                 transform,
                 data,

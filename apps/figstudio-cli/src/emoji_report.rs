@@ -2,11 +2,13 @@
 use figstudio_render::Stats;
 
 pub(crate) fn summary(counts: &Stats) -> String {
-    let qualifier = if counts.budget_exhausted > 0 || counts.depth_skipped > 0 {
-        "at least "
-    } else {
-        ""
-    };
+    let qualifier =
+        if counts.budget_exhausted > 0 || counts.depth_skipped > 0 || counts.invalid_transforms > 0
+        {
+            "at least "
+        } else {
+            ""
+        };
     format!(
         "{qualifier}{} approximated, {qualifier}{} skipped",
         counts.emoji_approximated, counts.emoji_skipped

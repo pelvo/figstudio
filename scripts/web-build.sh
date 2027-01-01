@@ -17,6 +17,8 @@ cd "$(dirname "$0")/.."
 TC="${FIGSTUDIO_WEB_TOOLCHAIN:-nightly-2026-10-09}"
 OUT=web/dist
 
+command -v wasm-opt >/dev/null || { echo "wasm-opt needed: brew install binaryen (version 133)" >&2; exit 1; }
+
 want=$(awk '/^name = "wasm-bindgen"$/{getline; gsub(/"/,"",$3); print $3; exit}' Cargo.lock)
 have=$(wasm-bindgen --version 2>/dev/null | awk '{print $2}')
 if [ "$want" != "$have" ]; then
@@ -41,6 +43,13 @@ cargo "+$TC" build --release -p figstudio --target wasm32-unknown-unknown \
 mkdir -p "$OUT"
 wasm-bindgen --target web --no-typescript --out-dir "$OUT" \
   "${CARGO_TARGET_DIR:-target}/wasm32-unknown-unknown/release/figstudio.wasm"
+# Size: the bindgen output is about 27 MiB, and Cloudflare's asset limit is 25 MiB (web-deploy
+# uploads it). wasm-opt -Oz brings it to about 20 MiB; the threads and SIMD features must be
+# named or it refuses the module. Same binaryen version as web-deploy.yml.
+wasm-opt -Oz --enable-threads --enable-simd --enable-bulk-memory --enable-mutable-globals \
+  --enable-sign-ext --enable-nontrapping-float-to-int "$OUT/figstudio_bg.wasm" -o "$OUT/figstudio_bg.opt.wasm"
+mv "$OUT/figstudio_bg.opt.wasm" "$OUT/figstudio_bg.wasm"
+[ "$(wc -c < "$OUT/figstudio_bg.wasm")" -lt 26214400 ] || { echo "web-build: figstudio_bg.wasm is over 25 MiB" >&2; exit 1; }
 cp web/index.html web/_headers "$OUT"/
 # UI fallback fonts, fetched only for missing CJK/symbol/emoji names (scripts/web-font.sh).
 # Cleared first so a removed or renamed font is not deployed again. web-font.sh fails

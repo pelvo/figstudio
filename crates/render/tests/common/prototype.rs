@@ -197,3 +197,108 @@ pub fn scroll_proto_doc() -> Document {
     doc.set_nodes(nodes).unwrap();
     doc
 }
+
+/// [`prototype_doc`] where the first screen's link opens [`SECOND`] as an overlay with
+/// `position` and, if `close`, closes on a click outside; [`BACK`] closes it.
+pub fn overlay_doc(position: &str, close: bool) -> Document {
+    overlay_doc_at(position, close, None)
+}
+
+/// [`overlay_doc`] whose opening link also stores a manual offset `rel` from the trigger.
+pub fn overlay_doc_at(position: &str, close: bool, rel: Option<(f64, f64)>) -> Document {
+    let mut doc = prototype_doc();
+    let mut nodes = doc.nodes.clone();
+    for node in &mut nodes {
+        match node.id {
+            LINK => {
+                let mut action = vec![
+                    ("transitionNodeID", SECOND.to_val()),
+                    ("connectionType", name("INTERNAL_NODE")),
+                    ("navigationType", name("OVERLAY")),
+                ];
+                if let Some((x, y)) = rel {
+                    action.push((
+                        "overlayRelativePosition",
+                        fields(&[("x", Val::Float(x)), ("y", Val::Float(y))]),
+                    ));
+                }
+                node.data
+                    .set("prototypeInteractions", interaction("ON_CLICK", &action));
+            }
+            BACK => node.data.set(
+                "prototypeInteractions",
+                interaction("ON_CLICK", &[("connectionType", name("CLOSE"))]),
+            ),
+            SECOND => {
+                node.data.set("overlayPositionType", name(position));
+                if close {
+                    node.data.set(
+                        "overlayBackgroundInteraction",
+                        name("CLOSE_ON_CLICK_OUTSIDE"),
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+    doc.set_nodes(nodes).unwrap();
+    doc
+}
+
+/// `doc` with [`SECOND`]'s overlay background set to solid black at 25%, as Figma stores it.
+pub fn with_dim(mut doc: Document) -> Document {
+    let mut nodes = doc.nodes.clone();
+    for node in &mut nodes {
+        if node.id == SECOND {
+            node.data.set(
+                "overlayBackgroundAppearance",
+                fields(&[
+                    ("backgroundType", name("SOLID_COLOR")),
+                    (
+                        "backgroundColor",
+                        fields(&[
+                            ("r", Val::Float(0.0)),
+                            ("g", Val::Float(0.0)),
+                            ("b", Val::Float(0.0)),
+                            ("a", Val::Float(0.25)),
+                        ]),
+                    ),
+                ]),
+            );
+        }
+    }
+    doc.set_nodes(nodes).unwrap();
+    doc
+}
+
+/// [`overlay_doc`] ("CENTER", closes on an outside click) whose opening link stores a
+/// transition.
+pub fn animated_overlay_doc(transition: &str, duration: f64) -> Document {
+    animated_overlay_doc_easing(transition, duration, "LINEAR")
+}
+
+/// [`animated_overlay_doc`] with the stored easing type `easing` (`LINEAR`, `OUT_CUBIC`, …).
+pub fn animated_overlay_doc_easing(transition: &str, duration: f64, easing: &str) -> Document {
+    let mut doc = overlay_doc("CENTER", true);
+    let mut nodes = doc.nodes.clone();
+    for node in &mut nodes {
+        if node.id == LINK {
+            node.data.set(
+                "prototypeInteractions",
+                interaction(
+                    "ON_CLICK",
+                    &[
+                        ("transitionNodeID", SECOND.to_val()),
+                        ("connectionType", name("INTERNAL_NODE")),
+                        ("navigationType", name("OVERLAY")),
+                        ("transitionType", name(transition)),
+                        ("transitionDuration", Val::Float(duration)),
+                        ("easingType", name(easing)),
+                    ],
+                ),
+            );
+        }
+    }
+    doc.set_nodes(nodes).unwrap();
+    doc
+}

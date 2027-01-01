@@ -201,6 +201,50 @@ impl Overrides {
             .product()
     }
 
+    /// Whether an assigned slot points to a valid separate content frame.
+    pub fn invalid_slot(&self, doc: &Document, node: &Node) -> bool {
+        if node.kind != "FRAME" {
+            return false;
+        }
+        let Some(id) = self.properties.slot_content(&node.data) else {
+            return false;
+        };
+        let valid = doc.node(id).is_some_and(|content| {
+            content.kind == "FRAME"
+                && content.data.flag("isSlotContent") == Some(true)
+                && content
+                    .parent
+                    .and_then(|p| doc.node(p))
+                    .is_some_and(|p| p.kind == "CANVAS")
+        });
+        if !valid {
+            return true;
+        }
+        // A content frame may not contain the placeholder that selects it.
+        let mut parent = Some(node.id);
+        for _ in 0..doc.nodes.len() {
+            let Some(current) = parent else { return false };
+            if current == id {
+                return true;
+            }
+            parent = doc.node(current).and_then(|n| n.parent);
+        }
+        true
+    }
+
+    /// An assigned slot gets its children from a separate frame. The placeholder already
+    /// supplies the transform, clipping and appearance at the slot's position.
+    pub fn children<'d>(&self, doc: &'d Document, node: &Node) -> &'d [Guid] {
+        if !self.invalid_slot(doc, node)
+            && node.kind == "FRAME"
+            && let Some(id) = self.properties.slot_content(&node.data)
+            && let Some(content) = doc.node(id)
+        {
+            return doc.children(content.id);
+        }
+        doc.children(node.id)
+    }
+
     /// Fields set on `data`'s node by component properties of the innermost instance.
     pub fn property_patch(&self, data: &Val) -> Val {
         self.properties.patch(data)

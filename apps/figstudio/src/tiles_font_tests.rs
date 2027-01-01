@@ -5,7 +5,7 @@ use std::sync::Arc;
 fn late_pre_font_tiles_cannot_replace_current_pixels_or_clear_their_request() {
     let doc =
         Arc::new(figstudio_fig::Document::open(crate::ui_tests::fixture("structure.fig")).unwrap());
-    let mut tab = Tab::new(1, "synthetic.fig".into(), doc, None, Duration::ZERO);
+    let mut tab = Tab::new(1, "synthetic.fig".into(), doc, None);
     let key = tiles::Key {
         doc: tab.doc.instance,
         page: tab.page,

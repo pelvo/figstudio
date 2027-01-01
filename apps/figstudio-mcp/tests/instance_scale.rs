@@ -204,13 +204,10 @@ fn design_context_scales_child_sizes_offsets_and_strokes() {
     ] {
         assert!(child.contains(class), "{class}: {child}");
     }
-    // The radius is drawn unscaled by the renderer too; the output says so.
-    assert!(child.contains("rounded-[4px]"), "{child}");
-    assert!(
-        out[1].contains("2 lengths kept unscaled in scaled instances"),
-        "{}",
-        out[1]
-    );
+    // Corner radii scale with the instance, as the renderer draws them.
+    assert!(child.contains("rounded-[8px]"), "{child}");
+    // Radii now scale too, so nothing in this instance is kept unscaled.
+    assert!(!out[1].contains("lengths kept unscaled"), "{}", out[1]);
     let nested = line("I9:10;9:6;9:5");
     assert!(
         nested.contains("left-[6px] top-[9px]") && nested.contains("w-[18px] h-[12px]"),
@@ -222,9 +219,8 @@ fn design_context_scales_child_sizes_offsets_and_strokes() {
         "{}",
         resized[0]
     );
-    // Only the nested 1.5x instance's rectangle is inside a uniform scale.
     assert!(
-        resized[1].contains("1 lengths kept unscaled"),
+        !resized[1].contains("lengths kept unscaled"),
         "{}",
         resized[1]
     );

@@ -2,7 +2,6 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
 
 use figstudio_fig::{Document, Guid, Node, Obj, Val};
 use figstudio_mcp_core::link::parse_link;
@@ -17,7 +16,7 @@ const TEXT_NODE: Guid = Guid(1, 42);
 const SYMBOL_NODE: Guid = Guid(1, 37);
 
 fn tab_for(path: &str, doc: Document) -> Tab {
-    Tab::new(1, PathBuf::from(path), Arc::new(doc), None, Duration::ZERO)
+    Tab::new(1, PathBuf::from(path), Arc::new(doc), None)
 }
 
 fn structure() -> Tab {

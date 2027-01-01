@@ -39,6 +39,7 @@ fn rejected_enum_and_patch_raw_edits_do_not_exhaust_schema_interner_budget() {
     assert_rejected(
         "SetLayerProps.blend_mode",
         EditOp::SetLayerProps {
+            proportions_locked: None,
             target: frame,
             visible: None,
             locked: None,
@@ -123,6 +124,7 @@ fn rejected_enum_and_patch_raw_edits_do_not_exhaust_schema_interner_budget() {
     assert_rejected(
         "SetTypography.align_horizontal",
         EditOp::SetTypography {
+            extra: Default::default(),
             target: text,
             font_family: None,
             font_style: None,
@@ -134,6 +136,7 @@ fn rejected_enum_and_patch_raw_edits_do_not_exhaust_schema_interner_budget() {
     assert_rejected(
         "SetTypography.auto_resize",
         EditOp::SetTypography {
+            extra: Default::default(),
             target: text,
             font_family: None,
             font_style: None,

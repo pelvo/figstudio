@@ -130,6 +130,12 @@ pub struct RenderStats {
     #[serde(default)]
     pub approximated_text_decorations: usize,
     #[serde(default)]
+    pub text_axes_unsupported: usize,
+    #[serde(default)]
+    pub text_features_unapplied: usize,
+    #[serde(default)]
+    pub smart_animate_approximated: usize,
+    #[serde(default)]
     pub emoji_approximated: usize,
     #[serde(default)]
     pub emoji_skipped: usize,
@@ -152,6 +158,8 @@ pub struct RenderStats {
     pub culled: usize,
     pub budget_exhausted: usize,
     pub depth_skipped: usize,
+    #[serde(default)]
+    pub invalid_transforms: usize,
     pub preparation_skipped: usize,
     pub attempted_work: usize,
     pub unrecorded_tiles: usize,
@@ -168,6 +176,9 @@ impl From<&figstudio_render::Stats> for RenderStats {
             text_missing,
             text_truncation_ignored,
             approximated_text_decorations,
+            text_axes_unsupported,
+            text_features_unapplied,
+            smart_animate_approximated,
             emoji_approximated,
             emoji_skipped,
             missing_images,
@@ -188,6 +199,7 @@ impl From<&figstudio_render::Stats> for RenderStats {
             culled,
             budget_exhausted,
             depth_skipped,
+            invalid_transforms,
             preparation_skipped,
             attempted_work,
             unrecorded_tiles,
@@ -201,6 +213,9 @@ impl From<&figstudio_render::Stats> for RenderStats {
             text_missing: *text_missing,
             text_truncation_ignored: *text_truncation_ignored,
             approximated_text_decorations: *approximated_text_decorations,
+            text_axes_unsupported: *text_axes_unsupported,
+            text_features_unapplied: *text_features_unapplied,
+            smart_animate_approximated: *smart_animate_approximated,
             emoji_approximated: *emoji_approximated,
             emoji_skipped: *emoji_skipped,
             missing_images: *missing_images,
@@ -221,6 +236,7 @@ impl From<&figstudio_render::Stats> for RenderStats {
             culled: *culled,
             budget_exhausted: *budget_exhausted,
             depth_skipped: *depth_skipped,
+            invalid_transforms: *invalid_transforms,
             preparation_skipped: *preparation_skipped,
             attempted_work: *attempted_work,
             unrecorded_tiles: *unrecorded_tiles,

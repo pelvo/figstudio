@@ -11,7 +11,7 @@ use crate::{Document, FigError, Guid, Obj, Val};
 
 use super::remap::{ScopedRemapCtx, remap_copied_instance_node, remap_val_fields};
 use super::reuse::select_reused_dependencies;
-use super::{collect_subtree_preorder, collect_subtree_set};
+use super::{append_slot_content, collect_subtree_preorder, collect_subtree_set, is_slot_content};
 
 /// Pastes a decoded [`ClipboardPayload`](super::ClipboardPayload) (or raw `fig-kiwi` bytes via
 /// [`Document::from_bytes`]) into `target_doc` under `target_parent` (a `CANVAS`, `FRAME`,
@@ -73,6 +73,9 @@ pub(crate) fn duplicate_subtree_in_doc(
     let mut copied_set = HashSet::new();
     let mut sub = Vec::new();
     collect_subtree_preorder(doc, target, &mut copied_set, &mut sub);
+    // Slot content sits on a canvas, outside the duplicated layer.
+    let layer_len = sub.len();
+    append_slot_content(doc, &mut copied_set, &mut sub);
 
     let mut copied_pairs = Vec::with_capacity(sub.len());
     for &sid in &sub {
@@ -122,7 +125,8 @@ pub(crate) fn duplicate_subtree_in_doc(
         reused_nodes: None,
         prop_defs: &prop_defs,
     };
-    for &old_id in &sub {
+    let mut content_positions = HashMap::new();
+    for (index, &old_id) in sub.iter().enumerate() {
         let Some(orig_node) = doc.node(old_id) else {
             continue;
         };
@@ -137,6 +141,7 @@ pub(crate) fn duplicate_subtree_in_doc(
         }
         data.set("guid", new_id.to_val());
         if inside_external_symbol
+            && index < layer_len
             && !copied_symbol_descendants.contains(&old_id)
             && let Val::Obj(ref mut o) = data
         {
@@ -153,6 +158,25 @@ pub(crate) fn duplicate_subtree_in_doc(
             if offset.0 != 0.0 || offset.1 != 0.0 {
                 shift_transform(&mut data, offset.0, offset.1);
             }
+        } else if index >= layer_len
+            && is_slot_content(doc, old_id)
+            && let Some(canvas) = orig_node.parent
+        {
+            let last = content_positions.entry(canvas).or_insert_with(|| {
+                doc.children(canvas)
+                    .last()
+                    .and_then(|id| doc.node(*id))
+                    .map(|n| n.position.clone())
+            });
+            let position = fractional::between(last.as_deref(), None);
+            data.set(
+                "parentIndex",
+                Val::Obj(Obj::from([
+                    ("guid", canvas.to_val()),
+                    ("position", Val::Str(position.clone())),
+                ])),
+            );
+            *last = Some(position);
         }
         txn.create_node(new_id, data);
     }
@@ -179,7 +203,7 @@ fn has_ancestor_kind(doc: &Document, start: Guid, kind: &str) -> bool {
 }
 
 /// [`paste_kiwi_into`] drawing new guids from `alloc`.
-fn paste_kiwi_into_with(
+pub(crate) fn paste_kiwi_into_with(
     target_doc: &Document,
     kiwi_bytes: &[u8],
     target_parent: Guid,

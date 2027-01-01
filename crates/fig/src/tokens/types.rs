@@ -47,7 +47,7 @@ pub struct Variable {
     pub(super) first_value: Option<Val>,
 }
 /// Final variable value, after bounded alias resolution.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Value {
     /// Stored RGBA message.
     Color(Val),

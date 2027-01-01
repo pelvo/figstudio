@@ -31,11 +31,12 @@ impl<'a> Ctx<'a> {
         capture: impl FnOnce(Affine, &Val, bool) -> T,
     ) -> Option<T> {
         let focused = self.focus_node_with_modes(path.instance(), Some(path), transform, draw)?;
-        let captured = capture(
-            focused.parent * affine(focused.data.get("transform")),
-            &focused.data,
-            focused.stale,
-        );
+        let world = focused.parent * affine(focused.data.get("transform"));
+        if !world.is_finite() {
+            self.stats.invalid_transforms += 1;
+            return None;
+        }
+        let captured = capture(world, &focused.data, focused.stale);
         if draw {
             self.draw_with_data(
                 focused.node,

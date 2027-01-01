@@ -1,5 +1,4 @@
 use std::sync::Arc;
-use std::time::Duration;
 
 use super::*;
 
@@ -19,13 +18,7 @@ fn workspace_order_is_independent_of_decode_order_and_respects_a_new_focus() {
         let mut active = 0;
         for i in [2, 0, 1] {
             let previous = tabs.get(active).map(|t: &Tab| t.id);
-            tabs.push(Tab::new(
-                i as u64,
-                paths[i].clone(),
-                Arc::clone(&doc),
-                None,
-                Duration::ZERO,
-            ));
+            tabs.push(Tab::new(i as u64, paths[i].clone(), Arc::clone(&doc), None));
             active = tabs.len() - 1;
             restore.finished(&mut tabs, &mut active, &paths[i], previous, None);
             if i == 0 && manually_selected {

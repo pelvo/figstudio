@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use crate::edit::Txn;
 use crate::edit::geometry::{coord_changed, solve_1d_constraint, sync_node_derived_caches};
 use crate::edit::schema_check::require_finite_f32;
-use crate::{Document, FigError, Guid, Obj, Val};
+use crate::{Document, FigError, Guid, Obj, Val, intern};
 
 /// Computed geometry update for one node after solving Auto-Layout.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -215,7 +215,7 @@ fn compute_auto_layout_inner(
 /// cannot yet be rescaled, encounters an unsupported `BASELINE` alignment (non-horizontal
 /// stack, a `TEXT` flow child without stored `derivedTextData.baselines`, or a baseline-aligned
 /// `TEXT` child whose size would change and clear `derivedTextData`), encounters a `GRID`
-/// container with explicit tracks, sizing, anchors, spans, alignment, or reflow fields, or fails
+/// container with invalid tracks or anchors, unsupported alignment or reflow, or fails
 /// to converge a nested `WRAP` fixed-point solve.
 pub fn try_append_auto_layout_patches(
     doc: &Document,
@@ -444,9 +444,8 @@ fn flow_children(doc: &Document, parent: Guid) -> Vec<Guid> {
         .collect()
 }
 
-/// Pre-order of `root`'s subtree with an explicit stack, rejecting explicit `GRID` containers
-/// that are directly touched (or required for a whole-document solve) and treating unrelated
-/// explicit `GRID` descendants as opaque boxes so their imported geometry is preserved unless
+/// Reject unsupported grids on a direct edit or whole-document solve. Treat unrelated
+/// unsupported grids as opaque boxes so their imported geometry is preserved unless
 /// their own size changes during layout.
 fn subtree_preorder_checking_grids(
     doc: &Document,
@@ -526,9 +525,34 @@ fn child_baseline_offset(doc: &Document, id: Guid, height: f64) -> f64 {
         .unwrap_or(height)
 }
 
-fn has_non_empty_entries(data: &Val, field: &str) -> bool {
-    data.path(&[field, "entries"])
-        .is_some_and(|e| !e.items().is_empty())
+fn explicit_grid_tracks(data: &Val, field: &str) -> Result<Option<Vec<Guid>>, ()> {
+    let Some(entries) = data.path(&[field, "entries"]) else {
+        return Ok(None);
+    };
+    if entries.items().is_empty() {
+        return Ok(None);
+    }
+    let mut tracks = entries
+        .items()
+        .iter()
+        .map(|entry| {
+            let id = entry.get("id").and_then(Val::as_guid).ok_or(())?;
+            let position = entry.text("position").filter(|p| !p.is_empty()).ok_or(())?;
+            Ok((position.to_owned(), id))
+        })
+        .collect::<Result<Vec<_>, ()>>()?;
+    tracks.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+    if tracks.windows(2).any(|pair| pair[0].0 == pair[1].0)
+        || tracks
+            .iter()
+            .map(|(_, id)| *id)
+            .collect::<std::collections::HashSet<_>>()
+            .len()
+            != tracks.len()
+    {
+        return Err(());
+    }
+    Ok(Some(tracks.into_iter().map(|(_, id)| id).collect()))
 }
 
 fn validate_grid_support(doc: &Document, id: Guid) -> Result<(), FigError> {
@@ -541,17 +565,16 @@ fn validate_grid_support(doc: &Document, id: Guid) -> Result<(), FigError> {
     if stack_mode(&node.data) != Some(AxisMode::Grid) {
         return Ok(());
     }
-    for field in [
-        "gridColumns",
-        "gridRows",
-        "gridColumnsSizing",
-        "gridRowsSizing",
-    ] {
-        if has_non_empty_entries(&node.data, field) {
-            return Err(FigError::malformed(format!(
-                "cannot solve GRID Auto-Layout on container {id}: explicit {field} tracks or sizing are not supported"
-            )));
-        }
+    let axis = |name| {
+        explicit_grid_tracks(&node.data, name)
+            .map_err(|_| FigError::malformed(format!("invalid GRID {name} tracks on {id}")))
+    };
+    let columns = axis("gridColumns")?;
+    let rows = axis("gridRows")?;
+    if columns.is_some() != rows.is_some() {
+        return Err(FigError::malformed(
+            "explicit GRID requires both column and row lists",
+        ));
     }
     if node
         .data
@@ -562,36 +585,80 @@ fn validate_grid_support(doc: &Document, id: Guid) -> Result<(), FigError> {
             "cannot solve GRID Auto-Layout on container {id}: explicit gridAutoTracks is not supported"
         )));
     }
-    if node.data.flag("gridReflowEnabled") == Some(true) {
+    let reflow = grid_reflows(&node.data);
+    if reflow && (columns.is_none() || rows.is_none()) {
         return Err(FigError::malformed(format!(
-            "cannot solve GRID Auto-Layout on container {id}: gridReflowEnabled is not supported"
+            "cannot solve GRID Auto-Layout on container {id}: gridReflowEnabled needs explicit tracks"
         )));
     }
+    // The single-size editor writes both bounds. Never collapse an imported range.
+    for axis in ["gridColumnsSizing", "gridRowsSizing"] {
+        for entry in node
+            .data
+            .path(&[axis, "entries"])
+            .map_or(&[][..], Val::items)
+        {
+            if let Some(track) = entry.get("trackSize")
+                && track.get("minSizing") != track.get("maxSizing")
+            {
+                return Err(FigError::malformed(format!(
+                    "cannot solve GRID with independent {axis} bounds"
+                )));
+            }
+        }
+    }
+    let mut occupied = HashSet::new();
     for cid in flow_children(doc, id) {
         let Some(cn) = doc.node(cid) else { continue };
-        let has_anchor =
-            cn.data.get("gridColumnAnchor").is_some() || cn.data.get("gridRowAnchor").is_some();
-        let has_span = cn
-            .data
-            .get("gridColumnSpan")
-            .and_then(Val::as_u32)
-            .is_some_and(|s| s != 1)
-            || cn
-                .data
-                .get("gridRowSpan")
-                .and_then(Val::as_u32)
-                .is_some_and(|s| s != 1);
-        let has_align = cn
-            .data
-            .text("gridChildHorizontalAlign")
-            .is_some_and(|a| a != "AUTO")
-            || cn
-                .data
-                .text("gridChildVerticalAlign")
-                .is_some_and(|a| a != "AUTO");
-        if has_anchor || has_span || has_align {
+        if reflow {
+            // Reflow places children by sibling order; stored anchors are not authoritative.
+        } else if let (Some(cols), Some(rows)) = (&columns, &rows) {
+            let cell = |field: &str, tracks: &[Guid]| {
+                cn.data
+                    .get(field)
+                    .and_then(Val::as_guid)
+                    .and_then(|key| tracks.iter().position(|t| *t == key))
+                    .ok_or_else(|| FigError::malformed(format!("invalid GRID {field} on {cid}")))
+            };
+            let col = cell("gridColumnAnchor", cols)?;
+            let row = cell("gridRowAnchor", rows)?;
+            let span =
+                |key: &str| cn.data.get(key).map_or(Some(1), Val::as_u32).unwrap_or(0) as usize;
+            let (cs, rs) = (span("gridColumnSpan"), span("gridRowSpan"));
+            if cs == 0 || rs == 0 || cs > cols.len() - col || rs > rows.len() - row {
+                return Err(FigError::malformed("GRID span exceeds explicit tracks"));
+            }
+            for x in col..col + cs {
+                for y in row..row + rs {
+                    if occupied.len() >= 1_000_000 || !occupied.insert((x, y)) {
+                        return Err(FigError::malformed(
+                            "overlapping or oversized explicit GRID",
+                        ));
+                    }
+                }
+            }
+        } else if cn.data.get("gridColumnAnchor").is_some()
+            || cn.data.get("gridRowAnchor").is_some()
+        {
+            return Err(FigError::malformed("GRID anchors require explicit tracks"));
+        }
+        for field in ["gridChildHorizontalAlign", "gridChildVerticalAlign"] {
+            if let Some(value) = cn.data.get(field)
+                && !matches!(value.as_str(), Some("AUTO" | "MIN" | "CENTER" | "MAX"))
+            {
+                return Err(FigError::malformed(format!(
+                    "invalid {field} on grid child {cid}"
+                )));
+            }
+        }
+    }
+    if reflow {
+        let kids = flow_children(doc, id);
+        let placement = place_grid_children(doc, &node.data, &kids);
+        let stored_rows = rows.as_ref().map_or(0, Vec::len);
+        if placement.rows > stored_rows.max(1) {
             return Err(FigError::malformed(format!(
-                "cannot solve GRID Auto-Layout on container {id}: child {cid} uses explicit grid anchors, spans, or alignment"
+                "cannot solve GRID Auto-Layout on container {id}: reflow needs more rows than the {stored_rows} stored"
             )));
         }
     }
@@ -711,10 +778,7 @@ fn measure_node(
             let raw_p = if hug_p {
                 let kids_p: f64 = kids
                     .iter()
-                    .map(|cid| {
-                        let (cw, ch) = sizes[cid];
-                        if horiz { cw } else { ch }
-                    })
+                    .map(|cid| hug_primary_size(doc, *cid, sizes[cid], horiz))
                     .sum();
                 pad_p + kids_p + gap * kids.len().saturating_sub(1) as f64
             } else if horiz {
@@ -762,24 +826,20 @@ fn measure_node(
             sizes.insert(id, clamp_min_max(&node.data, nw, nh));
         }
         AxisMode::Grid => {
-            let cols = grid_col_count(&node.data, kids.len());
-            let c_gap = f64::from(node.data.num("gridColumnGap").unwrap_or(0.0));
-            let r_gap = f64::from(node.data.num("gridRowGap").unwrap_or(0.0));
-            let rows = kids.len().div_ceil(cols);
-            let mut col_w = vec![0.0_f64; cols];
-            let mut row_h = vec![0.0_f64; rows];
-            for (idx, &cid) in kids.iter().enumerate() {
-                let (cw, ch) = sizes[&cid];
-                col_w[idx % cols] = col_w[idx % cols].max(cw);
-                row_h[idx / cols] = row_h[idx / cols].max(ch);
-            }
+            let plan = grid_plan(
+                doc,
+                &node.data,
+                &kids,
+                sizes,
+                grid_available(&node.data, (cur_w, cur_h)),
+            );
             let total_w = pad.left
-                + col_w.iter().sum::<f64>()
-                + c_gap * cols.saturating_sub(1) as f64
+                + plan.col_w.iter().sum::<f64>()
+                + plan.c_gap * plan.cols.saturating_sub(1) as f64
                 + pad.right;
             let total_h = pad.top
-                + row_h.iter().sum::<f64>()
-                + r_gap * rows.saturating_sub(1) as f64
+                + plan.row_h.iter().sum::<f64>()
+                + plan.r_gap * plan.row_h.len().saturating_sub(1) as f64
                 + pad.bottom;
             let nw = if hug_p { total_w } else { cur_w };
             let nh = if hug_c { total_h } else { cur_h };
@@ -935,27 +995,54 @@ fn layout_node(
                 }
             }
             AxisMode::Grid => {
-                let cols = grid_col_count(&node.data, kids.len());
-                let rows = kids.len().div_ceil(cols).max(1);
-                let c_gap = f64::from(node.data.num("gridColumnGap").unwrap_or(0.0));
-                let r_gap = f64::from(node.data.num("gridRowGap").unwrap_or(0.0));
-                let mut col_w = vec![0.0_f64; cols];
-                let mut row_h = vec![0.0_f64; rows];
-                for (idx, &cid) in kids.iter().enumerate() {
-                    let (cw, ch) = sizes[&cid];
-                    col_w[idx % cols] = col_w[idx % cols].max(cw);
-                    row_h[idx / cols] = row_h[idx / cols].max(ch);
+                let plan = grid_plan(
+                    doc,
+                    &node.data,
+                    &kids,
+                    sizes,
+                    grid_available(&node.data, (cont_w, cont_h)),
+                );
+                let mut col_x = vec![pad.left; plan.cols];
+                for c in 1..plan.cols {
+                    col_x[c] = col_x[c - 1] + plan.col_w[c - 1] + plan.c_gap;
                 }
-                let mut col_x = vec![pad.left; cols];
-                for c in 1..cols {
-                    col_x[c] = col_x[c - 1] + col_w[c - 1] + c_gap;
+                let mut row_y = vec![pad.top; plan.row_h.len()];
+                for r in 1..plan.row_h.len() {
+                    row_y[r] = row_y[r - 1] + plan.row_h[r - 1] + plan.r_gap;
                 }
-                let mut row_y = vec![pad.top; rows];
-                for r in 1..rows {
-                    row_y[r] = row_y[r - 1] + row_h[r - 1] + r_gap;
-                }
-                for (idx, &cid) in kids.iter().enumerate() {
-                    positions.insert(cid, (col_x[idx % cols], row_y[idx / cols]));
+                for (i, &cid) in kids.iter().enumerate() {
+                    let Some(child) = doc.node(cid) else { continue };
+                    let (col, row) = plan.starts[i];
+                    let (cols, rows) = plan.spans[i];
+                    let (w, h) = sizes[&cid];
+                    let right = col + cols - 1;
+                    let bottom = row + rows - 1;
+                    let offset = |field, space: f64| match child.data.text(field) {
+                        Some("CENTER") => space * 0.5,
+                        Some("MAX") => space,
+                        _ => 0.0,
+                    };
+                    let dx = offset(
+                        "gridChildHorizontalAlign",
+                        col_x[right] + plan.col_w[right] - col_x[col] - w,
+                    );
+                    let dy = offset(
+                        "gridChildVerticalAlign",
+                        row_y[bottom] + plan.row_h[bottom] - row_y[row] - h,
+                    );
+                    // An axis flip moves the local origin to the opposite edge of the box.
+                    let tf = crate::edit::space::Xform::of(&child.data);
+                    let mut x = col_x[col] + dx;
+                    let mut y = row_y[row] + dy;
+                    if tf.m01 == 0.0 && tf.m10 == 0.0 {
+                        if tf.m00 == -1.0 {
+                            x += w;
+                        }
+                        if tf.m11 == -1.0 {
+                            y += h;
+                        }
+                    }
+                    positions.insert(cid, (x, y));
                 }
             }
         }
@@ -1224,13 +1311,627 @@ fn distribute_primary_fill(
     }
 }
 
+/// A grid with `gridReflowEnabled` places children by sibling order, row by row; the anchors
+/// stored on its children are then only hints, as Figma-authored files show after a move.
+fn grid_reflows(data: &Val) -> bool {
+    data.flag("gridReflowEnabled") == Some(true)
+}
+
 fn grid_col_count(data: &Val, n_items: usize) -> usize {
-    if let Some(entries) = data.path(&["gridColumns", "entries"])
-        && !entries.items().is_empty()
-    {
-        return entries.items().len().max(1);
+    if let Ok(Some(entries)) = explicit_grid_tracks(data, "gridColumns") {
+        return entries.len().max(1);
     }
     (n_items as f64).sqrt().ceil().max(1.0) as usize
+}
+
+/// A child's primary size as its parent's `HUG` sum counts it: a `FILL` child counts within its
+/// min and max bounds, the same bounds `distribute_primary_fill` applies.
+fn hug_primary_size(doc: &Document, cid: Guid, size: (f64, f64), horiz: bool) -> f64 {
+    let p = if horiz { size.0 } else { size.1 };
+    match doc.node(cid) {
+        Some(cn)
+            if cn
+                .data
+                .num("stackChildPrimaryGrow")
+                .is_some_and(|g| g.is_finite() && g > 0.0) =>
+        {
+            let (lo, hi) = primary_bounds(&cn.data, horiz);
+            p.clamp(lo, hi)
+        }
+        _ => p,
+    }
+}
+
+/// Ordered track IDs for a visible child of a grid with explicit columns and rows.
+pub fn grid_cell_tracks(doc: &Document, child: Guid) -> Option<(Vec<Guid>, Vec<Guid>)> {
+    let node = doc.node(child)?;
+    let parent = doc.node(node.parent?)?;
+    if stack_mode(&parent.data) != Some(AxisMode::Grid)
+        || grid_reflows(&parent.data)
+        || matches!(parent.kind.as_str(), "INSTANCE" | "BOOLEAN_OPERATION")
+        || node.data.flag("visible") == Some(false)
+        || node.data.text("stackPositioning") == Some("ABSOLUTE")
+    {
+        return None;
+    }
+    let columns = explicit_grid_tracks(&parent.data, "gridColumns").ok()??;
+    let rows = explicit_grid_tracks(&parent.data, "gridRows").ok()??;
+    if !columns.contains(&node.data.get("gridColumnAnchor")?.as_guid()?)
+        || !rows.contains(&node.data.get("gridRowAnchor")?.as_guid()?)
+    {
+        return None;
+    }
+    Some((columns, rows))
+}
+
+/// The sibling index a reflowing `GRID` child takes when a Move drops it at `(x, y)`: the index
+/// of the flow child whose stored origin is nearest. `None` when that child is the moved one (it
+/// stays in its cell) or the parent does not place children by sibling order.
+pub fn reflow_drop_index(
+    doc: &Document,
+    target: Guid,
+    parent: Guid,
+    (x, y): (f64, f64),
+) -> Option<usize> {
+    let node = doc.node(parent)?;
+    if stack_mode(&node.data) != Some(AxisMode::Grid) || !grid_reflows(&node.data) {
+        return None;
+    }
+    let flow = flow_children(doc, parent);
+    if !flow.contains(&target) {
+        return None;
+    }
+    let origin = |id: Guid| {
+        let tf = doc.node(id)?.data.get("transform")?;
+        Some((f64::from(tf.num("m02")?), f64::from(tf.num("m12")?)))
+    };
+    let nearest = flow
+        .iter()
+        .filter_map(|&id| {
+            let (ox, oy) = origin(id)?;
+            Some((id, (ox - x).powi(2) + (oy - y).powi(2)))
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1))?
+        .0;
+    if nearest == target {
+        return None;
+    }
+    doc.children(parent).iter().position(|&id| id == nearest)
+}
+
+/// Column count and child count of a `GRID` parent, for validating a child's span.
+pub(crate) fn grid_track_counts(doc: &Document, parent: Guid) -> Result<(usize, usize), FigError> {
+    let node = doc
+        .node(parent)
+        .ok_or_else(|| FigError::malformed(format!("node {parent} does not exist")))?;
+    if stack_mode(&node.data) != Some(AxisMode::Grid) {
+        return Err(FigError::malformed(format!(
+            "node {parent} is not a GRID Auto-Layout container"
+        )));
+    }
+    let children = flow_children(doc, parent).len();
+    let rows = explicit_grid_tracks(&node.data, "gridRows")
+        .map_err(|_| FigError::malformed("invalid GRID rows"))?;
+    Ok((
+        grid_col_count(&node.data, children),
+        rows.map_or(children, |tracks| tracks.len()),
+    ))
+}
+
+/// Where a `GRID` container puts its children and how wide and tall each track is.
+struct GridPlan {
+    cols: usize,
+    c_gap: f64,
+    r_gap: f64,
+    /// Top-left `(column, row)` cell of each child, in `kids` order.
+    starts: Vec<(usize, usize)>,
+    spans: Vec<(usize, usize)>,
+    col_w: Vec<f64>,
+    row_h: Vec<f64>,
+}
+
+/// Each child's top-left cell and span, in `kids` order, and the track counts.
+struct GridPlacement {
+    cols: usize,
+    rows: usize,
+    starts: Vec<(usize, usize)>,
+    spans: Vec<(usize, usize)>,
+}
+
+/// Auto-places children row by row into `cols` columns; a child with a span takes that many
+/// adjacent free cells in one row.
+fn place_grid_children(doc: &Document, data: &Val, kids: &[Guid]) -> GridPlacement {
+    let cols = grid_col_count(data, kids.len());
+    let mut occupied: Vec<Vec<bool>> = Vec::new();
+    let mut starts = Vec::with_capacity(kids.len());
+    let mut spans = Vec::with_capacity(kids.len());
+    let explicit_cols = explicit_grid_tracks(data, "gridColumns").ok().flatten();
+    let explicit_rows = explicit_grid_tracks(data, "gridRows").ok().flatten();
+    let stored_rows = explicit_rows.as_ref().map(Vec::len);
+    let reflow = grid_reflows(data) && explicit_cols.is_some() && stored_rows.is_some();
+    if let (Some(cols), Some(rows), false) = (&explicit_cols, &explicit_rows, reflow) {
+        let (cols, rows) = (cols.clone(), rows.clone());
+        for &cid in kids {
+            let position = |field: &str, axis: &[Guid]| {
+                doc.node(cid)
+                    .and_then(|child| child.data.get(field))
+                    .and_then(Val::as_guid)
+                    .and_then(|key| axis.iter().position(|t| *t == key))
+                    .unwrap_or(0)
+            };
+            starts.push((
+                position("gridColumnAnchor", &cols),
+                position("gridRowAnchor", &rows),
+            ));
+            spans.push(grid_span(doc, cid, cols.len(), rows.len()));
+        }
+        return GridPlacement {
+            cols: cols.len(),
+            rows: rows.len(),
+            starts,
+            spans,
+        };
+    }
+    let (mut row, mut col) = (0_usize, 0_usize);
+    for &cid in kids {
+        let (cs, rs) = grid_span(doc, cid, cols, kids.len());
+        loop {
+            if col + cs > cols {
+                col = 0;
+                row += 1;
+                continue;
+            }
+            while occupied.len() < row + rs {
+                occupied.push(vec![false; cols]);
+            }
+            if (row..row + rs).all(|r| occupied[r][col..col + cs].iter().all(|taken| !taken)) {
+                break;
+            }
+            col += 1;
+        }
+        for taken_row in &mut occupied[row..row + rs] {
+            taken_row[col..col + cs].fill(true);
+        }
+        starts.push((col, row));
+        spans.push((cs, rs));
+        col += cs;
+    }
+    GridPlacement {
+        cols,
+        rows: occupied
+            .len()
+            .max(stored_rows.filter(|_| reflow).unwrap_or(0))
+            .max(1),
+        starts,
+        spans,
+    }
+}
+
+/// How a `GRID` track is sized. Figma stores it on the track's anchor child; `Fixed` is in px and
+/// `Flex` is the weight of Figma's "Fill".
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum GridTrackSizing {
+    Fixed(f64),
+    Flex(f64),
+    Hug,
+}
+
+/// One `GRID` track: the child that anchors it (its first child placed there, the key its sizing is
+/// stored under) and its sizing. `anchor` is `None` when no child starts in the track.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GridTrack {
+    pub anchor: Option<Guid>,
+    pub sizing: GridTrackSizing,
+}
+
+fn track_index(cell: (usize, usize), columns: bool) -> usize {
+    if columns { cell.0 } else { cell.1 }
+}
+
+/// The tracks on one axis, each sized by its anchor's entry in `gridColumnsSizing` or
+/// `gridRowsSizing`. `kids` and `starts` are in placement order.
+fn grid_track_list(
+    data: &Val,
+    kids: &[Guid],
+    starts: &[(usize, usize)],
+    columns: bool,
+    count: usize,
+) -> Vec<GridTrack> {
+    let field = if columns {
+        "gridColumnsSizing"
+    } else {
+        "gridRowsSizing"
+    };
+    let explicit = explicit_grid_tracks(data, if columns { "gridColumns" } else { "gridRows" })
+        .ok()
+        .flatten();
+    (0..count)
+        .map(|track| {
+            let track_id = explicit.as_ref().and_then(|ids| ids.get(track)).copied();
+            let anchor = track_id.or_else(|| {
+                kids.iter()
+                    .zip(starts.iter())
+                    .find(|&(_, &cell)| track_index(cell, columns) == track)
+                    .map(|(&kid, _)| kid)
+            });
+            GridTrack {
+                anchor,
+                sizing: anchor.map_or(GridTrackSizing::Hug, |a| track_sizing_of(data, field, a)),
+            }
+        })
+        .collect()
+}
+
+/// The sizing stored for the track anchored by `anchor`. A missing entry, or a type the engine does
+/// not know, reads as `Hug`, which is how tracks were sized before track sizing existed.
+fn track_sizing_of(data: &Val, field: &str, anchor: Guid) -> GridTrackSizing {
+    let function = data
+        .path(&[field, "entries"])
+        .map_or(&[][..], Val::items)
+        .iter()
+        .find(|e| e.get("id").and_then(Val::as_guid) == Some(anchor))
+        .and_then(|e| e.path(&["trackSize", "minSizing"]));
+    let Some(function) = function else {
+        return GridTrackSizing::Hug;
+    };
+    // validate_grid_support has confirmed that the two bounds match.
+    let value = function.num("value").map_or(0.0, f64::from);
+    let value = if value.is_finite() && value >= 0.0 {
+        value
+    } else {
+        0.0
+    };
+    match function.text("type") {
+        Some("FIXED") => GridTrackSizing::Fixed(value),
+        Some("FLEX") => GridTrackSizing::Flex(value),
+        _ => GridTrackSizing::Hug,
+    }
+}
+
+/// The tracks of a `GRID` container on one axis (`columns` or rows), for the editor's track controls.
+pub fn grid_tracks(
+    doc: &Document,
+    parent: Guid,
+    columns: bool,
+) -> Result<Vec<GridTrack>, FigError> {
+    let node = doc
+        .node(parent)
+        .ok_or_else(|| FigError::malformed(format!("node {parent} does not exist")))?;
+    if stack_mode(&node.data) != Some(AxisMode::Grid) {
+        return Err(FigError::malformed(format!(
+            "node {parent} is not a GRID Auto-Layout container"
+        )));
+    }
+    validate_grid_support(doc, parent)?;
+    let kids = flow_children(doc, parent);
+    let placement = place_grid_children(doc, &node.data, &kids);
+    let count = if columns {
+        placement.cols
+    } else {
+        placement.rows
+    };
+    Ok(grid_track_list(
+        &node.data,
+        &kids,
+        &placement.starts,
+        columns,
+        count,
+    ))
+}
+
+/// The `GRID` container that `anchor` is a child of, after checking that `anchor` is the first
+/// child placed in its column (or row, when `columns` is false): only that child anchors a track.
+pub(crate) fn check_grid_anchor(
+    doc: &Document,
+    anchor: Guid,
+    columns: bool,
+) -> Result<Guid, FigError> {
+    let axis = if columns { "gridColumns" } else { "gridRows" };
+    if doc.node(anchor).is_none() {
+        let mut parents = doc.nodes.iter().filter(|node| {
+            stack_mode(&node.data) == Some(AxisMode::Grid)
+                && node.data.path(&[axis, "entries"]).is_some_and(|entries| {
+                    entries
+                        .items()
+                        .iter()
+                        .any(|entry| entry.get("id").and_then(Val::as_guid) == Some(anchor))
+                })
+        });
+        let parent = parents
+            .next()
+            .ok_or_else(|| FigError::malformed("unknown GRID track"))?;
+        if parents.next().is_some() {
+            return Err(FigError::malformed("ambiguous GRID track id"));
+        }
+        validate_grid_support(doc, parent.id)?;
+        return Ok(parent.id);
+    }
+    let parent = doc.node(anchor).and_then(|n| n.parent).ok_or_else(|| {
+        FigError::malformed(format!("node {anchor} has no GRID Auto-Layout parent"))
+    })?;
+    let node = doc
+        .node(parent)
+        .ok_or_else(|| FigError::malformed(format!("node {parent} does not exist")))?;
+    if stack_mode(&node.data) != Some(AxisMode::Grid) {
+        return Err(FigError::malformed(format!(
+            "node {parent} is not a GRID Auto-Layout container"
+        )));
+    }
+    validate_grid_support(doc, parent)?;
+    if node
+        .data
+        .path(&[axis, "entries"])
+        .is_some_and(|e| !e.items().is_empty())
+    {
+        return Err(FigError::malformed("explicit GRID tracks need a track id"));
+    }
+    let kids = flow_children(doc, parent);
+    let index = kids.iter().position(|&kid| kid == anchor).ok_or_else(|| {
+        FigError::malformed(format!("node {anchor} is not an in-flow child of {parent}"))
+    })?;
+    let placement = place_grid_children(doc, &node.data, &kids);
+    let track = track_index(placement.starts[index], columns);
+    if placement.starts[..index]
+        .iter()
+        .any(|&cell| track_index(cell, columns) == track)
+    {
+        let axis = if columns { "column" } else { "row" };
+        return Err(FigError::malformed(format!(
+            "node {anchor} is not the first child placed in {axis} {track} of {parent}"
+        )));
+    }
+    Ok(parent)
+}
+
+/// The `field` (`gridColumnsSizing` or `gridRowsSizing`) object with the anchor's track set to
+/// `sizing`. Other entries, and fields the engine does not read, are kept as they are.
+pub(crate) fn grid_sizing_with_track(
+    data: &Val,
+    field: &str,
+    anchor: Guid,
+    sizing: GridTrackSizing,
+) -> Val {
+    let (kind, value) = match sizing {
+        GridTrackSizing::Fixed(px) => ("FIXED", px),
+        GridTrackSizing::Flex(weight) => ("FLEX", weight),
+        GridTrackSizing::Hug => ("HUG", 0.0),
+    };
+    let mut root = data
+        .get(field)
+        .cloned()
+        .unwrap_or_else(|| Val::Obj(Obj::new()));
+    let mut entries = root
+        .get("entries")
+        .map_or_else(Vec::new, |e| e.items().to_vec());
+    match entries
+        .iter()
+        .position(|e| e.get("id").and_then(Val::as_guid) == Some(anchor))
+    {
+        Some(i) => {
+            let entry = &mut entries[i];
+            let mut track = entry
+                .get("trackSize")
+                .cloned()
+                .unwrap_or_else(|| Val::Obj(Obj::new()));
+            for axis in ["minSizing", "maxSizing"] {
+                let function = track_function(track.get(axis), kind, value);
+                track.set(axis, function);
+            }
+            entry.set("trackSize", track);
+        }
+        None => {
+            let function = track_function(None, kind, value);
+            entries.push(Val::Obj(Obj::from([
+                ("id", anchor.to_val()),
+                (
+                    "trackSize",
+                    Val::Obj(Obj::from([
+                        ("minSizing", function.clone()),
+                        ("maxSizing", function),
+                    ])),
+                ),
+            ])));
+        }
+    }
+    root.set("entries", Val::Arr(entries));
+    root
+}
+
+/// A `GridTrackSizingFunction` object with its `type` and `value` set, other fields kept.
+fn track_function(existing: Option<&Val>, kind: &str, value: f64) -> Val {
+    let mut function = existing.cloned().unwrap_or_else(|| Val::Obj(Obj::new()));
+    function.set("type", Val::Enum(intern(kind)));
+    function.set("value", Val::Float(value));
+    function
+}
+
+/// The inner size flexible tracks share on each axis, or `None` on an axis that hugs its content.
+/// `size` is the container's size before its own min and max bounds.
+fn grid_available(data: &Val, size: (f64, f64)) -> (Option<f64>, Option<f64>) {
+    let (w, h) = clamp_min_max(data, size.0, size.1);
+    let pad = padding_of(data);
+    let inner_w =
+        (!primary_is_hug(data, AxisMode::Grid)).then(|| (w - pad.left - pad.right).max(0.0));
+    let inner_h =
+        (!counter_is_hug(data, AxisMode::Grid)).then(|| (h - pad.top - pad.bottom).max(0.0));
+    (inner_w, inner_h)
+}
+
+/// Track sizes for a `GRID` container. Fixed tracks take their px; hug tracks grow to their
+/// children; flexible tracks take what the fixed and hug tracks and the gaps leave, by weight.
+/// `available` is the inner size per axis, `None` on a hugging axis (see `grid_available`).
+fn grid_plan(
+    doc: &Document,
+    data: &Val,
+    kids: &[Guid],
+    sizes: &HashMap<Guid, (f64, f64)>,
+    available: (Option<f64>, Option<f64>),
+) -> GridPlan {
+    let placement = place_grid_children(doc, data, kids);
+    let c_gap = f64::from(data.num("gridColumnGap").unwrap_or(0.0));
+    let r_gap = f64::from(data.num("gridRowGap").unwrap_or(0.0));
+    let starts = placement.starts;
+    let mut col_sizing: Vec<GridTrackSizing> =
+        grid_track_list(data, kids, &starts, true, placement.cols)
+            .iter()
+            .map(|t| t.sizing)
+            .collect();
+    let mut row_sizing: Vec<GridTrackSizing> =
+        grid_track_list(data, kids, &starts, false, placement.rows)
+            .iter()
+            .map(|t| t.sizing)
+            .collect();
+    let col_fixed: Vec<bool> = col_sizing
+        .iter()
+        .map(|s| matches!(s, GridTrackSizing::Fixed(_)))
+        .collect();
+    let row_fixed: Vec<bool> = row_sizing
+        .iter()
+        .map(|s| matches!(s, GridTrackSizing::Fixed(_)))
+        .collect();
+    let mut col_w = initial_track_sizes(&col_sizing);
+    let mut row_h = initial_track_sizes(&row_sizing);
+    // Single-track children first, so spanning children only grow what they still need.
+    let mut by_col_span: Vec<usize> = (0..kids.len()).collect();
+    by_col_span.sort_by_key(|&i| placement.spans[i].0);
+    for i in by_col_span {
+        let (cw, _) = sizes[&kids[i]];
+        grow_tracks(
+            &mut col_w,
+            &col_fixed,
+            starts[i].0,
+            placement.spans[i].0,
+            c_gap,
+            cw,
+        );
+    }
+    let mut by_row_span: Vec<usize> = (0..kids.len()).collect();
+    by_row_span.sort_by_key(|&i| placement.spans[i].1);
+    for i in by_row_span {
+        let (_, ch) = sizes[&kids[i]];
+        grow_tracks(
+            &mut row_h,
+            &row_fixed,
+            starts[i].1,
+            placement.spans[i].1,
+            r_gap,
+            ch,
+        );
+    }
+    // In the public explicit grids, an empty Hug track alongside Fill tracks
+    // takes one flexible share until a child occupies it.
+    for (columns, sizing, extent, axis) in [
+        (true, &mut col_sizing, available.0, "gridColumns"),
+        (false, &mut row_sizing, available.1, "gridRows"),
+    ] {
+        if extent.is_some()
+            && data
+                .path(&[axis, "entries"])
+                .is_some_and(|e| !e.items().is_empty())
+            && sizing
+                .iter()
+                .any(|s| matches!(s, GridTrackSizing::Flex(w) if *w > 0.0))
+            && sizing.contains(&GridTrackSizing::Hug)
+        {
+            let mut occupied = vec![false; sizing.len()];
+            for (&start, &span) in starts.iter().zip(&placement.spans) {
+                let first = track_index(start, columns);
+                occupied[first..first + track_index(span, columns)].fill(true);
+            }
+            for (kind, used) in sizing.iter_mut().zip(occupied) {
+                if !used && *kind == GridTrackSizing::Hug {
+                    *kind = GridTrackSizing::Flex(1.0);
+                }
+            }
+        }
+    }
+    share_flex_tracks(&mut col_w, &col_sizing, available.0, c_gap);
+    share_flex_tracks(&mut row_h, &row_sizing, available.1, r_gap);
+    GridPlan {
+        cols: placement.cols,
+        c_gap,
+        r_gap,
+        starts,
+        spans: placement.spans,
+        col_w,
+        row_h,
+    }
+}
+
+fn initial_track_sizes(sizing: &[GridTrackSizing]) -> Vec<f64> {
+    sizing
+        .iter()
+        .map(|s| match s {
+            GridTrackSizing::Fixed(px) => *px,
+            GridTrackSizing::Flex(_) | GridTrackSizing::Hug => 0.0,
+        })
+        .collect()
+}
+
+/// Flexible tracks take their weight's share of the space the other tracks and the gaps leave. A
+/// flexible track never shrinks below its children. On a hugging axis, the largest
+/// content requirement per unit of weight sets the size of one flexible unit.
+fn share_flex_tracks(
+    tracks: &mut [f64],
+    sizing: &[GridTrackSizing],
+    available: Option<f64>,
+    gap: f64,
+) {
+    let mut remaining = available.unwrap_or_default() - gap * tracks.len().saturating_sub(1) as f64;
+    let mut flexible = Vec::new();
+    for (size, kind) in tracks.iter_mut().zip(sizing) {
+        match *kind {
+            GridTrackSizing::Flex(weight) if weight > 0.0 => flexible.push((size, weight)),
+            _ => remaining -= *size,
+        }
+    }
+    // Reserve the most constrained tracks first. Once a share fits its minimum,
+    // every smaller minimum per unit of weight also fits.
+    flexible.sort_unstable_by(|(a, wa), (b, wb)| (**b / wb).total_cmp(&(**a / wa)));
+    if available.is_none() {
+        if let Some((size, weight)) = flexible.first() {
+            let unit = **size / weight;
+            for (size, w) in flexible {
+                *size = size.max(unit * w);
+            }
+        }
+        return;
+    }
+    let mut weight: f64 = flexible.iter().map(|(_, w)| w).sum();
+    for (size, w) in flexible {
+        if remaining <= 0.0 || weight <= 0.0 {
+            break;
+        }
+        *size = size.max(remaining * (w / weight));
+        remaining -= *size;
+        weight -= w;
+    }
+}
+
+/// Grows the tracks a child covers until they, with their gaps, fit `need`. As in CSS grid the
+/// shortfall is split evenly across the spanned tracks that are not `Fixed`.
+fn grow_tracks(tracks: &mut [f64], fixed: &[bool], start: usize, span: usize, gap: f64, need: f64) {
+    let range = start..start + span;
+    let have: f64 = tracks[range.clone()].iter().sum::<f64>() + gap * (span - 1) as f64;
+    let growable = range.clone().filter(|&t| !fixed[t]).count();
+    if need > have && growable > 0 {
+        let add = (need - have) / growable as f64;
+        for t in range.filter(|&t| !fixed[t]) {
+            tracks[t] += add;
+        }
+    }
+}
+
+/// A child's column and row span, clamped to the grid. File data may hold any value, so a span
+/// below 1 reads as 1 and a span past the grid is cut to it.
+fn grid_span(doc: &Document, cid: Guid, cols: usize, kid_count: usize) -> (usize, usize) {
+    let read = |key: &str, max: usize| {
+        doc.node(cid)
+            .and_then(|n| n.data.get(key))
+            .and_then(Val::as_u32)
+            .map_or(1, |s| (s as usize).clamp(1, max.max(1)))
+    };
+    (read("gridColumnSpan", cols), read("gridRowSpan", kid_count))
 }
 
 fn read_size(data: &Val) -> (f64, f64) {

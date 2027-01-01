@@ -17,12 +17,18 @@ pub fn describe_ops() -> Output {
             "create_shape", "create_text", "create_page", "delete_node", "duplicate_node",
             "rename", "set_layer_props", "move", "resize", "rotate", "reparent",
             "set_corner_radii", "set_constraints", "set_auto_layout", "set_auto_layout_child",
-            "set_solid_fill", "set_image_fill", "set_stroke", "set_effects",
+            "set_auto_layout_grid_child", "set_auto_layout_grid_track",
+            "set_solid_fill", "set_image_fill", "set_shader_fill_color", "set_shader_fill_number",
+            "set_shader_fill_select", "set_shader_fill_circle_point", "set_shader_bool_default",
+            "set_stroke", "set_effects",
+            "set_keyframe", "set_keyframe_vector", "insert_keyframe_vector", "move_keyframe", "delete_keyframe", "set_reactions",
+            "set_stroke_brush", "set_brush_type", "set_scatter_stroke_settings",
+            "set_export_settings", "edit_export_setting", "shape_builder",
             "set_text", "splice_text", "style_text_range", "set_typography",
             "set_instance_override", "reset_instance_override", "set_component_prop",
             "switch_variant", "swap_instance", "detach_instance", "create_component",
             "instantiate_component", "bind_style", "create_fill_style",
-            "bind_paint_variable", "set_variable_mode", "set_variable_color",
+            "bind_paint_variable", "bind_stop_variable", "set_variable_mode", "set_variable_color",
             "set_vector_network", "boolean_combine", "patch_raw"
         ]
     }))

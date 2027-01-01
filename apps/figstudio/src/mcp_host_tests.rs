@@ -23,7 +23,7 @@ fn fixture(name: &str) -> PathBuf {
 
 fn tab(id: u64, name: &str) -> Tab {
     let doc = Arc::new(Document::open(fixture(name)).unwrap());
-    Tab::new(id, fixture(name), doc, None, Duration::ZERO)
+    Tab::new(id, fixture(name), doc, None)
 }
 
 fn host(addrs: Vec<SocketAddr>) -> McpHost {

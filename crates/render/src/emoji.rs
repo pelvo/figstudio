@@ -6,6 +6,7 @@ use vello_cpu::kurbo::{Affine, BezPath, Rect, Shape};
 use vello_cpu::peniko::{Fill, ImageQuality, ImageSampler};
 use vello_cpu::{Image, ImageSource, PaintType, Pixmap};
 
+use crate::record::Canvas;
 use crate::{Ctx, geom::GeomPath, paint, text};
 
 #[derive(Clone, Debug)]

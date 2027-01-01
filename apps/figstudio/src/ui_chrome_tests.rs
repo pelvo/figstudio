@@ -2257,13 +2257,7 @@ fn two_pages() -> (crate::tab::Tab, [figstudio_fig::Guid; 2]) {
         .expect("fixture");
     doc.set_nodes(nodes).expect("nodes");
     doc.pages = pages.to_vec();
-    let mut tab = crate::tab::Tab::new(
-        900,
-        "pages.fig".into(),
-        std::sync::Arc::new(doc),
-        None,
-        std::time::Duration::ZERO,
-    );
+    let mut tab = crate::tab::Tab::new(900, "pages.fig".into(), std::sync::Arc::new(doc), None);
     tab.page = pages[0];
     (tab, pages)
 }
