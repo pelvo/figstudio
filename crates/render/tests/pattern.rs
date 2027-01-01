@@ -536,18 +536,16 @@ fn placed(kind: &str, key: &str, value: Val) -> Document {
     document(vec![node(1, 0, "CANVAS"), target, tile])
 }
 
-// Center, end and hexagonal placement is not confirmed against a Figma export.
+// Negative spacing, rotation and unknown placements are not drawn and stay counted.
 #[test]
-fn unconfirmed_placements_and_negative_spacing_draw_nothing_and_are_counted() {
+fn unsupported_placements_draw_nothing_and_are_counted() {
     let text = |v: &str| Val::Str(v.into());
     for kind in ["fillPaints", "strokePaints"] {
         for (key, value) in [
-            ("horizontalAlignment", text("CENTER")),
-            ("horizontalAlignment", text("END")),
-            ("verticalAlignment", text("CENTER")),
-            ("verticalAlignment", text("END")),
-            ("patternTileType", text("HORIZONTAL_HEXAGONAL")),
-            ("patternTileType", text("VERTICAL_HEXAGONAL")),
+            ("horizontalAlignment", text("JUSTIFIED")),
+            ("verticalAlignment", text("JUSTIFIED")),
+            ("patternTileType", text("DIAMOND")),
+            ("rotation", Val::Float(15.)),
             ("patternSpacing", size(-0.25, 0.)),
             ("patternSpacing", size(0., -0.25)),
         ] {

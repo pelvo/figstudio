@@ -14,15 +14,30 @@ pub(super) struct PatternState {
     pixels: usize,
 }
 
-// Figma measures the transparent gap relative to the scaled source on each axis.
-fn axis(tile: f64, spacing: f64, align: &str) -> Option<(f64, f64)> {
-    if !tile.is_finite() || tile <= 0. || !spacing.is_finite() || spacing < 0. {
+#[derive(Clone, Copy)]
+enum Stagger {
+    Grid,
+    // Odd rows shift across by half a period.
+    Rows,
+    // Odd columns shift down by half a period.
+    Columns,
+}
+
+// Measured in Figma on one configuration only: a 122 x 103 rectangle, a 20 x 20 source at scale
+// 1 and spacing 0.25 on both axes. The period is the scaled source plus its gap, tile x (1 +
+// spacing); the anchor offset is START 0, CENTER (shape - tile) / 2, END shape - tile. CENTER,
+// END, hexagonal tiles and other scales or spacings are inferred from that one case.
+// Returns the period and the offset of the anchor tile.
+fn axis(shape: f64, tile: f64, spacing: f64, align: &str) -> Option<(f64, f64)> {
+    if !shape.is_finite() || !tile.is_finite() || tile <= 0. || !spacing.is_finite() || spacing < 0.
+    {
         return None;
     }
     let period = tile * (1. + spacing);
-    // Center/end anchoring and negative overlap need their own Figma pixel probes.
-    let offset: f64 = match align {
+    let offset = match align {
         "START" => 0.,
+        "CENTER" => (shape - tile) / 2.,
+        "END" => shape - tile,
         _ => return None,
     };
     (period.is_finite() && offset.is_finite()).then_some((period, offset))
@@ -34,15 +49,15 @@ impl Ctx<'_> {
     pub(super) fn pattern_paint(
         &mut self,
         p: &Val,
-        _w: f64,
-        _h: f64,
+        w: f64,
+        h: f64,
         world: Affine,
     ) -> Option<paint::ResolvedPaint> {
         let opacity = p.num("opacity").unwrap_or(1.);
         if p.flag("visible") == Some(false) || opacity <= 0. {
             return None;
         }
-        let result = self.pattern_cell(p, world, opacity);
+        let result = self.pattern_cell(p, (w, h), world, opacity);
         self.stats.unsupported_paints += usize::from(result.is_none());
         result
     }
@@ -50,17 +65,29 @@ impl Ctx<'_> {
     fn pattern_cell(
         &mut self,
         p: &Val,
+        (w, h): (f64, f64),
         world: Affine,
         opacity: f32,
     ) -> Option<paint::ResolvedPaint> {
         let src = p.get("sourceNodeId")?.as_guid()?;
         let node = self.doc.node(src)?;
+        let stagger = match p.text("patternTileType").unwrap_or("RECTANGULAR") {
+            "RECTANGULAR" => Stagger::Grid,
+            "HORIZONTAL_HEXAGONAL" => Stagger::Rows,
+            "VERTICAL_HEXAGONAL" => Stagger::Columns,
+            _ => return None,
+        };
         if self.patterns.sources.contains(&src)
             || self.patterns.sources.len() >= 4
-            || p.text("patternTileType").unwrap_or("RECTANGULAR") != "RECTANGULAR"
             || !opacity.is_finite()
             || p.num("rotation").unwrap_or(0.) != 0.
         {
+            return None;
+        }
+        // Hexagonal placement is confirmed only with START alignment; other combinations are counted.
+        let start = p.text("horizontalAlignment").unwrap_or("START") == "START"
+            && p.text("verticalAlignment").unwrap_or("START") == "START";
+        if !matches!(stagger, Stagger::Grid) && !start {
             return None;
         }
         let (sw, sh) = geom::size(&node.data);
@@ -74,17 +101,25 @@ impl Ctx<'_> {
             )
         };
         let (period_x, x) = axis(
+            w,
             sw * scale,
             gap("x"),
             p.text("horizontalAlignment").unwrap_or("START"),
         )?;
         let (period_y, y) = axis(
+            h,
             sh * scale,
             gap("y"),
             p.text("verticalAlignment").unwrap_or("START"),
         )?;
+        // A hexagonal cell holds two staggered rows or columns, so one repeat covers the stagger.
+        let (cell_x, cell_y) = match stagger {
+            Stagger::Grid => (period_x, period_y),
+            Stagger::Rows => (period_x, 2. * period_y),
+            Stagger::Columns => (2. * period_x, period_y),
+        };
         let ppu = paint::linear_scale(world);
-        let (pw, ph) = ((period_x * ppu).ceil(), (period_y * ppu).ceil());
+        let (pw, ph) = ((cell_x * ppu).ceil(), (cell_y * ppu).ceil());
         if ![pw, ph]
             .iter()
             .all(|v| (1.0..=shader::MAX_SIDE).contains(v))
@@ -97,11 +132,28 @@ impl Ctx<'_> {
         if self.patterns.pixels + pixels > 16 * 1024 * 1024 {
             return None;
         }
-        let to_cell = Affine::scale_non_uniform(pw * scale / period_x, ph * scale / period_y);
+        let to_cell = Affine::scale_non_uniform(pw * scale / cell_x, ph * scale / cell_y);
         let parent = to_cell * geom::affine(node.data.get("transform")).inverse();
         if !parent.is_finite() {
             return None;
         }
+        // A staggered tile that crosses the cell edge is also drawn one period back, so it wraps.
+        let copies = match stagger {
+            Stagger::Grid => vec![(0., 0.)],
+            Stagger::Rows => vec![
+                (0., 0.),
+                (period_x / 2., period_y),
+                (-period_x / 2., period_y),
+            ],
+            Stagger::Columns => {
+                vec![
+                    (0., 0.),
+                    (period_x, period_y / 2.),
+                    (period_x, -period_y / 2.),
+                ]
+            }
+        };
+        let (kx, ky) = (pw / cell_x, ph / cell_y);
         // Tiling a source into an offscreen image changes its sampling even at integer sizes.
         self.stats.approximated_paints += 1;
         self.patterns.pixels += pixels;
@@ -121,7 +173,10 @@ impl Ctx<'_> {
             ctx.outer = None;
             ctx.active_modes.clone_from(&ctx.prototype.modes);
             ctx.enter_ancestor_modes(node.parent);
-            ctx.draw(node, parent, None);
+            for &(dx, dy) in &copies {
+                let shift = Affine::translate((dx * kx, dy * ky));
+                ctx.draw(node, shift * parent, None);
+            }
         });
         self.overrides = overrides;
         self.remaps = remaps;
@@ -144,7 +199,7 @@ impl Ctx<'_> {
                 },
             }),
             transform: Affine::translate((x, y))
-                * Affine::scale_non_uniform(period_x / pw, period_y / ph),
+                * Affine::scale_non_uniform(cell_x / pw, cell_y / ph),
             clip: None,
             source: None,
         })
